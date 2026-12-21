@@ -24,9 +24,9 @@ jobs:
       - name: Build binary
         run: cargo build --release
       - name: Bukti self-hosting stage1-stage2-stage3 identik
-        run: ./scripts/bootstrap-test.sh
+        run: sh scripts/bootstrap-test.sh
       - name: Tes website jalan (curl)
-        run: ./scripts/website-test.sh
+        run: sh scripts/website-test.sh
       - name: Unggah binary dzeckc
         uses: actions/upload-artifact@v4
         with:
