@@ -1,8 +1,11 @@
 // dzeckc ditulis dalam DZECK (Fase 6 self-hosting).
-// Compiler ini mengompilasi subset inti DZECK ke assembly x86-64:
-// fn, struct, let/mut, if/else, while, for rentang dan iterasi,
-// return/break/continue, String, Vec, Option, borrow &/&mut,
-// metode bawaan String/Vec/Option, stdlib berkas dan argumen CLI.
+// Compiler ini mengompilasi subset DZECK ke assembly x86-64:
+// fn, struct, enum+match, impl (metode + fungsi terkait), generik
+// pengguna monomorfisasi, Map, let/mut, if/else, while, for rentang
+// dan iterasi, return/break/continue, String, Vec, Option, borrow
+// &/&mut, metode bawaan String/Vec/Map/Option, stdlib berkas dan
+// argumen CLI. Belum: modul, FFI extern, closure, async, HTTP,
+// SQLite, cek semantik/ownership, drop otomatis.
 // Ia dikompilasi pertama kali oleh dzeckc bootstrap (Rust), lalu
 // mengompilasi dirinya sendiri (stage2) sebagai bukti self-hosting.
 
@@ -40,16 +43,29 @@ fn k_fieldval() -> i32 { return 31; }
 fn k_const() -> i32 { return 32; }
 fn k_loop() -> i32 { return 33; }
 fn k_float() -> i32 { return 34; }
+fn k_enum() -> i32 { return 35; }
+fn k_variant() -> i32 { return 36; }
+fn k_impl() -> i32 { return 37; }
+fn k_match() -> i32 { return 38; }
+fn k_arm() -> i32 { return 39; }
+fn k_pattern() -> i32 { return 40; }
 
 struct Token { kind: i32, text: String, num: i64 }
 struct Node { kind: i32, name: String, extra: String, num: i64, kids: Vec<Node> }
 struct StructDef { name: String, fields: Vec<String>, ftys: Vec<String> }
 struct FnDef { name: String, ret: String, ptys: Vec<String> }
+struct EnumDef { name: String, variants: Vec<String>, payloads: Vec<String> }
+struct MethodDef { owner: String, name: String, ret: String, ptys: Vec<String>, has_self: i32 }
 struct Var { name: String, ty: String, slot: i32 }
 struct Parser { toks: Vec<Token>, pos: usize }
 struct Gen {
     out: Vec<String>,
     structs: Vec<StructDef>,
+    enums: Vec<EnumDef>,
+    methods: Vec<MethodDef>,
+    templates: Vec<Node>,
+    pending: Vec<Node>,
+    instances: Vec<String>,
     fns: Vec<FnDef>,
     vars: Vec<Var>,
     consts: Vec<Var>,
@@ -60,7 +76,8 @@ struct Gen {
     label: i32,
     depth: i32,
     ret: String,
-    epilog: String
+    epilog: String,
+    hint: String
 }
 
 fn node(kind: i32, name: String) -> Node {
@@ -364,24 +381,177 @@ fn parse_item(p: &mut Parser) -> Node {
         expect(p, ";");
         return n;
     }
-    if accept(p, "fn") {
-        let mut n: Node = node(k_fn(), expect_ident(p));
+    if accept(p, "enum") {
+        let mut n: Node = node(k_enum(), expect_ident(p));
         skip_generics(p);
-        expect(p, "(");
-        while !accept(p, ")") {
+        expect(p, "{");
+        while !accept(p, "}") {
+            let mut v: Node = node(k_variant(), expect_ident(p));
+            if accept(p, "(") {
+                let mut payload: String = "";
+                while !accept(p, ")") {
+                    if payload != "" { payload.push_str(","); }
+                    payload.push_str(parse_type(p));
+                    accept(p, ",");
+                }
+                v.extra = payload;
+            }
+            n.kids.push(v);
+            accept(p, ",");
+        }
+        return n;
+    }
+    if accept(p, "impl") {
+        let owner: String = expect_ident(p);
+        skip_generics(p);
+        let mut n: Node = node(k_impl(), owner.clone());
+        expect(p, "{");
+        while !accept(p, "}") {
+            accept(p, "pub");
+            expect(p, "fn");
+            n.kids.push(parse_fn_item(p, owner.clone()));
+        }
+        return n;
+    }
+    if accept(p, "fn") {
+        return parse_fn_item(p, "");
+    }
+    gagal("item tidak dikenal: " + peek_sym(p));
+    return node(k_program(), "");
+}
+
+fn parse_fn_item(p: &mut Parser, owner: String) -> Node {
+    let nama_dasar: String = expect_ident(p);
+    let mut nama: String = nama_dasar.clone();
+    if owner != "" { nama = owner.clone() + "__" + nama_dasar; }
+    if accept(p, "<") {
+        let mut params: String = "<";
+        while !accept(p, ">") {
+            if params != "<" { params.push_str(","); }
+            params.push_str(expect_ident(p));
+            if accept(p, ":") {
+                // Bound trait dilewati: baca nama trait (mungkin path).
+                expect_ident(p);
+                while accept(p, "::") { expect_ident(p); }
+                while accept(p, "+") {
+                    expect_ident(p);
+                    while accept(p, "::") { expect_ident(p); }
+                }
+            }
+            accept(p, ",");
+        }
+        params.push_str(">");
+        nama.push_str(params);
+    }
+    let mut n: Node = node(k_fn(), nama);
+    n.extra = "unit";
+    expect(p, "(");
+    while !accept(p, ")") {
+        if peek_sym(p) == "self" {
+            advance(p);
+            let mut param: Node = node(k_param(), "self");
+            param.extra = owner.clone();
+            n.kids.push(param);
+        } else if peek_sym(p) == "&" {
+            advance(p);
+            accept(p, "mut");
+            expect(p, "self");
+            let mut param: Node = node(k_param(), "self");
+            param.extra = owner.clone();
+            n.kids.push(param);
+        } else {
+            accept(p, "mut");
             let mut param: Node = node(k_param(), expect_ident(p));
             expect(p, ":");
             param.extra = parse_type(p);
             n.kids.push(param);
-            accept(p, ",");
         }
-        n.extra = "unit";
-        if accept(p, "->") { n.extra = parse_type(p); }
-        n.kids.push(parse_block(p));
+        accept(p, ",");
+    }
+    if accept(p, "->") { n.extra = parse_type(p); }
+    n.kids.push(parse_block(p));
+    return n;
+}
+
+fn parse_pattern(p: &mut Parser) -> Node {
+    let kind: i32 = peek_kind(p);
+    if accept(p, "-") {
+        let mut n: Node = node(k_pattern(), "literal");
+        if peek_kind(p) == 6 {
+            let mut lit: Node = node(k_float(), "-" + peek_text(p));
+            advance(p);
+            n.kids.push(lit);
+        } else {
+            let mut lit: Node = node(k_int(), "");
+            lit.num = 0 - p.toks[p.pos].num;
+            advance(p);
+            n.kids.push(lit);
+        }
         return n;
     }
-    gagal("item tidak dikenal: " + peek_sym(p));
-    return node(k_program(), "");
+    if kind == 2 || kind == 3 || kind == 4 || kind == 6 {
+        let mut n: Node = node(k_pattern(), "literal");
+        if kind == 2 {
+            let mut lit: Node = node(k_int(), "");
+            lit.num = p.toks[p.pos].num;
+            n.kids.push(lit);
+        }
+        if kind == 3 { n.kids.push(node(k_str(), peek_text(p))); }
+        if kind == 4 {
+            let mut lit: Node = node(k_char(), "");
+            lit.num = p.toks[p.pos].num;
+            n.kids.push(lit);
+        }
+        if kind == 6 { n.kids.push(node(k_float(), peek_text(p))); }
+        advance(p);
+        return n;
+    }
+    let nama: String = expect_ident(p);
+    if nama == "_" {
+        return node(k_pattern(), "wildcard");
+    }
+    if nama == "true" || nama == "false" {
+        let mut n: Node = node(k_pattern(), "literal");
+        let mut lit: Node = node(k_bool(), nama.clone());
+        if nama == "true" { lit.num = 1; }
+        n.kids.push(lit);
+        return n;
+    }
+    if accept(p, "::") {
+        let varian: String = expect_ident(p);
+        let mut n: Node = node(k_pattern(), "variant");
+        n.extra = nama + "::" + varian;
+        if accept(p, "(") {
+            while !accept(p, ")") {
+                let sub: Node = parse_pattern(p);
+                n.kids.push(sub);
+                accept(p, ",");
+            }
+        }
+        return n;
+    }
+    let mut n: Node = node(k_pattern(), "binding");
+    n.extra = nama;
+    return n;
+}
+
+fn parse_match(p: &mut Parser) -> Node {
+    let mut n: Node = node(k_match(), "");
+    n.kids.push(parse_expr(p));
+    expect(p, "{");
+    while !accept(p, "}") {
+        let mut arm: Node = node(k_arm(), "");
+        arm.kids.push(parse_pattern(p));
+        expect(p, "=>");
+        if peek_sym(p) == "{" {
+            arm.kids.push(parse_block(p));
+        } else {
+            arm.kids.push(parse_expr(p));
+        }
+        n.kids.push(arm);
+        accept(p, ",");
+    }
+    return n;
 }
 
 fn parse_block(p: &mut Parser) -> Node {
@@ -417,7 +587,7 @@ fn parse_stmt(p: &mut Parser) -> Node {
         expect(p, ";");
         return node(k_continue(), "");
     }
-    if peek_sym(p) == "while" || peek_sym(p) == "loop" || peek_sym(p) == "for" || peek_sym(p) == "if" {
+    if peek_sym(p) == "while" || peek_sym(p) == "loop" || peek_sym(p) == "for" || peek_sym(p) == "if" || peek_sym(p) == "match" {
         let n: Node = parse_expr(p);
         accept(p, ";");
         let mut s: Node = node(k_exprstmt(), "");
@@ -650,6 +820,9 @@ fn parse_primary(p: &mut Parser) -> Node {
         }
         return n;
     }
+    if accept(p, "match") {
+        return parse_match(p);
+    }
     if accept(p, "loop") {
         let mut n: Node = node(k_loop(), "");
         n.kids.push(parse_block(p));
@@ -875,9 +1048,178 @@ fn escape_asm(s: &String) -> String {
     return hasil;
 }
 
+fn find_enum(g: &Gen, nama: &String) -> i32 {
+    let mut i: usize = 0;
+    while i < g.enums.len() {
+        if g.enums[i].name == nama.clone() { return to_i32(i); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn variant_index(g: &Gen, enum_nama: &String, varian: &String) -> i32 {
+    let ei: i32 = find_enum(g, enum_nama);
+    if ei < 0 { return 0 - 1; }
+    let mut i: usize = 0;
+    while i < g.enums[to_usize(ei)].variants.len() {
+        if g.enums[to_usize(ei)].variants[i] == varian.clone() { return to_i32(i); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn payload_ty(g: &Gen, enum_nama: &String, varian: &String, idx: usize) -> String {
+    let ei: i32 = find_enum(g, enum_nama);
+    let vi: i32 = variant_index(g, enum_nama, varian);
+    if ei < 0 || vi < 0 { return "i64"; }
+    let daftar: String = g.enums[to_usize(ei)].payloads[to_usize(vi)].clone();
+    if daftar == "" { return "i64"; }
+    let mut hasil: String = "";
+    let mut ke: usize = 0;
+    let mut dalam: i32 = 0;
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        let c: char = daftar[i];
+        if c == '<' { dalam = dalam + 1; }
+        if c == '>' { dalam = dalam - 1; }
+        if c == ',' && dalam == 0 {
+            if ke == idx { return hasil; }
+            ke = ke + 1;
+            hasil = "";
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn find_method(g: &Gen, owner: &String, nama: &String) -> i32 {
+    let mut i: usize = 0;
+    while i < g.methods.len() {
+        if g.methods[i].owner == owner.clone() && g.methods[i].name == nama.clone() {
+            return to_i32(i);
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn inner_part(ty: &String, ke_minta: usize) -> String {
+    let b: String = base_ty(ty);
+    let mut hasil: String = "";
+    let mut dalam: i32 = 0;
+    let mut ke: usize = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c: char = b[i];
+        if c == '<' {
+            dalam = dalam + 1;
+            if dalam > 1 { hasil.push_str(to_string(c)); }
+        } else if c == '>' {
+            dalam = dalam - 1;
+            if dalam >= 1 { hasil.push_str(to_string(c)); }
+        } else if dalam >= 1 {
+            if c == ',' && dalam == 1 {
+                if ke == ke_minta { return hasil; }
+                ke = ke + 1;
+                hasil = "";
+            } else {
+                hasil.push_str(to_string(c));
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn map_key_ty(ty: &String) -> String { return inner_part(ty, 0); }
+fn map_val_ty(ty: &String) -> String { return inner_part(ty, 1); }
+
+fn is_generic_name(nama: &String) -> bool {
+    let mut i: usize = 0;
+    while i < nama.len() {
+        if nama[i] == '<' { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn generic_base(nama: &String) -> String {
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < nama.len() && nama[i] != '<' {
+        hasil.push_str(to_string(nama[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn subst_ty(ty: &String, param: &String, ganti: &String) -> String {
+    if ty.clone() == param.clone() { return ganti.clone(); }
+    let mut hasil: String = "";
+    let mut kata: String = "";
+    let mut i: usize = 0;
+    while i < ty.len() {
+        let c: char = ty[i];
+        if is_alpha(c) || is_digit(c) {
+            kata.push_str(to_string(c));
+        } else {
+            if kata == param.clone() {
+                hasil.push_str(ganti.clone());
+            } else {
+                hasil.push_str(kata.clone());
+            }
+            kata = "";
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    if kata == param.clone() {
+        hasil.push_str(ganti.clone());
+    } else {
+        hasil.push_str(kata);
+    }
+    return hasil;
+}
+
+fn mangle_ty(ty: &String) -> String {
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < ty.len() {
+        let c: char = ty[i];
+        if is_alpha(c) || is_digit(c) {
+            hasil.push_str(to_string(c));
+        } else {
+            hasil.push_str("_");
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn subst_clone(n: &Node, param: &String, ganti: &String) -> Node {
+    let mut hasil: Node = clone_node(n);
+    if hasil.extra != "" {
+        let extra_lama: String = hasil.extra.clone();
+        hasil.extra = subst_ty(&extra_lama, param, ganti);
+    }
+    let mut kids: Vec<Node> = Vec::new();
+    let mut i: usize = 0;
+    while i < n.kids.len() {
+        kids.push(subst_clone(&n.kids[i], param, ganti));
+        i = i + 1;
+    }
+    hasil.kids = kids;
+    return hasil;
+}
+
+
 fn count_slots(n: &Node) -> i32 {
     let mut total: i32 = 0;
     if n.kind == k_let() || n.kind == k_param() { total = total + 1; }
+    if n.kind == k_match() { total = total + 2; }
+    if n.kind == k_pattern() { total = total + 1; }
     if n.kind == k_forrange() || n.kind == k_foriter() { total = total + 3; }
     let mut i: usize = 0;
     while i < n.kids.len() {
@@ -889,9 +1231,11 @@ fn count_slots(n: &Node) -> i32 {
 
 fn gen_program(prog: &Node) -> String {
     let mut g: Gen = Gen {
-        out: Vec::new(), structs: Vec::new(), fns: Vec::new(),
+        out: Vec::new(), structs: Vec::new(), enums: Vec::new(),
+        methods: Vec::new(), templates: Vec::new(), pending: Vec::new(),
+        instances: Vec::new(), fns: Vec::new(),
         vars: Vec::new(), consts: Vec::new(), strs: Vec::new(), floats: Vec::new(),
-        loops: Vec::new(), slot: 0, label: 0, depth: 0, ret: "unit", epilog: ""
+        loops: Vec::new(), slot: 0, label: 0, depth: 0, ret: "unit", epilog: "", hint: ""
     };
     let mut i: usize = 0;
     while i < prog.kids.len() {
@@ -908,7 +1252,55 @@ fn gen_program(prog: &Node) -> String {
             }
             g.structs.push(sd);
         }
-        if item.kind == k_fn() {
+        if item.kind == k_enum() {
+            let mut ed: EnumDef = EnumDef {
+                name: item.name.clone(), variants: Vec::new(), payloads: Vec::new()
+            };
+            let mut j: usize = 0;
+            while j < item.kids.len() {
+                ed.variants.push(item.kids[j].name.clone());
+                ed.payloads.push(item.kids[j].extra.clone());
+                j = j + 1;
+            }
+            g.enums.push(ed);
+        }
+        if item.kind == k_impl() {
+            let mut j: usize = 0;
+            while j < item.kids.len() {
+                let m: &Node = &item.kids[j];
+                let mut nama_metode: String = "";
+                let mut k: usize = item.name.len() + 2;
+                while k < m.name.len() && m.name[k] != '<' {
+                    nama_metode.push_str(to_string(m.name[k]));
+                    k = k + 1;
+                }
+                let mut md: MethodDef = MethodDef {
+                    owner: item.name.clone(), name: nama_metode,
+                    ret: m.extra.clone(), ptys: Vec::new(), has_self: 0
+                };
+                let mut q: usize = 0;
+                while q + 1 < m.kids.len() {
+                    if m.kids[q].name == "self" { md.has_self = 1; }
+                    md.ptys.push(m.kids[q].extra.clone());
+                    q = q + 1;
+                }
+                g.methods.push(md);
+                let mut fd: FnDef = FnDef {
+                    name: m.name.clone(), ret: m.extra.clone(), ptys: Vec::new()
+                };
+                q = 0;
+                while q + 1 < m.kids.len() {
+                    fd.ptys.push(m.kids[q].extra.clone());
+                    q = q + 1;
+                }
+                g.fns.push(fd);
+                j = j + 1;
+            }
+        }
+        if item.kind == k_fn() && is_generic_name(&item.name) {
+            g.templates.push(clone_node(item));
+        }
+        if item.kind == k_fn() && !is_generic_name(&item.name) {
             let mut fd: FnDef = FnDef {
                 name: item.name.clone(), ret: item.extra.clone(), ptys: Vec::new()
             };
@@ -930,8 +1322,17 @@ fn gen_program(prog: &Node) -> String {
     emit(&mut g, ".text");
     i = 0;
     while i < prog.kids.len() {
-        if prog.kids[i].kind == k_fn() {
+        if prog.kids[i].kind == k_fn() && !is_generic_name(&prog.kids[i].name) {
             gen_fn(&mut g, &prog.kids[i]);
+            gen_instances(&mut g);
+        }
+        if prog.kids[i].kind == k_impl() {
+            let mut j: usize = 0;
+            while j < prog.kids[i].kids.len() {
+                gen_fn(&mut g, &prog.kids[i].kids[j]);
+                gen_instances(&mut g);
+                j = j + 1;
+            }
         }
         i = i + 1;
     }
@@ -1024,7 +1425,9 @@ fn gen_stmt(g: &mut Gen, n: &Node) {
     if n.kind == k_let() {
         let mut ty: String = n.extra.clone();
         if n.kids.len() > 0 {
+            g.hint = ty.clone();
             let ity: String = gen_expr(g, &n.kids[0]);
+            g.hint = "";
             if ty == "" { ty = ity; }
         } else {
             ins(g, "xor eax, eax");
@@ -1334,22 +1737,69 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
         return "Vec<" + ety + ">";
     }
     if n.kind == k_pathcall() {
+        let kiri: String = split_path(&n.name, 0);
+        let kanan: String = split_path(&n.name, 1);
         if n.name == "Vec::new" {
             emit_call(g, "dzeck_rt_vec_new");
+            if g.hint.starts_with("Vec<") { return g.hint.clone(); }
             return "Vec<i64>";
         }
+        if n.name == "Map::new" {
+            let mut kind: i32 = 1;
+            let mut hasil: String = "Map<String,i64>";
+            if g.hint.starts_with("Map<") {
+                hasil = g.hint.clone();
+                let hint_kini: String = g.hint.clone();
+                if map_key_ty(&hint_kini) != "String" { kind = 0; }
+            }
+            ins(g, "mov rdi, " + to_string(kind));
+            emit_call(g, "dzeck_rt_map_new");
+            return hasil;
+        }
         if n.name == "Option::Some" {
-            gen_expr(g, &n.kids[0]);
+            let aty: String = gen_expr(g, &n.kids[0]);
             ins(g, "mov rdi, rax");
             emit_call(g, "dzeck_rt_option_some");
-            return "Option<i64>";
+            return "Option<" + aty + ">";
         }
         if n.name == "Option::None" {
             emit_call(g, "dzeck_rt_option_none");
+            if g.hint.starts_with("Option<") { return g.hint.clone(); }
             return "Option<i64>";
+        }
+        let ei: i32 = find_enum(g, &kiri);
+        if ei >= 0 {
+            let tag: i32 = variant_index(g, &kiri, &kanan);
+            if tag < 0 {
+                gagal("varian tidak dikenal: " + n.name.clone());
+            }
+            ins(g, "mov rdi, " + to_string(to_i32(n.kids.len()) + 1));
+            emit_call(g, "dzeck_rt_alloc");
+            ins(g, "mov QWORD PTR [rax], " + to_string(tag));
+            ins(g, "push rax");
+            let mut i: usize = 0;
+            while i < n.kids.len() {
+                gen_expr(g, &n.kids[i]);
+                ins(g, "mov rcx, rax");
+                ins(g, "pop rax");
+                ins(g, "mov QWORD PTR [rax+" + to_string(to_i32(i) * 8 + 8) + "], rcx");
+                ins(g, "push rax");
+                i = i + 1;
+            }
+            ins(g, "pop rax");
+            return kiri;
+        }
+        let mi: i32 = find_method(g, &kiri, &kanan);
+        if mi >= 0 {
+            gen_call_args(g, n, 0);
+            emit_call(g, "dzeck_" + kiri + "__" + kanan);
+            return g.methods[to_usize(mi)].ret.clone();
         }
         gagal("path call tidak dikenal: " + n.name.clone());
         return "unit";
+    }
+    if n.kind == k_match() {
+        return gen_match(g, n);
     }
     if n.kind == k_method() {
         return gen_method(g, n);
@@ -1437,6 +1887,18 @@ fn gen_binary(g: &mut Gen, n: &Node) -> String {
         }
         emit_call(g, "dzeck_rt_str_concat");
         return "String";
+    }
+    if lty == "f64" || rty == "f64" {
+        if n.name == "+" || n.name == "-" || n.name == "*" || n.name == "/" {
+            ins(g, "movq xmm0, rax");
+            ins(g, "movq xmm1, rcx");
+            if n.name == "+" { ins(g, "addsd xmm0, xmm1"); }
+            if n.name == "-" { ins(g, "subsd xmm0, xmm1"); }
+            if n.name == "*" { ins(g, "mulsd xmm0, xmm1"); }
+            if n.name == "/" { ins(g, "divsd xmm0, xmm1"); }
+            ins(g, "movq rax, xmm0");
+            return "f64";
+        }
     }
     if n.name == "+" { ins(g, "add rax, rcx"); return lty; }
     if n.name == "-" { ins(g, "sub rax, rcx"); return lty; }
@@ -1534,7 +1996,17 @@ fn gen_assign(g: &mut Gen, n: &Node) -> String {
         return ty;
     }
     if target.kind == k_unary() && target.name == "*" {
-        gen_expr(g, &target.kids[0]);
+        if target.kids[0].kind == k_var() {
+            let vi: i32 = find_var(g, &target.kids[0].name);
+            let v: Var = clone_var(&g.vars[to_usize(vi)]);
+            if is_ref(&v.ty) {
+                ins(g, "mov rax, QWORD PTR [rbp-" + slot_off(v.slot) + "]");
+            } else {
+                gen_expr(g, &target.kids[0]);
+            }
+        } else {
+            gen_expr(g, &target.kids[0]);
+        }
         ins(g, "push rax");
         let ty: String = gen_expr(g, &n.kids[1]);
         ins(g, "mov rcx, rax");
@@ -1573,24 +2045,44 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
         return rty;
     }
     let rty: String = gen_expr(g, &n.kids[0]);
+    let bty: String = base_ty(&rty);
+    let mi: i32 = find_method(g, &bty, &n.name);
     ins(g, "push rax");
-    let mut aty: String = "unit";
-    if n.kids.len() > 1 {
-        aty = gen_expr(g, &n.kids[1]);
-        ins(g, "mov rsi, rax");
+    let mut atys: Vec<String> = Vec::new();
+    let mut i: usize = 1;
+    while i < n.kids.len() {
+        atys.push(gen_expr(g, &n.kids[i]));
+        ins(g, "push rax");
+        i = i + 1;
     }
-    ins(g, "pop rdi");
+    let regs: Vec<String> = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+    let mut j: usize = n.kids.len();
+    while j > 0 {
+        j = j - 1;
+        ins(g, "pop " + regs[j].clone());
+    }
+    if mi >= 0 {
+        emit_call(g, "dzeck_" + bty + "__" + n.name.clone());
+        return g.methods[to_usize(mi)].ret.clone();
+    }
+    let mut aty: String = "unit";
+    if atys.len() > 0 { aty = atys[0].clone(); }
     if n.name == "len" {
-        if rty == "String" {
+        if bty == "String" {
             emit_call(g, "dzeck_rt_str_len");
+        } else if bty.starts_with("Map<") {
+            emit_call(g, "dzeck_rt_map_len");
         } else {
             emit_call(g, "dzeck_rt_vec_len");
         }
         return "usize";
     }
     if n.name == "is_empty" {
-        if rty == "String" {
+        if bty == "String" {
             emit_call(g, "dzeck_rt_str_len");
+        } else if bty.starts_with("Map<") {
+            emit_call(g, "dzeck_rt_map_is_empty");
+            return "bool";
         } else {
             emit_call(g, "dzeck_rt_vec_len");
         }
@@ -1600,10 +2092,10 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
         return "bool";
     }
     if n.name == "contains" {
-        if rty == "String" {
+        if bty == "String" {
             emit_call(g, "dzeck_rt_str_contains");
         } else {
-            if elem_ty(&rty) == "String" {
+            if elem_ty(&bty) == "String" {
                 ins(g, "mov rdx, 1");
             } else {
                 ins(g, "mov rdx, 0");
@@ -1623,18 +2115,33 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
     }
     if n.name == "pop" {
         emit_call(g, "dzeck_rt_vec_pop_option");
-        return "Option<" + elem_ty(&rty) + ">";
+        return "Option<" + elem_ty(&bty) + ">";
     }
     if n.name == "get" {
+        if bty.starts_with("Map<") {
+            emit_call(g, "dzeck_rt_map_get_option");
+            return "Option<" + map_val_ty(&bty) + ">";
+        }
         emit_call(g, "dzeck_rt_vec_get_option");
-        return "Option<" + elem_ty(&rty) + ">";
+        return "Option<" + elem_ty(&bty) + ">";
     }
     if n.name == "set" {
-        gen_expr(g, &n.kids[2]);
-        ins(g, "mov rdx, rax");
         emit_call(g, "dzeck_rt_vec_set");
         ins(g, "xor eax, eax");
         return "unit";
+    }
+    if n.name == "insert" {
+        emit_call(g, "dzeck_rt_map_insert");
+        ins(g, "xor eax, eax");
+        return "unit";
+    }
+    if n.name == "contains_key" {
+        emit_call(g, "dzeck_rt_map_contains");
+        return "bool";
+    }
+    if n.name == "remove" {
+        emit_call(g, "dzeck_rt_map_remove");
+        return "bool";
     }
     if n.name == "unwrap_or" {
         emit_call(g, "dzeck_rt_option_unwrap_or");
@@ -1651,6 +2158,146 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
     gagal("metode tidak dikenal: " + n.name.clone());
     return "unit";
 }
+
+fn split_path(path: &String, bagian: usize) -> String {
+    let mut hasil: String = "";
+    let mut ke: usize = 0;
+    let mut i: usize = 0;
+    while i < path.len() {
+        if path[i] == ':' && i + 1 < path.len() && path[i + 1] == ':' {
+            if ke == bagian { return hasil; }
+            ke = ke + 1;
+            hasil = "";
+            i = i + 2;
+        } else {
+            hasil.push_str(to_string(path[i]));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+fn gen_pattern(g: &mut Gen, pat: &Node, slot: i32, ty: String, lnext: String) {
+    if pat.name == "wildcard" {
+        return;
+    }
+    if pat.name == "binding" {
+        let bslot: i32 = g.slot;
+        g.slot = g.slot + 1;
+        ins(g, "mov rax, QWORD PTR [rbp-" + slot_off(slot) + "]");
+        ins(g, "mov QWORD PTR [rbp-" + slot_off(bslot) + "], rax");
+        g.vars.push(Var { name: pat.extra.clone(), ty: ty, slot: bslot });
+        return;
+    }
+    if pat.name == "literal" {
+        let lit: &Node = &pat.kids[0];
+        if lit.kind == k_str() {
+            ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot) + "]");
+            ins(g, "push rdi");
+            gen_expr(g, lit);
+            ins(g, "mov rsi, rax");
+            ins(g, "pop rdi");
+            emit_call(g, "dzeck_rt_str_eq");
+            ins(g, "test rax, rax");
+            ins(g, "je " + lnext.clone());
+            return;
+        }
+        if lit.kind == k_float() {
+            gen_expr(g, lit);
+            ins(g, "movq xmm1, rax");
+            ins(g, "movsd xmm0, QWORD PTR [rbp-" + slot_off(slot) + "]");
+            ins(g, "comisd xmm0, xmm1");
+            ins(g, "jne " + lnext.clone());
+            return;
+        }
+        ins(g, "cmp QWORD PTR [rbp-" + slot_off(slot) + "], " + to_string(lit.num));
+        ins(g, "jne " + lnext.clone());
+        return;
+    }
+    if pat.name == "variant" {
+        let enum_nama: String = split_path(&pat.extra, 0);
+        let varian: String = split_path(&pat.extra, 1);
+        let mut tag: i32 = variant_index(g, &enum_nama, &varian);
+        if enum_nama == "Option" {
+            if varian == "Some" { tag = 1; } else { tag = 0; }
+        }
+        ins(g, "mov rax, QWORD PTR [rbp-" + slot_off(slot) + "]");
+        ins(g, "mov rax, QWORD PTR [rax]");
+        ins(g, "cmp rax, " + to_string(tag));
+        ins(g, "jne " + lnext.clone());
+        let mut i: usize = 0;
+        while i < pat.kids.len() {
+            let pslot: i32 = g.slot;
+            g.slot = g.slot + 1;
+            ins(g, "mov rax, QWORD PTR [rbp-" + slot_off(slot) + "]");
+            ins(g, "mov rax, QWORD PTR [rax+" + to_string(to_i32(i) * 8 + 8) + "]");
+            ins(g, "mov QWORD PTR [rbp-" + slot_off(pslot) + "], rax");
+            let mut pty: String = payload_ty(g, &enum_nama, &varian, i);
+            if enum_nama == "Option" { pty = inner_part(&ty, 0); }
+            gen_pattern(g, &pat.kids[i], pslot, pty, lnext.clone());
+            i = i + 1;
+        }
+        return;
+    }
+}
+
+fn gen_match(g: &mut Gen, n: &Node) -> String {
+    let slot: i32 = g.slot;
+    g.slot = g.slot + 1;
+    let sty: String = gen_expr(g, &n.kids[0]);
+    ins(g, "mov QWORD PTR [rbp-" + slot_off(slot) + "], rax");
+    let lend: String = new_label(g, "matchend");
+    let mut hasil_ty: String = "unit";
+    let mut i: usize = 1;
+    while i < n.kids.len() {
+        let arm: &Node = &n.kids[i];
+        let lnext: String = new_label(g, "matchnext");
+        let simpan: usize = g.vars.len();
+        gen_pattern(g, &arm.kids[0], slot, sty.clone(), lnext.clone());
+        let aty: String = gen_expr(g, &arm.kids[1]);
+        if i == 1 { hasil_ty = aty; }
+        while g.vars.len() > simpan { g.vars.pop(); }
+        ins(g, "jmp " + lend.clone());
+        emit(g, lnext + ":");
+        i = i + 1;
+    }
+    emit_call(g, "dzeck_rt_match_panic");
+    emit(g, lend + ":");
+    return hasil_ty;
+}
+
+fn infer_param(pty: &String, aty: &String, param: &String) -> String {
+    if pty.clone() == param.clone() { return aty.clone(); }
+    let mut ke: usize = 0;
+    while ke < 2 {
+        let dalam: String = inner_part(pty, ke);
+        if dalam != "" {
+            let dalam2: String = inner_part(aty, ke);
+            let hasil: String = infer_param(&dalam, &dalam2, param);
+            if hasil != "" { return hasil; }
+        }
+        ke = ke + 1;
+    }
+    return "";
+}
+
+fn gen_instances(g: &mut Gen) {
+    while g.pending.len() > 0 {
+        let n: Node = clone_node(&g.pending[g.pending.len() - 1]);
+        g.pending.pop();
+        gen_fn(g, &n);
+    }
+}
+
+fn find_template(g: &Gen, nama: &String) -> i32 {
+    let mut i: usize = 0;
+    while i < g.templates.len() {
+        if generic_base(&g.templates[i].name) == nama.clone() { return to_i32(i); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
 
 fn gen_call(g: &mut Gen, n: &Node) -> String {
     if n.name == "print" || n.name == "println" {
@@ -1754,6 +2401,85 @@ fn gen_call(g: &mut Gen, n: &Node) -> String {
         emit_call(g, "dzeck_rt_std_" + n.name.clone());
         if n.name == "write_file" || n.name == "append_file" { return "bool"; }
         return "i64";
+    }
+    let ti: i32 = find_template(g, &n.name);
+    if ti >= 0 {
+        let template: Node = clone_node(&g.templates[to_usize(ti)]);
+        let mut atys: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < n.kids.len() {
+            atys.push(gen_expr(g, &n.kids[i]));
+            ins(g, "push rax");
+            i = i + 1;
+        }
+        // Parameter generik dari nama template f<T> atau f<K,V>.
+        let mut params: Vec<String> = Vec::new();
+        let mut kata: String = "";
+        let mut dalam: bool = false;
+        let mut c: usize = 0;
+        while c < template.name.len() {
+            let ch: char = template.name[c];
+            if ch == '<' {
+                dalam = true;
+            } else if ch == '>' {
+                if kata != "" { params.push(kata.clone()); }
+                kata = "";
+                dalam = false;
+            } else if dalam && ch == ',' {
+                params.push(kata.clone());
+                kata = "";
+            } else if dalam {
+                kata.push_str(to_string(ch));
+            }
+            c = c + 1;
+        }
+        let mut inst: Node = clone_node(&template);
+        let mut mangled: String = n.name.clone();
+        let mut pi: usize = 0;
+        while pi < params.len() {
+            let mut ganti: String = "i64";
+            let mut ai: usize = 0;
+            while ai < atys.len() && ai + 1 < template.kids.len() {
+                let hasil: String = infer_param(
+                    &template.kids[ai].extra, &atys[ai], &params[pi]
+                );
+                if hasil != "" { ganti = hasil; }
+                ai = ai + 1;
+            }
+            inst = subst_clone(&inst, &params[pi], &ganti);
+            mangled.push_str("__");
+            mangled.push_str(mangle_ty(&ganti));
+            pi = pi + 1;
+        }
+        inst.name = mangled.clone();
+        let mut sudah: bool = false;
+        let mut si: usize = 0;
+        while si < g.instances.len() {
+            if g.instances[si] == mangled { sudah = true; }
+            si = si + 1;
+        }
+        if !sudah {
+            g.instances.push(mangled.clone());
+            let mut fd: FnDef = FnDef {
+                name: mangled.clone(), ret: inst.extra.clone(), ptys: Vec::new()
+            };
+            let mut q: usize = 0;
+            while q + 1 < inst.kids.len() {
+                fd.ptys.push(inst.kids[q].extra.clone());
+                q = q + 1;
+            }
+            g.fns.push(fd);
+            g.pending.push(inst);
+        }
+        let regs: Vec<String> = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut j: usize = n.kids.len();
+        while j > 0 {
+            j = j - 1;
+            ins(g, "pop " + regs[j].clone());
+        }
+        emit_call(g, "dzeck_" + mangled);
+        let fi2: i32 = find_fn(g, &inst.name);
+        return g.fns[to_usize(fi2)].ret.clone();
     }
     let fi: i32 = find_fn(g, &n.name);
     if fi < 0 {
