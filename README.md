@@ -2,6 +2,9 @@
 
 # DZECK
 
+[![CI DZECK](https://github.com/dugongyete-ui/dzeck/actions/workflows/ci.yml/badge.svg)](https://github.com/dugongyete-ui/dzeck/actions/workflows/ci.yml)
+[![Situs resmi](https://img.shields.io/badge/situs-dzeck-6c5cff)](https://dugongyete-ui.github.io/dzeck/)
+
 **ONE LANGUAGE. EVERY PLATFORM. EVERY POSSIBILITY.**
 
 Bahasa pemrograman universal multi-paradigma — performa tinggi,
