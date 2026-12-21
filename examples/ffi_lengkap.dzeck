@@ -1,0 +1,28 @@
+// FFI lengkap Fase 7: variadic, callback, pointer mentah, null.
+extern "C" {
+    fn printf(fmt: String, ...) -> i32;
+    fn qsort(base: *mut i32, n: usize, size: usize, cmp: fn(*const i32, *const i32) -> i32);
+    fn malloc(size: usize) -> *mut i32;
+    fn free(p: *mut i32);
+    fn isalpha(c: i32) -> i32;
+}
+fn banding(a: *const i32, b: *const i32) -> i32 {
+    return *a - *b;
+}
+fn tambah(a: i32, b: i32) -> i32 { return a + b; }
+fn main() {
+    printf("printf variadic: %d %s %.1f\n", 42, "DZECK", 2.5);
+    let f: fn(i32, i32) -> i32 = tambah;
+    println(f(20, 22));
+    let p: *mut i32 = malloc(40);
+    *p = 42;
+    println(*p);
+    let mut v: Vec<i32> = [50, 10, 40, 20, 30];
+    qsort(&mut v[0], 5, 8, banding);
+    for x in v { print(x); print(" "); }
+    println("");
+    println(isalpha(65) != 0);
+    let kosong: *mut i32 = null;
+    println(kosong == null);
+    free(p);
+}

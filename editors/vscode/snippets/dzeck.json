@@ -1,0 +1,9 @@
+{
+  "Fungsi main": { "prefix": "main", "body": ["fn main() {", "    $0", "}"], "description": "Fungsi main" },
+  "println": { "prefix": "println", "body": ["println($0);"], "description": "Cetak baris" },
+  "Server web": { "prefix": "website", "body": [
+    "fn handler(request: String) -> String {",
+    "    return http_response(200, \"text/html\", \"<h1>Halo DZECK</h1>\");",
+    "}", "fn main() {", "    http_serve(8080, handler);", "}"
+  ], "description": "Website DZECK" }
+}

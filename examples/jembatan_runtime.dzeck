@@ -1,0 +1,23 @@
+// Jembatan runtime + format data Fase 8.
+fn main() {
+    println("python: " + trim(python_eval("sum([1,2,3,4]) * 10")));
+    println("python str: " + trim(python_eval("'halo'.upper()")));
+    println("js: " + trim(js_eval("[1,2,3].map(x=>x*x).join(\"-\")")));
+    println("node ada: " + to_string(runtime_available("node")));
+    println("java ada: " + to_string(runtime_available("java")));
+    println("dotnet ada: " + to_string(runtime_available("dotnet")));
+    let json: String = "{\"nama\": \"Ani\", \"umur\": 17, \"lulus\": true}";
+    println(json_get(json, "nama"));
+    println(json_get(json, "umur"));
+    println(json_get(json, "lulus"));
+    println(json_escape("a\"b"));
+    let baris: String = "Ani,90,\"lulus, bagus\"";
+    println(csv_count(baris));
+    println(csv_field(baris, 0));
+    println(csv_field(baris, 2));
+    let bagian: Vec<String> = split("a-b-c", "-");
+    println(bagian.len());
+    println(bagian[1]);
+    println(upper("dzeck") + " " + lower("DZECK"));
+    println(trim(run_command("echo halo-dari-shell")));
+}

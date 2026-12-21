@@ -1,0 +1,34 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "DZECK",
+  "scopeName": "source.dzeck",
+  "patterns": [
+    { "include": "#comments" }, { "include": "#strings" },
+    { "include": "#keywords" }, { "include": "#types" },
+    { "include": "#numbers" }, { "include": "#functions" }
+  ],
+  "repository": {
+    "comments": { "patterns": [
+      { "name": "comment.line.double-slash.dzeck", "match": "//.*$" },
+      { "name": "comment.block.dzeck", "begin": "/\\*", "end": "\\*/" }
+    ]},
+    "strings": { "patterns": [
+      { "name": "string.quoted.double.dzeck", "begin": "\"", "end": "\"",
+        "patterns": [{ "name": "constant.character.escape.dzeck", "match": "\\\\." }] }
+    ]},
+    "keywords": { "patterns": [
+      { "name": "keyword.control.dzeck",
+        "match": "\\b(fn|let|mut|const|if|else|while|loop|for|in|return|break|continue|match|struct|enum|impl|mod|use|pub|extern|async|await|self|true|false)\\b" }
+    ]},
+    "types": { "patterns": [
+      { "name": "support.type.dzeck",
+        "match": "\\b(i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|isize|usize|f32|f64|bool|char|String|Vec|Map|Option|unit)\\b" }
+    ]},
+    "numbers": { "patterns": [
+      { "name": "constant.numeric.dzeck", "match": "\\b[0-9][0-9_]*(\\.[0-9]+)?\\b" }
+    ]},
+    "functions": { "patterns": [
+      { "name": "entity.name.function.dzeck", "match": "\\b[a-z_][a-zA-Z0-9_]*(?=\\s*\\()" }
+    ]}
+  }
+}

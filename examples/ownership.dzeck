@@ -1,0 +1,38 @@
+// Ownership Fase 5: move, borrow &, borrow &mut, clone, drop otomatis.
+fn panjang(s: &String) -> usize {
+    return s.len();
+}
+
+fn tambah(v: &mut Vec<i32>, x: i32) {
+    v.push(x);
+}
+
+struct Siswa {
+    nama: String,
+    nilai: i32,
+}
+
+fn main() {
+    let s: String = "halo DZECK";
+    println(panjang(&s)); // dipinjam, s tetap milik main
+    println(s);
+
+    let t: String = s.clone(); // salinan dalam, keduanya bebas dipakai
+    println(t);
+
+    let mut v: Vec<i32> = [1, 2];
+    tambah(&mut v, 3);
+    println(v.len());
+    println(v[2]);
+
+    let a: Siswa = Siswa { nama: "Ani", nilai: 90 };
+    let b: Siswa = a; // move: kepemilikan pindah ke b
+    println(b.nama);
+    // println(a.nama); // ERROR E0501: a sudah dipindahkan
+
+    let mut x: i32 = 1;
+    let r: &mut i32 = &mut x;
+    *r = 42;
+    println(x);
+    // Semua nilai heap di atas dibebaskan otomatis di akhir lingkup.
+}

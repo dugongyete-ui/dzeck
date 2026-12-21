@@ -1,0 +1,15 @@
+// Contoh resmi pertama DZECK.
+// Kompilasi dan jalankan:
+//   dzeckc examples/hello.dzeck -o hello && ./hello
+
+fn main() {
+let name: String = "DZECK";
+let age: i32 = 22;
+
+print("Hello from " + name);
+
+if age >= 18 {
+    print("Adult");
+}
+
+}

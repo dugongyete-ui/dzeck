@@ -1,0 +1,15 @@
+// Website DZECK: server HTTP bawaan, tanpa framework luar.
+fn handler(request: String) -> String {
+    if request.contains("/api/halo") {
+        return http_response(200, "application/json", "{\"pesan\":\"Halo dari DZECK\"}");
+    }
+    if request.contains("/tentang") {
+        return http_response(200, "text/html", "<h1>Tentang DZECK</h1><p>Bahasa pemrograman universal.</p>");
+    }
+    return http_response(200, "text/html", "<h1>Halo dari DZECK</h1><p>Website ini dilayani 100% oleh bahasa DZECK.</p>");
+}
+
+fn main() {
+    println("Server DZECK di http://localhost:8080");
+    http_serve(8080, handler);
+}

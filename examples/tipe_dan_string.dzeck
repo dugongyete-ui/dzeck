@@ -1,0 +1,32 @@
+// Contoh tipe data dan string: string biasa dengan escape,
+// string mentah, karakter (termasuk unicode), let tanpa nilai
+// awal, dan const.
+
+fn main() {
+    let nama: String = "DZECK";
+
+    // String biasa: escape diproses.
+    let teks: String = "Baris baru: \n Tab: \t Kutip: \" Unicode: \u{2764}";
+
+    // String mentah: escape tidak diproses.
+    let mentah: String = r"tanpa \n escape";
+    let dengan_pagar: String = r#"bisa berisi "kutip" aman"#;
+
+    // Karakter.
+    let huruf: char = 'D';
+    let baris: char = '\n';
+    let emoji: char = '\u{1F600}';
+
+    // let tanpa nilai awal (semantik penuh diperiksa pada fase berikut).
+    let kosong: i32;
+    kosong = 42;
+
+    // Konstanta (tipe wajib).
+    const VERSI: i32 = 1;
+
+    print(nama + teks);
+    print(mentah + dengan_pagar);
+    print(huruf);
+    print(emoji);
+    print(kosong + VERSI);
+}

@@ -1,0 +1,9 @@
+// Program multi-berkas (Fase 4): dzeckc examples/modul/utama.dzeck -o utama
+mod matematika;
+use matematika::tambah;
+
+fn main() {
+    println(tambah(20, 22));
+    let t: matematika::Titik = matematika::Titik { x: 3, y: 4 };
+    println(t.jarak2());
+}

@@ -1,0 +1,19 @@
+// Contoh FFI C (Fase 3): memanggil fungsi library C langsung
+// dari DZECK lewat blok extern "C".
+//
+// Kompilasi dan jalankan:
+//   dzeckc examples/ffi_c.dzeck -o ffi_c && ./ffi_c
+
+extern "C" {
+    fn puts(s: String) -> i32;
+    fn abs(x: i32) -> i32;
+    fn strlen(s: String) -> usize;
+    fn sqrt(x: f64) -> f64;
+}
+
+fn main() {
+    puts("Halo dari fungsi C puts");
+    println(abs(-42));
+    println(strlen("DZECK"));
+    println(sqrt(144.0));
+}

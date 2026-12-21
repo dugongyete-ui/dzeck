@@ -1,0 +1,24 @@
+// Contoh fungsi: parameter, tipe kembalian, pemanggilan
+// bersarang, dan pernyataan return.
+
+fn tambah(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn kuadrat(x: i32) -> i32 {
+    return x * x;
+}
+
+fn hitung() -> i32 {
+    let hasil: i32 = tambah(kuadrat(2), kuadrat(3));
+    return hasil;
+}
+
+fn tanpa_nilai_kembali() {
+    print("fungsi tanpa -> tidak mengembalikan nilai");
+}
+
+fn main() {
+    print(hitung());
+    tanpa_nilai_kembali();
+}

@@ -1,0 +1,43 @@
+// Contoh alur kendali: if/else-if/else, while, loop,
+// for-rentang, break, continue, dan if sebagai ekspresi.
+
+fn main() {
+    let usia: i32 = 22;
+
+    if usia >= 60 {
+        print("Lansia");
+    } else if usia >= 18 {
+        print("Dewasa");
+    } else {
+        print("Anak");
+    }
+
+    // If sebagai ekspresi (menghasilkan nilai).
+    let kategori: String = if usia >= 18 { "Dewasa" } else { "Anak" };
+    print(kategori);
+
+    let mut i: i32 = 0;
+    while i < 5 {
+        print(i);
+        i = i + 1;
+    }
+
+    loop {
+        if i > 10 {
+            break;
+        }
+        i = i + 1;
+        continue;
+    }
+
+    for j in 0..10 {
+        if j % 2 == 0 {
+            continue;
+        }
+        print(j);
+    }
+
+    for k in 0..=3 {
+        print(k);
+    }
+}

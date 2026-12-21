@@ -1,0 +1,21 @@
+// Stdlib inti Fase 5: argumen CLI, berkas, parse, konversi, matematika.
+fn main() {
+    let a: Vec<String> = args();
+    println(a.len());
+    if a.len() > 1 {
+        println(a[1]);
+    }
+
+    println(write_file("catatan.txt", "halo berkas"));
+    println(append_file("catatan.txt", " DZECK"));
+    println(file_exists("catatan.txt"));
+    println(read_file("catatan.txt").unwrap_or("kosong"));
+    println(read_file("tidak-ada.txt").is_none());
+
+    println(parse_i64("42").unwrap_or(0) + 1);
+    println(parse_f64("2.5").unwrap_or(0.0));
+    println(to_string(123) + "!");
+    println(abs_i64(0 - 7));
+    println(sqrt_f64(144.0));
+    println(pow_f64(2.0, 10.0));
+}

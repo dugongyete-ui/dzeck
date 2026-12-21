@@ -1,0 +1,12 @@
+// Modul contoh: hanya item pub yang dapat diakses berkas lain.
+pub fn tambah(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+pub struct Titik { pub x: i32, pub y: i32 }
+
+impl Titik {
+    pub fn jarak2(self) -> i32 {
+        return self.x * self.x + self.y * self.y;
+    }
+}

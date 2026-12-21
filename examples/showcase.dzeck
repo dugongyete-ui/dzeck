@@ -1,0 +1,119 @@
+// Showcase gabungan DZECK Fase 1-9 dalam satu program:
+// struct+impl, enum+match, generik, Vec/Map/Option, ownership/borrow/clone,
+// stdlib berkas+parse, FFI C (printf variadic + qsort callback),
+// jembatan runtime Python/JS, dan format data JSON/CSV.
+// Jalankan: dzeckc showcase-fase9.dzeck -o showcase && ./showcase
+
+extern "C" {
+    fn printf(fmt: String, ...) -> i32;
+    fn qsort(base: *mut i32, n: usize, size: usize, cmp: fn(*const i32, *const i32) -> i32);
+}
+
+fn banding(a: *const i32, b: *const i32) -> i32 {
+    return *a - *b;
+}
+
+struct Siswa {
+    nama: String,
+    nilai: i32,
+}
+
+impl Siswa {
+    fn baru(nama: String, nilai: i32) -> Siswa {
+        return Siswa { nama: nama, nilai: nilai };
+    }
+    fn status(self) -> Status {
+        if self.nilai >= 75 {
+            return Status::Lulus(self.nama.clone());
+        }
+        return Status::Remedial(75 - self.nilai);
+    }
+}
+
+enum Status {
+    Lulus(String),
+    Remedial(i32),
+}
+
+struct Kotak<T> {
+    isi: T,
+}
+
+impl<T> Kotak<T> {
+    fn ambil(self) -> T {
+        return self.isi.clone();
+    }
+}
+
+fn naikkan(nilai: &mut i32, tambah: i32) {
+    *nilai = *nilai + tambah;
+}
+
+fn main() {
+    println("== Showcase DZECK Fase 1-9 ==");
+
+    // Struct, enum, match, Vec, Map (Fase 4)
+    let mut kelas: Vec<Siswa> = [
+        Siswa::baru("Ani", 90),
+        Siswa::baru("Budi", 60),
+        Siswa::baru("Citra", 78),
+    ];
+    kelas.push(Siswa::baru("Dedi", 45));
+
+    let mut rekap: Map<String, i32> = Map::new();
+    rekap.insert("lulus", 0);
+    rekap.insert("remedial", 0);
+
+    for s in kelas {
+        print(s.nama);
+        print(" (");
+        print(s.nilai);
+        print(") -> ");
+        println(match s.status() {
+            Status::Lulus(_) => {
+                rekap.insert("lulus", rekap.get("lulus").unwrap_or(0) + 1);
+                "LULUS"
+            }
+            Status::Remedial(_) => {
+                rekap.insert("remedial", rekap.get("remedial").unwrap_or(0) + 1);
+                "REMEDIAL"
+            }
+        });
+    }
+    println("Lulus: " + to_string(rekap.get("lulus").unwrap_or(0)));
+    println("Remedial: " + to_string(rekap.get("remedial").unwrap_or(0)));
+
+    // Generik + clone (Fase 4-5)
+    let hadiah: Kotak<String> = Kotak { isi: "Trofi DZECK" };
+    let mut pesan: String = "Hadiah terbaik: ";
+    pesan.push_str(hadiah.ambil());
+    println(pesan);
+
+    // Borrow &mut (Fase 5)
+    let mut bonus: i32 = 40;
+    naikkan(&mut bonus, 2);
+    println("Bonus: " + to_string(bonus));
+
+    // Stdlib: parse + berkas (Fase 5)
+    println("Parse: " + to_string(parse_i64("123").unwrap_or(0) + 1));
+    println("Tulis berkas: " + to_string(write_file("showcase-catatan.txt", "halo dari DZECK")));
+    println("Baca berkas: " + read_file("showcase-catatan.txt").unwrap_or("(gagal)"));
+
+    // FFI C: printf variadic + qsort dengan callback DZECK (Fase 3+7)
+    printf("printf C: %d %s\n", 42, "DZECK");
+    let mut angka: Vec<i32> = [50, 10, 40, 20, 30];
+    qsort(&mut angka[0], 5, 8, banding);
+    print("qsort C: ");
+    for x in angka { print(x); print(" "); }
+    println("");
+
+    // Jembatan runtime Python + JS (Fase 8)
+    println("Python: " + trim(python_eval("sum([1,2,3,4]) * 10")));
+    println("JS: " + trim(js_eval("[1,2,3].map(x=>x*x).join(\"-\")")));
+
+    // Format data JSON + CSV (Fase 8)
+    let json: String = "{\"nama\": \"Ani\", \"umur\": 17}";
+    println("JSON nama: " + json_get(json, "nama"));
+    println("CSV field: " + csv_field("Ani,90,lulus", 2));
+    println("Upper: " + upper("dzeck universal"));
+}

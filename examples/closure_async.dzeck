@@ -1,0 +1,17 @@
+async fn hitung(n: i64) -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..n { total += i; }
+    return total;
+}
+fn main() {
+    let tambah: fn(i64) -> i64 = |x| x + 1;
+    println(tambah(41));
+    let basis: i64 = 100;
+    let geser: fn(i64) -> i64 = |x: i64| -> i64 { return x + basis; };
+    println(geser(23));
+    let kali: fn(i64, i64) -> i64 = |a, b| a * b + basis;
+    println(kali(6, 7));
+    let h: i64 = hitung(100);
+    println(await h);
+    println(await hitung(200));
+}

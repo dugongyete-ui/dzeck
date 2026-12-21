@@ -1,0 +1,28 @@
+// Contoh operator dan berbagai bentuk literal DZECK.
+
+fn main() {
+    let a: i32 = 10;
+    let b: i32 = 3;
+
+    // Presedensi aritmetika standar: * / % lebih rapat daripada + -.
+    let c: i32 = (a + b) * 2 - a / b % 2;
+
+    // Literal float dengan eksponen dan akhiran.
+    let d: f64 = 3.14 + 1.5e2 + 2.5f64;
+
+    // Literal integer berbasis lain, dengan pemisah ribuan.
+    let hexa: i32 = 0xFF;
+    let oktal: i32 = 0o17;
+    let biner: i32 = 0b1010;
+    let besar: i64 = 1_000_000;
+
+    // Logika dan perbandingan.
+    let benar: bool = !false;
+    let salah: bool = !(a > b) || (b != 0) && true;
+
+    print(c);
+    print(d);
+    print(hexa + oktal + biner + besar);
+    print(benar);
+    print(salah);
+}

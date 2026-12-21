@@ -1,0 +1,26 @@
+{
+  "name": "dzeck",
+  "displayName": "DZECK",
+  "description": "Dukungan bahasa DZECK: pewarnaan sintaks, snippet, dan LSP dzeckc",
+  "version": "1.3.0",
+  "publisher": "dzeck",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [{
+      "id": "dzeck",
+      "aliases": ["DZECK", "dzeck"],
+      "extensions": [".dzeck"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "dzeck",
+      "scopeName": "source.dzeck",
+      "path": "./syntaxes/dzeck.tmLanguage.json"
+    }],
+    "snippets": [{
+      "language": "dzeck",
+      "path": "./snippets/dzeck.json"
+    }]
+  }
+}

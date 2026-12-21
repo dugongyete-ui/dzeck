@@ -1,0 +1,31 @@
+// Struct, impl, enum, dan match (Fase 4).
+struct Titik { x: i32, y: i32 }
+
+impl Titik {
+    fn baru(x: i32, y: i32) -> Titik {
+        return Titik { x: x, y: y };
+    }
+    fn jarak2(self) -> i32 {
+        return self.x * self.x + self.y * self.y;
+    }
+}
+
+enum Bentuk { Lingkaran(f64), Persegi(f64), Kosong }
+
+fn luas(b: Bentuk) -> f64 {
+    return match b {
+        Bentuk::Lingkaran(r) => r * r * 3.0,
+        Bentuk::Persegi(s) => s * s,
+        Bentuk::Kosong => 0.0,
+    };
+}
+
+fn main() {
+    let mut t: Titik = Titik::baru(3, 4);
+    println(t.jarak2());
+    t.x = 6;
+    println(t.jarak2());
+    println(luas(Bentuk::Lingkaran(2.0)));
+    println(luas(Bentuk::Persegi(5.0)));
+    println(luas(Bentuk::Kosong));
+}

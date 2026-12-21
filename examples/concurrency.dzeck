@@ -1,0 +1,19 @@
+fn kerja(n: i64) -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..n { total = total + i; }
+    return total;
+}
+fn main() {
+    let t1: i64 = thread_spawn(kerja, 100);
+    let t2: i64 = thread_spawn(kerja, 200);
+    println(thread_join(t1));
+    println(thread_join(t2));
+    mutex_lock();
+    println("terkunci");
+    mutex_unlock();
+    let mulai: i64 = time_ms();
+    sleep_ms(50);
+    println(time_ms() - mulai >= 50);
+    assert(1 + 1 == 2, "matematika rusak");
+    println("assert ok");
+}
