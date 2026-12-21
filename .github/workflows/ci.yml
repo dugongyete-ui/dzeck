@@ -1,0 +1,32 @@
+name: CI DZECK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tes:
+    name: Build + tes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pasang Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tes
+        run: cargo test --release
+      - name: Build binary
+        run: cargo build --release
+      - name: Contoh website kompilasi
+        run: ./target/release/dzeckc examples/website.dzeck -o /tmp/website
+      - name: Unggah binary dzeckc
+        uses: actions/upload-artifact@v4
+        with:
+          name: dzeckc-linux-x86_64
+          path: target/release/dzeckc
