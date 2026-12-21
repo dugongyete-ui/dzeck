@@ -32,23 +32,27 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 | 3 | Codegen native: DZECK IR, backend sendiri, FFI C dasar | **SELESAI** (0.3.0) |
 | 4 | Struct, enum, match, generic terbatas, koleksi, modul | **SELESAI** (0.4.2) |
 | 5 | Ownership/borrowing, standard library inti, berkas, argumen CLI | **SELESAI** (0.5.0) |
-| 6 | Self-hosting: `dzeckc` ditulis ulang dalam DZECK, mengompilasi dirinya sendiri | **SELESAI** (0.6.0) |
+| 6 | Self-hosting subset inti: `selfhost/dzeckc.dzeck` mengompilasi dirinya sendiri (stage2=stage3 identik) | **SELESAI subset** (0.6.0); paritas penuh belum |
 | 7 | Universal tingkat 1-2: FFI lengkap dan generator binding | **SELESAI** (0.7.0) |
 | 8 | Universal tingkat 3: jembatan runtime Python/JS/JVM/.NET, format data/query | **SELESAI** (0.8.0) |
 | 9 | Universal tingkat 4: frontend sumber bahasa lain dan target Windows/macOS/ARM/WebAssembly | **SELESAI** (0.9.0, subset) |
 | 10 | Concurrency/async, package manager, formatter, LSP, debugger | **SELESAI** (0.10.0) |
 | 11 | Pengujian produksi, stabilisasi, dokumentasi, rilis DZECK 1.0 | **SELESAI** (1.0.0) |
 
-> **Jujur soal status:** sejak Fase 3 program DZECK benar-benar
-> dikompilasi menjadi executable native Linux x86-64 dan dapat
-> memanggil fungsi C (`extern "C"`), begitu pula sebaliknya.
-> Backend pembangkit kode adalah milik DZECK sendiri; assembler dan
-> linker sistem (`cc`) masih alat bantu sementara. Sejak Fase 4
-> tersedia struct/enum/match, generik terbatas, Vec/Map/Option,
-> metode String, dan sistem modul multi-berkas. Belum ada
-> tipe 128-bit di codegen, dan
-> target selain Linux x86-64. Nilai struct/enum/koleksi saat ini
-> ber-semantik referensi (heap) dan belum dibebaskan otomatis.
+> **Jujur soal status (1.3.0):** program DZECK dikompilasi menjadi
+> executable native Linux x86-64 oleh backend dan assembler milik
+> DZECK sendiri; `cc` masih dipakai sebagai linker libc sementara.
+> Compiler DZECK di `selfhost/dzeckc.dzeck` (3.199 baris) baru
+> mengompilasi **subset inti** (fn/struct/let/if/while/for/String/
+> Vec/Option/borrow/stdlib dasar) dan terbukti mengompilasi dirinya
+> sendiri dengan assembly stage2 dan stage3 identik byte-per-byte
+> (`scripts/bootstrap-test.sh`, dijalankan di CI). Ia **belum**
+> setara compiler bootstrap Rust: enum/match, impl/metode pengguna,
+> generik pengguna, Map, modul, FFI extern, closure, async, HTTP,
+> SQLite, cek semantik/ownership, dan drop otomatis belum ada di
+> compiler DZECK. Jadi proyek **belum 100% murni DZECK**; bootstrap
+> Rust masih compiler lengkap sampai paritas terbukti. Target
+> selain Linux x86-64 masih subset (ARM64/Wasm/Windows/macOS).
 
 ## Contoh kode
 

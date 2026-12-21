@@ -27,17 +27,20 @@ sudah memakai DZECK.
 | 3 | Codegen native: DZECK IR, backend native sendiri (Linux x86-64 lebih dulu), executable asli, `print` nyata, ABI stabil + FFI C dasar | **SELESAI** (0.3.0) |
 | 4 | Struct, enum, `match`, generic terbatas, koleksi (`Vec`, `Map`, `String` penuh), sistem modul | **SELESAI** (0.4.2) |
 | 5 | Manajemen memori (ownership/borrowing), standard library inti, baca-tulis berkas, argumen CLI | **SELESAI** (0.5.0) |
-| 6 | Self-hosting: `dzeckc` ditulis ulang dalam DZECK, mengompilasi dirinya sendiri | **SELESAI** (0.6.0) |
+| 6 | Self-hosting subset inti: `selfhost/dzeckc.dzeck` mengompilasi dirinya sendiri | **SELESAI subset** (0.6.0); paritas penuh belum |
 | 7 | Universal tingkat 1-2: FFI lengkap dan generator binding | **SELESAI** (0.7.0) |
 | 8 | Universal tingkat 3: jembatan runtime Python/JS/JVM/.NET, format data/query | **SELESAI** (0.8.0) |
 | 9 | Universal tingkat 4: frontend sumber bahasa lain dan target Windows/macOS/ARM/WebAssembly | **SELESAI** (0.9.0, subset) |
 | 10 | Concurrency/async, package manager, formatter, LSP, debugger | **SELESAI** (0.10.0) |
 | 11 | Pengujian produksi, stabilisasi, dokumentasi, rilis DZECK 1.0 | **SELESAI** (1.0.0) |
 
-Total tetap 11 fase; setelah Fase 4 tersisa 7 fase. Kemurnian inti
-tercapai pada Fase 6, bukan menunggu akhir: fase 7–11 adalah
-perluasan universal dan pelengkap yang dikembangkan di atas inti
-yang sudah murni.
+Total tetap 11 fase. Koreksi jujur: kemurnian inti **belum**
+tercapai penuh pada Fase 6 — compiler DZECK baru subset inti dan
+bootstrap Rust masih compiler lengkap. Paritas self-hosting penuh
+(enum/match/impl/generik/Map/modul/FFI/closure/async/HTTP/SQLite,
+cek semantik/ownership/drop, stdlib dan tools dalam DZECK) adalah
+pekerjaan Tahap 2 berikutnya; Rust baru dibuang setelah paritas
+terbukti di CI.
 
 ## Catatan kejujuran status
 
