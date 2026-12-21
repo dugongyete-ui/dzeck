@@ -49,6 +49,11 @@ fn k_impl() -> i32 { return 37; }
 fn k_match() -> i32 { return 38; }
 fn k_arm() -> i32 { return 39; }
 fn k_pattern() -> i32 { return 40; }
+fn k_mod() -> i32 { return 52; }
+fn k_use() -> i32 { return 53; }
+fn k_extern() -> i32 { return 54; }
+fn k_closure() -> i32 { return 55; }
+fn k_await() -> i32 { return 56; }
 
 struct Token { kind: i32, text: String, num: i64 }
 struct Node { kind: i32, name: String, extra: String, num: i64, kids: Vec<Node> }
@@ -65,6 +70,7 @@ struct Gen {
     methods: Vec<MethodDef>,
     templates: Vec<Node>,
     pending: Vec<Node>,
+    closure_seq: i32,
     instances: Vec<String>,
     fns: Vec<FnDef>,
     vars: Vec<Var>,
@@ -180,6 +186,34 @@ fn lex(src: &String) -> Vec<Token> {
             i = i + 1;
         } else if c == '/' && i + 1 < n && cs[i + 1] == '/' {
             while i < n && cs[i] != '\n' { i = i + 1; }
+        } else if c == 'r' && i + 1 < n && (cs[i + 1] == '"' || cs[i + 1] == '#') {
+            i = i + 1;
+            let mut pagar: usize = 0;
+            while i < n && cs[i] == '#' { pagar = pagar + 1; i = i + 1; }
+            i = i + 1;
+            let mut teks: String = "";
+            let mut selesai: bool = false;
+            while i < n && !selesai {
+                if cs[i] == '"' {
+                    let mut cocok: bool = true;
+                    let mut j: usize = 0;
+                    while j < pagar {
+                        if i + 1 + j >= n || cs[i + 1 + j] != '#' { cocok = false; }
+                        j = j + 1;
+                    }
+                    if cocok {
+                        i = i + 1 + pagar;
+                        selesai = true;
+                    } else {
+                        teks.push_str(to_string(cs[i]));
+                        i = i + 1;
+                    }
+                } else {
+                    teks.push_str(to_string(cs[i]));
+                    i = i + 1;
+                }
+            }
+            toks.push(Token { kind: 3, text: teks, num: 0 });
         } else if is_alpha(c) {
             let mut teks: String = "";
             while i < n && (is_alpha(cs[i]) || is_digit(cs[i])) {
@@ -190,22 +224,65 @@ fn lex(src: &String) -> Vec<Token> {
         } else if is_digit(c) {
             let mut nilai: i64 = 0;
             let mut teks: String = "";
-            while i < n && is_digit(cs[i]) {
-                nilai = nilai * 10 + digit_val(cs[i]);
-                teks.push_str(to_string(cs[i]));
-                i = i + 1;
-            }
-            if i + 1 < n && cs[i] == '.' && is_digit(cs[i + 1]) {
-                teks.push_str(".");
-                i = i + 1;
-                while i < n && is_digit(cs[i]) {
-                    teks.push_str(to_string(cs[i]));
+            let mut basis: i64 = 10;
+            if c == '0' && i + 1 < n && (cs[i + 1] == 'x' || cs[i + 1] == 'o' || cs[i + 1] == 'b') {
+                if cs[i + 1] == 'x' { basis = 16; }
+                if cs[i + 1] == 'o' { basis = 8; }
+                if cs[i + 1] == 'b' { basis = 2; }
+                i = i + 2;
+                while i < n && (is_digit(cs[i]) || (cs[i] >= 'a' && cs[i] <= 'f')
+                    || (cs[i] >= 'A' && cs[i] <= 'F') || cs[i] == '_') {
+                    if cs[i] != '_' {
+                        let mut d: i64 = digit_val(cs[i]);
+                        if cs[i] >= 'a' && cs[i] <= 'f' { d = char_code(cs[i]) - 87; }
+                        if cs[i] >= 'A' && cs[i] <= 'F' { d = char_code(cs[i]) - 55; }
+                        nilai = nilai * basis + d;
+                    }
                     i = i + 1;
                 }
-                toks.push(Token { kind: 6, text: teks, num: 0 });
-            } else {
                 while i < n && (is_alpha(cs[i]) || is_digit(cs[i])) { i = i + 1; }
                 toks.push(Token { kind: 2, text: "", num: nilai });
+            } else {
+                while i < n && (is_digit(cs[i]) || cs[i] == '_') {
+                    if cs[i] != '_' {
+                        nilai = nilai * 10 + digit_val(cs[i]);
+                        teks.push_str(to_string(cs[i]));
+                    }
+                    i = i + 1;
+                }
+                let mut float: bool = false;
+                if i + 1 < n && cs[i] == '.' && is_digit(cs[i + 1]) {
+                    float = true;
+                    teks.push_str(".");
+                    i = i + 1;
+                    while i < n && (is_digit(cs[i]) || cs[i] == '_') {
+                        if cs[i] != '_' { teks.push_str(to_string(cs[i])); }
+                        i = i + 1;
+                    }
+                }
+                if i < n && (cs[i] == 'e' || cs[i] == 'E') {
+                    let mut j: usize = i + 1;
+                    if j < n && (cs[j] == '+' || cs[j] == '-') { j = j + 1; }
+                    if j < n && is_digit(cs[j]) {
+                        float = true;
+                        teks.push_str("e");
+                        i = i + 1;
+                        if i < n && (cs[i] == '+' || cs[i] == '-') {
+                            teks.push_str(to_string(cs[i]));
+                            i = i + 1;
+                        }
+                        while i < n && is_digit(cs[i]) {
+                            teks.push_str(to_string(cs[i]));
+                            i = i + 1;
+                        }
+                    }
+                }
+                while i < n && (is_alpha(cs[i]) || is_digit(cs[i])) { i = i + 1; }
+                if float {
+                    toks.push(Token { kind: 6, text: teks, num: 0 });
+                } else {
+                    toks.push(Token { kind: 2, text: "", num: nilai });
+                }
             }
         } else if c == '"' {
             i = i + 1;
@@ -214,7 +291,15 @@ fn lex(src: &String) -> Vec<Token> {
                 if cs[i] == '\\' && i + 1 < n {
                     i = i + 1;
                     let e: char = cs[i];
-                    if e == 'n' { teks.push_str("\n"); }
+                    if e == 'u' && i + 1 < n && cs[i + 1] == '{' {
+                        teks.push_str("\\u{");
+                        i = i + 1;
+                        while i < n && cs[i] != '}' {
+                            i = i + 1;
+                            if i < n { teks.push_str(to_string(cs[i])); }
+                        }
+                    }
+                    else if e == 'n' { teks.push_str("\n"); }
                     else if e == 't' { teks.push_str("\t"); }
                     else if e == 'r' { teks.push_str("\r"); }
                     else if e == '0' { teks.push_str("\0"); }
@@ -236,7 +321,18 @@ fn lex(src: &String) -> Vec<Token> {
             if i < n && cs[i] == '\\' && i + 1 < n {
                 i = i + 1;
                 let e: char = cs[i];
-                if e == 'n' { kode = 10; }
+                if e == 'u' && i + 1 < n && cs[i + 1] == '{' {
+                    i = i + 2;
+                    kode = 0;
+                    while i < n && cs[i] != '}' {
+                        let mut d: i64 = digit_val(cs[i]);
+                        if cs[i] >= 'a' && cs[i] <= 'f' { d = char_code(cs[i]) - 87; }
+                        if cs[i] >= 'A' && cs[i] <= 'F' { d = char_code(cs[i]) - 55; }
+                        kode = kode * 16 + d;
+                        i = i + 1;
+                    }
+                }
+                else if e == 'n' { kode = 10; }
                 else if e == 't' { kode = 9; }
                 else if e == 'r' { kode = 13; }
                 else if e == '0' { kode = 0; }
@@ -250,7 +346,10 @@ fn lex(src: &String) -> Vec<Token> {
             toks.push(Token { kind: 4, text: "", num: kode });
         } else {
             let mut teks: String = to_string(c);
-            if i + 1 < n {
+            if c == '.' && i + 2 < n && cs[i + 1] == '.' && cs[i + 2] == '.' {
+                teks = "...";
+                i = i + 2;
+            } else if i + 1 < n {
                 let dua: String = teks.clone() + to_string(cs[i + 1]);
                 if dua == "==" || dua == "!=" || dua == "<=" || dua == ">="
                     || dua == "&&" || dua == "||" || dua == "->" || dua == "=>"
@@ -309,6 +408,31 @@ fn expect_ident(p: &mut Parser) -> String {
 }
 
 fn parse_type(p: &mut Parser) -> String {
+    if accept(p, "*") {
+        let mut hasil: String = "*";
+        if accept(p, "mut") { hasil = "*mut "; }
+        if accept(p, "const") { hasil = "*const "; }
+        hasil.push_str(parse_type(p));
+        return hasil;
+    }
+    if peek_sym(p) == "fn" {
+        advance(p);
+        let mut hasil: String = "fn(";
+        expect(p, "(");
+        while !accept(p, ")") {
+            if hasil != "fn(" { hasil.push_str(","); }
+            hasil.push_str(parse_type(p));
+            accept(p, ",");
+        }
+        hasil.push_str(")");
+        if accept(p, "->") {
+            hasil.push_str("->");
+            hasil.push_str(parse_type(p));
+        } else {
+            hasil.push_str("->unit");
+        }
+        return hasil;
+    }
     let mut hasil: String = "";
     if accept(p, "&") {
         hasil = "&";
@@ -358,6 +482,81 @@ fn parse_program(p: &mut Parser) -> Node {
 
 fn parse_item(p: &mut Parser) -> Node {
     accept(p, "pub");
+    if accept(p, "mod") {
+        let n: Node = node(k_mod(), expect_ident(p));
+        expect(p, ";");
+        return n;
+    }
+    if accept(p, "use") {
+        let mut path: String = expect_ident(p);
+        while accept(p, "::") {
+            path.push_str("::");
+            path.push_str(expect_ident(p));
+        }
+        expect(p, ";");
+        return node(k_use(), path);
+    }
+    if accept(p, "extern") {
+        // extern "C" { fn nama(...) -> T; }
+        advance(p);
+        expect(p, "{");
+        let mut n: Node = node(k_extern(), "C");
+        while !accept(p, "}") {
+            accept(p, "pub");
+            expect(p, "fn");
+            let mut f: Node = node(k_fn(), expect_ident(p));
+            f.extra = "unit";
+            expect(p, "(");
+            while !accept(p, ")") {
+                if accept(p, "...") {
+                    f.num = 1;
+                } else {
+                    accept(p, "mut");
+                    let mut param: Node = node(k_param(), expect_ident(p));
+                    expect(p, ":");
+                    param.extra = parse_type(p);
+                    f.kids.push(param);
+                }
+                accept(p, ",");
+            }
+            if accept(p, "->") { f.extra = parse_type(p); }
+            expect(p, ";");
+            n.kids.push(f);
+        }
+        return n;
+    }
+    if accept(p, "async") {
+        expect(p, "fn");
+        let inner: Node = parse_fn_item(p, "");
+        // Desugar: __async_nama + wrapper thread_spawn.
+        let mut prog: Node = node(k_program(), "");
+        let mut dalam: Node = clone_node(&inner);
+        dalam.name = "__async_" + inner.name.clone();
+        prog.kids.push(dalam);
+        let mut bungkus: Node = node(k_fn(), inner.name.clone());
+        bungkus.extra = "i64";
+        let mut i: usize = 0;
+        while i + 1 < inner.kids.len() {
+            bungkus.kids.push(clone_node(&inner.kids[i]));
+            i = i + 1;
+        }
+        let mut blok: Node = node(k_block(), "");
+        let mut ret: Node = node(k_return(), "");
+        let mut spawn: Node = node(k_call(), "thread_spawn");
+        spawn.kids.push(node(k_var(), "__async_" + inner.name.clone()));
+        if inner.kids.len() > 1 {
+            spawn.kids.push(node(k_var(), inner.kids[0].name.clone()));
+        } else {
+            let mut nol: Node = node(k_int(), "");
+            nol.num = 0;
+            spawn.kids.push(nol);
+        }
+        ret.kids.push(spawn);
+        blok.kids.push(ret);
+        bungkus.kids.push(blok);
+        prog.kids.push(bungkus);
+        return prog;
+    }
     if accept(p, "struct") {
         let mut n: Node = node(k_struct(), expect_ident(p));
         skip_generics(p);
@@ -402,6 +601,7 @@ fn parse_item(p: &mut Parser) -> Node {
         return n;
     }
     if accept(p, "impl") {
+        skip_generics(p);
         let owner: String = expect_ident(p);
         skip_generics(p);
         let mut n: Node = node(k_impl(), owner.clone());
@@ -565,6 +765,13 @@ fn parse_block(p: &mut Parser) -> Node {
 }
 
 fn parse_stmt(p: &mut Parser) -> Node {
+    if accept(p, "const") {
+        let mut n: Node = node(k_let(), expect_ident(p));
+        if accept(p, ":") { n.extra = parse_type(p); }
+        if accept(p, "=") { n.kids.push(parse_expr(p)); }
+        expect(p, ";");
+        return n;
+    }
     if accept(p, "let") {
         accept(p, "mut");
         let mut n: Node = node(k_let(), expect_ident(p));
@@ -614,7 +821,7 @@ fn parse_assign(p: &mut Parser) -> Node {
             n.kids.push(kiri);
             n.kids.push(kanan);
         } else {
-            let mut op: Node = node(k_binary(), t);
+            let mut op: Node = node(k_binary(), to_string(t[0]));
             op.kids.push(clone_node(&kiri));
             op.kids.push(kanan);
             n.kids.push(kiri);
@@ -823,6 +1030,37 @@ fn parse_primary(p: &mut Parser) -> Node {
     if accept(p, "match") {
         return parse_match(p);
     }
+    if accept(p, "unsafe") {
+        return parse_block(p);
+    }
+    if accept(p, "await") {
+        let mut n: Node = node(k_await(), "");
+        n.kids.push(parse_unary(p));
+        return n;
+    }
+    if peek_sym(p) == "|" {
+        advance(p);
+        let mut n: Node = node(k_closure(), "");
+        n.extra = "i64";
+        while !accept(p, "|") {
+            let mut param: Node = node(k_param(), expect_ident(p));
+            param.extra = "i64";
+            if accept(p, ":") { param.extra = parse_type(p); }
+            n.kids.push(param);
+            accept(p, ",");
+        }
+        if accept(p, "->") { n.extra = parse_type(p); }
+        if peek_sym(p) == "{" {
+            n.kids.push(parse_block(p));
+        } else {
+            let mut blok: Node = node(k_block(), "");
+            let mut ret: Node = node(k_return(), "");
+            ret.kids.push(parse_expr(p));
+            blok.kids.push(ret);
+            n.kids.push(blok);
+        }
+        return n;
+    }
     if accept(p, "loop") {
         let mut n: Node = node(k_loop(), "");
         n.kids.push(parse_block(p));
@@ -856,15 +1094,36 @@ fn parse_primary(p: &mut Parser) -> Node {
     }
     if kind == 1 {
         let nama: String = expect_ident(p);
+        if nama == "null" {
+            let mut n: Node = node(k_int(), "");
+            n.num = 0;
+            n.extra = "*mut i64";
+            return n;
+        }
         if nama == "true" || nama == "false" {
             let mut n: Node = node(k_bool(), nama.clone());
             if nama == "true" { n.num = 1; }
             return n;
         }
         if peek_sym(p) == "::" {
-            advance(p);
-            let kedua: String = expect_ident(p);
-            let mut n: Node = node(k_pathcall(), nama + "::" + kedua);
+            let mut path: String = nama.clone();
+            while accept(p, "::") {
+                path.push_str("::");
+                path.push_str(expect_ident(p));
+            }
+            if peek_sym(p) == "{" && peek3_text(p) == ":" {
+                advance(p);
+                let mut n: Node = node(k_structlit(), path);
+                while !accept(p, "}") {
+                    let mut fv: Node = node(k_fieldval(), expect_ident(p));
+                    expect(p, ":");
+                    fv.kids.push(parse_expr(p));
+                    n.kids.push(fv);
+                    accept(p, ",");
+                }
+                return n;
+            }
+            let mut n: Node = node(k_pathcall(), path);
             if peek_sym(p) == "(" { parse_args(p, &mut n); }
             return n;
         }
@@ -919,6 +1178,16 @@ fn slot_off(slot: i32) -> String {
 }
 
 fn base_ty(ty: &String) -> String {
+    if ty.starts_with("*mut ") || ty.starts_with("*const ") {
+        let mut hasil: String = "";
+        let mut i: usize = 5;
+        if ty.starts_with("*const ") { i = 7; }
+        while i < ty.len() {
+            hasil.push_str(to_string(ty[i]));
+            i = i + 1;
+        }
+        return hasil;
+    }
     if ty.starts_with("&mut ") {
         let mut hasil: String = "";
         let mut i: usize = 5;
@@ -1038,10 +1307,46 @@ fn escape_asm(s: &String) -> String {
     while i < char_len(s) {
         let c: char = s[i];
         if c == '"' { hasil.push_str("\\\""); }
-        else if c == '\\' { hasil.push_str("\\\\"); }
+        else if c == '\\' && !(i + 2 < char_len(s) && s[i + 1] == 'u' && s[i + 2] == '{') { hasil.push_str("\\\\"); }
         else if c == '\n' { hasil.push_str("\\n"); }
         else if c == '\t' { hasil.push_str("\\t"); }
         else if c == '\r' { hasil.push_str("\\r"); }
+        else if c == '\\' && i + 2 < char_len(s) && s[i + 1] == 'u' && s[i + 2] == '{' {
+            let mut kode: i64 = 0;
+            i = i + 3;
+            while i < char_len(s) && s[i] != '}' {
+                let mut d: i64 = digit_val(s[i]);
+                if s[i] >= 'a' && s[i] <= 'f' { d = char_code(s[i]) - 87; }
+                if s[i] >= 'A' && s[i] <= 'F' { d = char_code(s[i]) - 55; }
+                kode = kode * 16 + d;
+                i = i + 1;
+            }
+            let mut bytes: Vec<i64> = Vec::new();
+            if kode < 128 {
+                bytes.push(kode);
+            } else if kode < 2048 {
+                bytes.push(192 + kode / 64);
+                bytes.push(128 + kode % 64);
+            } else if kode < 65536 {
+                bytes.push(224 + kode / 4096);
+                bytes.push(128 + (kode / 64) % 64);
+                bytes.push(128 + kode % 64);
+            } else {
+                bytes.push(240 + kode / 262144);
+                bytes.push(128 + (kode / 4096) % 64);
+                bytes.push(128 + (kode / 64) % 64);
+                bytes.push(128 + kode % 64);
+            }
+            let mut bi: usize = 0;
+            while bi < bytes.len() {
+                let b: i64 = bytes[bi];
+                hasil.push_str("\\");
+                hasil.push_str(to_string(b / 64));
+                hasil.push_str(to_string((b / 8) % 8));
+                hasil.push_str(to_string(b % 8));
+                bi = bi + 1;
+            }
+        }
         else { hasil.push_str(to_string(c)); }
         i = i + 1;
     }
@@ -1229,10 +1534,212 @@ fn count_slots(n: &Node) -> i32 {
     return total;
 }
 
+fn ganti_teks(s: &String, lama: &String, baru: &String) -> String {
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < s.len() {
+        let mut cocok: bool = i + lama.len() <= s.len();
+        let mut j: usize = 0;
+        while cocok && j < lama.len() {
+            if s[i + j] != lama[j] { cocok = false; }
+            j = j + 1;
+        }
+        if cocok && lama.len() > 0 {
+            hasil.push_str(baru.clone());
+            i = i + lama.len();
+        } else {
+            hasil.push_str(to_string(s[i]));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+fn rename_walk(n: &mut Node, lama: String, baru: String) {
+    let nama_lama: String = n.name.clone();
+    n.name = ganti_teks(&nama_lama, &lama, &baru);
+    let extra_lama: String = n.extra.clone();
+    n.extra = ganti_teks(&extra_lama, &lama, &baru);
+    let mut i: usize = 0;
+    while i < n.kids.len() {
+        let mut kid: Node = clone_node(&n.kids[i]);
+        rename_walk(&mut kid, lama.clone(), baru.clone());
+        n.kids[i] = kid;
+        i = i + 1;
+    }
+}
+
+fn rename_exact(n: &mut Node, lama: String, baru: String) {
+    if n.name == lama { n.name = baru.clone(); }
+    let mut i: usize = 0;
+    while i < n.kids.len() {
+        let mut kid: Node = clone_node(&n.kids[i]);
+        rename_exact(&mut kid, lama.clone(), baru.clone());
+        n.kids[i] = kid;
+        i = i + 1;
+    }
+}
+
+fn dirname(path: &String) -> String {
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut terakhir: usize = 0;
+    while i < path.len() {
+        if path[i] == '/' { terakhir = i; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < terakhir {
+        hasil.push_str(to_string(path[i]));
+        i = i + 1;
+    }
+    if hasil == "" { return "."; }
+    return hasil;
+}
+
+fn load_program(path: String) -> Node {
+    let isi_opt: Option<String> = read_file(path.clone());
+    if isi_opt.is_none() {
+        gagal("tidak dapat membaca berkas: " + path);
+    }
+    let src: String = isi_opt.unwrap_or("");
+    let mut parser: Parser = Parser { toks: lex(&src), pos: 0 };
+    let prog: Node = parse_program(&mut parser);
+    let mut hasil: Node = node(k_program(), "");
+    let dir: String = dirname(&path);
+    let mut mods: Vec<String> = Vec::new();
+    let mut mi: usize = 0;
+    while mi < prog.kids.len() {
+        if prog.kids[mi].kind == k_mod() { mods.push(prog.kids[mi].name.clone()); }
+        mi = mi + 1;
+    }
+    let mut i: usize = 0;
+    while i < prog.kids.len() {
+        let item: Node = clone_node(&prog.kids[i]);
+        if item.kind == k_mod() {
+            let mut sub: Node = load_program(dir.clone() + "/" + item.name.clone() + ".dzeck");
+            let mut defined: Vec<String> = Vec::new();
+            let mut j: usize = 0;
+            while j < sub.kids.len() {
+                let k: i32 = sub.kids[j].kind;
+                if k == k_struct() || k == k_enum() || k == k_fn() {
+                    defined.push(sub.kids[j].name.clone());
+                }
+                j = j + 1;
+            }
+            j = 0;
+            while j < defined.len() {
+                rename_walk(&mut sub, defined[j].clone(),
+                    item.name.clone() + "__" + defined[j].clone());
+                j = j + 1;
+            }
+            j = 0;
+            while j < sub.kids.len() {
+                hasil.kids.push(clone_node(&sub.kids[j]));
+                j = j + 1;
+            }
+        } else if item.kind == k_use() {
+            let alias: String = split_path(&item.name, 1);
+            let dua: String = "::";
+            let garis: String = "__";
+            let target: String = ganti_teks(&item.name, &dua, &garis);
+            let mut sisa: Node = node(k_program(), "");
+            let mut j: usize = i + 1;
+            while j < prog.kids.len() {
+                sisa.kids.push(clone_node(&prog.kids[j]));
+                j = j + 1;
+            }
+            rename_exact(&mut sisa, alias, target);
+            j = 0;
+            while j < sisa.kids.len() {
+                prog_kids_set(&mut hasil, &sisa.kids[j], &mods);
+                j = j + 1;
+            }
+            return hasil;
+        } else if item.kind == k_program() {
+            let mut j: usize = 0;
+            while j < item.kids.len() {
+                hasil.kids.push(clone_node(&item.kids[j]));
+                j = j + 1;
+            }
+        } else {
+            let mut it: Node = item;
+            let mut mj: usize = 0;
+            while mj < mods.len() {
+                rename_walk(&mut it, mods[mj].clone() + "::", mods[mj].clone() + "__");
+                mj = mj + 1;
+            }
+            hasil.kids.push(it);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn prog_kids_set(hasil: &mut Node, item: &Node, mods: &Vec<String>) {
+    // Item sesudah use: modul path diganti, lalu dimasukkan (mod/use
+    // di dalamnya jarang; ditangani sederhana).
+    let mut it: Node = clone_node(item);
+    if it.kind == k_program() {
+        let mut j: usize = 0;
+        while j < it.kids.len() {
+            hasil.kids.push(clone_node(&it.kids[j]));
+            j = j + 1;
+        }
+        return;
+    }
+    let mut mj: usize = 0;
+    while mj < mods.len() {
+        rename_walk(&mut it, mods[mj].clone() + "::", mods[mj].clone() + "__");
+        mj = mj + 1;
+    }
+    hasil.kids.push(it);
+}
+
+fn collect_bound(n: &Node, bound: &mut Vec<String>) {
+    if n.kind == k_let() || n.kind == k_forrange() || n.kind == k_foriter()
+        || n.kind == k_param() {
+        bound.push(n.name.clone());
+    }
+    if n.kind == k_pattern() && n.name == "binding" {
+        bound.push(n.extra.clone());
+    }
+    let mut i: usize = 0;
+    while i < n.kids.len() {
+        collect_bound(&n.kids[i], bound);
+        i = i + 1;
+    }
+}
+
+fn collect_free(g: &Gen, n: &Node, bound: &Vec<String>, hasil: &mut Vec<String>) {
+    if n.kind == k_var() {
+        let mut ada: bool = false;
+        let mut i: usize = 0;
+        while i < bound.len() {
+            if bound[i] == n.name { ada = true; }
+            i = i + 1;
+        }
+        i = 0;
+        while i < hasil.len() {
+            if hasil[i] == n.name { ada = true; }
+            i = i + 1;
+        }
+        if !ada && find_var(g, &n.name) >= 0 {
+            hasil.push(n.name.clone());
+        }
+        return;
+    }
+    let mut i: usize = 0;
+    while i < n.kids.len() {
+        collect_free(g, &n.kids[i], bound, hasil);
+        i = i + 1;
+    }
+}
+
 fn gen_program(prog: &Node) -> String {
     let mut g: Gen = Gen {
         out: Vec::new(), structs: Vec::new(), enums: Vec::new(),
-        methods: Vec::new(), templates: Vec::new(), pending: Vec::new(),
+        methods: Vec::new(), templates: Vec::new(), pending: Vec::new(), closure_seq: 0,
         instances: Vec::new(), fns: Vec::new(),
         vars: Vec::new(), consts: Vec::new(), strs: Vec::new(), floats: Vec::new(),
         loops: Vec::new(), slot: 0, label: 0, depth: 0, ret: "unit", epilog: "", hint: ""
@@ -1311,6 +1818,24 @@ fn gen_program(prog: &Node) -> String {
             }
             g.fns.push(fd);
         }
+        if item.kind == k_extern() {
+            let mut j: usize = 0;
+            while j < item.kids.len() {
+                let f: &Node = &item.kids[j];
+                let mut ret: String = f.extra.clone();
+                if f.num == 1 { ret.push_str("|variadic"); }
+                let mut fd: FnDef = FnDef {
+                    name: "@" + f.name.clone(), ret: ret, ptys: Vec::new()
+                };
+                let mut q: usize = 0;
+                while q < f.kids.len() {
+                    fd.ptys.push(f.kids[q].extra.clone());
+                    q = q + 1;
+                }
+                g.fns.push(fd);
+                j = j + 1;
+            }
+        }
         if item.kind == k_const() {
             let mut nilai: i32 = 0;
             if item.kids.len() > 0 { nilai = to_i32_from_i64(item.kids[0].num); }
@@ -1339,6 +1864,8 @@ fn gen_program(prog: &Node) -> String {
     emit(&mut g, ".section .bss");
     emit(&mut g, "dzeck_argc: .quad 0");
     emit(&mut g, "dzeck_argv: .quad 0");
+    emit(&mut g, "dzeck_rt_mutex: .zero 40");
+    emit(&mut g, "dzeck_sqlite_buf: .quad 0");
     emit(&mut g, ".section .rodata");
     i = 0;
     while i < g.strs.len() {
@@ -1515,6 +2042,15 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
             }
             i = i + 1;
         }
+        let fi: i32 = find_fn(g, &n.name);
+        if fi >= 0 {
+            ins(g, "mov rdi, 2");
+            emit_call(g, "dzeck_rt_alloc");
+            ins(g, "lea rcx, [rip+dzeck_" + n.name.clone() + "]");
+            ins(g, "mov QWORD PTR [rax], rcx");
+            ins(g, "mov QWORD PTR [rax+8], 0");
+            return "fn(i64)->i64";
+        }
         gagal("variabel tidak dikenal: " + n.name.clone());
         return "i64";
     }
@@ -1662,6 +2198,16 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
         if n.name == "&" || n.name == "&mut" {
             return gen_addr(g, &n.kids[0]);
         }
+        if n.name == "*" && n.kids[0].kind == k_var() {
+            let vi: i32 = find_var(g, &n.kids[0].name);
+            if vi >= 0 && is_ref(&g.vars[to_usize(vi)].ty) {
+                let v: Var = clone_var(&g.vars[to_usize(vi)]);
+                ins(g, "mov rax, QWORD PTR [rbp-" + slot_off(v.slot) + "]");
+                ins(g, "mov rax, QWORD PTR [rax]");
+                let ty_lama: String = v.ty.clone();
+                return base_ty(&ty_lama);
+            }
+        }
         let ty: String = gen_expr(g, &n.kids[0]);
         if n.name == "-" { ins(g, "neg rax"); }
         if n.name == "!" {
@@ -1672,7 +2218,7 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
         }
         if n.name == "*" {
             ins(g, "mov rax, QWORD PTR [rax]");
-            return ty;
+            return base_ty(&ty);
         }
         return ty;
     }
@@ -1795,6 +2341,15 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
             emit_call(g, "dzeck_" + kiri + "__" + kanan);
             return g.methods[to_usize(mi)].ret.clone();
         }
+        let dua2: String = "::";
+        let garis2: String = "__";
+        let nama_mod: String = ganti_teks(&n.name, &dua2, &garis2);
+        let mfi: i32 = find_fn(g, &nama_mod);
+        if mfi >= 0 {
+            gen_call_args(g, n, 0);
+            emit_call(g, "dzeck_" + nama_mod);
+            return g.fns[to_usize(mfi)].ret.clone();
+        }
         gagal("path call tidak dikenal: " + n.name.clone());
         return "unit";
     }
@@ -1803,6 +2358,76 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
     }
     if n.kind == k_method() {
         return gen_method(g, n);
+    }
+    if n.kind == k_await() {
+        gen_expr(g, &n.kids[0]);
+        ins(g, "mov rdi, rax");
+        emit_call(g, "dzeck_rt_std_thread_join");
+        return "i64";
+    }
+    if n.kind == k_closure() {
+        let mut bound: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < n.kids.len() {
+            bound.push(n.kids[i].name.clone());
+            i = i + 1;
+        }
+        collect_bound(&n.kids[n.kids.len() - 1], &mut bound);
+        let mut captures: Vec<String> = Vec::new();
+        collect_free(g, &n.kids[n.kids.len() - 1], &bound, &mut captures);
+        g.closure_seq = g.closure_seq + 1;
+        let nama: String = "closure_" + to_string(g.closure_seq);
+        let mut f: Node = node(k_fn(), nama.clone());
+        f.extra = n.extra.clone();
+        i = 0;
+        while i < captures.len() {
+            let vi: i32 = find_var(g, &captures[i]);
+            let mut param: Node = node(k_param(), captures[i].clone());
+            param.extra = g.vars[to_usize(vi)].ty.clone();
+            if is_ref(&param.extra) {
+                let ty_lama: String = param.extra.clone();
+                param.extra = base_ty(&ty_lama);
+            }
+            f.kids.push(param);
+            i = i + 1;
+        }
+        i = 0;
+        while i + 1 < n.kids.len() {
+            f.kids.push(clone_node(&n.kids[i]));
+            i = i + 1;
+        }
+        f.kids.push(clone_node(&n.kids[n.kids.len() - 1]));
+        g.pending.push(f);
+        ins(g, "mov rdi, " + to_string(to_i32(captures.len()) + 2));
+        emit_call(g, "dzeck_rt_alloc");
+        ins(g, "lea rcx, [rip+dzeck_" + nama + "]");
+        ins(g, "mov QWORD PTR [rax], rcx");
+        ins(g, "mov QWORD PTR [rax+8], " + to_string(to_i32(captures.len())));
+        ins(g, "push rax");
+        i = 0;
+        while i < captures.len() {
+            let vi: i32 = find_var(g, &captures[i]);
+            let v: Var = clone_var(&g.vars[to_usize(vi)]);
+            ins(g, "mov rcx, QWORD PTR [rbp-" + slot_off(v.slot) + "]");
+            if is_ref(&v.ty) {
+                ins(g, "mov rcx, QWORD PTR [rcx]");
+            }
+            ins(g, "pop rax");
+            ins(g, "mov QWORD PTR [rax+" + to_string(to_i32(i) * 8 + 16) + "], rcx");
+            ins(g, "push rax");
+            i = i + 1;
+        }
+        ins(g, "pop rax");
+        let mut ty: String = "fn(";
+        i = 0;
+        while i + 1 < n.kids.len() {
+            if ty != "fn(" { ty.push_str(","); }
+            ty.push_str(n.kids[i].extra.clone());
+            i = i + 1;
+        }
+        ty.push_str(")->");
+        ty.push_str(n.extra.clone());
+        return ty;
     }
     if n.kind == k_call() {
         return gen_call(g, n);
@@ -2045,7 +2670,15 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
         return rty;
     }
     let rty: String = gen_expr(g, &n.kids[0]);
-    let bty: String = base_ty(&rty);
+    let bty_full: String = base_ty(&rty);
+    let mut bty: String = bty_full.clone();
+    let mut bersih: String = "";
+    let mut bi: usize = 0;
+    while bi < bty.len() && bty[bi] != '<' {
+        bersih.push_str(to_string(bty[bi]));
+        bi = bi + 1;
+    }
+    bty = bersih;
     let mi: i32 = find_method(g, &bty, &n.name);
     ins(g, "push rax");
     let mut atys: Vec<String> = Vec::new();
@@ -2070,7 +2703,7 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
     if n.name == "len" {
         if bty == "String" {
             emit_call(g, "dzeck_rt_str_len");
-        } else if bty.starts_with("Map<") {
+        } else if bty_full.starts_with("Map<") {
             emit_call(g, "dzeck_rt_map_len");
         } else {
             emit_call(g, "dzeck_rt_vec_len");
@@ -2080,7 +2713,7 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
     if n.name == "is_empty" {
         if bty == "String" {
             emit_call(g, "dzeck_rt_str_len");
-        } else if bty.starts_with("Map<") {
+        } else if bty_full.starts_with("Map<") {
             emit_call(g, "dzeck_rt_map_is_empty");
             return "bool";
         } else {
@@ -2095,7 +2728,7 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
         if bty == "String" {
             emit_call(g, "dzeck_rt_str_contains");
         } else {
-            if elem_ty(&bty) == "String" {
+            if elem_ty(&bty_full) == "String" {
                 ins(g, "mov rdx, 1");
             } else {
                 ins(g, "mov rdx, 0");
@@ -2115,15 +2748,15 @@ fn gen_method(g: &mut Gen, n: &Node) -> String {
     }
     if n.name == "pop" {
         emit_call(g, "dzeck_rt_vec_pop_option");
-        return "Option<" + elem_ty(&bty) + ">";
+        return "Option<" + elem_ty(&bty_full) + ">";
     }
     if n.name == "get" {
-        if bty.starts_with("Map<") {
+        if bty_full.starts_with("Map<") {
             emit_call(g, "dzeck_rt_map_get_option");
-            return "Option<" + map_val_ty(&bty) + ">";
+            return "Option<" + map_val_ty(&bty_full) + ">";
         }
         emit_call(g, "dzeck_rt_vec_get_option");
-        return "Option<" + elem_ty(&bty) + ">";
+        return "Option<" + elem_ty(&bty_full) + ">";
     }
     if n.name == "set" {
         emit_call(g, "dzeck_rt_vec_set");
@@ -2300,6 +2933,145 @@ fn find_template(g: &Gen, nama: &String) -> i32 {
 
 
 fn gen_call(g: &mut Gen, n: &Node) -> String {
+    if n.name == "run_command" || n.name == "python_eval" || n.name == "js_eval"
+        || n.name == "java_eval" || n.name == "dotnet_eval" || n.name == "json_escape"
+        || n.name == "trim" || n.name == "upper" || n.name == "lower"
+        || n.name == "runtime_available" || n.name == "csv_count"
+        || n.name == "thread_join" || n.name == "sleep_ms" || n.name == "panic" {
+        gen_call_args(g, n, 0);
+        emit_call(g, "dzeck_rt_std_" + n.name.clone());
+        if n.name == "runtime_available" { return "bool"; }
+        if n.name == "csv_count" || n.name == "thread_join" { return "i64"; }
+        if n.name == "sleep_ms" || n.name == "panic" { return "unit"; }
+        return "String";
+    }
+    if n.name == "thread_spawn" || n.name == "http_serve" {
+        // Argumen fungsi mentah (bukan lingkungan closure).
+        let mut i: usize = 0;
+        while i < n.kids.len() {
+            if n.kids[i].kind == k_var() && find_var(g, &n.kids[i].name) < 0
+                && find_fn(g, &n.kids[i].name) >= 0 {
+                ins(g, "lea rax, [rip+dzeck_" + n.kids[i].name.clone() + "]");
+            } else {
+                gen_expr(g, &n.kids[i]);
+            }
+            ins(g, "push rax");
+            i = i + 1;
+        }
+        let regs: Vec<String> = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut j: usize = n.kids.len();
+        while j > 0 {
+            j = j - 1;
+            ins(g, "pop " + regs[j].clone());
+        }
+        emit_call(g, "dzeck_rt_std_" + n.name.clone());
+        if n.name == "thread_spawn" { return "i64"; }
+        return "unit";
+    }
+    if n.name == "json_get" || n.name == "csv_field" || n.name == "split"
+        || n.name == "assert" || n.name == "sqlite_exec" {
+        gen_call_args(g, n, 0);
+        emit_call(g, "dzeck_rt_std_" + n.name.clone());
+        if n.name == "split" { return "Vec<String>"; }
+        if n.name == "thread_spawn" { return "i64"; }
+        if n.name == "assert" || n.name == "http_serve" { return "unit"; }
+        return "String";
+    }
+    if n.name == "http_response" {
+        gen_call_args(g, n, 0);
+        emit_call(g, "dzeck_rt_std_http_response");
+        return "String";
+    }
+    if n.name == "time_ms" || n.name == "mutex_lock" || n.name == "mutex_unlock" {
+        emit_call(g, "dzeck_rt_std_" + n.name.clone());
+        if n.name == "time_ms" { return "i64"; }
+        return "unit";
+    }
+    let vi0: i32 = find_var(g, &n.name);
+    if vi0 >= 0 && g.vars[to_usize(vi0)].ty.starts_with("fn(") {
+        let vty: String = g.vars[to_usize(vi0)].ty.clone();
+        let v: Var = clone_var(&g.vars[to_usize(vi0)]);
+        ins(g, "mov rax, QWORD PTR [rbp-" + slot_off(v.slot) + "]");
+        ins(g, "push rax");
+        let mut i: usize = 0;
+        while i < n.kids.len() {
+            gen_expr(g, &n.kids[i]);
+            ins(g, "push rax");
+            i = i + 1;
+        }
+        let regs: Vec<String> = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut j: usize = n.kids.len();
+        while j > 0 {
+            j = j - 1;
+            ins(g, "pop " + regs[j].clone());
+        }
+        ins(g, "pop r11");
+        emit_call(g, "dzeck_rt_call_closure");
+        let mut ret: String = "i64";
+        let mut k: usize = 0;
+        while k + 1 < vty.len() {
+            if vty[k] == '-' && vty[k + 1] == '>' {
+                ret = "";
+                let mut q: usize = k + 2;
+                while q < vty.len() {
+                    ret.push_str(to_string(vty[q]));
+                    q = q + 1;
+                }
+            }
+            k = k + 1;
+        }
+        return ret;
+    }
+    let nama_extern: String = "@" + n.name.clone();
+    let ei: i32 = find_fn(g, &nama_extern);
+    if ei >= 0 {
+        let mut atys: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < n.kids.len() {
+            if n.kids[i].kind == k_var() && find_var(g, &n.kids[i].name) < 0
+                && find_fn(g, &n.kids[i].name) >= 0 {
+                ins(g, "lea rax, [rip+dzeck_" + n.kids[i].name.clone() + "]");
+                atys.push("fn(i64)->i64");
+            } else {
+                atys.push(gen_expr(g, &n.kids[i]));
+            }
+            ins(g, "push rax");
+            i = i + 1;
+        }
+        let regs: Vec<String> = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut j: usize = n.kids.len();
+        while j > 0 {
+            j = j - 1;
+            ins(g, "pop " + regs[j].clone());
+        }
+        let mut float_count: i32 = 0;
+        i = 0;
+        while i < atys.len() {
+            if atys[i] == "f64" || atys[i] == "f32" {
+                ins(g, "movq xmm" + to_string(to_i32(i)) + ", " + regs[i].clone());
+                float_count = float_count + 1;
+            }
+            i = i + 1;
+        }
+        ins(g, "mov rax, " + to_string(float_count));
+        emit_call(g, n.name.clone() + "@PLT");
+        let ret: String = g.fns[to_usize(ei)].ret.clone();
+        if ret.starts_with("f64") {
+            ins(g, "movq rax, xmm0");
+            return "f64";
+        }
+        if ret.starts_with("f32") {
+            ins(g, "movq rax, xmm0");
+            return "f64";
+        }
+        let mut bersih: String = "";
+        let mut k: usize = 0;
+        while k < ret.len() && ret[k] != '|' {
+            bersih.push_str(to_string(ret[k]));
+            k = k + 1;
+        }
+        return bersih;
+    }
     if n.name == "print" || n.name == "println" {
         let ty: String = gen_expr(g, &n.kids[0]);
         ins(g, "mov rdi, rax");
@@ -2533,9 +3305,7 @@ fn main() {
         println("error: tidak dapat membaca berkas masukan");
         exit(1);
     }
-    let src: String = isi_opt.unwrap_or("");
-    let mut p: Parser = Parser { toks: lex(&src), pos: 0 };
-    let prog: Node = parse_program(&mut p);
+    let prog: Node = load_program(path.clone());
     let asm: String = gen_program(&prog);
     let mut keluar: String = "out.s";
     if a.len() > 2 { keluar = a[2].clone(); }
@@ -2565,6 +3335,33 @@ fn runtime_asm() -> String {
     s.push(".Lmode_wb: .asciz \"wb\"\n");
     s.push(".Lmode_ab: .asciz \"ab\"\n");
     s.push(".Lfloat_sign: .quad 0x8000000000000000\n");
+    s.push(".Lmode_r: .asciz \"r\"\n");
+    s.push(".Lcmd_v: .asciz \"command -v \"\n");
+    s.push(".Llibpython1: .asciz \"libpython3.12.so.1.0\"\n");
+    s.push(".Llibpython2: .asciz \"libpython3.11.so.1.0\"\n");
+    s.push(".Llibpython3: .asciz \"libpython3.so\"\n");
+    s.push(".Lpy_init: .asciz \"Py_Initialize\"\n");
+    s.push(".Lpy_run_string: .asciz \"PyRun_String\"\n");
+    s.push(".Lpy_add_module: .asciz \"PyImport_AddModule\"\n");
+    s.push(".Lpy_module_dict: .asciz \"PyModule_GetDict\"\n");
+    s.push(".Lpy_obj_str: .asciz \"PyObject_Str\"\n");
+    s.push(".Lpy_unicode_utf8: .asciz \"PyUnicode_AsUTF8\"\n");
+    s.push(".Lpy_main: .asciz \"__main__\"\n");
+    s.push(".Lnode_cmd: .asciz \"node -e 'console.log(eval(process.argv[1]))' '\"\n");
+    s.push(".Ljava_cmd: .asciz \"printf '%s' '\"\n");
+    s.push(".Ljava_end: .asciz \"' | jshell -q 2>/dev/null\"\n");
+    s.push(".Ldotnet_cmd: .asciz \"printf '%s' '\"\n");
+    s.push(".Ldotnet_end: .asciz \"' | dotnet fsi --exec 2>/dev/null\"\n");
+    s.push(".Lnode_end: .asciz \"' 2>/dev/null\"\n");
+    s.push(".Lmsg_panic: .asciz \"dzeck panic: \"\n");
+    s.push(".Lnewline_str: .asciz \"\\n\"\n");
+    s.push(".Lhttp_fmt: .asciz \"HTTP/1.1 %lld OK\\r\\nContent-Type: %s\\r\\nContent-Length: %lld\\r\\nConnection: close\\r\\n\\r\\n%s\"\n");
+    s.push(".Llibsqlite: .asciz \"libsqlite3.so.0\"\n");
+    s.push(".Lsqlite_open: .asciz \"sqlite3_open\"\n");
+    s.push(".Lsqlite_exec: .asciz \"sqlite3_exec\"\n");
+    s.push(".Lsqlite_close: .asciz \"sqlite3_close\"\n");
+    s.push(".Lsqlite_pipe: .asciz \"|\"\n");
+    s.push(".Lsqlite_nl: .asciz \"\\n\"\n");
     s.push(".section .note.GNU-stack,\"\",@progbits\n");
     s.push(".text\n");
     s.push("\n");
@@ -3900,6 +4697,1162 @@ fn runtime_asm() -> String {
     s.push("    pop rbx\n");
     s.push("    leave\n");
     s.push("    ret\n");
+    s.push("# ===== Fase 8: jembatan runtime + format data =====\n");
+    s.push("# run_command(cmd) -> String: jalankan perintah, tangkap stdout.\n");
+    s.push("dzeck_rt_std_run_command:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    push r14\n");
+    s.push("    push r15\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    lea rsi, [rip+.Lmode_r]\n");
+    s.push("    call popen@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lrc_empty\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    mov rdi, 4096\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov r12, rax\n");
+    s.push("    mov r13, 4096\n");
+    s.push("    xor r14d, r14d\n");
+    s.push(".Lrc_loop:\n");
+    s.push("    mov rax, r13\n");
+    s.push("    sub rax, r14\n");
+    s.push("    cmp rax, 1024\n");
+    s.push("    jg .Lrc_read\n");
+    s.push("    shl r13, 1\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    mov rsi, r13\n");
+    s.push("    call realloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov r12, rax\n");
+    s.push(".Lrc_read:\n");
+    s.push("    lea rdi, [r12+r14]\n");
+    s.push("    mov rsi, 1\n");
+    s.push("    mov rdx, r13\n");
+    s.push("    sub rdx, r14\n");
+    s.push("    sub rdx, 1\n");
+    s.push("    mov rcx, rbx\n");
+    s.push("    call fread@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lrc_done\n");
+    s.push("    add r14, rax\n");
+    s.push("    jmp .Lrc_loop\n");
+    s.push(".Lrc_done:\n");
+    s.push("    mov BYTE PTR [r12+r14], 0\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    call pclose@PLT\n");
+    s.push("    mov rax, r12\n");
+    s.push("    jmp .Lrc_ret\n");
+    s.push(".Lrc_empty:\n");
+    s.push("    lea rdi, [rip+.Lstr_empty]\n");
+    s.push("    call strdup@PLT\n");
+    s.push(".Lrc_ret:\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop r15\n");
+    s.push("    pop r14\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# python_eval(kode) -> String: evaluasi ekspresi Python lewat\n");
+    s.push("# libpython (dlopen, tanpa tautan keras), hasil sebagai string.\n");
+    s.push("dzeck_rt_std_python_eval:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    push r14\n");
+    s.push("    push r15\n");
+    s.push("    sub rsp, 72\n");
+    s.push("    mov QWORD PTR [rbp-48], rdi\n");
+    s.push("    lea rdi, [rip+.Llibpython1]\n");
+    s.push("    mov rsi, 1\n");
+    s.push("    call dlopen@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    jne .Lpy_lib\n");
+    s.push("    lea rdi, [rip+.Llibpython2]\n");
+    s.push("    mov rsi, 1\n");
+    s.push("    call dlopen@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    jne .Lpy_lib\n");
+    s.push("    lea rdi, [rip+.Llibpython3]\n");
+    s.push("    mov rsi, 1\n");
+    s.push("    call dlopen@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lpy_empty\n");
+    s.push(".Lpy_lib:\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    lea rsi, [rip+.Lpy_init]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov QWORD PTR [rbp-56], rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    lea rsi, [rip+.Lpy_run_string]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov QWORD PTR [rbp-64], rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    lea rsi, [rip+.Lpy_add_module]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov QWORD PTR [rbp-72], rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    lea rsi, [rip+.Lpy_module_dict]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov QWORD PTR [rbp-80], rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    lea rsi, [rip+.Lpy_obj_str]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov QWORD PTR [rbp-88], rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    lea rsi, [rip+.Lpy_unicode_utf8]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov QWORD PTR [rbp-96], rax\n");
+    s.push("    mov rax, QWORD PTR [rbp-56]\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lpy_empty\n");
+    s.push("    call rax\n");
+    s.push("    lea rdi, [rip+.Lpy_main]\n");
+    s.push("    mov rax, QWORD PTR [rbp-72]\n");
+    s.push("    call rax\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    mov rax, QWORD PTR [rbp-80]\n");
+    s.push("    call rax\n");
+    s.push("    mov r12, rax\n");
+    s.push("    mov rdi, QWORD PTR [rbp-48]\n");
+    s.push("    mov rsi, 258\n");
+    s.push("    mov rdx, r12\n");
+    s.push("    mov rcx, r12\n");
+    s.push("    mov rax, QWORD PTR [rbp-64]\n");
+    s.push("    call rax\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lpy_empty\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    mov rax, QWORD PTR [rbp-88]\n");
+    s.push("    call rax\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lpy_empty\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    mov rax, QWORD PTR [rbp-96]\n");
+    s.push("    call rax\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lpy_empty\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    call strdup@PLT\n");
+    s.push("    jmp .Lpy_ret\n");
+    s.push(".Lpy_empty:\n");
+    s.push("    lea rdi, [rip+.Lstr_empty]\n");
+    s.push("    call strdup@PLT\n");
+    s.push(".Lpy_ret:\n");
+    s.push("    add rsp, 72\n");
+    s.push("    pop r15\n");
+    s.push("    pop r14\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# js_eval(kode) -> String: evaluasi lewat Node.js, tangkap stdout.\n");
+    s.push("dzeck_rt_std_js_eval:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    sub rsp, 16\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    lea rdi, [rax+64]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov r12, rax\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    lea rsi, [rip+.Lnode_cmd]\n");
+    s.push("    call strcpy@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    mov rsi, rbx\n");
+    s.push("    call strcat@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    lea rsi, [rip+.Lnode_end]\n");
+    s.push("    call strcat@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call dzeck_rt_std_run_command\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call free@PLT\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    add rsp, 16\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# json_get(json, kunci) -> String: nilai string/angka/bool untuk\n");
+    s.push("# kunci tingkat mana pun (pencarian sederhana), \"\" bila tidak ada.\n");
+    s.push("dzeck_rt_std_json_get:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    push r14\n");
+    s.push("    push r15\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov r12, rsi\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    lea rdi, [rax+4]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov r13, rax\n");
+    s.push("    mov BYTE PTR [r13], 34\n");
+    s.push("    lea rdi, [r13+1]\n");
+    s.push("    mov rsi, r12\n");
+    s.push("    call strcpy@PLT\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    mov BYTE PTR [r13+rax], 34\n");
+    s.push("    mov BYTE PTR [r13+rax+1], 0\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    mov rsi, r13\n");
+    s.push("    call strstr@PLT\n");
+    s.push("    mov r14, rax\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    call free@PLT\n");
+    s.push("    test r14, r14\n");
+    s.push("    je .Ljg_empty\n");
+    s.push("    mov rdi, r14\n");
+    s.push("    mov rsi, 58\n");
+    s.push("    call strchr@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Ljg_empty\n");
+    s.push("    lea r14, [rax+1]\n");
+    s.push(".Ljg_skip:\n");
+    s.push("    cmp BYTE PTR [r14], 32\n");
+    s.push("    je .Ljg_skip1\n");
+    s.push("    cmp BYTE PTR [r14], 9\n");
+    s.push("    je .Ljg_skip1\n");
+    s.push("    jmp .Ljg_val\n");
+    s.push(".Ljg_skip1:\n");
+    s.push("    add r14, 1\n");
+    s.push("    jmp .Ljg_skip\n");
+    s.push(".Ljg_val:\n");
+    s.push("    cmp BYTE PTR [r14], 34\n");
+    s.push("    je .Ljg_str\n");
+    s.push("    mov r15, r14\n");
+    s.push(".Ljg_num:\n");
+    s.push("    movzx eax, BYTE PTR [r15]\n");
+    s.push("    cmp al, 44\n");
+    s.push("    je .Ljg_copy\n");
+    s.push("    cmp al, 125\n");
+    s.push("    je .Ljg_copy\n");
+    s.push("    cmp al, 93\n");
+    s.push("    je .Ljg_copy\n");
+    s.push("    cmp al, 32\n");
+    s.push("    je .Ljg_copy\n");
+    s.push("    cmp al, 10\n");
+    s.push("    je .Ljg_copy\n");
+    s.push("    test al, al\n");
+    s.push("    je .Ljg_copy\n");
+    s.push("    add r15, 1\n");
+    s.push("    jmp .Ljg_num\n");
+    s.push(".Ljg_str:\n");
+    s.push("    add r14, 1\n");
+    s.push("    mov r15, r14\n");
+    s.push(".Ljg_str_loop:\n");
+    s.push("    movzx eax, BYTE PTR [r15]\n");
+    s.push("    test al, al\n");
+    s.push("    je .Ljg_copy\n");
+    s.push("    cmp al, 92\n");
+    s.push("    je .Ljg_str_esc\n");
+    s.push("    cmp al, 34\n");
+    s.push("    je .Ljg_copy\n");
+    s.push("    add r15, 1\n");
+    s.push("    jmp .Ljg_str_loop\n");
+    s.push(".Ljg_str_esc:\n");
+    s.push("    add r15, 2\n");
+    s.push("    jmp .Ljg_str_loop\n");
+    s.push(".Ljg_copy:\n");
+    s.push("    mov rax, r15\n");
+    s.push("    sub rax, r14\n");
+    s.push("    mov r13, rax\n");
+    s.push("    lea rdi, [rax+1]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    mov rsi, r14\n");
+    s.push("    mov rdx, r13\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    call memcpy@PLT\n");
+    s.push("    mov BYTE PTR [rbx+r13], 0\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    jmp .Ljg_ret\n");
+    s.push(".Ljg_empty:\n");
+    s.push("    lea rdi, [rip+.Lstr_empty]\n");
+    s.push("    call strdup@PLT\n");
+    s.push(".Ljg_ret:\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop r15\n");
+    s.push("    pop r14\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# json_escape(s) -> String\n");
+    s.push("dzeck_rt_std_json_escape:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    lea rdi, [rax*2+2]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov r12, rax\n");
+    s.push("    xor r13d, r13d\n");
+    s.push("    xor ecx, ecx\n");
+    s.push(".Lje_loop:\n");
+    s.push("    movzx eax, BYTE PTR [rbx+rcx]\n");
+    s.push("    test al, al\n");
+    s.push("    je .Lje_done\n");
+    s.push("    cmp al, 34\n");
+    s.push("    je .Lje_esc\n");
+    s.push("    cmp al, 92\n");
+    s.push("    je .Lje_esc\n");
+    s.push("    cmp al, 10\n");
+    s.push("    je .Lje_nl\n");
+    s.push("    mov BYTE PTR [r12+r13], al\n");
+    s.push("    add r13, 1\n");
+    s.push("    add rcx, 1\n");
+    s.push("    jmp .Lje_loop\n");
+    s.push(".Lje_esc:\n");
+    s.push("    mov BYTE PTR [r12+r13], 92\n");
+    s.push("    mov BYTE PTR [r12+r13+1], al\n");
+    s.push("    add r13, 2\n");
+    s.push("    add rcx, 1\n");
+    s.push("    jmp .Lje_loop\n");
+    s.push(".Lje_nl:\n");
+    s.push("    mov BYTE PTR [r12+r13], 92\n");
+    s.push("    mov BYTE PTR [r12+r13+1], 110\n");
+    s.push("    add r13, 2\n");
+    s.push("    add rcx, 1\n");
+    s.push("    jmp .Lje_loop\n");
+    s.push(".Lje_done:\n");
+    s.push("    mov BYTE PTR [r12+r13], 0\n");
+    s.push("    mov rax, r12\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# csv_field(baris, indeks) -> String\n");
+    s.push("dzeck_rt_std_csv_field:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    push r14\n");
+    s.push("    push r15\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov r12, rsi\n");
+    s.push("    xor r13d, r13d\n");
+    s.push("    mov r14, rbx\n");
+    s.push(".Lcf_find:\n");
+    s.push("    cmp r13, r12\n");
+    s.push("    je .Lcf_start\n");
+    s.push(".Lcf_scan:\n");
+    s.push("    movzx eax, BYTE PTR [r14]\n");
+    s.push("    test al, al\n");
+    s.push("    je .Lcf_empty\n");
+    s.push("    cmp al, 44\n");
+    s.push("    je .Lcf_next\n");
+    s.push("    add r14, 1\n");
+    s.push("    jmp .Lcf_scan\n");
+    s.push(".Lcf_next:\n");
+    s.push("    add r14, 1\n");
+    s.push("    add r13, 1\n");
+    s.push("    jmp .Lcf_find\n");
+    s.push(".Lcf_start:\n");
+    s.push("    cmp BYTE PTR [r14], 34\n");
+    s.push("    jne .Lcf_plain\n");
+    s.push("    add r14, 1\n");
+    s.push("    mov r15, r14\n");
+    s.push(".Lcf_quoted:\n");
+    s.push("    movzx eax, BYTE PTR [r15]\n");
+    s.push("    test al, al\n");
+    s.push("    je .Lcf_copy\n");
+    s.push("    cmp al, 34\n");
+    s.push("    je .Lcf_copy\n");
+    s.push("    add r15, 1\n");
+    s.push("    jmp .Lcf_quoted\n");
+    s.push(".Lcf_plain:\n");
+    s.push("    mov r15, r14\n");
+    s.push(".Lcf_plain_loop:\n");
+    s.push("    movzx eax, BYTE PTR [r15]\n");
+    s.push("    test al, al\n");
+    s.push("    je .Lcf_copy\n");
+    s.push("    cmp al, 44\n");
+    s.push("    je .Lcf_copy\n");
+    s.push("    cmp al, 10\n");
+    s.push("    je .Lcf_copy\n");
+    s.push("    cmp al, 13\n");
+    s.push("    je .Lcf_copy\n");
+    s.push("    add r15, 1\n");
+    s.push("    jmp .Lcf_plain_loop\n");
+    s.push(".Lcf_copy:\n");
+    s.push("    mov rax, r15\n");
+    s.push("    sub rax, r14\n");
+    s.push("    mov r13, rax\n");
+    s.push("    lea rdi, [rax+1]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    mov rsi, r14\n");
+    s.push("    mov rdx, r13\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    call memcpy@PLT\n");
+    s.push("    mov BYTE PTR [rbx+r13], 0\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    jmp .Lcf_ret\n");
+    s.push(".Lcf_empty:\n");
+    s.push("    lea rdi, [rip+.Lstr_empty]\n");
+    s.push("    call strdup@PLT\n");
+    s.push(".Lcf_ret:\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop r15\n");
+    s.push("    pop r14\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# csv_count(baris) -> i64\n");
+    s.push("dzeck_rt_std_csv_count:\n");
+    s.push("    xor eax, eax\n");
+    s.push("    cmp BYTE PTR [rdi], 0\n");
+    s.push("    je .Lcc_ret\n");
+    s.push("    mov rax, 1\n");
+    s.push("    xor ecx, ecx\n");
+    s.push(".Lcc_loop:\n");
+    s.push("    movzx edx, BYTE PTR [rdi+rcx]\n");
+    s.push("    test dl, dl\n");
+    s.push("    je .Lcc_ret\n");
+    s.push("    cmp dl, 44\n");
+    s.push("    jne .Lcc_next\n");
+    s.push("    add rax, 1\n");
+    s.push(".Lcc_next:\n");
+    s.push("    add rcx, 1\n");
+    s.push("    jmp .Lcc_loop\n");
+    s.push(".Lcc_ret:\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# split(s, pemisah) -> Vec<String>\n");
+    s.push("dzeck_rt_std_split:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    push r14\n");
+    s.push("    push r15\n");
+    s.push("    sub rsp, 24\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov r12, rsi\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    mov r13, rax\n");
+    s.push("    call dzeck_rt_vec_new\n");
+    s.push("    mov r14, rax\n");
+    s.push("    mov r15, rbx\n");
+    s.push(".Lsp_loop:\n");
+    s.push("    mov rdi, r15\n");
+    s.push("    mov rsi, r12\n");
+    s.push("    call strstr@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lsp_last\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    sub rax, r15\n");
+    s.push("    mov QWORD PTR [rbp-48], rax\n");
+    s.push("    lea rdi, [rax+1]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    mov rsi, r15\n");
+    s.push("    mov rdx, QWORD PTR [rbp-48]\n");
+    s.push("    mov QWORD PTR [rbp-56], rax\n");
+    s.push("    call memcpy@PLT\n");
+    s.push("    mov rax, QWORD PTR [rbp-56]\n");
+    s.push("    mov rcx, QWORD PTR [rbp-48]\n");
+    s.push("    mov BYTE PTR [rax+rcx], 0\n");
+    s.push("    mov rdi, r14\n");
+    s.push("    mov rsi, rax\n");
+    s.push("    call dzeck_rt_vec_push\n");
+    s.push("    lea r15, [rbx+r13]\n");
+    s.push("    jmp .Lsp_loop\n");
+    s.push(".Lsp_last:\n");
+    s.push("    mov rdi, r15\n");
+    s.push("    call strdup@PLT\n");
+    s.push("    mov rdi, r14\n");
+    s.push("    mov rsi, rax\n");
+    s.push("    call dzeck_rt_vec_push\n");
+    s.push("    mov rax, r14\n");
+    s.push("    add rsp, 24\n");
+    s.push("    pop r15\n");
+    s.push("    pop r14\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# trim/upper/lower(s) -> String\n");
+    s.push("dzeck_rt_std_trim:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    sub rsp, 16\n");
+    s.push(".Ltr_skip:\n");
+    s.push("    cmp BYTE PTR [rdi], 32\n");
+    s.push("    je .Ltr_skip1\n");
+    s.push("    cmp BYTE PTR [rdi], 9\n");
+    s.push("    je .Ltr_skip1\n");
+    s.push("    cmp BYTE PTR [rdi], 10\n");
+    s.push("    je .Ltr_skip1\n");
+    s.push("    cmp BYTE PTR [rdi], 13\n");
+    s.push("    je .Ltr_skip1\n");
+    s.push("    jmp .Ltr_dup\n");
+    s.push(".Ltr_skip1:\n");
+    s.push("    add rdi, 1\n");
+    s.push("    jmp .Ltr_skip\n");
+    s.push(".Ltr_dup:\n");
+    s.push("    call strdup@PLT\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    call strlen@PLT\n");
+    s.push(".Ltr_cut:\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Ltr_done\n");
+    s.push("    movzx ecx, BYTE PTR [rbx+rax-1]\n");
+    s.push("    cmp cl, 32\n");
+    s.push("    je .Ltr_cut1\n");
+    s.push("    cmp cl, 9\n");
+    s.push("    je .Ltr_cut1\n");
+    s.push("    cmp cl, 10\n");
+    s.push("    je .Ltr_cut1\n");
+    s.push("    cmp cl, 13\n");
+    s.push("    je .Ltr_cut1\n");
+    s.push("    jmp .Ltr_done\n");
+    s.push(".Ltr_cut1:\n");
+    s.push("    sub rax, 1\n");
+    s.push("    mov BYTE PTR [rbx+rax], 0\n");
+    s.push("    jmp .Ltr_cut\n");
+    s.push(".Ltr_done:\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    add rsp, 16\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("dzeck_rt_std_upper:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    sub rsp, 16\n");
+    s.push("    call strdup@PLT\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    xor r12d, r12d\n");
+    s.push(".Lup_loop:\n");
+    s.push("    movzx edi, BYTE PTR [rbx+r12]\n");
+    s.push("    test dil, dil\n");
+    s.push("    je .Lup_done\n");
+    s.push("    call toupper@PLT\n");
+    s.push("    mov BYTE PTR [rbx+r12], al\n");
+    s.push("    add r12, 1\n");
+    s.push("    jmp .Lup_loop\n");
+    s.push(".Lup_done:\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    add rsp, 16\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("dzeck_rt_std_lower:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    sub rsp, 16\n");
+    s.push("    call strdup@PLT\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    xor r12d, r12d\n");
+    s.push(".Llo_loop:\n");
+    s.push("    movzx edi, BYTE PTR [rbx+r12]\n");
+    s.push("    test dil, dil\n");
+    s.push("    je .Llo_done\n");
+    s.push("    call tolower@PLT\n");
+    s.push("    mov BYTE PTR [rbx+r12], al\n");
+    s.push("    add r12, 1\n");
+    s.push("    jmp .Llo_loop\n");
+    s.push(".Llo_done:\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    add rsp, 16\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("\n");
+    s.push("# runtime_available(nama) -> bool: perintah ada di PATH?\n");
+    s.push("dzeck_rt_std_runtime_available:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    sub rsp, 16\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    lea rdi, [rax+32]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov r12, rax\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    lea rsi, [rip+.Lcmd_v]\n");
+    s.push("    call strcpy@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    mov rsi, rbx\n");
+    s.push("    call strcat@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call dzeck_rt_std_run_command\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call free@PLT\n");
+    s.push("    cmp BYTE PTR [rbx], 0\n");
+    s.push("    je .Lra_no\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    call free@PLT\n");
+    s.push("    mov rax, 1\n");
+    s.push("    jmp .Lra_ret\n");
+    s.push(".Lra_no:\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    call free@PLT\n");
+    s.push("    xor eax, eax\n");
+    s.push(".Lra_ret:\n");
+    s.push("    add rsp, 16\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("\n");
+    s.push("dzeck_rt_std_java_eval:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    sub rsp, 16\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    lea rdi, [rax+128]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov r12, rax\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    lea rsi, [rip+.Ljava_cmd]\n");
+    s.push("    call strcpy@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    mov rsi, rbx\n");
+    s.push("    call strcat@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    lea rsi, [rip+.Ljava_end]\n");
+    s.push("    call strcat@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call dzeck_rt_std_run_command\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call free@PLT\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    add rsp, 16\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("dzeck_rt_std_dotnet_eval:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    sub rsp, 16\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    lea rdi, [rax+128]\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov r12, rax\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    lea rsi, [rip+.Ldotnet_cmd]\n");
+    s.push("    call strcpy@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    mov rsi, rbx\n");
+    s.push("    call strcat@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    lea rsi, [rip+.Ldotnet_end]\n");
+    s.push("    call strcat@PLT\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call dzeck_rt_std_run_command\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call free@PLT\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    add rsp, 16\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("\n");
+    s.push("# ===== Fase 10: concurrency =====\n");
+    s.push("dzeck_rt_thread_trampoline:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov rdi, QWORD PTR [rbx+8]\n");
+    s.push("    mov rax, QWORD PTR [rbx]\n");
+    s.push("    call rax\n");
+    s.push("    mov QWORD PTR [rbx+16], rax\n");
+    s.push("    xor eax, eax\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("\n");
+    s.push("# http_response(status, content_type, body) -> String respons HTTP lengkap\n");
+    s.push("dzeck_rt_std_http_response:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    sub rsp, 24\n");
+    s.push("    mov rbx, rdx\n");
+    s.push("    mov r12, rdi\n");
+    s.push("    mov r13, rsi\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    mov r8, rax\n");
+    s.push("    lea rdi, [rbp-32]\n");
+    s.push("    lea rsi, [rip+.Lhttp_fmt]\n");
+    s.push("    mov rdx, r12\n");
+    s.push("    mov rcx, r13\n");
+    s.push("    mov r9, rbx\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call asprintf@PLT\n");
+    s.push("    mov rax, QWORD PTR [rbp-32]\n");
+    s.push("    add rsp, 24\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# http_serve(port, handler): server HTTP, handler(request) -> response\n");
+    s.push("dzeck_rt_std_http_serve:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    push r14\n");
+    s.push("    sub rsp, 8240\n");
+    s.push("    mov r12, rdi\n");
+    s.push("    mov rbx, rsi\n");
+    s.push("    mov rdi, 2\n");
+    s.push("    mov rsi, 1\n");
+    s.push("    xor edx, edx\n");
+    s.push("    call socket@PLT\n");
+    s.push("    mov r13, rax\n");
+    s.push("    mov QWORD PTR [rsp+8200], 1\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    mov rsi, 1\n");
+    s.push("    mov rdx, 2\n");
+    s.push("    lea rcx, [rsp+8200]\n");
+    s.push("    mov r8, 4\n");
+    s.push("    call setsockopt@PLT\n");
+    s.push("    mov QWORD PTR [rsp+8224], 0\n");
+    s.push("    mov QWORD PTR [rsp+8232], 0\n");
+    s.push("    mov WORD PTR [rsp+8224], 2\n");
+    s.push("    mov eax, r12d\n");
+    s.push("    xchg al, ah\n");
+    s.push("    mov WORD PTR [rsp+8226], ax\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    lea rsi, [rsp+8224]\n");
+    s.push("    mov rdx, 16\n");
+    s.push("    call bind@PLT\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    mov rsi, 128\n");
+    s.push("    call listen@PLT\n");
+    s.push(".Lhttp_loop:\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    xor esi, esi\n");
+    s.push("    xor edx, edx\n");
+    s.push("    call accept@PLT\n");
+    s.push("    cmp rax, 0\n");
+    s.push("    jl .Lhttp_loop\n");
+    s.push("    mov r14, rax\n");
+    s.push("    mov rdi, r14\n");
+    s.push("    mov rsi, rsp\n");
+    s.push("    mov rdx, 8191\n");
+    s.push("    call read@PLT\n");
+    s.push("    cmp rax, 0\n");
+    s.push("    jle .Lhttp_close\n");
+    s.push("    mov BYTE PTR [rsp+rax], 0\n");
+    s.push("    mov rdi, rsp\n");
+    s.push("    call strdup@PLT\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    call rbx\n");
+    s.push("    mov QWORD PTR [rsp+8208], rax\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    mov rdx, rax\n");
+    s.push("    mov rsi, QWORD PTR [rsp+8208]\n");
+    s.push("    mov rdi, r14\n");
+    s.push("    call write@PLT\n");
+    s.push(".Lhttp_close:\n");
+    s.push("    mov rdi, r14\n");
+    s.push("    call close@PLT\n");
+    s.push("    jmp .Lhttp_loop\n");
+    s.push("\n");
+    s.push("# Callback sqlite3_exec: kumpulkan kolom ke buffer global.\n");
+    s.push("dzeck_sqlite_cb:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rbx, rsi\n");
+    s.push("    mov r12, rdx\n");
+    s.push("    xor r13d, r13d\n");
+    s.push(".Lsqlite_cb_loop:\n");
+    s.push("    cmp r13, rbx\n");
+    s.push("    jge .Lsqlite_cb_done\n");
+    s.push("    test r13, r13\n");
+    s.push("    je .Lsqlite_cb_first\n");
+    s.push("    mov rdi, QWORD PTR [rip+dzeck_sqlite_buf]\n");
+    s.push("    lea rsi, [rip+.Lsqlite_pipe]\n");
+    s.push("    call dzeck_rt_str_concat\n");
+    s.push("    mov QWORD PTR [rip+dzeck_sqlite_buf], rax\n");
+    s.push(".Lsqlite_cb_first:\n");
+    s.push("    mov rdi, QWORD PTR [rip+dzeck_sqlite_buf]\n");
+    s.push("    mov rsi, QWORD PTR [r12+r13*8]\n");
+    s.push("    test rsi, rsi\n");
+    s.push("    jne .Lsqlite_cb_cat\n");
+    s.push("    lea rsi, [rip+.Lstr_empty]\n");
+    s.push(".Lsqlite_cb_cat:\n");
+    s.push("    call dzeck_rt_str_concat\n");
+    s.push("    mov QWORD PTR [rip+dzeck_sqlite_buf], rax\n");
+    s.push("    add r13, 1\n");
+    s.push("    jmp .Lsqlite_cb_loop\n");
+    s.push(".Lsqlite_cb_done:\n");
+    s.push("    mov rdi, QWORD PTR [rip+dzeck_sqlite_buf]\n");
+    s.push("    lea rsi, [rip+.Lsqlite_nl]\n");
+    s.push("    call dzeck_rt_str_concat\n");
+    s.push("    mov QWORD PTR [rip+dzeck_sqlite_buf], rax\n");
+    s.push("    xor eax, eax\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# sqlite_exec(db_path, sql) -> String baris hasil (kolom dipisah |)\n");
+    s.push("dzeck_rt_std_sqlite_exec:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    sub rsp, 40\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov r12, rsi\n");
+    s.push("    lea rdi, [rip+.Lstr_empty]\n");
+    s.push("    call strdup@PLT\n");
+    s.push("    mov QWORD PTR [rip+dzeck_sqlite_buf], rax\n");
+    s.push("    lea rdi, [rip+.Llibsqlite]\n");
+    s.push("    mov rsi, 1\n");
+    s.push("    call dlopen@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je .Lsqlite_empty\n");
+    s.push("    mov r13, rax\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    lea rsi, [rip+.Lsqlite_open]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov QWORD PTR [rbp-32], rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    lea rsi, [rbp-40]\n");
+    s.push("    call rax\n");
+    s.push("    test eax, eax\n");
+    s.push("    jne .Lsqlite_empty\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    lea rsi, [rip+.Lsqlite_exec]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov rdi, QWORD PTR [rbp-40]\n");
+    s.push("    mov rsi, r12\n");
+    s.push("    lea rdx, [rip+dzeck_sqlite_cb]\n");
+    s.push("    xor ecx, ecx\n");
+    s.push("    xor r8d, r8d\n");
+    s.push("    call rax\n");
+    s.push("    mov rdi, r13\n");
+    s.push("    lea rsi, [rip+.Lsqlite_close]\n");
+    s.push("    call dlsym@PLT\n");
+    s.push("    mov rdi, QWORD PTR [rbp-40]\n");
+    s.push("    call rax\n");
+    s.push("    mov rax, QWORD PTR [rip+dzeck_sqlite_buf]\n");
+    s.push("    jmp .Lsqlite_ret\n");
+    s.push(".Lsqlite_empty:\n");
+    s.push("    lea rdi, [rip+.Lstr_empty]\n");
+    s.push("    call strdup@PLT\n");
+    s.push(".Lsqlite_ret:\n");
+    s.push("    add rsp, 40\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# thread_spawn(fn, arg) -> handle\n");
+    s.push("dzeck_rt_std_thread_spawn:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov r12, rdi\n");
+    s.push("    mov r13, rsi\n");
+    s.push("    mov rdi, 32\n");
+    s.push("    call malloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    mov rbx, rax\n");
+    s.push("    mov QWORD PTR [rbx], r12\n");
+    s.push("    mov QWORD PTR [rbx+8], r13\n");
+    s.push("    mov QWORD PTR [rbx+16], 0\n");
+    s.push("    lea rdi, [rbx+24]\n");
+    s.push("    xor esi, esi\n");
+    s.push("    lea rdx, [rip+dzeck_rt_thread_trampoline]\n");
+    s.push("    mov rcx, rbx\n");
+    s.push("    call pthread_create@PLT\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# thread_join(handle) -> hasil\n");
+    s.push("dzeck_rt_std_thread_join:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov rdi, QWORD PTR [rbx+24]\n");
+    s.push("    xor esi, esi\n");
+    s.push("    call pthread_join@PLT\n");
+    s.push("    mov rax, QWORD PTR [rbx+16]\n");
+    s.push("    mov QWORD PTR [rbp-16], rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    call free@PLT\n");
+    s.push("    mov rax, QWORD PTR [rbp-16]\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# sleep_ms(ms)\n");
+    s.push("dzeck_rt_std_sleep_ms:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    sub rsp, 32\n");
+    s.push("    mov rax, rdi\n");
+    s.push("    mov rcx, 1000\n");
+    s.push("    xor edx, edx\n");
+    s.push("    div rcx\n");
+    s.push("    mov QWORD PTR [rbp-16], rax\n");
+    s.push("    imul rdx, rdx, 1000000\n");
+    s.push("    mov QWORD PTR [rbp-8], rdx\n");
+    s.push("    lea rdi, [rbp-16]\n");
+    s.push("    xor esi, esi\n");
+    s.push("    call nanosleep@PLT\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("# time_ms() -> i64 (epoch milidetik)\n");
+    s.push("dzeck_rt_std_time_ms:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    sub rsp, 32\n");
+    s.push("    xor edi, edi\n");
+    s.push("    lea rsi, [rbp-16]\n");
+    s.push("    call clock_gettime@PLT\n");
+    s.push("    mov rax, QWORD PTR [rbp-16]\n");
+    s.push("    imul rax, rax, 1000\n");
+    s.push("    mov rcx, QWORD PTR [rbp-8]\n");
+    s.push("    mov QWORD PTR [rbp-24], rax\n");
+    s.push("    mov rax, rcx\n");
+    s.push("    mov rcx, 1000000\n");
+    s.push("    xor edx, edx\n");
+    s.push("    div rcx\n");
+    s.push("    add rax, QWORD PTR [rbp-24]\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("dzeck_rt_std_mutex_lock:\n");
+    s.push("    lea rdi, [rip+dzeck_rt_mutex]\n");
+    s.push("    jmp pthread_mutex_lock@PLT\n");
+    s.push("\n");
+    s.push("dzeck_rt_std_mutex_unlock:\n");
+    s.push("    lea rdi, [rip+dzeck_rt_mutex]\n");
+    s.push("    jmp pthread_mutex_unlock@PLT\n");
+    s.push("\n");
+    s.push("# panic(pesan) / assert(kondisi, pesan)\n");
+    s.push("dzeck_rt_std_panic:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    lea rdi, [rip+.Lmsg_panic]\n");
+    s.push("    mov rsi, QWORD PTR [rip+stderr]\n");
+    s.push("    call fputs@PLT\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    mov rsi, QWORD PTR [rip+stderr]\n");
+    s.push("    call fputs@PLT\n");
+    s.push("    lea rdi, [rip+.Lnewline_str]\n");
+    s.push("    mov rsi, QWORD PTR [rip+stderr]\n");
+    s.push("    call fputs@PLT\n");
+    s.push("    mov rdi, 101\n");
+    s.push("    call exit@PLT\n");
+    s.push("\n");
+    s.push("dzeck_rt_std_assert:\n");
+    s.push("    test rdi, rdi\n");
+    s.push("    jne .Lassert_ok\n");
+    s.push("    mov rdi, rsi\n");
+    s.push("    jmp dzeck_rt_std_panic\n");
+    s.push(".Lassert_ok:\n");
+    s.push("    ret\n");
+    s.push("\n");
+    s.push("\n");
+    s.push("# dzeck_rt_call_closure: r11=lingkungan [fn, jumlah capture, capture...],\n");
+    s.push("# argumen eksplisit di rdi,rsi,rdx,rcx,r8,r9. Geser register agar\n");
+    s.push("# capture menjadi parameter pertama fungsi closure.\n");
+    s.push("dzeck_rt_call_closure:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    sub rsp, 48\n");
+    s.push("    mov QWORD PTR [rbp-24], rdi\n");
+    s.push("    mov QWORD PTR [rbp-32], rsi\n");
+    s.push("    mov QWORD PTR [rbp-40], rdx\n");
+    s.push("    mov QWORD PTR [rbp-48], rcx\n");
+    s.push("    mov QWORD PTR [rbp-56], r8\n");
+    s.push("    mov QWORD PTR [rbp-64], r9\n");
+    s.push("    mov rbx, r11\n");
+    s.push("    mov r12, QWORD PTR [rbx]\n");
+    s.push("    mov rax, QWORD PTR [rbx+8]\n");
+    s.push("    cmp rax, 0\n");
+    s.push("    je .Lcc0\n");
+    s.push("    cmp rax, 1\n");
+    s.push("    je .Lcc1\n");
+    s.push("    cmp rax, 2\n");
+    s.push("    je .Lcc2\n");
+    s.push("    cmp rax, 3\n");
+    s.push("    je .Lcc3\n");
+    s.push("    mov rdi, QWORD PTR [rbx+16]\n");
+    s.push("    mov rsi, QWORD PTR [rbx+24]\n");
+    s.push("    mov rdx, QWORD PTR [rbx+32]\n");
+    s.push("    mov rcx, QWORD PTR [rbx+40]\n");
+    s.push("    mov r8, QWORD PTR [rbp-24]\n");
+    s.push("    mov r9, QWORD PTR [rbp-32]\n");
+    s.push("    jmp .Lcc_call\n");
+    s.push(".Lcc0:\n");
+    s.push("    mov rdi, QWORD PTR [rbp-24]\n");
+    s.push("    mov rsi, QWORD PTR [rbp-32]\n");
+    s.push("    mov rdx, QWORD PTR [rbp-40]\n");
+    s.push("    mov rcx, QWORD PTR [rbp-48]\n");
+    s.push("    mov r8, QWORD PTR [rbp-56]\n");
+    s.push("    mov r9, QWORD PTR [rbp-64]\n");
+    s.push("    jmp .Lcc_call\n");
+    s.push(".Lcc1:\n");
+    s.push("    mov rdi, QWORD PTR [rbx+16]\n");
+    s.push("    mov rsi, QWORD PTR [rbp-24]\n");
+    s.push("    mov rdx, QWORD PTR [rbp-32]\n");
+    s.push("    mov rcx, QWORD PTR [rbp-40]\n");
+    s.push("    mov r8, QWORD PTR [rbp-48]\n");
+    s.push("    mov r9, QWORD PTR [rbp-56]\n");
+    s.push("    jmp .Lcc_call\n");
+    s.push(".Lcc2:\n");
+    s.push("    mov rdi, QWORD PTR [rbx+16]\n");
+    s.push("    mov rsi, QWORD PTR [rbx+24]\n");
+    s.push("    mov rdx, QWORD PTR [rbp-24]\n");
+    s.push("    mov rcx, QWORD PTR [rbp-32]\n");
+    s.push("    mov r8, QWORD PTR [rbp-40]\n");
+    s.push("    mov r9, QWORD PTR [rbp-48]\n");
+    s.push("    jmp .Lcc_call\n");
+    s.push(".Lcc3:\n");
+    s.push("    mov rdi, QWORD PTR [rbx+16]\n");
+    s.push("    mov rsi, QWORD PTR [rbx+24]\n");
+    s.push("    mov rdx, QWORD PTR [rbx+32]\n");
+    s.push("    mov rcx, QWORD PTR [rbp-24]\n");
+    s.push("    mov r8, QWORD PTR [rbp-32]\n");
+    s.push("    mov r9, QWORD PTR [rbp-40]\n");
+    s.push(".Lcc_call:\n");
+    s.push("    call r12\n");
+    s.push("    add rsp, 48\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("\n");
     s.push("dzeck_rt_std_abs_i64:\n");
     s.push("    mov rax, rdi\n");
     s.push("    cmp rax, 0\n");
