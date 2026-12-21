@@ -1,0 +1,86 @@
+# DZECK — Panduan Bahasa untuk AI (vibe coding)
+
+DZECK adalah bahasa pemrograman universal berkas `.dzeck`, compiler `dzeckc`.
+Tulis program DZECK yang valid mengikuti aturan di bawah ini persis.
+
+## Aturan inti
+- Program executable wajib `fn main()` tanpa parameter/kembalian.
+- Variabel: `let x: i64 = 1;` immutable, `let mut x: i64 = 1;` dapat diubah.
+  Tipe boleh disimpulkan: `let x = 1;`
+- Tipe: i8..i128, u8..u128, isize, usize, f32, f64, bool, char, String, unit.
+- `println(x);` dan `print(x);` satu argumen (angka/bool/char/String).
+- String digabung dengan `+`; angka ke string pakai `to_string(n)`.
+- Kondisi if/while harus bool. `if` adalah ekspresi.
+- Perulangan: `for i in 0..10 {}`, `for i in 0..=10 {}`, `for x in vec {}`,
+  `for c in string {}`, `while cond {}`, `loop { break; }`.
+- Fungsi: `fn tambah(a: i64, b: i64) -> i64 { return a + b; }`
+  Ekspresi ekor tanpa `;` adalah nilai kembalian blok.
+- Operator majemuk: `+= -= *= /= %=`.
+
+## Kepemilikan (penting)
+- String/Vec/Map/Option/struct/enum adalah heap dan BERPINDAH (move) saat
+  dioper ke fungsi/variabel lain. Pakai `.clone()` untuk menyalin,
+  `&x` / `&mut x` untuk meminjam tanpa memindahkan.
+- Metode penerima meminjam otomatis. `self` adalah pinjaman: field heap
+  perlu `.clone()` untuk dikembalikan.
+
+## Struktur data
+- `struct Titik { x: i64, y: i64 }` lalu `Titik { x: 1, y: 2 }`.
+- `impl Titik { fn jarak2(self) -> i64 { return self.x*self.x + self.y*self.y; } }`
+- `enum Bentuk { Lingkaran(f64), Kosong }` + `match b { Bentuk::Lingkaran(r) => ..., Bentuk::Kosong => ... }`
+  Match enum/Option wajib lengkap semua varian.
+- `let mut v: Vec<i64> = Vec::new(); v.push(1); v.len(); v[0]; v.pop(); v.get(0);`
+  Literal: `let v: Vec<i64> = [1, 2, 3];`
+- `let mut m: Map<String, i64> = Map::new(); m.insert("a", 1); m.get("a");`
+- `Option<T>`: `Option::Some(x)`, `Option::None`, `.is_some()`, `.unwrap_or(d)`.
+- String: `.len()` byte, `.contains(s)`, `.starts_with(s)`, `.push_str(s)` (let mut), `.clone()`.
+- Generik terbatas: `fn pertama<T>(v: Vec<T>) -> T { return v[0]; }`
+- Modul: `mod matematika;` berkas `matematika.dzeck` di direktori sama,
+  item `pub`, panggil `matematika::tambah(1,2)` atau `use matematika::tambah;`.
+
+## Closure dan async
+- `let f: fn(i64) -> i64 = |x| x + 1;` closure menangkap variabel lingkungan.
+- `async fn hitung(n: i64) -> i64 { ... }` lalu `await hitung(100)`.
+
+## Standard library (nama dicadangkan)
+args() Vec<String>; read_file(p) Option<String>; write_file(p,s) bool;
+append_file; file_exists; read_line() String; exit(kode);
+parse_i64(s)/parse_f64(s) Option; to_string(x); env_var(n) Option<String>;
+abs_i64/min_i64/max_i64; sqrt_f64/pow_f64; chars(s) Vec<char>; join(vec,sep);
+split(s,sep) Vec<String>; trim/upper/lower; json_get(json,kunci);
+json_escape; csv_field(baris,i); csv_count(baris);
+run_command(cmd) String; python_eval(kode); js_eval(kode);
+java_eval; dotnet_eval; runtime_available(nama) bool;
+thread_spawn(fn,arg) i64; thread_join(h); mutex_lock/unlock; sleep_ms; time_ms;
+assert(kondisi,pesan); panic(pesan);
+http_serve(port, handler) — handler fn(String)->String menerima request mentah;
+http_response(status, content_type, body) String;
+sqlite_exec(db_path, sql) String — baris hasil, kolom dipisah |.
+
+## Website contoh
+```dzeck
+fn handler(request: String) -> String {
+    if request.contains("/api") {
+        return http_response(200, "application/json", "{\"ok\":true}");
+    }
+    return http_response(200, "text/html", "<h1>Halo DZECK</h1>");
+}
+fn main() { http_serve(8080, handler); }
+```
+
+## FFI C
+`extern "C" { fn puts(s: String) -> i32; fn printf(fmt: String, ...) -> i32; }`
+Callback: parameter `fn(i64) -> i64`, pointer mentah `*mut T`/`*const T`, `null`.
+
+## CLI
+dzeckc program.dzeck            periksa saja
+dzeckc program.dzeck -o program kompilasi executable
+dzeckc new nama / pkg add|list|publish|install / --fmt / --lsp / debug
+dzeckc --bindgen header.h / --emit-header berkas.dzeck
+dzeckc --from-python|js|c berkas / --target wasm|arm64|windows|macos
+
+## Kesalahan umum AI
+- Jangan pakai `let` tanpa mut lalu diubah. Jangan pakai variabel sesudah move.
+- Jangan cetak Vec/struct langsung. Jangan `String + angka` (pakai to_string).
+- `Vec::new()`/`Map::new()` wajib anotasi tipe.
+- Indeks Vec/String memakai i64; len() mengembalikan usize.
