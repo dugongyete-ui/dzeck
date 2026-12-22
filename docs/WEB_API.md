@@ -1,4 +1,58 @@
-# Web API DZECK: GraphQL, OpenAPI, Redis, PostgreSQL, MySQL
+# Web API DZECK: streaming port-sama, GraphQL, OpenAPI, Redis, PostgreSQL, MySQL
+
+## Streaming SSE/chunked satu port (server + klien)
+
+Desain terpilih: handler aliran (opsi b) di
+`stdlib::server`, additive di atas handler lama
+`fn(String) -> String` yang tetap jalan tanpa edit:
+
+```dzeck
+use stdlib::server;
+use stdlib::http;
+
+fn aliran(request: String, h: i64) -> bool {
+    if !request.contains("/api/aliran") {
+        return false; // handler lama menjawab
+    }
+    server::aliran_mulai(h, 200, "text/event-stream");
+    server::aliran_sse(h, "mulai", "{}", 1);
+    // Forwarding API eksternal chunked, potongan demi
+    // potongan begitu tiba (closure menangkap handle):
+    let cb: fn(String) -> i64 = |potongan: String| -> i64 {
+        if server::aliran_kirim(h, potongan) { return 0; }
+        return 1;
+    };
+    http::http_permintaan_aliran(url_ai, "POST", body,
+        "application/json", "", cb);
+    server::aliran_selesai(h);
+    return true;
+}
+// server::layani_aliran(port, handler, aliran);
+// varian: layani_aliran_konfig / layani_tls_aliran /
+// layani_tls_aliran_konfig
+```
+
+`aliran_mulai(handle, status, tipe)` mengirim kepala
+`Transfer-Encoding: chunked` (+ CORS bila dikonfigurasi);
+`aliran_kirim`/`aliran_sse(handle, nama, data, id)` satu
+chunk per panggilan, flush langsung; `aliran_selesai`
+chunk penutup (otomatis bila handler kembali). Respons
+sekali-kirim handler lama tetap `Content-Length` otomatis.
+Rate limit/keep-alive/TLS `layani_konfig` berlaku juga ke
+aliran; gzip tidak diterapkan ke aliran.
+
+Klien `stdlib::http`: respons chunked didekode transparan
+(`http_get`/`https_get`/`body_dari_respons`,
+`dekode_chunked` langsung) dan
+`http_permintaan_aliran(url, method, body, content_type,
+header_tambahan, callback) -> status` mengalirkan body
+(chunked/Content-Length/tutup-koneksi, http + https
+terverifikasi + proxy env) ke callback per potongan;
+`http_permintaan_aliran_tanpa_verifikasi` untuk
+self-signed lokal. Contoh: `examples/chatgpt.dzeck`
+`POST /api/chat/aliran` + env `DZECK_AI_URL`; tes
+`scripts/streaming-test.sh`. Panduan dev:
+[PREVIEW.md](PREVIEW.md).
 
 Batch Web API menambah lima modul stdlib murni DZECK:
 

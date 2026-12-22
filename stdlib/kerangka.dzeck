@@ -411,13 +411,60 @@ pub fn tambah_header(respons: String, baris: String) -> String {
 // skrip memanggil location.reload(). Aliran SSE sungguhan
 // yang ditahan terbuka ada di stdlib::sse (port sendiri).
 
-// true bila mode dev aktif (env DZECK_DEV=1).
+// true bila mode dev aktif (env DZECK_DEV=1) dan sisipan
+// tidak diambil alih proksi dzeck dev (DZECK_DEV_PROKSI=1:
+// proksi yang menyisipkan skrip + menjawab /__dzeck_reload,
+// jadi di sini keduanya mati supaya tidak dobel).
 pub fn dev_aktif() -> bool {
+    if env_var("DZECK_DEV_PROKSI").unwrap_or("") == "1" {
+        return false;
+    }
     let nilai: Option<String> = env_var("DZECK_DEV");
     if nilai.is_some() {
         return nilai.unwrap_or("") == "1";
     }
     return false;
+}
+
+fn dev_escape_json(s: String) -> String {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '"' {
+            hasil.push_str("\\\"");
+        } else if cs[i] == '\\' {
+            hasil.push_str("\\\\");
+        } else if cs[i] == '\n' {
+            hasil.push_str("\\n");
+        } else if cs[i] == '\r' {
+            hasil.push_str("\\r");
+        } else if cs[i] == '\t' {
+            hasil.push_str("\\t");
+        } else if cs[i] < ' ' {
+            hasil.push_str(" ");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Payload /__dzeck_reload: JSON {"versi":"N","galat":"..."}
+// galat dibaca dari berkas DZECK_DEV_GALAT_BERKAS (ditulis
+// dzeck dev / kerangka dev saat bangun ulang gagal) untuk
+// overlay galat kompilator di browser.
+pub fn dev_payload_reload() -> String {
+    let mut galat: String = "";
+    let berkas: String =
+        env_var("DZECK_DEV_GALAT_BERKAS").unwrap_or("");
+    if berkas != "" {
+        galat = read_file(berkas).unwrap_or("");
+    }
+    return "{\"versi\":\"" + dev_escape_json(dev_versi())
+        + "\",\"galat\":\"" + dev_escape_json(galat)
+        + "\"}";
 }
 
 // Versi bangun dev saat ini (env DZECK_DEV_VERSI, bawaan "0").
@@ -457,11 +504,20 @@ pub fn dev_respons_reload(request: String) -> String {
     if !dev_aktif() {
         return "";
     }
+    if dev_path_request(&request) == "/__dzeck_reload.js" {
+        let js: String = dev_skrip();
+        return "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: application/javascript; "
+            + "charset=utf-8\r\n"
+            + "Cache-Control: no-cache\r\n"
+            + "Content-Length: " + to_string(js.len())
+            + "\r\nConnection: close\r\n\r\n" + js;
+    }
     if dev_path_request(&request) != "/__dzeck_reload" {
         return "";
     }
-    let body: String = "retry: 500\ndata: " + dev_versi()
-        + "\n\n";
+    let body: String = "retry: 500\ndata: "
+        + dev_payload_reload() + "\n\n";
     return "HTTP/1.1 200 OK\r\n"
         + "Content-Type: text/event-stream; charset=utf-8\r\n"
         + "Cache-Control: no-cache\r\n"
@@ -469,14 +525,34 @@ pub fn dev_respons_reload(request: String) -> String {
         + "Connection: close\r\n\r\n" + body;
 }
 
-// Skrip reload yang disisipkan ke halaman dev.
+// Skrip reload + overlay galat yang disisipkan ke halaman
+// dev (sama dengan proksi dzeck dev dan stdlib::server).
 fn dev_skrip() -> String {
-    return "<script>(function(){var v=null;"
+    return "(function(){var v=null;"
+        + "function overlay(g){var d=document.getElementById"
+        + "('__dzeck_overlay');if(!g){if(d){d.remove();}return;}"
+        + "if(!d){d=document.createElement('div');"
+        + "d.id='__dzeck_overlay';d.setAttribute('style',"
+        + "'position:fixed;inset:0;z-index:99999;background:"
+        + "rgba(20,0,0,.92);color:#ffb4b4;padding:32px;"
+        + "font:14px/1.6 ui-monospace,monospace;overflow:auto');"
+        + "document.body.appendChild(d);}"
+        + "d.innerHTML='<h2 style=\"color:#ff6b6b;margin:0 0 12px\">"
+        + "Galat kompilasi DZECK (dev)</h2><pre style=\"white-space:"
+        + "pre-wrap\"></pre>';"
+        + "d.querySelector('pre').textContent=g;}"
         + "var e=new EventSource('/__dzeck_reload');"
-        + "e.onmessage=function(m){"
-        + "if(v===null){v=m.data;}"
-        + "else if(m.data!==v){location.reload();}};"
-        + "})();</script>";
+        + "e.onmessage=function(m){var d;try{d=JSON.parse(m.data);}"
+        + "catch(x){d={versi:m.data,galat:''};}"
+        + "if(v===null){v=d.versi;overlay(d.galat);}"
+        + "else if(d.galat){overlay(d.galat);}"
+        + "else if(d.versi!==v){location.reload();}"
+        + "else{overlay('');}};"
+        + "})();";
+}
+
+fn dev_tag_skrip() -> String {
+    return "<script src=\"/__dzeck_reload.js\"></script>";
 }
 
 // Sisipkan skrip hot-reload sebelum </body> pada respons
@@ -502,7 +578,7 @@ pub fn dev_sisip(respons: String) -> String {
         return respons;
     }
     let body_baru: String = potong(&body, 0, tutup)
-        + dev_skrip()
+        + dev_tag_skrip()
         + potong(&body, tutup, jumlah_karakter(&body));
     // Kepala baru: buang Content-Length lama, tulis yang benar.
     let baris: Vec<String> = split(kepala, "\r\n");

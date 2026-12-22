@@ -32,6 +32,44 @@
 //     server::layani_tls(8443, "sertifikat.pem", "kunci.pem",
 //         handler);
 //
+// Streaming port yang sama (SSE/chunked tanpa port kedua):
+// layani_aliran menerima handler lama PLUS handler aliran
+// fn(String, i64) -> bool. Handler aliran dipanggil lebih
+// dulu untuk tiap request; kembalikan false (tanpa memulai
+// aliran) untuk meneruskan ke handler lama, atau mulai
+// aliran lalu kirim potongan satu per satu:
+//
+//     fn aliran(request: String, h: i64) -> bool {
+//         if !request.contains("/api/aliran") {
+//             return false; // handler lama yang menjawab
+//         }
+//         server::aliran_mulai(h, 200,
+//             "text/event-stream; charset=utf-8");
+//         server::aliran_sse(h, "mulai", "{}", 1);
+//         sleep_ms(200);
+//         server::aliran_sse(h, "potongan", "{\"teks\":\"halo\"}", 2);
+//         server::aliran_selesai(h);
+//         return true;
+//     }
+//     fn main() {
+//         server::layani_aliran(8080, handler, aliran);
+//     }
+//
+// Tiap aliran_kirim/aliran_sse adalah satu chunk HTTP yang
+// ditulis (flush) saat itu juga — klien menerima potongan
+// demi potongan, bukan menunggu handler selesai. Varian
+// layani_aliran_konfig / layani_tls_aliran /
+// layani_tls_aliran_konfig membawa konfig/TLS yang sama;
+// rate limit, CORS, keep-alive, dan TLS berlaku juga ke
+// aliran. gzip tidak diterapkan ke aliran (chunked).
+//
+// Mode dev (env DZECK_DEV=1, dipasang `dzeck dev`): respons
+// text/html disisipi skrip hot-reload + overlay galat dan
+// GET /__dzeck_reload menjawab versi bangun; di produksi
+// (env tidak diset) tidak ada sisipan dan rute itu jatuh ke
+// handler biasa (404). DZECK_DEV_PROKSI=1 mematikan sisipan
+// di sini karena proksi `dzeck dev` yang menyisipkan.
+//
 // Perilaku:
 // - Kolam `pekerja` thread (bawaan 32) mengambil koneksi dari
 //   antrean terbatas 128; handler berjalan BENAR-BENAR
@@ -140,6 +178,14 @@ extern "C" {
         -> fn(i64, *mut i64, i64, i64, i64) -> i64;
     fn memset(dst: *mut i64, c: i32, n: i64)
         -> fn(i64, i32, i64, i64) -> i64;
+    // Cast handler aliran fn(String, i64) -> bool, pola sama:
+    // wmemcpy(dst, "", 0) dan stpncpy(dst, "", 0) sama-sama
+    // mengembalikan dst tanpa menyalin byte apa pun (n=0
+    // wajib: dst adalah alamat kode, menulis ke sana crash).
+    fn wmemcpy(dst: fn(String, i64) -> bool, src: String,
+        n: i64) -> i64;
+    fn stpncpy(dst: i64, src: String, n: i64)
+        -> fn(String, i64) -> bool;
 }
 
 // Konfigurasi server; buat dengan konfig_bawaan(port) lalu
@@ -632,6 +678,260 @@ fn cors_origin_izinkan(blok: i64, origin: String) -> String {
     return "";
 }
 
+// --- Mode dev: sisipan hot-reload + overlay galat -----------------------
+// Aktif hanya bila DZECK_DEV=1 dan proksi dzeck dev tidak
+// mengambil alih sisipan (DZECK_DEV_PROKSI=1). Skrip membuka
+// EventSource('/__dzeck_reload'); endpoint itu menjawab satu
+// event JSON {"versi":"N","galat":"..."} + retry 500 lalu
+// tutup, EventSource reconnect sendiri. Versi berubah ->
+// location.reload(); galat tidak kosong -> overlay galat di
+// atas halaman (pesan kompilator, termasuk baris:kolom dari
+// berkas DZECK_DEV_GALAT_BERKAS yang ditulis dzeck dev).
+
+fn dev_aktif_server() -> bool {
+    if env_var("DZECK_DEV").unwrap_or("") != "1" {
+        return false;
+    }
+    return env_var("DZECK_DEV_PROKSI").unwrap_or("") != "1";
+}
+
+fn dev_escape_json(s: String) -> String {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '"' {
+            hasil.push_str("\\\"");
+        } else if cs[i] == '\\' {
+            hasil.push_str("\\\\");
+        } else if cs[i] == '\n' {
+            hasil.push_str("\\n");
+        } else if cs[i] == '\r' {
+            hasil.push_str("\\r");
+        } else if cs[i] == '\t' {
+            hasil.push_str("\\t");
+        } else if cs[i] < ' ' {
+            hasil.push_str(" ");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn dev_payload_reload() -> String {
+    let mut versi: String =
+        env_var("DZECK_DEV_VERSI").unwrap_or("");
+    if versi.clone() == "" {
+        versi = "0";
+    }
+    let mut galat: String = "";
+    let berkas: String =
+        env_var("DZECK_DEV_GALAT_BERKAS").unwrap_or("");
+    if berkas != "" {
+        galat = read_file(berkas).unwrap_or("");
+    }
+    return "{\"versi\":\"" + dev_escape_json(versi)
+        + "\",\"galat\":\"" + dev_escape_json(galat) + "\"}";
+}
+
+fn dev_skrip_server() -> String {
+    return "(function(){var v=null;"
+        + "function overlay(g){var d=document.getElementById"
+        + "('__dzeck_overlay');if(!g){if(d){d.remove();}return;}"
+        + "if(!d){d=document.createElement('div');"
+        + "d.id='__dzeck_overlay';d.setAttribute('style',"
+        + "'position:fixed;inset:0;z-index:99999;background:"
+        + "rgba(20,0,0,.92);color:#ffb4b4;padding:32px;"
+        + "font:14px/1.6 ui-monospace,monospace;overflow:auto');"
+        + "document.body.appendChild(d);}"
+        + "d.innerHTML='<h2 style=\"color:#ff6b6b;margin:0 0 12px\">"
+        + "Galat kompilasi DZECK (dev)</h2><pre style=\"white-space:"
+        + "pre-wrap\"></pre>';"
+        + "d.querySelector('pre').textContent=g;}"
+        + "var e=new EventSource('/__dzeck_reload');"
+        + "e.onmessage=function(m){var d;try{d=JSON.parse(m.data);}"
+        + "catch(x){d={versi:m.data,galat:''};}"
+        + "if(v===null){v=d.versi;overlay(d.galat);}"
+        + "else if(d.galat){overlay(d.galat);}"
+        + "else if(d.versi!==v){location.reload();}"
+        + "else{overlay('');}};"
+        + "})();";
+}
+
+fn dev_tag_skrip_server() -> String {
+    return "<script src=\"/__dzeck_reload.js\"></script>";
+}
+
+// --- Streaming port-sama: handler aliran --------------------------------
+// Blok aliran per request (slot i64, dialokasikan
+// layani_koneksi, dibebaskan sesudah handler aliran kembali):
+//   0 blok konfig, 8 fd, 16 ssl, 24 sudah mulai (0/1),
+//   32 sudah selesai (0/1), 40 HEAD (0/1),
+//   48 alamat teks Origin (milik pemanggil, hidup selama
+//   handler berjalan), 56 keep-alive (0/1), 64 sisa maks.
+// Handle yang diterima handler aliran adalah alamat blok ini;
+// hanya sah selama handler aliran berjalan.
+
+fn aliran_baca(handle: i64, offset: i64) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    return blok_baca(handle, offset);
+}
+
+fn aliran_tulis(handle: i64, offset: i64, nilai: i64) {
+    if handle != 0 {
+        blok_tulis(handle, offset, nilai);
+    }
+}
+
+// true bila aliran sudah dimulai (kepala terkirim).
+pub fn aliran_sudah_mulai(handle: i64) -> bool {
+    return aliran_baca(handle, 24) != 0;
+}
+
+// Mulai aliran: kirim kepala respons chunked sekarang juga.
+// tipe mis. "text/event-stream; charset=utf-8" (SSE) atau
+// "application/x-ndjson". false bila handle tidak sah /
+// aliran sudah dimulai / kirim gagal.
+pub fn aliran_mulai(handle: i64, status: i64,
+        tipe: String) -> bool {
+    if handle == 0 || aliran_baca(handle, 24) != 0 {
+        return false;
+    }
+    let blok: i64 = aliran_baca(handle, 0);
+    let fd: i32 = abs(aliran_baca(handle, 8));
+    let ssl: i64 = aliran_baca(handle, 16);
+    let mut kepala: String = "HTTP/1.1 " + to_string(status)
+        + " " + status_teks(status) + "\r\n"
+        + "Content-Type: " + bersih_header(tipe) + "\r\n"
+        + "Cache-Control: no-cache\r\n"
+        + "X-Accel-Buffering: no\r\n"
+        + "Transfer-Encoding: chunked\r\n";
+    let alamat_origin: i64 = aliran_baca(handle, 48);
+    if alamat_origin != 0 {
+        let origin_izinkan: String = cors_origin_izinkan(blok,
+            strdup(llabs(alamat_origin)));
+        if origin_izinkan.clone() != "" {
+            kepala.push_str("Access-Control-Allow-Origin: "
+                + bersih_header(origin_izinkan.clone())
+                + "\r\n");
+            if origin_izinkan != "*" {
+                kepala.push_str("Vary: Origin\r\n");
+            }
+        }
+    }
+    if aliran_baca(handle, 56) != 0 {
+        kepala.push_str("Connection: keep-alive\r\n");
+        kepala.push_str("Keep-Alive: timeout="
+            + to_string(blok_baca(blok, 224)) + ", max="
+            + to_string(aliran_baca(handle, 64)) + "\r\n");
+    } else {
+        kepala.push_str("Connection: close\r\n");
+    }
+    kepala.push_str("\r\n");
+    aliran_tulis(handle, 24, 1);
+    return transport_kirim_teks(blok, fd, ssl, kepala);
+}
+
+fn hex_kecil(n: i64) -> String {
+    if n == 0 {
+        return "0";
+    }
+    let digit: String = "0123456789abcdef";
+    let ds: Vec<char> = chars(digit);
+    let mut terbalik: String = "";
+    let mut sisa: i64 = n;
+    while sisa > 0 {
+        terbalik.push_str(to_string(ds[sisa % 16]));
+        sisa = sisa / 16;
+    }
+    let cs: Vec<char> = chars(terbalik);
+    let mut hasil: String = "";
+    let mut i: i64 = jumlah_karakter(&terbalik);
+    while i > 0 {
+        i = i - 1;
+        hasil.push_str(to_string(cs[i]));
+    }
+    return hasil;
+}
+
+// Kirim satu potongan sekarang juga (satu chunk HTTP, flush
+// langsung ke socket/TLS). false bila aliran belum dimulai,
+// sudah selesai, atau klien putus — handler sebaiknya
+// berhenti mengirim. Potongan kosong adalah no-op true.
+// Untuk HEAD potongan tidak dikirim (kepala saja).
+pub fn aliran_kirim(handle: i64, teks: String) -> bool {
+    if handle == 0 || aliran_baca(handle, 24) == 0
+            || aliran_baca(handle, 32) != 0 {
+        return false;
+    }
+    let panjang: i64 = strlen(teks.clone());
+    if panjang == 0 || aliran_baca(handle, 40) != 0 {
+        return true;
+    }
+    let bingkai: String = hex_kecil(panjang) + "\r\n"
+        + teks + "\r\n";
+    return transport_kirim_teks(aliran_baca(handle, 0),
+        abs(aliran_baca(handle, 8)), aliran_baca(handle, 16),
+        bingkai);
+}
+
+fn aliran_bersih_baris(s: String) -> String {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] != '\r' && cs[i] != '\n' {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Kirim satu event SSE sekarang juga (format sama dengan
+// stdlib::sse::format_event: id bila >= 0, nama kosong =
+// event tanpa nama, data multi-baris jadi baris data: per
+// baris). Aliran harus sudah dimulai dengan tipe
+// text/event-stream.
+pub fn aliran_sse(handle: i64, nama: String, data: String,
+        id: i64) -> bool {
+    let mut blok_event: String = "";
+    if id >= 0 {
+        blok_event.push_str("id: " + to_string(id) + "\n");
+    }
+    let nama_bersih: String = aliran_bersih_baris(nama);
+    if nama_bersih.clone() != "" {
+        blok_event.push_str("event: " + nama_bersih + "\n");
+    }
+    let baris: Vec<String> = split(data, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        blok_event.push_str("data: "
+            + aliran_bersih_baris(baris[i].clone()) + "\n");
+        i = i + 1;
+    }
+    blok_event.push_str("\n");
+    return aliran_kirim(handle, blok_event);
+}
+
+// Selesaikan aliran (chunk penutup 0). Dipanggil otomatis
+// sesudah handler aliran kembali bila belum selesai, jadi
+// memanggilnya eksplisit bersifat opsional.
+pub fn aliran_selesai(handle: i64) -> bool {
+    if handle == 0 || aliran_baca(handle, 24) == 0
+            || aliran_baca(handle, 32) != 0 {
+        return false;
+    }
+    aliran_tulis(handle, 32, 1);
+    return transport_kirim_teks(aliran_baca(handle, 0),
+        abs(aliran_baca(handle, 8)), aliran_baca(handle, 16),
+        "0\r\n\r\n");
+}
+
 // --- Perakitan + pengiriman respons -------------------------------------
 
 fn status_teks(status: i64) -> String {
@@ -740,6 +1040,29 @@ fn kirim_respons(blok: i64, fd: i32, ssl: i64,
         }
         i = i + 1;
     }
+    // Mode dev: sisipkan skrip hot-reload/overlay sebelum
+    // </body> pada HTML (Content-Length/gzip dihitung ulang
+    // di bawah dari badan baru). Produksi tidak disentuh.
+    if dev_aktif_server() && status != 204 && status != 304 {
+        let mut html: bool = false;
+        let mut h: usize = 0;
+        while h < header_lain.len() {
+            if lower(header_lain[h].clone())
+                    .contains("text/html") {
+                html = true;
+            }
+            h = h + 1;
+        }
+        if html {
+            let tutup: i64 = cari(&badan, "</body>", 0);
+            if tutup >= 0 {
+                badan = potong(&badan, 0, tutup)
+                    + dev_tag_skrip_server()
+                    + potong(&badan, tutup,
+                        jumlah_karakter(&badan));
+            }
+        }
+    }
     // 204/304 tidak boleh membawa body.
     if status == 204 || status == 304 {
         badan = "";
@@ -810,6 +1133,7 @@ extern "C" {
 
 struct KepalaRequest {
     method: String,
+    path: String,
     versi: String,
     origin: String,
     accept_encoding: String,
@@ -825,6 +1149,7 @@ struct KepalaRequest {
 fn urai_kepala(kepala: String) -> KepalaRequest {
     let baris: Vec<String> = split(kepala, "\n");
     let mut method: String = "";
+    let mut path: String = "";
     let mut versi: String = "";
     let mut origin: String = "";
     let mut accept_encoding: String = "";
@@ -851,6 +1176,11 @@ fn urai_kepala(kepala: String) -> KepalaRequest {
             }
             if token.len() >= 2 {
                 method = upper(token[0].clone());
+                path = token[1].clone();
+                let tanya: i64 = cari(&path, "?", 0);
+                if tanya >= 0 {
+                    path = potong(&path, 0, tanya);
+                }
             } else {
                 sah = false;
             }
@@ -905,6 +1235,7 @@ fn urai_kepala(kepala: String) -> KepalaRequest {
     }
     return KepalaRequest {
         method: method,
+        path: path,
         versi: versi,
         origin: origin,
         accept_encoding: accept_encoding,
@@ -1211,7 +1542,31 @@ fn layani_koneksi(blok: i64, fd: i32, ip: i64) {
             let sisa_maks: i64 =
                 blok_baca(blok, 232) - jumlah_request;
             let mut respons: String = "";
-            if status_error != 0 {
+            let mut aliran_terkirim: bool = false;
+            let mut aliran_ok: bool = true;
+            if status_error == 0 && dev_aktif_server()
+                    && kepala.path.clone()
+                        == "/__dzeck_reload.js" {
+                let js_dev: String = dev_skrip_server();
+                respons = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: application/javascript; "
+                    + "charset=utf-8\r\n"
+                    + "Cache-Control: no-cache\r\n\r\n"
+                    + js_dev;
+            } else if status_error == 0 && dev_aktif_server()
+                    && kepala.path.clone()
+                        == "/__dzeck_reload" {
+                // Endpoint hot-reload dev: satu event JSON
+                // versi+galat, tanpa handler/rate limit.
+                let badan_reload: String =
+                    "retry: 500\ndata: " + dev_payload_reload()
+                    + "\n\n";
+                respons = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: text/event-stream; "
+                    + "charset=utf-8\r\n"
+                    + "Cache-Control: no-cache\r\n\r\n"
+                    + badan_reload;
+            } else if status_error != 0 {
                 let kosong: Vec<String> = Vec::new();
                 respons = respons_galat(status_error,
                     pesan_error, kosong);
@@ -1242,6 +1597,62 @@ fn layani_koneksi(blok: i64, fd: i32, ip: i64) {
                     respons = respons_galat(429,
                         "terlalu banyak permintaan, "
                         + "coba lagi nanti", header);
+                } else if blok_baca(blok, 13720) != 0 {
+                    // Handler aliran lebih dulu: false tanpa
+                    // memulai aliran = teruskan ke handler
+                    // lama; true wajib sudah memulai aliran.
+                    let aliran_ptr: *mut i64 = calloc(16, 8);
+                    if aliran_ptr == null {
+                        respons = handler(request_teks);
+                    } else {
+                        let handle: i64 = labs(aliran_ptr);
+                        let mut origin_simpan: String = "";
+                        origin_simpan.push_str(
+                            kepala.origin.clone());
+                        blok_tulis(handle, 0, blok);
+                        blok_tulis(handle, 8, fd);
+                        blok_tulis(handle, 16, ssl);
+                        if kepala.method.clone() == "HEAD" {
+                            blok_tulis(handle, 40, 1);
+                        }
+                        blok_tulis(handle, 48,
+                            strncat(origin_simpan, "", 0));
+                        if tetap {
+                            blok_tulis(handle, 56, 1);
+                        }
+                        blok_tulis(handle, 64, sisa_maks);
+                        let handler_aliran:
+                                fn(String, i64) -> bool =
+                            stpncpy(blok_baca(blok, 13712),
+                                "", 0);
+                        let ditangani: bool =
+                            handler_aliran(request_teks.clone(),
+                                handle);
+                        if aliran_sudah_mulai(handle) {
+                            if aliran_baca(handle, 32) == 0 {
+                                aliran_ok =
+                                    aliran_selesai(handle);
+                            }
+                            aliran_terkirim = true;
+                        } else if ditangani {
+                            let kosong: Vec<String> =
+                                Vec::new();
+                            respons = respons_galat(500,
+                                "handler aliran mengembalikan "
+                                + "true tanpa memulai aliran",
+                                kosong);
+                        } else {
+                            respons = handler(request_teks);
+                            if respons.clone() == "" {
+                                let kosong: Vec<String> =
+                                    Vec::new();
+                                respons = respons_galat(500,
+                                    "handler mengembalikan "
+                                    + "respons kosong", kosong);
+                            }
+                        }
+                        free(aliran_ptr);
+                    }
                 } else {
                     respons = handler(request_teks);
                     if respons.clone() == "" {
@@ -1252,8 +1663,14 @@ fn layani_koneksi(blok: i64, fd: i32, ip: i64) {
                     }
                 }
             }
-            if !kirim_respons(blok, fd, ssl, &info, respons,
-                    tetap, sisa_maks) || !tetap {
+            if aliran_terkirim {
+                // Chunk penutup sudah terkirim; keep-alive
+                // lanjut ke request berikutnya di koneksi ini.
+                if !aliran_ok || !tetap {
+                    selesai = true;
+                }
+            } else if !kirim_respons(blok, fd, ssl, &info,
+                    respons, tetap, sisa_maks) || !tetap {
                 selesai = true;
             }
         }
@@ -1384,7 +1801,14 @@ fn siapkan_tls(blok: i64, sertifikat: String,
 
 // --- Titik masuk -----------------------------------------------------------
 
+// Handler aliran kosong untuk layani_* tanpa aliran.
+fn aliran_kosong(request: String, handle: i64) -> bool {
+    return false;
+}
+
 fn layani_dalam(konfig: Konfig, handler: fn(String) -> String,
+        handler_aliran: fn(String, i64) -> bool,
+        ada_aliran: bool,
         sertifikat: String, kunci: String, tls: bool) -> bool {
     if konfig.port < 1 || konfig.port > 65535 {
         galat_server("port server tidak sah: "
@@ -1422,6 +1846,12 @@ fn layani_dalam(konfig: Konfig, handler: fn(String) -> String,
     }
     blok_tulis(blok, 160, 128);
     blok_tulis(blok, 168, wcsncpy(handler, "", 0));
+    // Handler aliran di slot bebas sesudah ring antrean
+    // (12688 + 128*8 = 13712); 13720 = ada handler aliran.
+    blok_tulis(blok, 13712, wmemcpy(handler_aliran, "", 0));
+    if ada_aliran {
+        blok_tulis(blok, 13720, 1);
+    }
     blok_tulis(blok, 176, konfig.port);
     blok_tulis(blok, 184, pekerja);
     blok_tulis(blok, 192, konfig.batas_rate);
@@ -1503,8 +1933,8 @@ fn layani_dalam(konfig: Konfig, handler: fn(String) -> String,
 // (konfig_bawaan). Memblokir selamanya bila berhasil;
 // false + pesan error Indonesia bila gagal start.
 pub fn layani(port: i64, handler: fn(String) -> String) -> bool {
-    return layani_dalam(konfig_bawaan(port), handler, "", "",
-        false);
+    return layani_dalam(konfig_bawaan(port), handler,
+        aliran_kosong, false, "", "", false);
 }
 
 // Layani HTTP dengan konfigurasi sendiri (rate limit, CORS,
@@ -1512,7 +1942,8 @@ pub fn layani(port: i64, handler: fn(String) -> String) -> bool {
 // berhasil; false + pesan error Indonesia bila gagal start.
 pub fn layani_konfig(konfig: Konfig,
         handler: fn(String) -> String) -> bool {
-    return layani_dalam(konfig, handler, "", "", false);
+    return layani_dalam(konfig, handler, aliran_kosong,
+        false, "", "", false);
 }
 
 // Layani HTTPS di port dengan sertifikat + kunci privat PEM
@@ -1522,7 +1953,7 @@ pub fn layani_konfig(konfig: Konfig,
 pub fn layani_tls(port: i64, sertifikat: String, kunci: String,
         handler: fn(String) -> String) -> bool {
     return layani_dalam(konfig_bawaan(port), handler,
-        sertifikat, kunci, true);
+        aliran_kosong, false, sertifikat, kunci, true);
 }
 
 // Layani HTTPS dengan konfigurasi sendiri. Memblokir
@@ -1530,6 +1961,43 @@ pub fn layani_tls(port: i64, sertifikat: String, kunci: String,
 // bila gagal start.
 pub fn layani_tls_konfig(konfig: Konfig, sertifikat: String,
         kunci: String, handler: fn(String) -> String) -> bool {
-    return layani_dalam(konfig, handler, sertifikat, kunci,
-        true);
+    return layani_dalam(konfig, handler, aliran_kosong,
+        false, sertifikat, kunci, true);
+}
+
+// Layani HTTP + streaming port yang sama: handler aliran
+// fn(String, i64) -> bool dipanggil lebih dulu (lihat
+// aliran_mulai/aliran_kirim/aliran_sse); false tanpa memulai
+// aliran meneruskan request ke handler lama. Konfigurasi
+// bawaan. Memblokir selamanya bila berhasil.
+pub fn layani_aliran(port: i64, handler: fn(String) -> String,
+        handler_aliran: fn(String, i64) -> bool) -> bool {
+    return layani_dalam(konfig_bawaan(port), handler,
+        handler_aliran, true, "", "", false);
+}
+
+// layani_aliran dengan konfigurasi sendiri (rate limit,
+// CORS, pekerja, keep-alive berlaku juga ke aliran).
+pub fn layani_aliran_konfig(konfig: Konfig,
+        handler: fn(String) -> String,
+        handler_aliran: fn(String, i64) -> bool) -> bool {
+    return layani_dalam(konfig, handler, handler_aliran,
+        true, "", "", false);
+}
+
+// layani_aliran lewat HTTPS (sertifikat + kunci PEM).
+pub fn layani_tls_aliran(port: i64, sertifikat: String,
+        kunci: String, handler: fn(String) -> String,
+        handler_aliran: fn(String, i64) -> bool) -> bool {
+    return layani_dalam(konfig_bawaan(port), handler,
+        handler_aliran, true, sertifikat, kunci, true);
+}
+
+// layani_tls_aliran dengan konfigurasi sendiri.
+pub fn layani_tls_aliran_konfig(konfig: Konfig,
+        sertifikat: String, kunci: String,
+        handler: fn(String) -> String,
+        handler_aliran: fn(String, i64) -> bool) -> bool {
+    return layani_dalam(konfig, handler, handler_aliran,
+        true, sertifikat, kunci, true);
 }

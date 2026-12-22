@@ -1,0 +1,24 @@
+// app/layout.dzeck — pembungkus semua halaman (seperti
+// layout.tsx di Next.js): kerangka HTML, navigasi, footer.
+// Halaman (app/page.dzeck, app/tentang/page.dzeck, ...)
+// memanggil layout("Judul", isi).
+
+use stdlib::kerangka;
+
+pub fn layout(judul: String, isi: String) -> String {
+    let body: String = "<!doctype html><html lang=\"id\">"
+        + "<head><meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>" + kerangka::escape_html(judul) + "</title>"
+        + "<style>body{font-family:sans-serif;max-width:42rem;"
+        + "margin:2rem auto;padding:0 1rem;line-height:1.5}"
+        + "nav a{margin-right:1rem}label{display:block;margin:.5rem 0}"
+        + "</style></head><body>"
+        + "<nav><a href=\"/\">Beranda</a>"
+        + "<a href=\"/tentang\">Tentang</a>"
+        + "<a href=\"/api\">API</a></nav>"
+        + "<main>" + isi + "</main>"
+        + "<footer><p>Dibuat dengan DZECK.</p></footer>"
+        + "</body></html>";
+    return kerangka::html(200, body);
+}

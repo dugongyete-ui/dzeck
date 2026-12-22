@@ -32,18 +32,16 @@ pertama): [`docs/MULAI.md`](../docs/MULAI.md). Membawa
 template ke produksi (HTTPS, rahasia, backup, pantau):
 [`docs/PANDUAN_PRODUKSI.md`](../docs/PANDUAN_PRODUKSI.md).
 
-Cara bangun yang sama untuk semua template, dari akar repo:
+Template website bawaan berstruktur `app/` terpecah
+(`app/page.dzeck`, `app/layout.dzeck`, `app/api/route.dzeck`,
+`dzeck.toml`) seperti Next.js; template lain satu berkas
+`main.dzeck`. Cara pakai sesudah DZECK terpasang:
 
 ```sh
-DZECKC_DZECK=bootstrap/dzeckc-dzeck \
-ASM_DZECK=bootstrap/asm-dzeck \
-LINK_DZECK=bootstrap/link-dzeck \
-DZECK_STDLIB=$PWD/stdlib \
-    sh scripts/rantai-dzeck.sh templates/website/main.dzeck website
-./website 8080
+dzeck new situs-saya     # struktur app/ terpecah
+cd situs-saya
+dzeck dev                # hot reload + overlay galat
+dzeck bangun             # satu executable produksi
 ```
 
-Ganti `website` dengan nama template lain. Bila folder
-template sudah disalin keluar repo dan DZECK sudah terpasang
-(`sh install.sh`), cukup `dzeckc main.dzeck -o website`.
 Rincian per template ada di README masing-masing.

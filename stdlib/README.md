@@ -291,6 +291,14 @@ menyebut jalur-jalur itu.
   `fn(String) -> String`, jadi handler kerangka/http lama
   langsung jalan. `konfig_bawaan(port)` lalu ubah field
   `Konfig` (pekerja, batas_rate, cors_origin, gzip, ...).
+  Streaming port sama: `layani_aliran(port, handler,
+  handler_aliran)` (+`_konfig`/`layani_tls_aliran*`),
+  handler aliran `fn(String, i64) -> bool` (false =
+  handler lama), `aliran_mulai/kirim/sse/selesai` chunked
+  flush per potongan; mode dev `DZECK_DEV=1` menyisipkan
+  hot-reload + overlay. Klien chunked di `http.dzeck`:
+  `dekode_chunked`, normalisasi http_get/https_get,
+  `http_permintaan_aliran` callback per potongan.
 - `session.dzeck` — session login persisten SQLite +
   kedaluwarsa (pengganti session memori `web::sesi_*`):
   `buat(db, nama, ttl_detik)` token 256-bit, `nama(db,

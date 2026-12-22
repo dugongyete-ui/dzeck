@@ -1,0 +1,11 @@
+// metode: GET
+// app/api/route.dzeck — GET /api (seperti app/api/route.ts):
+// indeks API JSON proyek ini.
+
+use stdlib::kerangka;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    return kerangka::json(200,
+        "{\"pesan\":\"Halo dari DZECK\","
+        + "\"rute\":[\"/api/halo\",\"/api/sapa\"]}");
+}

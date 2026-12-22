@@ -278,7 +278,7 @@ EOF
 chmod +x "$STAGE/bin/dzeckc"
 
 # Bangun tools dari sumber .dzeck dengan rantai yang baru.
-for alat in pkg doc fmt kerangka; do
+for alat in pkg doc fmt kerangka tunnel deploy; do
     DZECK_STDLIB="$STAGE/stdlib" \
         "$STAGE/bin/dzeckc" "$STAGE/tools/$alat.dzeck" \
         -o "$STAGE/bin/$alat" >/dev/null
@@ -292,7 +292,7 @@ DZECK_STDLIB="$STAGE/stdlib" \
     "$STAGE/bin/dzeckc" "$STAGE/tools/buat.dzeck" \
     -o "$STAGE/bin/dzeck" >/dev/null
 chmod +x "$STAGE/bin/dzeck"
-echo "OK: tools/buat.dzeck dibangun -> bin/dzeck (dzeck new/dev/android)"
+echo "OK: tools/buat.dzeck dibangun -> bin/dzeck (dzeck new/dev/tunnel/deploy)"
 
 # Uji asap sebelum menukar instalasi lama: hello harus jalan.
 "$STAGE/bin/dzeckc" "$STAGE/examples/hello.dzeck" \

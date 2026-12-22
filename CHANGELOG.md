@@ -4,6 +4,99 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — tunnel + deploy lokal/self-host (P0.1/P0.2)
+
+### Ditambah
+
+- `tools/tunnel.dzeck` + `dzeck tunnel|share <port>` /
+  `dzeck tunnel-server`: reverse-tunnel koneksi keluar,
+  subdomain acak, token hash tantangan, kuota 2/token,
+  kedaluwarsa (bawaan 60 menit, maks 24 jam), reconnect
+  otomatis subdomain sama, Ctrl-C membersihkan, streaming
+  SSE mentah, batas bandwidth. Tes
+  `scripts/tunnel-test.sh` 10/10 lawan server lokal;
+  panduan `docs/TUNNEL.md`. Jujur: server koordinasi
+  publik belum live (hosting/domain/DNS wildcard/TLS).
+- `tools/deploy.dzeck` + `dzeck deploy [--produksi|
+  --pratinjau]`, `daftar-deploy`, `hapus-deploy`,
+  `log-deploy`, `rollback-deploy`, `status-deploy`,
+  `deploy-server`: bangun proyek app/ (atau main.dzeck
+  lama), upload chunk 16 KiB + resume + SHA-256, env
+  terenkripsi sisi klien, platform menjalankan binary
+  dengan `PORT`, URL `<nama>-<hash>.<domain>`, health,
+  rollback, log 200 baris, `/status` publik JSON, login
+  token `pkg login-github`/operator. Tes
+  `scripts/deploy-test.sh` 12/12 lawan platform lokal;
+  panduan `docs/DEPLOY.md`. Jujur: hosting publik belum
+  live; target Linux x86-64 glibc; tanpa isolasi container.
+- Installer memasang `bin/tunnel` + `bin/deploy`.
+
+## [Belum dirilis] — dev experience + streaming port-sama
+
+### Ditambah
+
+- Template website bawaan berstruktur `app/` terpecah
+  seperti Next.js (`app/page.dzeck`, `app/layout.dzeck`,
+  `app/tentang/page.dzeck`, `app/api/route.dzeck`,
+  `app/api/halo|sapa/route.dzeck`, `app/kirim/route.dzeck`,
+  `dzeck.toml`); generator rute mendukung
+  `page.dzeck`/`route.dzeck`. Proyek satu berkas
+  `main.dzeck` lama tetap didukung penuh, bukan bawaan.
+- `dzeck dev` proksi dev untuk semua proyek web (app/ utama,
+  satu berkas lama): output rapi ala `next dev` (siap dalam
+  X dtk, tabel rute, Preview), hot reload browser otomatis,
+  overlay galat kompilator, log request `GET / 200 3ms`
+  (`--senyap`), streaming diteruskan potongan demi
+  potongan.
+- `dzeck doctor` (rantai, hash bibit SHA256SUMS, stdlib,
+  templates, libz/libssl/sqlite, port 3000, struktur
+  proyek), `dzeck info`, `dzeck service systemd|docker|
+  semua` (unit/Dockerfile/compose).
+- Streaming satu port: `server::layani_aliran` (+ konfig/
+  TLS) dengan handler aliran `fn(String, i64) -> bool`,
+  `aliran_mulai/kirim/sse/selesai` chunked flush per
+  potongan; handler lama `fn(String) -> String` tanpa edit.
+- Klien chunked: `http::dekode_chunked`, normalisasi
+  respons chunked di http_get/https_get, dan
+  `http::http_permintaan_aliran` callback per potongan
+  (http + https terverifikasi) untuk forwarding AI.
+- Contoh chat `POST /api/chat/aliran` SSE di port sama
+  (UI fetch streaming; env `DZECK_AI_URL` forwarding).
+- Tes `scripts/dev-ux-test.sh`, `scripts/doctor-test.sh`,
+  `scripts/streaming-test.sh`; panduan `docs/PREVIEW.md`.
+
+## [Belum dirilis] — P0.3 bug compiler pengganjal produksi
+
+### Diperbaiki
+
+- Use-after-move lewat konkatenasi `+` di dalam argumen
+  panggilan fungsi di dalam blok `if` tanpa `else` kini
+  ditolak `E0501` (dulu lolos borrow checker dan menjadi
+  double-free/use-after-free di runtime): state cabang
+  `then` digabung (merge) dengan state sebelum `if`,
+  kecuali cabang pasti berhenti (return/break/continue/
+  exit/panic/pembungkus gagal yang pasti tidak kembali).
+  Clone/reinit di cabang tetap sah. Perbaikan yang sama
+  menemukan dan memperbaiki pola move-asli di
+  `tools/pkg.dzeck`, `tools/buat.dzeck`, dan compiler
+  sendiri. Tes baru `scripts/compiler-test.sh` 20/20.
+- `dzeck dev`/`dzeck bangun`/`dzeckc-dzeck` dipanggil
+  dengan nama polos lewat PATH (argv[0] tanpa `/`) kini
+  menemukan stdlib dan alat rantai: direktori executable
+  diselesaikan lewat `/proc/self/exe`, lalu dirname
+  argv[0], lalu pencarian di PATH (sebelumnya dir_exe
+  kosong -> "modul stdlib tidak ditemukan").
+- Diagnostik compiler berkode E0xxx (termasuk galat
+  parser `E0101` dan lexer) kini mencetak
+  `berkas:baris:kolom`, cuplikan 1-3 baris sumber, tanda
+  `^` di kolom galat, dan saran perbaikan singkat
+  Indonesia. Token/AST membawa posisi sumber; berkas
+  modul/stdlib yang beda tetap ditunjuk berkas asalnya.
+- Bibit `bootstrap/dzeckc-dzeck` dibangun ulang titik
+  tetap genA=genB assembly, genB=genC binary identik
+  byte-per-byte (984.696 byte); asm/link identik bibit
+  sebelumnya; `SHA256SUMS` diperbarui.
+
 ## [Belum dirilis] — dukungan Android inti
 
 ### Ditambah

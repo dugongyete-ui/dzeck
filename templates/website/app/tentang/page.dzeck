@@ -1,0 +1,14 @@
+// metode: GET
+// app/tentang/page.dzeck — GET /tentang.
+
+use stdlib::kerangka;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let isi: String = "<h1>Tentang</h1>"
+        + "<p>Website ini struktur app/ terpecah seperti "
+        + "Next.js, dikompilasi menjadi satu executable oleh "
+        + "rantai DZECK tanpa cc. Halaman ini "
+        + "app/tentang/page.dzeck, dibungkus "
+        + "app/layout.dzeck.</p>";
+    return layout("Tentang", isi);
+}

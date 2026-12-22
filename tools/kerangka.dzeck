@@ -13,12 +13,12 @@
 //       Pindai <dir_situs>/app/**/*.dzeck, bangkitkan
 //       <dir_situs>/rute.dzeck (jangan disunting tangan).
 //   kerangka bangun <dir_situs> <binary>
-//       buat + rantai DZECK: <dir_situs>/main.dzeck menjadi SATU
-//       binary. Rantai dari env DZECKC_DZECK / ASM_DZECK /
+//       buat + rantai DZECK: proyek app/ (entry hasil
+//       generate, atau main.dzeck lama) menjadi SATU binary. Rantai dari env DZECKC_DZECK / ASM_DZECK /
 //       LINK_DZECK / DZECK_STDLIB, bawaan bootstrap/ + stdlib/
 //       relatif direktori kerja saat ini.
 //   kerangka dev    <dir_situs> <port>
-//       bangun, jalankan server, pantau app/** + main.dzeck;
+//       bangun, jalankan server, pantau app/** + dzeck.toml;
 //       berubah -> bangun ulang, bunuh server lama, jalankan baru.
 //       Mencetak "Preview: http://localhost:<port>" yang jelas
 //       dan menyalakan hot reload browser: server anak diberi
@@ -29,14 +29,31 @@
 //       berubah sehingga browser me-reload dirinya. Tanpa env
 //       itu (bangun/produksi) tidak ada sisipan/endpoint.
 //
-// Konvensi halaman: berkas app/**.dzeck mendefinisikan
+// Konvensi halaman (struktur bawaan seperti Next.js,
+// terpecah per berkas — BUKAN satu main.dzeck):
+//   app/page.dzeck           -> /
+//   app/layout.dzeck         -> pembungkus semua halaman:
+//                               pub fn layout(judul, isi)
+//                               -> String (respons HTML);
+//                               halaman memanggil layout(...)
+//   app/tentang/page.dzeck   -> /tentang
+//   app/api/route.dzeck      -> /api
+//   app/api/chat/route.dzeck -> /api/chat
+// Berkas page/route mendefinisikan
 //   pub fn tangani(ctx: kerangka::Konteks) -> String
 // dan boleh punya komentar metode, mis. `// metode: GET POST`
-// (bawaan GET). Pemetaan berkas -> rute:
+// (bawaan GET). Bentuk lama tetap kompatibel:
 //   app/index.dzeck          -> /
 //   app/produk/[id].dzeck    -> /produk/[id]
 //   app/api/produk.dzeck     -> /api/produk
 //   app/api/[...sisa].dzeck  -> /api/[...sisa]  (catch-all)
+// Proyek app/ tidak wajib main.dzeck: `kerangka buat`
+// membangkitkan rute.dzeck + entry.dzeck (jangan disunting
+// tangan; masuk .gitignore). main.dzeck lama yang sudah ada
+// tetap dipakai sebagai entry (kompatibel lama).
+// dzeck.toml [web] csrf=true / header_keamanan=true
+// menyalakan CSRF (kecuali /api) + header keamanan di rute
+// hasil generate; tanpa itu perilaku lama tidak berubah.
 // Generator menyalin isi halaman ke rute.dzeck dengan handler
 // diganti nama unik (halaman_0, halaman_1, ...), membuang baris
 // `use stdlib::...;` halaman (rute.dzeck memuat kerangka, json,
@@ -284,7 +301,9 @@ fn rute_dari_relatif(relatif: String) -> String {
     let mut i: usize = 0;
     while i < segmen.len() {
         let terakhir: bool = i + 1 == segmen.len();
-        if !(terakhir && segmen[i] == "index") {
+        if !(terakhir && (segmen[i] == "index"
+                || segmen[i] == "page"
+                || segmen[i] == "route")) {
             hasil.push_str("/");
             hasil.push_str(segmen[i].clone());
         }
@@ -361,6 +380,44 @@ fn salin_halaman(isi: &String, nama_handler: String) -> String {
     return hasil;
 }
 
+// Salin app/layout.dzeck: buang use stdlib, pertahankan
+// pub fn layout(judul, isi). "" bila tidak mendefinisikannya.
+fn salin_layout(isi: &String) -> String {
+    if !isi.contains("fn layout(")
+            && !isi.contains("fn layout (") {
+        return "";
+    }
+    let baris: Vec<String> = split(isi.clone(), "\n");
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let mentah: String = baris[i].clone();
+        if !trim(mentah.clone()).starts_with("use stdlib::") {
+            hasil.push_str(mentah);
+            hasil.push_str("\n");
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Opsi boolean dzeck.toml sederhana: baris `kunci = true`.
+fn toml_bool(dir: &String, kunci: String) -> bool {
+    let isi: String = read_file(dir.clone() + "/dzeck.toml")
+        .unwrap_or("");
+    let baris: Vec<String> = split(isi, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with(kunci.clone())
+                && t.contains("= true") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn buat(dir_mentah: String) -> bool {
     let dir: String = tanpa_garis_akhir(dir_mentah);
     let awalan: String = dir.clone() + "/app/";
@@ -371,6 +428,7 @@ fn buat(dir_mentah: String) -> bool {
     let mut rute: Vec<String> = Vec::new();
     let mut metode: Vec<String> = Vec::new();
     let mut isi_halaman: Vec<String> = Vec::new();
+    let mut isi_layout: String = "";
     let mut i: usize = 0;
     while i < baris.len() {
         let path: String = trim(baris[i].clone());
@@ -387,6 +445,25 @@ fn buat(dir_mentah: String) -> bool {
                 return false;
             }
             let isi: String = isi_opt.unwrap_or("");
+            if relatif == "layout.dzeck" {
+                isi_layout = salin_layout(&isi);
+                if isi_layout == "" {
+                    cetak("error: " + path
+                        + " harus mendefinisikan pub fn "
+                        + "layout(judul: String, isi: String) "
+                        + "-> String");
+                    return false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if relatif.contains("/layout.dzeck")
+                    || relatif == "layout.dzeck" {
+                cetak("error: layout bersarang belum "
+                    + "didukung; hanya app/layout.dzeck: "
+                    + path);
+                return false;
+            }
             let nama_handler: String = "halaman_" + to_string(berkas.len());
             let salinan: String = salin_halaman(&isi, nama_handler);
             if salinan == "" {
@@ -462,6 +539,10 @@ fn buat(dir_mentah: String) -> bool {
         + "use stdlib::db;\n"
         + "use stdlib::web;\n"
         + "use stdlib::http;\n";
+    if isi_layout != "" {
+        keluar.push_str("\n// --- layout  (app/layout.dzeck)\n");
+        keluar.push_str(isi_layout.clone());
+    }
     let mut n: usize = 0;
     while n < urutan.len() {
         let idx: usize = urutan[n];
@@ -488,6 +569,13 @@ fn buat(dir_mentah: String) -> bool {
         // app.pakai(kerangka::middleware_log) tidak bisa: fungsi
         // modul sebagai nilai belum didukung compiler (E0208).
         + "    app.pakai_log();\n");
+    if toml_bool(&dir, "header_keamanan") {
+        keluar.push_str("    app.pakai_header_keamanan();\n");
+    }
+    if toml_bool(&dir, "csrf") {
+        keluar.push_str("    app.pakai_csrf();\n"
+            + "    app.csrf_kecuali(\"/api\");\n");
+    }
     n = 0;
     while n < urutan.len() {
         let idx: usize = urutan[n];
@@ -516,6 +604,43 @@ fn buat(dir_mentah: String) -> bool {
         cetak("error: gagal menulis " + dir.clone() + "/rute.dzeck");
         return false;
     }
+    // Entry hasil generate bila proyek tidak punya
+    // main.dzeck authored (struktur app/ bawaan). Proyek
+    // lama dengan main.dzeck tetap memakai berkas itu.
+    if !file_exists(dir.clone() + "/main.dzeck") {
+        let entry: String =
+            "// entry.dzeck — DIBANGKITKAN oleh kerangka, "
+            + "jangan disunting tangan.\n"
+            + "// Entry proyek app/ (page/layout/route); "
+            + "port argumen > env PORT > 3000.\n\n"
+            + "mod rute;\n\n"
+            + "fn handler(request: String) -> String {\n"
+            + "    return rute::tangani_request(request);\n"
+            + "}\n\n"
+            + "fn main() {\n"
+            + "    let mut port: i64 = 3000;\n"
+            + "    let port_env: Option<String> = "
+            + "env_var(\"PORT\");\n"
+            + "    if port_env.is_some() {\n"
+            + "        port = parse_i64("
+            + "port_env.unwrap_or(\"\"))"
+            + ".unwrap_or(3000);\n"
+            + "    }\n"
+            + "    let argumen: Vec<String> = args();\n"
+            + "    if argumen.len() > 1 {\n"
+            + "        port = parse_i64(argumen[1].clone())"
+            + ".unwrap_or(port);\n"
+            + "    }\n"
+            + "    println(\"DZECK di http://127.0.0.1:\" "
+            + "+ to_string(port) + \"/\");\n"
+            + "    http_serve(port, handler);\n"
+            + "}\n";
+        if !write_file(dir.clone() + "/entry.dzeck", entry) {
+            cetak("error: gagal menulis " + dir.clone()
+                + "/entry.dzeck");
+            return false;
+        }
+    }
     cetak("OK: " + dir.clone() + "/rute.dzeck dibangkitkan dari "
         + to_string(berkas.len()) + " halaman:");
     n = 0;
@@ -535,8 +660,13 @@ fn bangun(dir_mentah: String, binary: String) -> bool {
     if !buat(dir.clone()) {
         return false;
     }
-    if !file_exists(dir.clone() + "/main.dzeck") {
-        cetak("error: " + dir.clone() + "/main.dzeck tidak ada");
+    let mut sumber_entry: String = dir.clone() + "/main.dzeck";
+    if !file_exists(sumber_entry.clone()) {
+        sumber_entry = dir.clone() + "/entry.dzeck";
+    }
+    if !file_exists(sumber_entry.clone()) {
+        cetak("error: " + dir.clone()
+            + " tidak punya main.dzeck maupun app/page.dzeck");
         return false;
     }
     let compiler: String = env_atau("DZECKC_DZECK",
@@ -551,7 +681,7 @@ fn bangun(dir_mentah: String, binary: String) -> bool {
         + "T=$(mktemp -d); "
         + "DZECK_STDLIB=" + kutip_shell(stdlib) + " "
         + kutip_shell(compiler) + " "
-        + kutip_shell(dir.clone() + "/main.dzeck") + " \"$T/program.s\""
+        + kutip_shell(sumber_entry.clone()) + " \"$T/program.s\""
         + " && " + kutip_shell(asm) + " \"$T/program.s\" \"$T/program.o\""
         + " && " + kutip_shell(link) + " \"$T/program.o\" "
         + kutip_shell(binary.clone())
@@ -589,6 +719,7 @@ fn tanda_tangan(dir: &String) -> String {
     return run_command("{ find " + kutip_shell(dir.clone() + "/app")
         + " -type f -name '*.dzeck' -printf '%p %T@ %s\\n' 2>/dev/null; "
         + "stat -c '%n %y %s' " + kutip_shell(dir.clone() + "/main.dzeck")
+        + " " + kutip_shell(dir.clone() + "/dzeck.toml")
         + " 2>/dev/null; } | sort");
 }
 
@@ -654,7 +785,7 @@ fn dev(dir_mentah: String, port: String) {
         cetak("Preview: http://localhost:" + port.clone());
         cetak("[dev] server jalan di http://127.0.0.1:" + port.clone()
             + " (pid " + to_string(pid) + "); pantau app/** + "
-            + "main.dzeck, Ctrl-C untuk berhenti");
+            + "dzeck.toml, Ctrl-C untuk berhenti");
     } else {
         cetak("[dev] server gagal start; log: "
             + read_file(log.clone()).unwrap_or(""));

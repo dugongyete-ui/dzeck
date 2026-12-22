@@ -427,11 +427,34 @@ dzeck dev                     # Preview: http://localhost:3000
 dzeck android                 # create-app.apk (WebView + native DZECK)
 ```
 
-`dzeck dev` membangun `main.dzeck`, menjalankan server,
-mencetak Preview URL, dan membangun ulang + me-restart
-server tiap `main.dzeck` berubah (refresh browser; proyek
-routing berkas `app/` didelegasikan ke `kerangka dev` yang
-hot reload browser-nya otomatis). Panduan awam:
+Template website bawaan berstruktur `app/` terpecah seperti
+Next.js (`app/page.dzeck`, `app/layout.dzeck`,
+`app/api/route.dzeck`, `dzeck.toml`); proyek satu berkas
+`main.dzeck` lama tetap didukung penuh, hanya bukan bawaan.
+`dzeck dev` (proksi dev sendiri) mencetak output rapi ala
+`next dev` (siap dalam X dtk, tabel rute, log request,
+`--senyap`), hot reload browser otomatis untuk proyek
+`app/` maupun satu berkas, dan overlay galat kompilator di
+browser saat bangun ulang gagal. `dzeck doctor`/`info`
+memeriksa rantai/stdlib/port/proyek; `dzeck service
+systemd|docker` men-generate unit/Dockerfile/compose.
+Streaming SSE/chunked kini di port yang sama dengan halaman
+(`server::layani_aliran`), klien `http_permintaan_aliran`
+mendekode chunked per potongan. Panduan:
+[docs/PREVIEW.md](docs/PREVIEW.md); bukti:
+`scripts/dev-ux-test.sh`, `scripts/doctor-test.sh`,
+`scripts/streaming-test.sh`. `dzeck tunnel <port>` (alias `share`) membagikan preview
+lewat reverse-tunnel ke server koordinasi self-host
+(token tantangan, kuota 2/token, kedaluwarsa, reconnect,
+streaming; tes `scripts/tunnel-test.sh` 10/10 lokal), dan
+`dzeck deploy` mengunggah chunk+resume ke platform
+lokal/self-host (produksi/pratinjau/daftar/hapus/log/
+rollback/status, env terenkripsi sisi klien; tes
+`scripts/deploy-test.sh` 12/12 lokal). **Jujur: server
+koordinasi tunnel + hosting publik DZECK belum live**
+(butuh hosting + domain + DNS wildcard + TLS); panduan
+[docs/TUNNEL.md](docs/TUNNEL.md) +
+[docs/DEPLOY.md](docs/DEPLOY.md). Panduan awam:
 [docs/MULAI.md](docs/MULAI.md); template:
 [templates/README.md](templates/README.md); Android:
 [docs/ANDROID.md](docs/ANDROID.md); bukti:
@@ -544,14 +567,19 @@ dzeckc --ast contoh.dzeck        # tampilkan AST sebagai kode DZECK
 dzeckc --help                    # bantuan
 ```
 
-Contoh keluaran diagnostik:
+Contoh keluaran diagnostik (semua galat berkode E0xxx
+mencetak berkas:baris:kolom, cuplikan 1-3 baris, tanda
+`^`, dan saran perbaikan Indonesia):
 
 ```text
-error[E0102]: diduga ';' untuk menutup 'let', ditemukan 'let'
-  --> contoh.dzeck:8:5
+error[E0501]: variabel 'a' sudah dipindahkan (move) ke pemilik lain dan tidak dapat dipakai lagi; gunakan .clone() bila masih dibutuhkan
+  --> contoh.dzeck:8:13
    |
- 8 |     let y: i32 = 10;
-   |     ^
+ 7 |     }
+ 8 |     println(a);
+   |             ^
+ 9 | }
+   = saran: gunakan .clone() bila nilai lama masih dibutuhkan, atau pinjam dengan &
 ```
 
 ## Dokumentasi

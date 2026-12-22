@@ -1,0 +1,163 @@
+// scripts/fixture-chat.dzeck — app acuan chat sederhana
+// untuk scripts/tunnel-test.sh + scripts/deploy-test.sh.
+// Server socket mentah supaya SSE benar-benar streaming
+// potongan demi potongan di port yang sama dengan halaman:
+//   GET  /          HTML + penanda versi (env APP_VERSI)
+//   GET  /healthz   {"ok":true}
+//   GET  /api/env   nilai env DZECK_AI_URL (uji env deploy)
+//   POST /api/chat  {"pesan":"..."} -> 200; kosong -> 400
+//   GET  /events    SSE mulai -> potongan x3 -> selesai
+// Port: argumen pertama > env PORT > 3000.
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn bind(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn listen(fd: i32, antre: i32) -> i32;
+    fn accept(fd: i32, addr: *mut i64, len: *mut i64) -> i32;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn close(fd: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn signal(nomor: i32, penangan: i64) -> i64;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    fn fflush(stream: *mut i64) -> i32;
+    fn labs(p: *mut i64) -> i64;
+    fn abs(x: i64) -> i32;
+    fn llabs(x: i64) -> *mut i64;
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+}
+
+fn kirim(fd: i64, teks: String) {
+    let total: i64 = strlen(teks.clone());
+    let dasar: i64 = strncat(teks, "", 0);
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let n: i64 = write(abs(fd), llabs(dasar + terkirim),
+            total - terkirim);
+        if n <= 0 {
+            return;
+        }
+        terkirim = terkirim + n;
+    }
+}
+
+fn respons(fd: i64, status: i64, tipe: String, isi: String) {
+    let mut alasan: String = "OK";
+    if status == 400 {
+        alasan = "Bad Request";
+    }
+    if status == 404 {
+        alasan = "Not Found";
+    }
+    let mut kepala: String = "HTTP/1.1 " + to_string(status)
+        + " " + alasan + "\r\n";
+    kepala.push_str("Content-Type: " + tipe + "\r\n");
+    kepala.push_str("Content-Length: "
+        + to_string(strlen(isi.clone())) + "\r\n");
+    kepala.push_str("X-Content-Type-Options: nosniff\r\n");
+    kepala.push_str("X-Frame-Options: DENY\r\n");
+    kepala.push_str("Connection: close\r\n\r\n");
+    kirim(fd, kepala);
+    kirim(fd, isi);
+}
+
+fn pekerja(blok: i64) -> i64 {
+    let p: *mut i64 = llabs(blok);
+    let fd: i64 = *p;
+    let buf: *mut i64 = calloc(8192, 1);
+    let n: i64 = recv(abs(fd), buf, 8192, 0);
+    let mut request: String = "";
+    if n > 0 {
+        request = strndup(buf, n);
+    }
+    free(buf);
+    let versi: String = env_var("APP_VERSI").unwrap_or("v1");
+    if request.starts_with("GET /events") {
+        kirim(fd, "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: text/event-stream\r\n"
+            + "Cache-Control: no-cache\r\n"
+            + "X-Content-Type-Options: nosniff\r\n"
+            + "Connection: close\r\n\r\n");
+        kirim(fd, "event: mulai\ndata: {\"ke\":0}\n\n");
+        let mut i: i64 = 1;
+        while i <= 3 {
+            sleep_ms(300);
+            kirim(fd, "event: potongan\ndata: {\"ke\":"
+                + to_string(i) + "}\n\n");
+            i = i + 1;
+        }
+        sleep_ms(300);
+        kirim(fd, "event: selesai\ndata: {\"ke\":4}\n\n");
+    } else if request.starts_with("GET /healthz") {
+        respons(fd, 200, "application/json", "{\"ok\":true}");
+    } else if request.starts_with("GET /api/env") {
+        let nilai: String =
+            env_var("DZECK_AI_URL").unwrap_or("");
+        respons(fd, 200, "text/plain; charset=utf-8", nilai);
+    } else if request.starts_with("POST /api/chat") {
+        if request.contains("\"pesan\"")
+                && !request.contains("\"pesan\":\"\"")
+                && !request.contains("\"pesan\": \"\"") {
+            respons(fd, 200, "application/json",
+                "{\"jawaban\":\"halo dari chat acuan\"}");
+        } else {
+            respons(fd, 400, "application/json",
+                "{\"error\":\"pesan wajib diisi\"}");
+        }
+    } else if request.starts_with("GET / ") {
+        respons(fd, 200, "text/html; charset=utf-8",
+            "<!doctype html><html lang=\"id\"><body>"
+            + "<h1>Chat Acuan DZECK " + versi + "</h1>"
+            + "</body></html>");
+    } else {
+        respons(fd, 404, "text/plain; charset=utf-8",
+            "tidak ditemukan\n");
+    }
+    close(abs(fd));
+    free(llabs(blok));
+    return 1;
+}
+
+fn main() {
+    signal(13, 1); // SIGPIPE abaikan
+    let mut port: i64 = 3000;
+    let port_env: Option<String> = env_var("PORT");
+    if port_env.is_some() {
+        port = parse_i64(port_env.unwrap_or("")).unwrap_or(3000);
+    }
+    let a: Vec<String> = args();
+    if a.len() > 1 {
+        port = parse_i64(a[1].clone()).unwrap_or(port);
+    }
+    let fd_dengar: i32 = socket(2, 1, 0);
+    let mut satu: Vec<i64> = [1];
+    setsockopt(fd_dengar, 1, 2, &mut satu[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [2 + port_be * 65536, 0];
+    if bind(fd_dengar, &mut alamat[0], 16) != 0 {
+        println("error: gagal bind port " + to_string(port));
+        fflush(null);
+        exit(1);
+    }
+    listen(fd_dengar, 128);
+    println("Chat acuan di http://127.0.0.1:"
+        + to_string(port) + "/");
+    fflush(null);
+    loop {
+        let mut alamat_klien: Vec<i64> = [0, 0];
+        let mut panjang_alamat: Vec<i64> = [16];
+        let fd: i32 = accept(fd_dengar, &mut alamat_klien[0],
+            &mut panjang_alamat[0]);
+        if fd >= 0 {
+            let blok_ptr: *mut i64 = calloc(1, 8);
+            let blok: i64 = labs(blok_ptr);
+            let p: *mut i64 = llabs(blok);
+            *p = fd;
+            thread_spawn(pekerja, blok);
+        }
+    }
+}

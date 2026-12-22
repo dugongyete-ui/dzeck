@@ -86,6 +86,25 @@ use stdlib::server; server::layani(port, handler) / layani_konfig(konfig, handle
   / layani_tls(port, sertifikat_pem, kunci_pem, handler) — server produksi
   concurrent+keep-alive+rate-limit/CORS/gzip/TLS, handler sama fn(String)->String;
   server::konfig_bawaan(port) -> Konfig (pekerja/batas_rate/cors_origin/gzip/...).
+  Streaming port sama: server::layani_aliran(port, handler, handler_aliran)
+  (+_konfig/layani_tls_aliran) handler_aliran fn(String,i64)->bool dipanggil
+  dulu, false=handler lama; server::aliran_mulai(h,status,tipe)/
+  aliran_kirim(h,teks)/aliran_sse(h,nama,data,id)/aliran_selesai(h) chunked
+  flush per potongan (SSE satu port, tanpa port kedua).
+use stdlib::http; http::http_get/https_get respons chunked didekode transparan;
+  http::http_permintaan_aliran(url,method,body,content_type,header,callback)
+  -> status, callback fn(String)->i64 per potongan body (0=lanjut),
+  closure boleh menangkap handle aliran; dekode_chunked(&body).
+Proyek web bawaan struktur app/ terpecah (dzeck new website): app/page.dzeck
+  GET /, app/layout.dzeck pub fn layout(judul,isi), app/api/route.dzeck GET /api,
+  app/<seg>/page.dzeck, app/api/<seg>/route.dzeck, // metode: POST, dzeck.toml
+  [web] csrf/header_keamanan; dzeck dev hot reload+overlay+log (--senyap),
+  dzeck doctor/info/service systemd|docker. Satu berkas main.dzeck lama tetap sah.
+dzeck tunnel <port> [--server host:port] [--menit N] (alias share) +
+  dzeck tunnel-server: reverse-tunnel self-host, token env DZECK_TUNNEL_TOKEN;
+  dzeck deploy [--produksi|--pratinjau] [--env K=V] + daftar/hapus/log/
+  rollback/status-deploy + deploy-server: platform lokal/self-host chunk+resume.
+  Server koordinasi/hosting publik DZECK belum live (docs/TUNNEL.md, docs/DEPLOY.md).
 use stdlib::session; session::buat(db,nama,ttl_detik) token / nama(db,token)
   / perpanjang / hapus / cookie(token,ttl,aman) — session SQLite persisten
   + kedaluwarsa, bertahan restart.
@@ -114,6 +133,11 @@ tools/fmt.dzeck formatter penuh idempoten (indentasi+spasi operator/koma):
   fmt berkas [keluaran] | fmt -i berkas... | fmt --check berkas...
 Error compiler nama tak terdefinisi/field/metode/varian menyarankan nama
   mirip: "; maksud Anda 'println'?" (jarak Damerau <= 2).
+Diagnostik E0xxx (termasuk parser E0101) mencetak berkas:baris:kolom +
+  cuplikan 1-3 baris + tanda ^ + "saran: ..." Indonesia. Move di dalam
+  blok if tanpa else tetap dihitung move sesudah if (E0501 bila dipakai
+  lagi), kecuali cabang pasti berhenti (return/break/exit/panic) atau
+  variabel diisi ulang di cabang yang sama; pakai .clone() bila perlu.
 use stdlib::bytes; bytes::baru()/dari_string(&s)/dari_hex(&s)/baca_berkas(jalur)
   -> Bytes{data,len,cap}/Hasil{data,galat}; b.push(0..255)/ambil/potong/sama/hex/
   ke_string_utuh()->Option<String>/tulis_ke_berkas(jalur)/salin()/bebas()

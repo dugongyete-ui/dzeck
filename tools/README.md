@@ -11,12 +11,27 @@ sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
 ```
 
 - `buat.dzeck` — CLI `dzeck` seperti create-next-app:
-  `dzeck new <nama> [template]` (website umum bawaan/blog/toko/
-  booking/game-ular/game-2d/gui-audio), `dzeck dev [dir]
-  [port]` Preview http://localhost:3000 + bangun ulang
-  otomatis, `dzeck bangun`, `dzeck jalankan`,
-  `dzeck template`. Dipasang installer sebagai `bin/dzeck`.
-  Tes `scripts/buat-test.sh` 7/7.
+  `dzeck new <nama> [template]` (website bawaan struktur
+  `app/` terpecah/blog/toko/booking/game-ular/game-2d/
+  gui-audio/android), `dzeck dev [dir] [port] [--senyap]`
+  proksi dev: Preview, output rapi + tabel rute, hot reload
+  browser + overlay galat untuk app/ maupun satu berkas,
+  log request, `dzeck bangun`, `dzeck jalankan`,
+  `dzeck template`, `dzeck doctor`, `dzeck info`,
+  `dzeck service systemd|docker|semua`. Dipasang installer
+  sebagai `bin/dzeck`. Tes `scripts/buat-test.sh`,
+  `scripts/dev-ux-test.sh`, `scripts/doctor-test.sh`.
+- `tunnel.dzeck` — `dzeck tunnel|share <port>` +
+  `dzeck tunnel-server`: reverse-tunnel self-host (token
+  tantangan, kuota, kedaluwarsa, reconnect, streaming).
+  Tes `scripts/tunnel-test.sh` 10/10 lokal; publik belum
+  live. Panduan `docs/TUNNEL.md`.
+- `deploy.dzeck` — `dzeck deploy` + daftar/hapus/log/
+  rollback/status-deploy + `deploy-server`: platform
+  lokal/self-host (chunk+resume, env terenkripsi,
+  produksi/pratinjau/rollback). Tes
+  `scripts/deploy-test.sh` 12/12 lokal; publik belum live.
+  Panduan `docs/DEPLOY.md`.
 - `fmt.dzeck` — formatter penuh token-aware: indentasi
   4 spasi per tingkat kurung (termasuk baris lanjutan dan
   rantai metode), spasi operator biner/koma/titik dua,

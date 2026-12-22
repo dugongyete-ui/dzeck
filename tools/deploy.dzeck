@@ -1,0 +1,2735 @@
+// tools/deploy.dzeck — `dzeck deploy` P0.2: hosting
+// persisten ala `vercel deploy` untuk platform LOKAL /
+// self-host DZECK, 100% DZECK. Panduan: docs/DEPLOY.md.
+// Tes: sh scripts/deploy-test.sh (12/12 lawan server lokal).
+//
+//   dzeck deploy [dir] [--produksi|--pratinjau]
+//        [--nama nama] [--server url] [--env K=V ...]
+//        [--binary berkas]
+//   dzeck daftar-deploy | hapus-deploy <app> |
+//         log-deploy <app> | rollback-deploy <app> |
+//         status-deploy
+//   dzeck deploy-server [--port N] [--data dir]
+//   deploy server|daftar|hapus|log|rollback|status ...
+//
+// Alur: bangun proyek (struktur app/page+layout+api/route
+// lewat kerangka, atau main.dzeck lama kompatibel) ->
+// unggah binary per chunk 16 KiB (resume: chunk yang
+// sudah diterima server tidak dikirim ulang) + metadata
+// dzeck.toml -> platform menjalankan binary dengan env
+// PORT -> URL <nama>-<hash>.<domain>. Produksi persisten,
+// pratinjau URL per rilis, rollback ke rilis sebelumnya,
+// log 200 baris terakhir, status publik JSON di /status.
+// Env aplikasi dienkripsi sisi klien sebelum unggah
+// (keystream SHA-256 dari token login + nonce, XOR;
+// sederhana, bukan AES-GCM) dan didekode di server;
+// nilai env tidak pernah masuk log/repo. Di disk platform
+// env tersimpan terenkripsi bila DZECK_DEPLOY_KUNCI diatur,
+// selain itu berkas 0600 di folder data platform.
+//
+// Login: token dari `pkg login-github` (berkas
+// ~/.dzeck/credentials) atau env DZECK_DEPLOY_TOKEN.
+// Server memvalidasi token ke registry
+// (DZECK_DEPLOY_REGISTRY=<url>, GET /saya) bila diatur,
+// selain itu daftar token operator
+// DZECK_DEPLOY_TOKENS/DZECK_DEPLOY_TOKEN. Tidak ada
+// sistem password baru.
+//
+// Batas jujur: BELUM ada platform hosting publik DZECK
+// yang live (butuh hosting + domain + DNS wildcard +
+// TLS); tanpa --server/env klien menolak jelas. Target
+// binary Linux x86-64 glibc (bibit bootstrap). Server
+// platform ini satu proses: cocok lokal/self-host kecil,
+// bukan multi-tenant publik skala besar; aplikasi
+// dijalankan sebagai pengguna yang sama (tanpa isolasi
+// container), jadi hanya untuk kode tepercaya sendiri.
+
+use stdlib::sha256;
+use stdlib::auth;
+use stdlib::base64;
+use stdlib::bytes;
+use stdlib::http;
+use stdlib::json;
+
+extern "C" {
+    // socket/connect/recv/close/gethostbyname/memcpy/memset/
+    // strncpy/setsockopt/strlen/strndup/strncat/calloc/free/
+    // labs/abs/llabs dinyatakan stdlib http/bytes/sha256.
+    fn bind(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn listen(fd: i32, antre: i32) -> i32;
+    fn accept(fd: i32, addr: *mut i64, len: *mut i64) -> i32;
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn shutdown(fd: i32, how: i32) -> i32;
+    fn poll(fds: *mut i64, n: i64, timeout: i32) -> i32;
+    fn signal(nomor: i32, penangan: fn(i64) -> i64) -> i64;
+    fn strdup(s: *mut i64) -> String;
+    fn fflush(stream: *mut i64) -> i32;
+    fn getenv(nama: String) -> *mut i64;
+    fn setenv(nama: String, nilai: String, timpa: i32) -> i32;
+    fn _exit(kode: i32) -> i64;
+    fn pthread_mutex_init(m: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_mutex_lock(m: *mut i64) -> i32;
+    fn pthread_mutex_unlock(m: *mut i64) -> i32;
+    fn fcntl(fd: i32, perintah: i32, arg: i64) -> i32;
+    fn syscall(nomor: i64, a: i64, b: i64) -> i64;
+}
+
+// --- Util teks ---------------------------------------------------------
+
+fn cetak(pesan: String) {
+    println(pesan);
+    fflush(null);
+}
+
+fn ke_i64(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+fn panjang_teks(s: &String) -> i64 {
+    return ke_i64(chars(s.clone()).len());
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < ke_i64(cs.len()) {
+        if i >= mulai && i < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: i64 = dari;
+    while i + ke_i64(ps.len()) <= ke_i64(cs.len()) {
+        let mut cocok: bool = true;
+        let mut j: i64 = 0;
+        while j < ke_i64(ps.len()) {
+            if cs[i + j] != ps[j] {
+                cocok = false;
+            }
+            j = j + 1;
+        }
+        if cocok {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sub_valid(s: &String) -> bool {
+    let n: i64 = panjang_teks(s);
+    if n < 1 || n > 40 {
+        return false;
+    }
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '-';
+        if !ok {
+            return false;
+        }
+        if (i == 0 || i == n - 1) && c == '-' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn berakhir_dengan(s: &String, akhiran: String) -> bool {
+    let n: i64 = panjang_teks(s);
+    let m: i64 = panjang_teks(&akhiran);
+    if m > n {
+        return false;
+    }
+    return potong(s, n - m, n) == akhiran;
+}
+
+fn env_atau(nama: String, bawaan: String) -> String {
+    let v: Option<String> = env_var(nama);
+    if v.is_some() {
+        let isi: String = v.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return bawaan;
+}
+
+// --- Blok heap + mutex -------------------------------------------------
+
+fn baca_i64(blok: i64, offset: i64) -> i64 {
+    let p: *mut i64 = llabs(blok + offset);
+    return *p;
+}
+
+fn tulis_i64(blok: i64, offset: i64, nilai: i64) {
+    let p: *mut i64 = llabs(blok + offset);
+    *p = nilai;
+}
+
+fn blok_baru(jumlah_byte: i64) -> i64 {
+    let p: *mut i64 = calloc(jumlah_byte, 1);
+    if p == null {
+        return 0;
+    }
+    return labs(p);
+}
+
+// Salin teks ke buffer tetap 256 byte di alamat; kosongkan dulu.
+fn simpan_teks(alamat: i64, teks: String) {
+    memset(llabs(alamat), 0, 256);
+    let n: i64 = strlen(teks.clone());
+    if n > 255 {
+        strncpy(llabs(alamat), teks, 255);
+    } else if n > 0 {
+        strncpy(llabs(alamat), teks, n);
+    }
+}
+
+fn ambil_teks(alamat: i64) -> String {
+    if alamat == 0 {
+        return "";
+    }
+    return strdup(llabs(alamat));
+}
+
+fn kunci(state: i64) {
+    pthread_mutex_lock(llabs(state));
+}
+
+fn buka(state: i64) {
+    pthread_mutex_unlock(llabs(state));
+}
+
+// --- Socket ------------------------------------------------------------
+
+fn alamat_teks(s: String) -> i64 {
+    return strncat(s, "", 0);
+}
+
+fn kirim_raw(fd: i64, alamat: i64, panjang: i64) -> bool {
+    let mut terkirim: i64 = 0;
+    while terkirim < panjang {
+        let n: i64 = write(abs(fd),
+            llabs(alamat + terkirim), panjang - terkirim);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn kirim_teks(fd: i64, teks: String) -> bool {
+    let total: i64 = strlen(teks.clone());
+    let dasar: i64 = alamat_teks(teks);
+    return kirim_raw(fd, dasar, total);
+}
+
+fn pasang_batas(fd: i32, detik: i64) {
+    let mut batas: Vec<i64> = [detik, 0];
+    setsockopt(fd, 1, 20, &mut batas[0], 16);
+    setsockopt(fd, 1, 21, &mut batas[0], 16);
+}
+
+// Sambung TCP host:port; -1 bila gagal (tanpa hang panjang:
+// gethostbyname/connect mengikuti batas sistem operasi).
+fn sambung(host: String, port: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memcpy(&mut daftar[0], llabs(ent[3]), 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memcpy(&mut alamat_ip[0], llabs(daftar[0]), 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0
+    ];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+// Socket platform tidak boleh diwarisi proses aplikasi
+// hasil exec (kalau diwarisi, koneksi API tidak pernah EOF
+// dan port platform tetap terikat sesudah server mati).
+fn tutup_saat_exec(fd: i32) {
+    fcntl(fd, 2, 1); // F_SETFD, FD_CLOEXEC
+}
+
+fn dengar(port: i64) -> i32 {
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    tutup_saat_exec(fd);
+    let mut satu: Vec<i64> = [1];
+    setsockopt(fd, 1, 2, &mut satu[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [2 + port_be * 65536, 0];
+    if bind(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    if listen(fd, 128) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+struct HasilBaris {
+    teks: String,
+    status: i64 // 0 putus, 1 baris, 2 timeout
+}
+
+// Baca satu baris (byte demi byte supaya tidak menelan byte
+// sesudahnya); timeout_ms per penantian poll.
+fn baca_baris(fd: i64, timeout_ms: i64) -> HasilBaris {
+    let mut hasil: String = "";
+    loop {
+        let mut pfd: Vec<i64> = [fd + 4294967296];
+        let siap: i32 = poll(&mut pfd[0], 1, abs(timeout_ms));
+        if siap == 0 {
+            return HasilBaris { teks: hasil, status: 2 };
+        }
+        if siap < 0 {
+            return HasilBaris { teks: hasil, status: 0 };
+        }
+        let buf: i64 = blok_baru(8);
+        let n: i64 = recv(abs(fd), llabs(buf), 1, 0);
+        if n <= 0 {
+            free(llabs(buf));
+            return HasilBaris { teks: hasil, status: 0 };
+        }
+        let c: String = strndup(llabs(buf), 1);
+        free(llabs(buf));
+        if c == "\n" {
+            return HasilBaris { teks: trim(hasil), status: 1 };
+        }
+        if c != "\r" {
+            hasil.push_str(c);
+        }
+        if panjang_teks(&hasil) > 8192 {
+            return HasilBaris { teks: hasil, status: 0 };
+        }
+    }
+    return HasilBaris { teks: hasil, status: 0 };
+}
+
+fn byte_raw(alamat: i64, i: i64) -> i64 {
+    let p: *mut i64 = llabs(alamat + (i / 8) * 8);
+    let mut kata: i64 = *p;
+    let mut geser: i64 = 0;
+    while geser < i % 8 {
+        let sisa: i64 = kata % 256;
+        if kata >= 0 {
+            kata = (kata - sisa) / 256;
+        } else if sisa < 0 {
+            kata = kata / 256 - 1 + 72057594037927936;
+        } else {
+            kata = kata / 256 + 72057594037927936;
+        }
+        geser = geser + 1;
+    }
+    let mut b: i64 = kata % 256;
+    if b < 0 {
+        b = b + 256;
+    }
+    return b;
+}
+
+// Indeks sesudah penutup kepala (\r\n\r\n atau \n\n); -1 belum.
+fn akhir_kepala(alamat: i64, panjang: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i + 1 < panjang {
+        if byte_raw(alamat, i) == 10
+            && byte_raw(alamat, i + 1) == 10 {
+            return i + 2;
+        }
+        if i + 3 < panjang && byte_raw(alamat, i) == 13
+            && byte_raw(alamat, i + 1) == 10
+            && byte_raw(alamat, i + 2) == 13
+            && byte_raw(alamat, i + 3) == 10 {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+struct Kepala {
+    ptr: i64,
+    len: i64,
+    akhir: i64, // indeks sesudah baris kosong; -1 tidak ada
+    ok: bool
+}
+
+// Baca awalan (baris pertama sudah terbaca) + sisa kepala
+// mentah sampai baris kosong; byte body yang ikut datang
+// tetap di buffer yang sama (mentah, aman biner).
+fn baca_kepala(fd: i64, awalan: String) -> Kepala {
+    let kapasitas: i64 = 131072;
+    let buf: i64 = blok_baru(kapasitas);
+    if buf == 0 {
+        return Kepala { ptr: 0, len: 0, akhir: 0 - 1,
+            ok: false };
+    }
+    let mut len: i64 = 0;
+    let awal: String = awalan + "\r\n";
+    let n_awal: i64 = strlen(awal.clone());
+    memcpy(llabs(buf), llabs(alamat_teks(awal)), n_awal);
+    len = n_awal;
+    let mulai: i64 = time_ms();
+    loop {
+        let akhir: i64 = akhir_kepala(buf, len);
+        if akhir >= 0 {
+            return Kepala { ptr: buf, len: len,
+                akhir: akhir, ok: true };
+        }
+        if len >= kapasitas - 8192
+            || time_ms() - mulai > 15000 {
+            return Kepala { ptr: buf, len: len,
+                akhir: 0 - 1, ok: len > n_awal };
+        }
+        let mut pfd: Vec<i64> = [fd + 4294967296];
+        let siap: i32 = poll(&mut pfd[0], 1, 1000);
+        if siap < 0 {
+            return Kepala { ptr: buf, len: len,
+                akhir: 0 - 1, ok: false };
+        }
+        if siap > 0 {
+            let n: i64 = recv(abs(fd), llabs(buf + len),
+                8192, 0);
+            if n <= 0 {
+                return Kepala { ptr: buf, len: len,
+                    akhir: akhir_kepala(buf, len),
+                    ok: len > n_awal };
+            }
+            len = len + n;
+        }
+    }
+    return Kepala { ptr: buf, len: len, akhir: 0 - 1,
+        ok: false };
+}
+
+// Teruskan byte dua arah begitu datang (streaming).
+// state/slot >= 0: hitung bandwidth + tegakkan batas.
+// Berhenti bila kedua arah EOF, idle > 300 detik, atau
+// batas bandwidth terlampaui.
+fn relay(fd_a: i64, fd_b: i64, state: i64, slot: i64) {
+    let buf: i64 = blok_baru(16384);
+    if buf == 0 {
+        return;
+    }
+    let mut a_hidup: bool = true;
+    let mut b_hidup: bool = true;
+    let mut aktivitas: i64 = time_ms();
+    while a_hidup || b_hidup {
+        if time_ms() - aktivitas > 300000 {
+            break;
+        }
+        if state != 0 && slot >= 0 {
+            kunci(state);
+            let slot_ptr: i64 = baca_i64(state, 104)
+                + slot * 128;
+            let total: i64 = baca_i64(slot_ptr, 24);
+            let batas: i64 = baca_i64(state, 72);
+            buka(state);
+            if batas > 0 && total > batas {
+                break;
+            }
+        }
+        let mut pfd: Vec<i64> = [0, 0];
+        if a_hidup {
+            pfd.set(0, fd_a + 4294967296);
+        } else {
+            pfd.set(0, 0 - 1);
+        }
+        if b_hidup {
+            pfd.set(1, fd_b + 4294967296);
+        } else {
+            pfd.set(1, 0 - 1);
+        }
+        let siap: i32 = poll(&mut pfd[0], 2, 1000);
+        if siap < 0 {
+            break;
+        }
+        if siap == 0 {
+            continue;
+        }
+        let mut arah: i64 = 0;
+        while arah < 2 {
+            let kejadian: i64 = (pfd[arah] / 281474976710656)
+                % 65536;
+            if kejadian != 0 {
+                let dari: i64 = if arah == 0 { fd_a } else { fd_b };
+                let ke: i64 = if arah == 0 { fd_b } else { fd_a };
+                let n: i64 = recv(abs(dari), llabs(buf),
+                    16384, 0);
+                if n <= 0 {
+                    if arah == 0 {
+                        a_hidup = false;
+                    } else {
+                        b_hidup = false;
+                    }
+                    shutdown(abs(ke), 1);
+                } else {
+                    aktivitas = time_ms();
+                    if state != 0 && slot >= 0 {
+                        kunci(state);
+                        let slot_ptr: i64 =
+                            baca_i64(state, 104) + slot * 128;
+                        tulis_i64(slot_ptr, 24,
+                            baca_i64(slot_ptr, 24) + n);
+                        buka(state);
+                    }
+                    if !kirim_raw(ke, buf, n) {
+                        if arah == 0 {
+                            b_hidup = false;
+                        } else {
+                            a_hidup = false;
+                        }
+                        shutdown(abs(dari), 1);
+                    }
+                }
+            }
+            arah = arah + 1;
+        }
+    }
+    free(llabs(buf));
+}
+
+fn kirim_respons(fd: i64, status: i64, tipe: String,
+        isi: String) {
+    let mut alasan: String = "OK";
+    if status == 400 { alasan = "Bad Request"; }
+    if status == 401 { alasan = "Unauthorized"; }
+    if status == 403 { alasan = "Forbidden"; }
+    if status == 409 { alasan = "Conflict"; }
+    if status == 500 { alasan = "Internal Server Error"; }
+    if status == 404 { alasan = "Not Found"; }
+    if status == 410 { alasan = "Gone"; }
+    if status == 429 { alasan = "Too Many Requests"; }
+    if status == 502 { alasan = "Bad Gateway"; }
+    let mut kepala: String = "HTTP/1.1 " + to_string(status)
+        + " " + alasan + "\r\n";
+    kepala.push_str("Content-Type: " + tipe + "\r\n");
+    kepala.push_str("Content-Length: "
+        + to_string(strlen(isi.clone())) + "\r\n");
+    kepala.push_str("X-Content-Type-Options: nosniff\r\n");
+    kepala.push_str("Connection: close\r\n\r\n");
+    kirim_teks(fd, kepala);
+    kirim_teks(fd, isi);
+}
+
+
+// --- Util deploy -------------------------------------------------------
+
+fn kutip_shell(s: String) -> String {
+    let mut hasil: String = "'";
+    let cs: Vec<char> = chars(s);
+    let mut i: i64 = 0;
+    while i < ke_i64(cs.len()) {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+fn dir_dari(path: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut i: i64 = ke_i64(cs.len());
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            if i == 0 {
+                return "/";
+            }
+            return potong(&path, 0, i);
+        }
+    }
+    return "";
+}
+
+fn nama_dari(path: String) -> String {
+    let mut bersih: String = path.clone();
+    while panjang_teks(&bersih) > 1
+            && berakhir_dengan(&bersih, "/") {
+        bersih = potong(&bersih, 0, panjang_teks(&bersih) - 1);
+    }
+    let cs: Vec<char> = chars(bersih.clone());
+    let mut i: i64 = ke_i64(cs.len());
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            return potong(&bersih, i + 1,
+                panjang_teks(&bersih));
+        }
+    }
+    return bersih;
+}
+
+fn tanpa_garis_akhir(dir: String) -> String {
+    let mut hasil: String = dir;
+    while panjang_teks(&hasil) > 1
+            && berakhir_dengan(&hasil, "/") {
+        hasil = potong(&hasil, 0, panjang_teks(&hasil) - 1);
+    }
+    return hasil;
+}
+
+// Nilai `kunci = "nilai"` / `kunci = nilai` di dzeck.toml;
+// bagian [deploy]/[proyek] tidak dibedakan (kunci unik).
+fn toml_nilai(dir: String, kunci: String) -> String {
+    let isi: String = read_file(dir.clone() + "/dzeck.toml")
+        .unwrap_or("");
+    let baris: Vec<String> = split(isi, "\n");
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < ke_i64(baris.len()) {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with(kunci.clone()) {
+            let sama: i64 = cari(&t, "=", 0);
+            if sama >= 0 {
+                let mut nilai: String = trim(potong(&t,
+                    sama + 1, panjang_teks(&t)));
+                if nilai.starts_with("\"")
+                        && berakhir_dengan(&nilai, "\"")
+                        && panjang_teks(&nilai) >= 2 {
+                    nilai = potong(&nilai, 1,
+                        panjang_teks(&nilai) - 1);
+                }
+                // [deploy] nama menimpa [proyek] nama bila
+                // kunci yang dicari "nama" dan muncul lagi.
+                hasil = nilai;
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Meta kunci=nilai per baris (berkas platform).
+fn meta_nilai(isi: &String, kunci: String) -> String {
+    let baris: Vec<String> = split(isi.clone(), "\n");
+    let mut i: i64 = 0;
+    while i < ke_i64(baris.len()) {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with(kunci.clone() + "=") {
+            return potong(&t, panjang_teks(&kunci) + 1,
+                panjang_teks(&t));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn daftar_dir(path: String) -> Vec<String> {
+    let keluaran: String = run_command("ls -1 "
+        + kutip_shell(path) + " 2>/dev/null");
+    let baris: Vec<String> = split(keluaran, "\n");
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: i64 = 0;
+    while i < ke_i64(baris.len()) {
+        let t: String = trim(baris[i].clone());
+        if t != "" {
+            hasil.push(t);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    if c >= '0' && c <= '9' {
+        return parse_i64(to_string(c)).unwrap_or(0);
+    }
+    let huruf: String = "abcdef";
+    let cs: Vec<char> = chars(huruf);
+    let mut i: i64 = 0;
+    while i < 6 {
+        if cs[i] == c {
+            return 10 + i;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Enkripsi sederhana env: XOR keystream SHA-256(kunci:
+// nonce:blok). Bukan AES-GCM; tujuannya env tidak lewat /
+// tersimpan sebagai teks polos. Integritas dicek hash
+// terpisah oleh pemanggil.
+fn sandi_env(teks: String, kunci: String,
+        nonce: String) -> String {
+    let byte: Vec<i64> = byte_teks_dari(teks);
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < ke_i64(byte.len()) {
+        if i % 32 == 0 {
+            // blok keystream baru dihitung di bawah per byte
+            // lewat cache sederhana: hitung ulang per blok
+            // dengan menyimpan hex di variabel luar tidak
+            // bisa, jadi hitung per byte dari bloknya.
+        }
+        let blok: i64 = i / 32;
+        let hex: String = sha256::hex(kunci.clone() + ":"
+            + nonce.clone() + ":" + to_string(blok));
+        let hcs: Vec<char> = chars(hex);
+        let pos: i64 = (i % 32) * 2;
+        let k: i64 = nilai_hex(hcs[pos]) * 16
+            + nilai_hex(hcs[pos + 1]);
+        hasil.push(xor_byte(byte[i], k));
+        i = i + 1;
+    }
+    let b: bytes::Bytes = bytes::dari_daftar(&hasil);
+    return base64::encode(&b);
+}
+
+fn xor_byte(a: i64, b: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut bit: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    while bit < 256 {
+        if (x % 2) != (y % 2) {
+            hasil = hasil + bit;
+        }
+        x = x / 2;
+        y = y / 2;
+        bit = bit * 2;
+    }
+    return hasil;
+}
+
+fn byte_teks_dari(s: String) -> Vec<i64> {
+    // Byte UTF-8 lewat buffer mentah (String berakhir NUL).
+    let n: i64 = strlen(s.clone());
+    let dasar: i64 = alamat_teks(s);
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < n {
+        hasil.push(byte_raw(dasar, i));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn teks_dari_byte_daftar(byte: Vec<i64>) -> String {
+    let b: bytes::Bytes = bytes::dari_daftar(&byte);
+    return b.ke_string();
+}
+
+fn buka_env(sandi_b64: String, kunci: String,
+        nonce: String) -> String {
+    let hasil: bytes::Hasil = base64::decode(&sandi_b64);
+    if hasil.galat != "" {
+        return "";
+    }
+    let byte: Vec<i64> = hasil.data.ke_daftar();
+    let mut keluar: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < ke_i64(byte.len()) {
+        let blok: i64 = i / 32;
+        let hex: String = sha256::hex(kunci.clone() + ":"
+            + nonce.clone() + ":" + to_string(blok));
+        let hcs: Vec<char> = chars(hex);
+        let pos: i64 = (i % 32) * 2;
+        let k: i64 = nilai_hex(hcs[pos]) * 16
+            + nilai_hex(hcs[pos + 1]);
+        keluar.push(xor_byte(byte[i], k));
+        i = i + 1;
+    }
+    return teks_dari_byte_daftar(keluar);
+}
+
+fn kunci_env_valid(kunci: &String) -> bool {
+    let n: i64 = panjang_teks(kunci);
+    if n < 1 || n > 128 {
+        return false;
+    }
+    let cs: Vec<char> = chars(kunci.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        let ok: bool = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '_';
+        if !ok {
+            return false;
+        }
+        if i == 0 && c >= '0' && c <= '9' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Kepala HTTP: nilai header (nama huruf kecil), "" bila absen.
+fn ambil_header(teks_kepala: &String, nama: String) -> String {
+    let baris: Vec<String> = split(teks_kepala.clone(), "\n");
+    let mut i: i64 = 0;
+    while i < ke_i64(baris.len()) {
+        let t: String = trim(baris[i].clone());
+        if lower(t.clone()).starts_with(nama.clone() + ":") {
+            return trim(potong(&t, panjang_teks(&nama) + 1,
+                panjang_teks(&t)));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Baca body sesudah kepala sampai Content-Length penuh.
+fn baca_body(fd: i64, kepala_ptr: i64, kepala_len: i64,
+        kepala_akhir: i64, panjang_isi: i64) -> String {
+    let mut body: String = "";
+    if kepala_akhir > 0 && kepala_len > kepala_akhir {
+        let sisa: i64 = kepala_len - kepala_akhir;
+        body = strndup(llabs(kepala_ptr + kepala_akhir), sisa);
+    }
+    let mulai: i64 = time_ms();
+    while strlen(body.clone()) < panjang_isi
+            && time_ms() - mulai < 30000 {
+        let mut pfd: Vec<i64> = [fd + 4294967296];
+        let siap: i32 = poll(&mut pfd[0], 1, 1000);
+        if siap < 0 {
+            break;
+        }
+        if siap > 0 {
+            let buf: i64 = blok_baru(65536);
+            let mau: i64 = panjang_isi - strlen(body.clone());
+            let mut ambil: i64 = 65536;
+            if mau < ambil {
+                ambil = mau;
+            }
+            let n: i64 = recv(abs(fd), llabs(buf), ambil, 0);
+            if n <= 0 {
+                free(llabs(buf));
+                break;
+            }
+            body.push_str(strndup(llabs(buf), n));
+            free(llabs(buf));
+        }
+    }
+    return body;
+}
+
+fn kirim_galat(fd: i64, status: i64, pesan: String) {
+    let mut isi: String = "{\"error\":\"";
+    isi.push_str(json_escape(pesan));
+    isi.push_str("\"}");
+    kirim_respons(fd, status, "application/json", isi);
+}
+
+// --- Platform (server) -------------------------------------------------
+// State: 0 mutex, 48 data*, 56 domain*, 64 skema*, 72 port,
+// 80 token_daftar*, 88 registry*, 96 port_awal, 104 slot*.
+// Slot (stride 256, 64 slot): 0 aktif, 8 pid, 16 port,
+// 24 app*, 32 nama*, 40 pemilik*, 48 rilis*, 56 mode*,
+// 64 url*.
+
+fn slot_ptr(state: i64, i: i64) -> i64 {
+    return baca_i64(state, 104) + i * 256;
+}
+
+fn data_dir(state: i64) -> String {
+    return ambil_teks(baca_i64(state, 48));
+}
+
+fn url_app(state: i64, label: String) -> String {
+    let domain: String = ambil_teks(baca_i64(state, 56));
+    let skema: String = ambil_teks(baca_i64(state, 64));
+    let port: i64 = baca_i64(state, 72);
+    let mut url: String = skema.clone() + "://" + label
+        + "." + domain;
+    let port_bawaan: bool = (skema == "https" && port == 443)
+        || (skema == "http" && port == 80);
+    if !port_bawaan {
+        url.push_str(":");
+        url.push_str(to_string(port));
+    }
+    url.push_str("/");
+    return url;
+}
+
+fn label_slot(state: i64, i: i64) -> String {
+    let sp: i64 = slot_ptr(state, i);
+    let app: String = ambil_teks(baca_i64(sp, 24));
+    if ambil_teks(baca_i64(sp, 56)) == "pratinjau" {
+        return app + "-" + ambil_teks(baca_i64(sp, 48));
+    }
+    return app;
+}
+
+// Wajib mutex terkunci. Slot produksi/pratinjau app+mode.
+fn cari_slot(state: i64, app: String, mode: String,
+        rilis: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < 64 {
+        let sp: i64 = slot_ptr(state, i);
+        if baca_i64(sp, 0) == 1
+                && ambil_teks(baca_i64(sp, 24)) == app.clone()
+                && ambil_teks(baca_i64(sp, 56)) == mode.clone()
+                && (mode == "produksi"
+                    || ambil_teks(baca_i64(sp, 48))
+                        == rilis.clone()) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn slot_kosong(state: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < 64 {
+        if baca_i64(slot_ptr(state, i), 0) == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn port_bebas(state: i64) -> i64 {
+    let awal: i64 = baca_i64(state, 96);
+    let mut port: i64 = awal;
+    while port < awal + 500 {
+        let mut dipakai: bool = false;
+        kunci(state);
+        let mut i: i64 = 0;
+        while i < 64 {
+            let sp: i64 = slot_ptr(state, i);
+            if baca_i64(sp, 0) == 1
+                    && baca_i64(sp, 16) == port {
+                dipakai = true;
+            }
+            i = i + 1;
+        }
+        buka(state);
+        if !dipakai {
+            let fd: i32 = sambung("127.0.0.1", port);
+            if fd < 0 {
+                return port;
+            }
+            close(fd);
+        }
+        port = port + 1;
+    }
+    return 0 - 1;
+}
+
+fn proses_hidup(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let hasil: String = trim(run_command("kill -0 "
+        + to_string(pid) + " 2>/dev/null; echo $?"));
+    return hasil == "0";
+}
+
+fn hentikan_proses(pid: i64) {
+    if pid > 0 {
+        run_command("kill " + to_string(pid)
+            + " 2>/dev/null; sleep 0.3; kill -9 "
+            + to_string(pid) + " 2>/dev/null; echo ok");
+    }
+}
+
+// Jalankan binary rilis dengan PORT + env aplikasi.
+// Keluaran app ke <rilis>/log.txt. Kembalikan pid (0 gagal).
+fn jalankan_rilis(dir_rilis: String, port: i64,
+        env_teks: String) -> i64 {
+    let mut perintah: String = "cd "
+        + kutip_shell(dir_rilis.clone())
+        + " && PORT=" + to_string(port);
+    let baris: Vec<String> = split(env_teks, "\n");
+    let mut i: i64 = 0;
+    while i < ke_i64(baris.len()) {
+        let t: String = trim(baris[i].clone());
+        let sama: i64 = cari(&t, "=", 0);
+        if sama > 0 {
+            let kunci_nama: String = potong(&t, 0, sama);
+            let nilai: String = potong(&t, sama + 1,
+                panjang_teks(&t));
+            if kunci_env_valid(&kunci_nama)
+                    && kunci_nama != "PORT" {
+                perintah.push_str(" ");
+                perintah.push_str(kunci_nama);
+                perintah.push_str("=");
+                perintah.push_str(kutip_shell(nilai));
+            }
+        }
+        i = i + 1;
+    }
+    perintah.push_str(" ./binary >> log.txt 2>&1 </dev/null"
+        + " & echo $!");
+    let pid: i64 = parse_i64(trim(run_command(perintah)))
+        .unwrap_or(0);
+    return pid;
+}
+
+// Sehat = menjawab HTTP apa pun di /healthz (404 pun bukti
+// server mendengar; app acuan menjawab 200).
+fn tunggu_sehat(port: i64, pid: i64) -> bool {
+    let mut coba: i64 = 0;
+    while coba < 50 {
+        if !proses_hidup(pid) {
+            return false;
+        }
+        let fd: i32 = sambung("127.0.0.1", port);
+        if fd >= 0 {
+            kirim_teks(fd, "GET /healthz HTTP/1.0\r\n"
+                + "Host: 127.0.0.1\r\n\r\n");
+            let mut pfd: Vec<i64> = [fd + 4294967296];
+            let siap: i32 = poll(&mut pfd[0], 1, 500);
+            if siap > 0 {
+                let buf: i64 = blok_baru(4096);
+                let n: i64 = recv(fd, llabs(buf), 4096, 0);
+                free(llabs(buf));
+                close(fd);
+                if n > 0 {
+                    return true;
+                }
+            } else {
+                close(fd);
+            }
+        }
+        sleep_ms(200);
+        coba = coba + 1;
+    }
+    return false;
+}
+
+// Env rilis dari disk: sandi:<nonce>:<b64> (kunci platform)
+// atau polos:<teks>. "" bila tidak bisa didekode.
+fn env_dari_disk(dir_rilis: String) -> String {
+    let isi: String = read_file(dir_rilis + "/env.txt")
+        .unwrap_or("");
+    if isi.starts_with("sandi:") {
+        let kunci_platform: String =
+            env_atau("DZECK_DEPLOY_KUNCI", "");
+        if kunci_platform == "" {
+            return "";
+        }
+        let sisa: String = potong(&isi, 6, panjang_teks(&isi));
+        let titik: i64 = cari(&sisa, ":", 0);
+        if titik < 0 {
+            return "";
+        }
+        let nonce: String = potong(&sisa, 0, titik);
+        let sandi: String = trim(potong(&sisa, titik + 1,
+            panjang_teks(&sisa)));
+        return buka_env(sandi, kunci_platform, nonce);
+    }
+    if isi.starts_with("polos:") {
+        return potong(&isi, 6, panjang_teks(&isi));
+    }
+    return "";
+}
+
+fn simpan_env_disk(dir_rilis: String, env_teks: String) {
+    let kunci_platform: String =
+        env_atau("DZECK_DEPLOY_KUNCI", "");
+    if kunci_platform != "" {
+        let nonce: String = auth::token_acak(8);
+        write_file(dir_rilis.clone() + "/env.txt",
+            "sandi:" + nonce.clone() + ":"
+            + sandi_env(env_teks, kunci_platform, nonce)
+            + "\n");
+    } else {
+        write_file(dir_rilis.clone() + "/env.txt",
+            "polos:" + env_teks);
+    }
+    run_command("chmod 600 "
+        + kutip_shell(dir_rilis + "/env.txt"));
+}
+
+// Aktifkan rilis di slot (produksi menggantikan proses lama
+// di port yang sama; pratinjau slot+port sendiri).
+// Mengembalikan "" bila sehat, selain itu pesan galat.
+fn aktifkan_rilis(state: i64, app: String, nama: String,
+        pemilik: String, rilis: String, mode: String,
+        env_teks: String) -> String {
+    let dir_rilis: String = data_dir(state) + "/apps/"
+        + app.clone() + "/releases/" + rilis.clone();
+    kunci(state);
+    let mut slot: i64 = cari_slot(state, app.clone(),
+        mode.clone(), rilis.clone());
+    let mut port: i64 = 0;
+    let mut pid_lama: i64 = 0;
+    if slot >= 0 {
+        port = baca_i64(slot_ptr(state, slot), 16);
+        pid_lama = baca_i64(slot_ptr(state, slot), 8);
+    }
+    buka(state);
+    if slot < 0 {
+        port = port_bebas(state);
+        if port < 0 {
+            return "tidak ada port bebas di platform";
+        }
+        kunci(state);
+        slot = slot_kosong(state);
+        if slot >= 0 {
+            let sp: i64 = slot_ptr(state, slot);
+            tulis_i64(sp, 0, 1);
+            tulis_i64(sp, 8, 0);
+            tulis_i64(sp, 16, port);
+            simpan_teks(baca_i64(sp, 24), app.clone());
+            simpan_teks(baca_i64(sp, 32), nama.clone());
+            simpan_teks(baca_i64(sp, 40), pemilik.clone());
+            simpan_teks(baca_i64(sp, 48), rilis.clone());
+            simpan_teks(baca_i64(sp, 56), mode.clone());
+        }
+        buka(state);
+        if slot < 0 {
+            return "platform penuh (64 aplikasi/rilis aktif)";
+        }
+    }
+    if pid_lama > 0 {
+        hentikan_proses(pid_lama);
+    }
+    let pid: i64 = jalankan_rilis(dir_rilis.clone(), port,
+        env_teks);
+    if pid <= 0 || !tunggu_sehat(port, pid) {
+        if pid > 0 {
+            hentikan_proses(pid);
+        }
+        kunci(state);
+        let sp: i64 = slot_ptr(state, slot);
+        tulis_i64(sp, 8, 0);
+        buka(state);
+        return "aplikasi gagal start/sehat di port "
+            + to_string(port) + " (lihat log-deploy)";
+    }
+    kunci(state);
+    let sp2: i64 = slot_ptr(state, slot);
+    tulis_i64(sp2, 0, 1);
+    tulis_i64(sp2, 8, pid);
+    tulis_i64(sp2, 16, port);
+    simpan_teks(baca_i64(sp2, 32), nama.clone());
+    simpan_teks(baca_i64(sp2, 40), pemilik.clone());
+    simpan_teks(baca_i64(sp2, 48), rilis.clone());
+    simpan_teks(baca_i64(sp2, 56), mode.clone());
+    let label: String = label_slot(state, slot);
+    simpan_teks(baca_i64(sp2, 64), url_app(state, label));
+    buka(state);
+    return "";
+}
+
+fn url_slot(state: i64, app: String, mode: String,
+        rilis: String) -> String {
+    kunci(state);
+    let slot: i64 = cari_slot(state, app, mode, rilis);
+    let mut url: String = "";
+    if slot >= 0 {
+        url = ambil_teks(baca_i64(slot_ptr(state, slot), 64));
+    }
+    buka(state);
+    return url;
+}
+
+// Muat aplikasi persisten dari disk saat server start.
+fn muat_dari_disk(state: i64) {
+    let apps: Vec<String> = daftar_dir(data_dir(state)
+        + "/apps");
+    let mut i: i64 = 0;
+    while i < ke_i64(apps.len()) {
+        let app: String = apps[i].clone();
+        let dir_app: String = data_dir(state) + "/apps/"
+            + app.clone();
+        let meta: String = read_file(dir_app.clone()
+            + "/meta.txt").unwrap_or("");
+        let nama: String = meta_nilai(&meta, "nama");
+        let pemilik: String = meta_nilai(&meta, "pemilik");
+        let produksi: String = meta_nilai(&meta, "produksi");
+        if nama != "" && produksi != "" {
+            let dir_rilis: String = dir_app.clone()
+                + "/releases/" + produksi.clone();
+            if file_exists(dir_rilis.clone() + "/binary") {
+                let galat: String = aktifkan_rilis(state,
+                    app.clone(), nama.clone(), pemilik.clone(),
+                    produksi.clone(), "produksi",
+                    env_dari_disk(dir_rilis));
+                if galat != "" {
+                    cetak("[deploy-server] gagal memuat "
+                        + app.clone() + ": " + galat);
+                } else {
+                    cetak("[deploy-server] dimuat "
+                        + url_slot(state, app.clone(),
+                            "produksi", produksi.clone()));
+                }
+            }
+        }
+        // Pratinjau yang pernah dideploy ikut dihidupkan.
+        let rilis_list: Vec<String> = daftar_dir(dir_app.clone()
+            + "/releases");
+        let mut j: i64 = 0;
+        while j < ke_i64(rilis_list.len()) {
+            let rilis: String = rilis_list[j].clone();
+            let dir_rilis2: String = dir_app.clone()
+                + "/releases/" + rilis.clone();
+            let meta_rilis: String = read_file(dir_rilis2.clone()
+                + "/meta.txt").unwrap_or("");
+            if meta_nilai(&meta_rilis, "mode") == "pratinjau"
+                    && file_exists(dir_rilis2.clone()
+                        + "/binary") {
+                aktifkan_rilis(state, app.clone(), nama.clone(),
+                    pemilik.clone(), rilis.clone(),
+                    "pratinjau", env_dari_disk(dir_rilis2));
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// --- Autentikasi + API -------------------------------------------------
+
+fn pemilik_dari_token(state: i64, token: String) -> String {
+    if token == "" {
+        return "";
+    }
+    let registry: String = ambil_teks(baca_i64(state, 88));
+    if registry != "" {
+        let respons: String = http::kirim_dengan_header(
+            registry + "/saya", "GET", "", "",
+            "Authorization: Bearer " + token);
+        if respons == ""
+                || http::status_dari_respons(&respons) != 200 {
+            return "";
+        }
+        let body: String = http::body_dari_respons(&respons);
+        let data: json::Json = json::parse(&body);
+        return json::sebagai_teks(json::field(&data, "nama"));
+    }
+    let daftar: String = ambil_teks(baca_i64(state, 80));
+    let token_list: Vec<String> = split(daftar, ",");
+    let mut i: i64 = 0;
+    while i < ke_i64(token_list.len()) {
+        let t: String = trim(token_list[i].clone());
+        if t != "" && auth::sama_konstan(&t, &token) {
+            let hash: String = sha256::hex(token.clone());
+            return "token-" + potong(&hash, 0, 8);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn param_query(query: &String, nama: String) -> String {
+    let pasangan: Vec<String> = split(query.clone(), "&");
+    let mut i: i64 = 0;
+    while i < ke_i64(pasangan.len()) {
+        let sama: i64 = cari(&pasangan[i], "=", 0);
+        if sama > 0 && potong(&pasangan[i], 0, sama) == nama.clone() {
+            return potong(&pasangan[i], sama + 1,
+                panjang_teks(&pasangan[i]));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn id_aman(s: &String) -> bool {
+    let n: i64 = panjang_teks(s);
+    if n < 1 || n > 64 {
+        return false;
+    }
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '-';
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn json_teks(data: &json::Json, kunci: String) -> String {
+    return json::sebagai_teks(json::field(data, kunci));
+}
+
+fn tangani_mulai(state: i64, fd: i64, pemilik: String,
+        body: String) {
+    let data: json::Json = json::parse(&body);
+    let nama: String = json_teks(&data, "nama");
+    let mut mode: String = json_teks(&data, "mode");
+    if mode == "" {
+        mode = "produksi";
+    }
+    let ukuran: i64 = json::sebagai_bulat(
+        json::field(&data, "ukuran"));
+    let sha: String = json_teks(&data, "sha256");
+    if !sub_valid(&nama) {
+        kirim_galat(fd, 400, "nama aplikasi tidak sah: "
+            + "pakai ^[a-z0-9-]{1,40}$ (mis. situs-saya)");
+        return;
+    }
+    if mode != "produksi" && mode != "pratinjau" {
+        kirim_galat(fd, 400,
+            "mode harus produksi atau pratinjau");
+        return;
+    }
+    if ukuran < 1 || ukuran > 67108864 {
+        kirim_galat(fd, 400,
+            "ukuran binary harus 1 byte..64 MiB");
+        return;
+    }
+    if panjang_teks(&sha) != 64 {
+        kirim_galat(fd, 400, "sha256 binary tidak sah");
+        return;
+    }
+    let hash_app: String = sha256::hex(pemilik.clone()
+        + ":" + nama.clone());
+    let app: String = nama.clone() + "-"
+        + potong(&hash_app, 0, 6);
+    let hash_unggah: String = sha256::hex(pemilik.clone()
+        + ":" + nama.clone() + ":" + mode.clone() + ":"
+        + sha.clone());
+    let id: String = potong(&hash_unggah, 0, 16);
+    let dir_unggah: String = data_dir(state) + "/unggah/"
+        + id.clone();
+    run_command("mkdir -p " + kutip_shell(dir_unggah.clone()));
+    let mut meta: String = "nama=" + nama.clone() + "\n";
+    meta.push_str("mode=" + mode.clone() + "\n");
+    meta.push_str("pemilik=" + pemilik.clone() + "\n");
+    meta.push_str("app=" + app.clone() + "\n");
+    meta.push_str("ukuran=" + to_string(ukuran) + "\n");
+    meta.push_str("sha256=" + sha.clone() + "\n");
+    meta.push_str("env_nonce="
+        + json_teks(&data, "env_nonce") + "\n");
+    meta.push_str("env_sandi="
+        + json_teks(&data, "env_sandi") + "\n");
+    meta.push_str("env_sha=" + json_teks(&data, "env_sha")
+        + "\n");
+    write_file(dir_unggah.clone() + "/meta.txt", meta);
+    let jumlah_chunk: i64 = (ukuran + 16383) / 16384;
+    let mut sudah: String = "";
+    let mut i: i64 = 0;
+    while i < jumlah_chunk {
+        if file_exists(dir_unggah.clone() + "/chunk-"
+                + to_string(i) + ".bin") {
+            if sudah != "" {
+                sudah.push_str(",");
+            }
+            sudah.push_str(to_string(i));
+        }
+        i = i + 1;
+    }
+    let mut isi: String = "{\"id\":\"" + id + "\"";
+    isi.push_str(",\"app\":\"");
+    isi.push_str(app);
+    isi.push_str("\",\"chunk\":16384,\"jumlah_chunk\":");
+    isi.push_str(to_string(jumlah_chunk));
+    isi.push_str(",\"sudah\":[");
+    isi.push_str(sudah);
+    isi.push_str("]}");
+    kirim_respons(fd, 200, "application/json", isi);
+}
+
+fn tangani_chunk(state: i64, fd: i64, pemilik: String,
+        query: String, body: String) {
+    let id: String = param_query(&query, "id");
+    let indeks: i64 = parse_i64(param_query(&query, "i"))
+        .unwrap_or(0 - 1);
+    if !id_aman(&id) || indeks < 0 {
+        kirim_galat(fd, 400, "id/indeks chunk tidak sah");
+        return;
+    }
+    let dir_unggah: String = data_dir(state) + "/unggah/"
+        + id.clone();
+    let meta: String = read_file(dir_unggah.clone()
+        + "/meta.txt").unwrap_or("");
+    if meta == "" || meta_nilai(&meta, "pemilik") != pemilik {
+        kirim_galat(fd, 404,
+            "unggahan tidak ditemukan; mulai ulang deploy");
+        return;
+    }
+    let ukuran: i64 = parse_i64(meta_nilai(&meta, "ukuran"))
+        .unwrap_or(0);
+    let jumlah_chunk: i64 = (ukuran + 16383) / 16384;
+    if indeks >= jumlah_chunk {
+        kirim_galat(fd, 400, "indeks chunk di luar jangkauan");
+        return;
+    }
+    let hasil: bytes::Hasil = base64::decode(&body);
+    if hasil.galat != "" {
+        kirim_galat(fd, 400,
+            "chunk bukan base64 yang sah: " + hasil.galat);
+        return;
+    }
+    let mut harap: i64 = 16384;
+    if indeks == jumlah_chunk - 1 {
+        harap = ukuran - indeks * 16384;
+    }
+    if hasil.data.panjang() != harap {
+        kirim_galat(fd, 400, "ukuran chunk salah: dapat "
+            + to_string(hasil.data.panjang()) + ", harap "
+            + to_string(harap));
+        return;
+    }
+    if !hasil.data.tulis_ke_berkas(dir_unggah.clone()
+            + "/chunk-" + to_string(indeks) + ".bin") {
+        kirim_galat(fd, 500, "gagal menyimpan chunk");
+        return;
+    }
+    kirim_respons(fd, 200, "application/json",
+        "{\"ok\":true,\"chunk\":" + to_string(indeks) + "}");
+}
+
+fn tulis_meta_app(state: i64, app: String, nama: String,
+        pemilik: String, produksi: String,
+        sebelumnya: String) {
+    let dir_app: String = data_dir(state) + "/apps/"
+        + app.clone();
+    run_command("mkdir -p " + kutip_shell(dir_app.clone()
+        + "/releases"));
+    let mut meta: String = "nama=" + nama + "\n";
+    meta.push_str("pemilik=" + pemilik + "\n");
+    meta.push_str("produksi=" + produksi + "\n");
+    meta.push_str("sebelumnya=" + sebelumnya + "\n");
+    write_file(dir_app + "/meta.txt", meta);
+}
+
+fn tangani_selesai(state: i64, fd: i64, pemilik: String,
+        token: String, query: String) {
+    let id: String = param_query(&query, "id");
+    if !id_aman(&id) {
+        kirim_galat(fd, 400, "id unggahan tidak sah");
+        return;
+    }
+    let dir_unggah: String = data_dir(state) + "/unggah/"
+        + id.clone();
+    let meta: String = read_file(dir_unggah.clone()
+        + "/meta.txt").unwrap_or("");
+    if meta == "" || meta_nilai(&meta, "pemilik") != pemilik {
+        kirim_galat(fd, 404,
+            "unggahan tidak ditemukan; mulai ulang deploy");
+        return;
+    }
+    let nama: String = meta_nilai(&meta, "nama");
+    let mode: String = meta_nilai(&meta, "mode");
+    let app: String = meta_nilai(&meta, "app");
+    let ukuran: i64 = parse_i64(meta_nilai(&meta, "ukuran"))
+        .unwrap_or(0);
+    let sha: String = meta_nilai(&meta, "sha256");
+    let jumlah_chunk: i64 = (ukuran + 16383) / 16384;
+    let mut gabung: bytes::Bytes = bytes::baru();
+    let mut i: i64 = 0;
+    while i < jumlah_chunk {
+        let bagian: bytes::Hasil = bytes::baca_berkas(
+            dir_unggah.clone() + "/chunk-" + to_string(i)
+            + ".bin");
+        if bagian.galat != "" {
+            kirim_galat(fd, 409, "chunk " + to_string(i)
+                + " belum terunggah; jalankan deploy lagi "
+                + "(resume)");
+            return;
+        }
+        gabung.push_bytes(&bagian.data);
+        i = i + 1;
+    }
+    if gabung.panjang() != ukuran {
+        kirim_galat(fd, 400, "ukuran hasil gabungan salah");
+        return;
+    }
+    let mut penghitung: sha256::Sha256 = sha256::baru();
+    penghitung.tambah(gabung.ke_daftar());
+    if penghitung.hex_selesai() != sha {
+        kirim_galat(fd, 400,
+            "sha256 binary tidak cocok; unggah ulang");
+        return;
+    }
+    // Dekode env dengan token login klien.
+    let env_nonce: String = meta_nilai(&meta, "env_nonce");
+    let env_sandi: String = meta_nilai(&meta, "env_sandi");
+    let env_sha: String = meta_nilai(&meta, "env_sha");
+    let mut env_teks: String = "";
+    if env_sandi != "" {
+        env_teks = buka_env(env_sandi, token.clone(),
+            env_nonce);
+        if sha256::hex(env_teks.clone()) != env_sha {
+            kirim_galat(fd, 400, "env tidak bisa didekode "
+                + "(token berubah sejak unggah?)");
+            return;
+        }
+    }
+    let acak_rilis: String = auth::token_acak(8);
+    let rilis: String = "r" + potong(&acak_rilis, 0, 8);
+    let dir_app: String = data_dir(state) + "/apps/"
+        + app.clone();
+    let dir_rilis: String = dir_app.clone() + "/releases/"
+        + rilis.clone();
+    run_command("mkdir -p " + kutip_shell(dir_rilis.clone()));
+    if !gabung.tulis_ke_berkas(dir_rilis.clone() + "/binary") {
+        kirim_galat(fd, 500, "gagal menyimpan binary rilis");
+        return;
+    }
+    run_command("chmod +x "
+        + kutip_shell(dir_rilis.clone() + "/binary"));
+    simpan_env_disk(dir_rilis.clone(), env_teks.clone());
+    let mut meta_rilis: String = "mode=" + mode.clone() + "\n";
+    meta_rilis.push_str("waktu=" + to_string(time_ms())
+        + "\n");
+    meta_rilis.push_str("sha256=" + sha + "\n");
+    write_file(dir_rilis.clone() + "/meta.txt", meta_rilis);
+    let meta_app: String = read_file(dir_app.clone()
+        + "/meta.txt").unwrap_or("");
+    let produksi_lama: String =
+        meta_nilai(&meta_app, "produksi");
+    let sebelumnya_lama: String =
+        meta_nilai(&meta_app, "sebelumnya");
+    let galat: String = aktifkan_rilis(state, app.clone(),
+        nama.clone(), pemilik.clone(), rilis.clone(),
+        mode.clone(), env_teks);
+    if galat != "" {
+        // Pulihkan produksi lama bila ada.
+        if mode == "produksi" && produksi_lama != "" {
+            let dir_lama: String = dir_app.clone()
+                + "/releases/" + produksi_lama.clone();
+            aktifkan_rilis(state, app.clone(), nama.clone(),
+                pemilik.clone(), produksi_lama.clone(),
+                "produksi", env_dari_disk(dir_lama));
+        }
+        kirim_galat(fd, 502, galat);
+        return;
+    }
+    if mode == "produksi" {
+        tulis_meta_app(state, app.clone(), nama.clone(),
+            pemilik.clone(), rilis.clone(),
+            produksi_lama.clone());
+    } else if meta_app == "" {
+        tulis_meta_app(state, app.clone(), nama.clone(),
+            pemilik.clone(), "", "");
+    } else {
+        tulis_meta_app(state, app.clone(), nama.clone(),
+            pemilik.clone(), produksi_lama.clone(),
+            sebelumnya_lama.clone());
+    }
+    run_command("rm -rf " + kutip_shell(dir_unggah));
+    let url: String = url_slot(state, app.clone(),
+        mode.clone(), rilis.clone());
+    cetak("[deploy-server] " + mode.clone() + " " + app.clone() + " "
+        + rilis.clone() + " -> " + url.clone());
+    let mut isi: String = "{\"app\":\"" + app.clone() + "\"";
+    isi.push_str(",\"nama\":\"");
+    isi.push_str(nama);
+    isi.push_str("\",\"rilis\":\"");
+    isi.push_str(rilis);
+    isi.push_str("\",\"mode\":\"");
+    isi.push_str(mode);
+    isi.push_str("\",\"url\":\"");
+    isi.push_str(url);
+    isi.push_str("\"}");
+    kirim_respons(fd, 200, "application/json", isi);
+}
+
+// Cari app id dari id persis atau nama milik pemilik.
+fn cari_app(state: i64, pemilik: String,
+        dicari: String) -> String {
+    let apps: Vec<String> = daftar_dir(data_dir(state)
+        + "/apps");
+    let mut i: i64 = 0;
+    while i < ke_i64(apps.len()) {
+        let app: String = apps[i].clone();
+        let meta: String = read_file(data_dir(state)
+            + "/apps/" + app.clone() + "/meta.txt")
+            .unwrap_or("");
+        if meta_nilai(&meta, "pemilik") == pemilik
+                && (app == dicari
+                    || meta_nilai(&meta, "nama") == dicari) {
+            return app;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn tangani_api(state: i64, fd: i64, metode: String,
+        path: String, query: String, header_teks: String,
+        body: String) {
+    let otorisasi: String = ambil_header(&header_teks,
+        "authorization");
+    let mut token: String = "";
+    if otorisasi.starts_with("Bearer ") {
+        token = trim(potong(&otorisasi, 7,
+            panjang_teks(&otorisasi)));
+    }
+    let pemilik: String = pemilik_dari_token(state,
+        token.clone());
+    if pemilik == "" {
+        kirim_galat(fd, 401, "token salah atau belum login; "
+            + "login dulu (pkg login-github) lalu set "
+            + "DZECK_DEPLOY_TOKEN");
+        return;
+    }
+    if metode == "POST" && path == "/api/deploy/mulai" {
+        tangani_mulai(state, fd, pemilik, body);
+        return;
+    }
+    if metode == "POST" && path == "/api/deploy/chunk" {
+        tangani_chunk(state, fd, pemilik, query, body);
+        return;
+    }
+    if metode == "POST" && path == "/api/deploy/selesai" {
+        tangani_selesai(state, fd, pemilik, token, query);
+        return;
+    }
+    if metode == "GET" && path == "/api/deploy/daftar" {
+        let mut isi: String = "{\"aplikasi\":[";
+        let mut pertama: bool = true;
+        kunci(state);
+        let mut i: i64 = 0;
+        while i < 64 {
+            let sp: i64 = slot_ptr(state, i);
+            if baca_i64(sp, 0) == 1
+                    && ambil_teks(baca_i64(sp, 40))
+                        == pemilik.clone() {
+                if !pertama {
+                    isi.push_str(",");
+                }
+                pertama = false;
+                isi.push_str("{\"app\":\"");
+                isi.push_str(ambil_teks(baca_i64(sp, 24)));
+                isi.push_str("\",\"nama\":\"");
+                isi.push_str(ambil_teks(baca_i64(sp, 32)));
+                isi.push_str("\",\"mode\":\"");
+                isi.push_str(ambil_teks(baca_i64(sp, 56)));
+                isi.push_str("\",\"rilis\":\"");
+                isi.push_str(ambil_teks(baca_i64(sp, 48)));
+                isi.push_str("\",\"url\":\"");
+                isi.push_str(ambil_teks(baca_i64(sp, 64)));
+                isi.push_str("\",\"port\":");
+                isi.push_str(to_string(baca_i64(sp, 16)));
+                isi.push_str("}");
+            }
+            i = i + 1;
+        }
+        buka(state);
+        isi.push_str("]}");
+        kirim_respons(fd, 200, "application/json", isi);
+        return;
+    }
+    if metode == "POST" && path == "/api/deploy/hapus" {
+        let data: json::Json = json::parse(&body);
+        let dicari: String = json_teks(&data, "app");
+        let app: String = cari_app(state, pemilik.clone(),
+            dicari.clone());
+        if app == "" {
+            kirim_galat(fd, 404,
+                "aplikasi tidak ditemukan: " + dicari);
+            return;
+        }
+        let mut pid_list: Vec<i64> = Vec::new();
+        kunci(state);
+        let mut i: i64 = 0;
+        while i < 64 {
+            let sp: i64 = slot_ptr(state, i);
+            if baca_i64(sp, 0) == 1
+                    && ambil_teks(baca_i64(sp, 24))
+                        == app.clone() {
+                pid_list.push(baca_i64(sp, 8));
+                tulis_i64(sp, 0, 0);
+                tulis_i64(sp, 8, 0);
+            }
+            i = i + 1;
+        }
+        buka(state);
+        i = 0;
+        while i < ke_i64(pid_list.len()) {
+            hentikan_proses(pid_list[i]);
+            i = i + 1;
+        }
+        run_command("rm -rf " + kutip_shell(data_dir(state)
+            + "/apps/" + app.clone()));
+        kirim_respons(fd, 200, "application/json",
+            "{\"ok\":true,\"dihapus\":\"" + app + "\"}");
+        return;
+    }
+    if metode == "GET" && path == "/api/deploy/log" {
+        let dicari: String = param_query(&query, "app");
+        let app: String = cari_app(state, pemilik.clone(),
+            dicari.clone());
+        if app == "" {
+            kirim_galat(fd, 404,
+                "aplikasi tidak ditemukan: " + dicari);
+            return;
+        }
+        let dir_app: String = data_dir(state) + "/apps/"
+            + app.clone();
+        let meta: String = read_file(dir_app.clone()
+            + "/meta.txt").unwrap_or("");
+        let produksi: String = meta_nilai(&meta, "produksi");
+        let mut isi: String = read_file(dir_app.clone()
+            + "/log.txt").unwrap_or("");
+        if produksi != "" {
+            isi.push_str(read_file(dir_app.clone()
+                + "/releases/" + produksi + "/log.txt")
+                .unwrap_or(""));
+        }
+        // 200 baris terakhir.
+        let baris: Vec<String> = split(isi, "\n");
+        let total: i64 = ke_i64(baris.len());
+        let mut mulai: i64 = 0;
+        if total > 200 {
+            mulai = total - 200;
+        }
+        let mut hasil: String = "";
+        let mut i: i64 = mulai;
+        while i < total {
+            hasil.push_str(baris[i].clone());
+            hasil.push_str("\n");
+            i = i + 1;
+        }
+        kirim_respons(fd, 200, "text/plain; charset=utf-8",
+            hasil);
+        return;
+    }
+    if metode == "POST" && path == "/api/deploy/rollback" {
+        let data: json::Json = json::parse(&body);
+        let dicari: String = json_teks(&data, "app");
+        let app: String = cari_app(state, pemilik.clone(),
+            dicari.clone());
+        if app == "" {
+            kirim_galat(fd, 404,
+                "aplikasi tidak ditemukan: " + dicari);
+            return;
+        }
+        let dir_app: String = data_dir(state) + "/apps/"
+            + app.clone();
+        let meta: String = read_file(dir_app.clone()
+            + "/meta.txt").unwrap_or("");
+        let nama: String = meta_nilai(&meta, "nama");
+        let produksi: String = meta_nilai(&meta, "produksi");
+        let sebelumnya: String =
+            meta_nilai(&meta, "sebelumnya");
+        if sebelumnya == "" {
+            kirim_galat(fd, 409,
+                "tidak ada rilis sebelumnya untuk rollback");
+            return;
+        }
+        let dir_rilis: String = dir_app.clone()
+            + "/releases/" + sebelumnya.clone();
+        let galat: String = aktifkan_rilis(state, app.clone(),
+            nama.clone(), pemilik.clone(),
+            sebelumnya.clone(), "produksi",
+            env_dari_disk(dir_rilis));
+        if galat != "" {
+            kirim_galat(fd, 502, galat);
+            return;
+        }
+        tulis_meta_app(state, app.clone(), nama.clone(),
+            pemilik.clone(), sebelumnya.clone(),
+            produksi.clone());
+        let url: String = url_slot(state, app.clone(),
+            "produksi", sebelumnya.clone());
+        kirim_respons(fd, 200, "application/json",
+            "{\"ok\":true,\"app\":\"" + app
+            + "\",\"rilis\":\"" + sebelumnya
+            + "\",\"url\":\"" + url + "\"}");
+        return;
+    }
+    kirim_galat(fd, 404, "endpoint deploy tidak dikenal: "
+        + metode + " " + path);
+}
+
+// --- Proksi aplikasi + server ------------------------------------------
+
+fn susun_awal_proksi(kepala_ptr: i64, kepala_len: i64,
+        baris_pertama: String,
+        path_baru: String) -> Vec<i64> {
+    let mut ptr: i64 = kepala_ptr;
+    let mut len: i64 = kepala_len;
+    if path_baru != "" {
+        let bagian: Vec<String> = split(baris_pertama, " ");
+        let mut metode: String = "GET";
+        let mut versi: String = "HTTP/1.1";
+        if ke_i64(bagian.len()) > 0 {
+            metode = bagian[0].clone();
+        }
+        if ke_i64(bagian.len()) > 2 {
+            versi = bagian[2].clone();
+        }
+        let mut baris_baru: String = metode + " " + path_baru;
+        baris_baru.push_str(" ");
+        baris_baru.push_str(versi);
+        baris_baru.push_str("\r\n");
+        let mut sisa_mulai: i64 = 0;
+        while sisa_mulai < len
+                && byte_raw(ptr, sisa_mulai) != 10 {
+            sisa_mulai = sisa_mulai + 1;
+        }
+        sisa_mulai = sisa_mulai + 1;
+        let n_baru: i64 = strlen(baris_baru.clone());
+        let total: i64 = n_baru + (len - sisa_mulai);
+        let buf: i64 = blok_baru(total + 8);
+        memcpy(llabs(buf), llabs(alamat_teks(baris_baru)),
+            n_baru);
+        if len > sisa_mulai {
+            memcpy(llabs(buf + n_baru),
+                llabs(ptr + sisa_mulai), len - sisa_mulai);
+        }
+        free(llabs(ptr));
+        ptr = buf;
+        len = total;
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    hasil.push(ptr);
+    hasil.push(len);
+    return hasil;
+}
+
+fn pekerja_koneksi(blok: i64) -> i64 {
+    let state: i64 = baca_i64(blok, 0);
+    let fd: i64 = baca_i64(blok, 8);
+    free(llabs(blok));
+    let baris: HasilBaris = baca_baris(fd, 15000);
+    if baris.status != 1 || !baris.teks.contains(" HTTP/") {
+        kirim_galat(fd, 400, "permintaan tidak dikenal");
+        close(abs(fd));
+        return 1;
+    }
+    let kepala: Kepala = baca_kepala(fd, baris.teks.clone());
+    if !kepala.ok {
+        if kepala.ptr != 0 {
+            free(llabs(kepala.ptr));
+        }
+        close(abs(fd));
+        return 1;
+    }
+    let mut batas_teks: i64 = kepala.len;
+    if kepala.akhir > 0 {
+        batas_teks = kepala.akhir;
+    }
+    if batas_teks > 32768 {
+        batas_teks = 32768;
+    }
+    let teks_kepala: String = strndup(llabs(kepala.ptr),
+        batas_teks);
+    let bagian: Vec<String> = split(baris.teks.clone(), " ");
+    let mut metode: String = "GET";
+    let mut target: String = "/";
+    if ke_i64(bagian.len()) > 0 {
+        metode = bagian[0].clone();
+    }
+    if ke_i64(bagian.len()) > 1 {
+        target = bagian[1].clone();
+    }
+    let mut path: String = target.clone();
+    let mut query: String = "";
+    let tanya: i64 = cari(&target, "?", 0);
+    if tanya >= 0 {
+        path = potong(&target, 0, tanya);
+        query = potong(&target, tanya + 1,
+            panjang_teks(&target));
+    }
+    let mut host: String = lower(ambil_header(&teks_kepala,
+        "host"));
+    let titik: i64 = cari(&host, ":", 0);
+    if titik >= 0 {
+        host = potong(&host, 0, titik);
+    }
+    let domain: String = ambil_teks(baca_i64(state, 56));
+    let mut label: String = "";
+    let mut path_baru: String = "";
+    let akhiran: String = "." + domain.clone();
+    if berakhir_dengan(&host, akhiran.clone()) {
+        label = potong(&host, 0, panjang_teks(&host)
+            - panjang_teks(&akhiran));
+    } else if path.starts_with("/a/") {
+        let sisa: String = potong(&path, 3,
+            panjang_teks(&path));
+        let garis: i64 = cari(&sisa, "/", 0);
+        if garis >= 0 {
+            label = potong(&sisa, 0, garis);
+            path_baru = potong(&sisa, garis,
+                panjang_teks(&sisa));
+            if query != "" {
+                path_baru.push_str("?");
+                path_baru.push_str(query.clone());
+            }
+        } else {
+            label = sisa.clone();
+            path_baru = "/";
+        }
+    }
+    // Cari slot aplikasi dari label.
+    let mut slot: i64 = 0 - 1;
+    let mut port_app: i64 = 0;
+    let mut app_id: String = "";
+    if label != "" {
+        kunci(state);
+        let mut i: i64 = 0;
+        while i < 64 {
+            let sp: i64 = slot_ptr(state, i);
+            if baca_i64(sp, 0) == 1
+                    && label_slot(state, i) == label.clone() {
+                slot = i;
+                port_app = baca_i64(sp, 16);
+                app_id = ambil_teks(baca_i64(sp, 24));
+            }
+            i = i + 1;
+        }
+        buka(state);
+    }
+    if slot >= 0 {
+        append_file(data_dir(state) + "/apps/" + app_id.clone()
+            + "/log.txt",
+            to_string(time_ms()) + " " + metode.clone()
+            + " " + path.clone() + "\n");
+        let fd_app: i32 = sambung("127.0.0.1", port_app);
+        if fd_app < 0 {
+            kirim_galat(fd, 502, "aplikasi " + app_id
+                + " tidak merespons di port "
+                + to_string(port_app));
+            free(llabs(kepala.ptr));
+            close(abs(fd));
+            return 1;
+        }
+        let awal: Vec<i64> = susun_awal_proksi(kepala.ptr,
+            kepala.len, baris.teks.clone(), path_baru);
+        kirim_raw(fd_app, awal[0], awal[1]);
+        free(llabs(awal[0]));
+        relay(fd, fd_app, 0, 0 - 1);
+        close(fd_app);
+        close(abs(fd));
+        return 1;
+    }
+    if path == "/status" {
+        kunci(state);
+        let mut aktif: i64 = 0;
+        let mut i: i64 = 0;
+        while i < 64 {
+            if baca_i64(slot_ptr(state, i), 0) == 1 {
+                aktif = aktif + 1;
+            }
+            i = i + 1;
+        }
+        buka(state);
+        kirim_respons(fd, 200, "application/json",
+            "{\"ok\":true,\"layanan\":\"deploy-dzeck\","
+            + "\"aplikasi_aktif\":" + to_string(aktif)
+            + "}");
+        free(llabs(kepala.ptr));
+        close(abs(fd));
+        return 1;
+    }
+    if path.starts_with("/api/deploy/") {
+        let panjang_isi: i64 = parse_i64(ambil_header(
+            &teks_kepala, "content-length")).unwrap_or(0);
+        let body: String = baca_body(fd, kepala.ptr,
+            kepala.len, kepala.akhir, panjang_isi);
+        free(llabs(kepala.ptr));
+        tangani_api(state, fd, metode, path, query,
+            teks_kepala, body);
+        close(abs(fd));
+        return 1;
+    }
+    if path == "/" && label == "" {
+        kirim_respons(fd, 200, "text/plain; charset=utf-8",
+            "Platform deploy DZECK (lokal/self-host). "
+            + "Status: /status. Aplikasi: "
+            + "<nama>-<hash>." + domain + "\n");
+    } else {
+        kirim_galat(fd, 404, "aplikasi tidak ditemukan "
+            + "atau sudah dihapus");
+    }
+    free(llabs(kepala.ptr));
+    close(abs(fd));
+    return 1;
+}
+
+// SIGINT/SIGTERM platform: hentikan aplikasi anak dulu.
+fn penangan_sinyal_server(sig: i64) -> i64 {
+    let p: *mut i64 = getenv("DZECK_DEPLOY_STATE");
+    if p != null {
+        let state: i64 = parse_i64(strdup(p)).unwrap_or(0);
+        if state > 0 {
+            let mut i: i64 = 0;
+            while i < 64 {
+                let sp: i64 = slot_ptr(state, i);
+                if baca_i64(sp, 0) == 1 {
+                    let pid: i64 = baca_i64(sp, 8);
+                    if pid > 0 {
+                        syscall(62, pid, 15);
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+    _exit(0);
+    return sig;
+}
+
+fn cmd_server(port: i64, data: String) {
+    let mut tokens: String =
+        env_atau("DZECK_DEPLOY_TOKENS", "");
+    if tokens == "" {
+        tokens = env_atau("DZECK_DEPLOY_TOKEN", "");
+    }
+    let registry: String =
+        env_atau("DZECK_DEPLOY_REGISTRY", "");
+    if tokens == "" && registry == "" {
+        cetak("error: autentikasi platform belum diatur; "
+            + "set DZECK_DEPLOY_TOKEN=<token operator> atau "
+            + "DZECK_DEPLOY_REGISTRY=<url registry> "
+            + "(validasi token pkg login-github)");
+        exit(1);
+    }
+    let domain: String = lower(env_atau(
+        "DZECK_DEPLOY_DOMAIN", "localhost"));
+    let skema: String = lower(env_atau(
+        "DZECK_DEPLOY_SKEMA", "http"));
+    let port_awal: i64 = parse_i64(env_atau(
+        "DZECK_DEPLOY_PORT_AWAL", "19000")).unwrap_or(19000);
+    run_command("mkdir -p " + kutip_shell(data.clone()
+        + "/apps") + " " + kutip_shell(data.clone()
+        + "/unggah"));
+    let state: i64 = blok_baru(256);
+    pthread_mutex_init(llabs(state), null);
+    let data_buf: i64 = blok_baru(256);
+    simpan_teks(data_buf, data.clone());
+    let domain_buf: i64 = blok_baru(256);
+    simpan_teks(domain_buf, domain.clone());
+    let skema_buf: i64 = blok_baru(256);
+    simpan_teks(skema_buf, skema.clone());
+    let token_buf: i64 = blok_baru(4096);
+    memset(llabs(token_buf), 0, 4096);
+    strncpy(llabs(token_buf), tokens.clone(),
+        strlen(tokens.clone()));
+    let registry_buf: i64 = blok_baru(256);
+    simpan_teks(registry_buf, tanpa_garis_akhir(registry));
+    tulis_i64(state, 48, data_buf);
+    tulis_i64(state, 56, domain_buf);
+    tulis_i64(state, 64, skema_buf);
+    tulis_i64(state, 72, port);
+    tulis_i64(state, 80, token_buf);
+    tulis_i64(state, 88, registry_buf);
+    tulis_i64(state, 96, port_awal);
+    tulis_i64(state, 104, blok_baru(64 * 256));
+    let mut i: i64 = 0;
+    while i < 64 {
+        let sp: i64 = slot_ptr(state, i);
+        tulis_i64(sp, 24, blok_baru(256));
+        tulis_i64(sp, 32, blok_baru(256));
+        tulis_i64(sp, 40, blok_baru(256));
+        tulis_i64(sp, 48, blok_baru(256));
+        tulis_i64(sp, 56, blok_baru(256));
+        tulis_i64(sp, 64, blok_baru(256));
+        i = i + 1;
+    }
+    setenv("DZECK_DEPLOY_STATE", to_string(state), 1);
+    signal(2, penangan_sinyal_server);
+    signal(15, penangan_sinyal_server);
+    muat_dari_disk(state);
+    let fd_dengar: i32 = dengar(port);
+    if fd_dengar < 0 {
+        cetak("error: gagal bind port platform "
+            + to_string(port) + " (sudah dipakai?)");
+        exit(1);
+    }
+    cetak("Platform deploy DZECK di port " + to_string(port)
+        + " (domain " + domain.clone() + ", data " + data
+        + ")");
+    if domain == "localhost" {
+        cetak("Catatan jujur: URL aplikasi hanya lokal; "
+            + "publik butuh hosting platform ini + DNS "
+            + "wildcard + TLS. Hosting publik DZECK belum "
+            + "live.");
+    }
+    loop {
+        let mut alamat_klien: Vec<i64> = [0, 0];
+        let mut panjang_alamat: Vec<i64> = [16];
+        let fd: i32 = accept(fd_dengar,
+            &mut alamat_klien[0], &mut panjang_alamat[0]);
+        if fd < 0 {
+            sleep_ms(10);
+        } else {
+            tutup_saat_exec(fd);
+            let blok: i64 = blok_baru(16);
+            tulis_i64(blok, 0, state);
+            tulis_i64(blok, 8, fd);
+            thread_spawn(pekerja_koneksi, blok);
+        }
+    }
+}
+
+// --- Klien -------------------------------------------------------------
+
+fn jalan(perintah: String) -> Vec<String> {
+    let tmp: String = trim(run_command("mktemp -d"));
+    let log: String = tmp.clone() + "/keluaran.log";
+    let kode: String = tmp.clone() + "/kode.txt";
+    run_command(perintah + " > " + kutip_shell(log.clone())
+        + " 2>&1; echo $? > " + kutip_shell(kode.clone()));
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(read_file(log).unwrap_or(""));
+    hasil.push(trim(read_file(kode).unwrap_or("-1")));
+    run_command("rm -rf " + kutip_shell(tmp));
+    return hasil;
+}
+
+fn cari_alat(env_nama: String, nama: String,
+        dir_exe: String) -> String {
+    let dari_env: Option<String> = env_var(env_nama);
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    if file_exists("bootstrap/" + nama.clone()) {
+        return "bootstrap/" + nama;
+    }
+    if dir_exe != ""
+            && file_exists(dir_exe.clone() + "/../bootstrap/"
+                + nama.clone()) {
+        return dir_exe + "/../bootstrap/" + nama;
+    }
+    if dir_exe != ""
+            && file_exists(dir_exe.clone() + "/" + nama.clone()) {
+        return dir_exe + "/" + nama;
+    }
+    return nama;
+}
+
+fn cari_stdlib(dir_exe: String, dzeckc: String) -> String {
+    let dari_env: Option<String> = env_var("DZECK_STDLIB");
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    let dir_dzeckc: String = dir_dari(dzeckc);
+    let kandidat: Vec<String> = [
+        "stdlib",
+        dir_dzeckc.clone() + "/../stdlib",
+        dir_exe.clone() + "/../stdlib",
+        dir_exe.clone() + "/stdlib"
+    ];
+    let mut i: i64 = 0;
+    while i < ke_i64(kandidat.len()) {
+        if file_exists(kandidat[i].clone() + "/kerangka.dzeck") {
+            return kandidat[i].clone();
+        }
+        i = i + 1;
+    }
+    return "stdlib";
+}
+
+fn absolut_path(path: String) -> String {
+    if path.starts_with("/") {
+        return path;
+    }
+    if path.contains("/") {
+        return trim(run_command("pwd")) + "/" + path;
+    }
+    return path;
+}
+
+fn awalan_rantai(dir_exe: String) -> String {
+    let dzeckc: String = cari_alat("DZECKC_DZECK",
+        "dzeckc-dzeck", dir_exe.clone());
+    let asm: String = cari_alat("ASM_DZECK", "asm-dzeck",
+        dir_exe.clone());
+    let link: String = cari_alat("LINK_DZECK", "link-dzeck",
+        dir_exe.clone());
+    let stdlib: String = cari_stdlib(dir_exe, dzeckc.clone());
+    let mut awalan: String = "DZECKC_DZECK="
+        + kutip_shell(absolut_path(dzeckc)) + " ";
+    awalan.push_str("ASM_DZECK=");
+    awalan.push_str(kutip_shell(absolut_path(asm)));
+    awalan.push_str(" LINK_DZECK=");
+    awalan.push_str(kutip_shell(absolut_path(link)));
+    awalan.push_str(" DZECK_STDLIB=");
+    awalan.push_str(kutip_shell(absolut_path(stdlib)));
+    awalan.push_str(" ");
+    return awalan;
+}
+
+// Bangun proyek dir -> keluaran. "" = beres.
+fn bangun_proyek(dir: String, keluaran: String,
+        dir_exe: String) -> String {
+    if file_exists(dir.clone() + "/app/page.dzeck")
+            || file_exists(dir.clone() + "/app/index.dzeck") {
+        let mut kerangka: String =
+            env_atau("DZECK_KERANGKA", "");
+        if kerangka == "" && dir_exe != ""
+                && file_exists(dir_exe.clone() + "/kerangka") {
+            kerangka = dir_exe.clone() + "/kerangka";
+        }
+        if kerangka == "" && file_exists("./kerangka") {
+            kerangka = "./kerangka";
+        }
+        if kerangka == "" {
+            kerangka = "kerangka";
+        }
+        let hasil: Vec<String> = jalan(
+            awalan_rantai(dir_exe)
+            + kutip_shell(absolut_path(kerangka))
+            + " bangun " + kutip_shell(dir) + " "
+            + kutip_shell(keluaran.clone()));
+        if hasil[1] != "0" || !file_exists(keluaran) {
+            return "kerangka bangun GAGAL:\n" + hasil[0].clone();
+        }
+        return "";
+    }
+    if !file_exists(dir.clone() + "/main.dzeck") {
+        return "app/page.dzeck (atau main.dzeck lama) tidak "
+            + "ditemukan di " + dir;
+    }
+    let dzeckc: String = cari_alat("DZECKC_DZECK",
+        "dzeckc-dzeck", dir_exe.clone());
+    let asm: String = cari_alat("ASM_DZECK", "asm-dzeck",
+        dir_exe.clone());
+    let link: String = cari_alat("LINK_DZECK", "link-dzeck",
+        dir_exe.clone());
+    let stdlib: String = cari_stdlib(dir_exe, dzeckc.clone());
+    let tmp: String = trim(run_command("mktemp -d"));
+    let tahap1: Vec<String> = jalan("DZECK_STDLIB="
+        + kutip_shell(stdlib) + " " + kutip_shell(dzeckc)
+        + " " + kutip_shell(dir.clone() + "/main.dzeck")
+        + " " + kutip_shell(tmp.clone() + "/program.s"));
+    if tahap1[1] != "0" {
+        run_command("rm -rf " + kutip_shell(tmp));
+        return "kompilasi GAGAL:\n" + tahap1[0].clone();
+    }
+    let tahap2: Vec<String> = jalan(kutip_shell(asm) + " "
+        + kutip_shell(tmp.clone() + "/program.s") + " "
+        + kutip_shell(tmp.clone() + "/program.o"));
+    if tahap2[1] != "0" {
+        run_command("rm -rf " + kutip_shell(tmp));
+        return "rakit GAGAL:\n" + tahap2[0].clone();
+    }
+    let tahap3: Vec<String> = jalan(kutip_shell(link) + " "
+        + kutip_shell(tmp.clone() + "/program.o") + " "
+        + kutip_shell(keluaran.clone()));
+    run_command("rm -rf " + kutip_shell(tmp));
+    if tahap3[1] != "0" {
+        return "taut GAGAL:\n" + tahap3[0].clone();
+    }
+    run_command("chmod +x " + kutip_shell(keluaran));
+    return "";
+}
+
+fn token_klien() -> String {
+    let dari_env: String = env_atau("DZECK_DEPLOY_TOKEN", "");
+    if dari_env != "" {
+        return dari_env;
+    }
+    // Token pkg login-github: ~/.dzeck/credentials
+    // baris pemilik|url|token.
+    let rumah: String = env_atau("HOME", "");
+    if rumah == "" {
+        return "";
+    }
+    let isi: String = read_file(rumah + "/.dzeck/credentials")
+        .unwrap_or("");
+    let pemilik_diminta: String =
+        env_atau("DZECK_DEPLOY_PEMILIK", "");
+    let baris: Vec<String> = split(isi, "\n");
+    let mut cadangan: String = "";
+    let mut i: i64 = 0;
+    while i < ke_i64(baris.len()) {
+        let kolom: Vec<String> = split(
+            trim(baris[i].clone()), "|");
+        if ke_i64(kolom.len()) >= 3 {
+            if pemilik_diminta != ""
+                    && kolom[0] == pemilik_diminta.clone() {
+                return kolom[2].clone();
+            }
+            if cadangan == "" {
+                cadangan = kolom[2].clone();
+            }
+        }
+        i = i + 1;
+    }
+    return cadangan;
+}
+
+// Panggil API platform. Hasil [status, body].
+fn api(server: String, token: String, metode: String,
+        path: String, body: String) -> Vec<String> {
+    let mut header: String = "";
+    if token != "" {
+        header = "Authorization: Bearer " + token;
+    }
+    let mut tipe: String = "";
+    if body != "" {
+        tipe = "application/json";
+    }
+    let respons: String = http::kirim_dengan_header(
+        server + path, metode, body, tipe, header);
+    let mut hasil: Vec<String> = Vec::new();
+    if respons == "" {
+        hasil.push("0");
+        hasil.push("");
+        return hasil;
+    }
+    hasil.push(to_string(http::status_dari_respons(&respons)));
+    hasil.push(http::body_dari_respons(&respons));
+    return hasil;
+}
+
+fn galat_api(body: String) -> String {
+    let data: json::Json = json::parse(&body);
+    let pesan: String = json_teks(&data, "error");
+    if pesan != "" {
+        return pesan;
+    }
+    return trim(body);
+}
+
+fn wajib_server_token(server: String, token: String) {
+    if server == "" {
+        cetak("error: server platform deploy belum diatur "
+            + "dan hosting publik DZECK belum live; jalankan "
+            + "dzeck deploy-server di host Anda, lalu dzeck "
+            + "deploy --server http://<host:port> "
+            + "(panduan docs/DEPLOY.md)");
+        exit(1);
+    }
+    if token == "" {
+        cetak("error: belum login; login GitHub lewat pkg "
+            + "login-github <url-registry> atau set "
+            + "DZECK_DEPLOY_TOKEN=<token operator platform>");
+        exit(1);
+    }
+}
+
+fn cmd_deploy(dir: String, mode: String, nama_arg: String,
+        server: String, token: String, env_list: Vec<String>,
+        binary_arg: String, batas_chunk: i64,
+        dir_exe: String) {
+    wajib_server_token(server.clone(), token.clone());
+    let mut nama: String = nama_arg.clone();
+    if nama == "" {
+        nama = toml_nilai(dir.clone(), "nama");
+    }
+    if nama == "" {
+        nama = nama_dari(dir.clone());
+        if nama == "." || nama == "" {
+            nama = nama_dari(trim(run_command("pwd")));
+        }
+        nama = lower(nama);
+    }
+    if !sub_valid(&nama) {
+        cetak("error: nama aplikasi '" + nama
+            + "' tidak sah; pakai ^[a-z0-9-]{1,40}$ "
+            + "(--nama situs-saya)");
+        exit(1);
+    }
+    // Env aplikasi: validasi + gabung K=V per baris.
+    let mut env_teks: String = "";
+    let mut i: i64 = 0;
+    while i < ke_i64(env_list.len()) {
+        let pasangan: String = env_list[i].clone();
+        let sama: i64 = cari(&pasangan, "=", 0);
+        if sama <= 0 {
+            cetak("error: --env harus bentuk KUNCI=nilai: "
+                + pasangan);
+            exit(2);
+        }
+        let kunci_nama: String = potong(&pasangan, 0, sama);
+        if !kunci_env_valid(&kunci_nama) {
+            cetak("error: nama env tidak sah: " + kunci_nama);
+            exit(2);
+        }
+        env_teks.push_str(pasangan);
+        env_teks.push_str("\n");
+        i = i + 1;
+    }
+    // Bangun (atau pakai --binary).
+    let tmp: String = trim(run_command("mktemp -d"));
+    let mut binary: String = binary_arg.clone();
+    if binary == "" {
+        binary = tmp.clone() + "/binary";
+        cetak("[deploy] membangun " + dir.clone()
+            + " (" + mode.clone() + ") ...");
+        let galat: String = bangun_proyek(dir.clone(),
+            binary.clone(), dir_exe);
+        if galat != "" {
+            cetak("error: " + galat);
+            run_command("rm -rf " + kutip_shell(tmp));
+            exit(1);
+        }
+    }
+    let isi_binary: bytes::Hasil =
+        bytes::baca_berkas(binary.clone());
+    if isi_binary.galat != "" {
+        cetak("error: " + isi_binary.galat);
+        run_command("rm -rf " + kutip_shell(tmp));
+        exit(1);
+    }
+    let ukuran: i64 = isi_binary.data.panjang();
+    let mut penghitung: sha256::Sha256 = sha256::baru();
+    penghitung.tambah(isi_binary.data.ke_daftar());
+    let sha: String = penghitung.hex_selesai();
+    let nonce: String = auth::token_acak(8);
+    let env_sandi: String = if env_teks == "" {
+        "".clone()
+    } else {
+        sandi_env(env_teks.clone(), token.clone(),
+            nonce.clone())
+    };
+    let mut body_mulai: String = "{\"nama\":\"" + nama.clone()
+        + "\"";
+    body_mulai.push_str(",\"mode\":\"");
+    body_mulai.push_str(mode.clone());
+    body_mulai.push_str("\",\"ukuran\":");
+    body_mulai.push_str(to_string(ukuran));
+    body_mulai.push_str(",\"sha256\":\"");
+    body_mulai.push_str(sha);
+    body_mulai.push_str("\",\"env_nonce\":\"");
+    body_mulai.push_str(nonce);
+    body_mulai.push_str("\",\"env_sandi\":\"");
+    body_mulai.push_str(env_sandi);
+    body_mulai.push_str("\",\"env_sha\":\"");
+    body_mulai.push_str(sha256::hex(env_teks.clone()));
+    body_mulai.push_str("\"}");
+    let mulai: Vec<String> = api(server.clone(), token.clone(),
+        "POST", "/api/deploy/mulai", body_mulai);
+    if mulai[0] != "200" {
+        cetak("error: deploy ditolak platform ("
+            + mulai[0].clone() + "): "
+            + galat_api(mulai[1].clone()));
+        run_command("rm -rf " + kutip_shell(tmp));
+        exit(1);
+    }
+    let data_mulai: json::Json = json::parse(&mulai[1]);
+    let id: String = json_teks(&data_mulai, "id");
+    let jumlah_chunk: i64 = json::sebagai_bulat(
+        json::field(&data_mulai, "jumlah_chunk"));
+    let sudah_data: json::Json =
+        json::field(&data_mulai, "sudah");
+    let mut sudah: Vec<i64> = Vec::new();
+    i = 0;
+    while i < json::panjang(&sudah_data) {
+        sudah.push(json::sebagai_bulat(
+            json::indeks(&sudah_data, i)));
+        i = i + 1;
+    }
+    if ke_i64(sudah.len()) > 0 {
+        cetak("[deploy] resume: " + to_string(sudah.len())
+            + " chunk sudah di server, dilewati");
+    }
+    let mut terkirim: i64 = 0;
+    let mut indeks: i64 = 0;
+    while indeks < jumlah_chunk {
+        let mut lewati: bool = false;
+        let mut j: i64 = 0;
+        while j < ke_i64(sudah.len()) {
+            if sudah[j] == indeks {
+                lewati = true;
+            }
+            j = j + 1;
+        }
+        if !lewati {
+            if batas_chunk > 0 && terkirim >= batas_chunk {
+                cetak("[deploy] berhenti sesudah "
+                    + to_string(terkirim)
+                    + " chunk (simulasi putus); jalankan "
+                    + "deploy lagi untuk resume");
+                run_command("rm -rf " + kutip_shell(tmp));
+                exit(3);
+            }
+            let awal: i64 = indeks * 16384;
+            let mut akhir: i64 = awal + 16384;
+            if akhir > ukuran {
+                akhir = ukuran;
+            }
+            let potongan: bytes::Bytes =
+                isi_binary.data.potong(awal, akhir);
+            let b64: String = base64::encode(&potongan);
+            let hasil_chunk: Vec<String> = api(server.clone(),
+                token.clone(), "POST",
+                "/api/deploy/chunk?id=" + id.clone()
+                    + "&i=" + to_string(indeks),
+                b64);
+            if hasil_chunk[0] != "200" {
+                cetak("error: unggah chunk "
+                    + to_string(indeks) + " gagal ("
+                    + hasil_chunk[0].clone() + "): "
+                    + galat_api(hasil_chunk[1].clone())
+                    + "; jalankan deploy lagi untuk resume");
+                run_command("rm -rf " + kutip_shell(tmp));
+                exit(1);
+            }
+            terkirim = terkirim + 1;
+            cetak("[deploy] chunk " + to_string(indeks + 1)
+                + "/" + to_string(jumlah_chunk) + " terunggah");
+        }
+        indeks = indeks + 1;
+    }
+    let selesai: Vec<String> = api(server.clone(),
+        token.clone(), "POST",
+        "/api/deploy/selesai?id=" + id.clone(), "");
+    run_command("rm -rf " + kutip_shell(tmp));
+    if selesai[0] != "200" {
+        cetak("error: deploy gagal ("
+            + selesai[0].clone() + "): "
+            + galat_api(selesai[1].clone()));
+        exit(1);
+    }
+    let data: json::Json = json::parse(&selesai[1]);
+    cetak("OK: " + json_teks(&data, "mode") + " "
+        + json_teks(&data, "app") + " rilis "
+        + json_teks(&data, "rilis"));
+    cetak("URL: " + json_teks(&data, "url"));
+}
+
+fn cmd_sederhana(perintah: String, argumen: String,
+        server: String, token: String) {
+    if perintah == "status" {
+        if server == "" {
+            cetak("error: server platform belum diatur "
+                + "(--server / DZECK_DEPLOY_SERVER); hosting "
+                + "publik DZECK belum live");
+            exit(1);
+        }
+        let hasil: Vec<String> = api(server, "", "GET",
+            "/status", "");
+        if hasil[0] != "200" {
+            cetak("error: platform tidak merespons ("
+                + hasil[0].clone() + ")");
+            exit(1);
+        }
+        cetak(trim(hasil[1].clone()));
+        return;
+    }
+    wajib_server_token(server.clone(), token.clone());
+    if perintah == "daftar" {
+        let hasil: Vec<String> = api(server, token, "GET",
+            "/api/deploy/daftar", "");
+        if hasil[0] != "200" {
+            cetak("error: daftar-deploy gagal ("
+                + hasil[0].clone() + "): "
+                + galat_api(hasil[1].clone()));
+            exit(1);
+        }
+        let data: json::Json = json::parse(&hasil[1]);
+        let daftar: json::Json =
+            json::field(&data, "aplikasi");
+        if json::panjang(&daftar) == 0 {
+            cetak("Belum ada aplikasi terdeploy.");
+            return;
+        }
+        let mut i: i64 = 0;
+        while i < json::panjang(&daftar) {
+            let item: json::Json = json::indeks(&daftar, i);
+            cetak(json_teks(&item, "app") + "  "
+                + json_teks(&item, "mode") + "  "
+                + json_teks(&item, "rilis") + "  "
+                + json_teks(&item, "url"));
+            i = i + 1;
+        }
+        return;
+    }
+    if argumen == "" {
+        cetak("pakai: dzeck " + perintah.clone() + "-deploy <app>");
+        exit(2);
+    }
+    if perintah == "log" {
+        let hasil: Vec<String> = api(server, token, "GET",
+            "/api/deploy/log?app=" + argumen, "");
+        if hasil[0] != "200" {
+            cetak("error: log-deploy gagal ("
+                + hasil[0].clone() + "): "
+                + galat_api(hasil[1].clone()));
+            exit(1);
+        }
+        print(hasil[1].clone());
+        fflush(null);
+        return;
+    }
+    // hapus / rollback
+    let mut body: String = "{\"app\":\"";
+    body.push_str(json_escape(argumen.clone()));
+    body.push_str("\"}");
+    let hasil: Vec<String> = api(server, token, "POST",
+        "/api/deploy/" + perintah.clone(), body);
+    if hasil[0] != "200" {
+        cetak("error: " + perintah + "-deploy gagal ("
+            + hasil[0].clone() + "): "
+            + galat_api(hasil[1].clone()));
+        exit(1);
+    }
+    cetak("OK: " + trim(hasil[1].clone()));
+}
+
+fn bantuan() {
+    cetak("deploy — hosting persisten DZECK lokal/self-host");
+    cetak("");
+    cetak("pakai:");
+    cetak("  dzeck deploy [dir] [--produksi|--pratinjau]");
+    cetak("        [--nama nama] [--server url]");
+    cetak("        [--env KUNCI=nilai ...] [--binary berkas]");
+    cetak("  dzeck daftar-deploy | status-deploy");
+    cetak("  dzeck hapus-deploy <app> | log-deploy <app>");
+    cetak("  dzeck rollback-deploy <app>");
+    cetak("  dzeck deploy-server [--port N] [--data dir]");
+    cetak("");
+    cetak("env: DZECK_DEPLOY_SERVER, DZECK_DEPLOY_TOKEN");
+    cetak("     server: DZECK_DEPLOY_TOKEN(S) atau");
+    cetak("             DZECK_DEPLOY_REGISTRY, "
+        + "DZECK_DEPLOY_DOMAIN,");
+    cetak("             DZECK_DEPLOY_DATA, PORT");
+    cetak("");
+    cetak("Catatan jujur: hosting publik DZECK belum live;");
+    cetak("self-host dulu (docs/DEPLOY.md).");
+}
+
+fn penangan_abaikan(sig: i64) -> i64 {
+    return sig;
+}
+
+fn main() {
+    signal(13, penangan_abaikan); // SIGPIPE
+    let a: Vec<String> = args();
+    let dir_exe: String = dir_dari(a[0].clone());
+    if ke_i64(a.len()) < 2 {
+        // Tanpa argumen: deploy folder saat ini.
+        let server: String = tanpa_garis_akhir(
+            env_atau("DZECK_DEPLOY_SERVER", ""));
+        cmd_deploy(".", "produksi", "", server,
+            token_klien(), Vec::new(), "", 0, dir_exe);
+        return;
+    }
+    let perintah: String = a[1].clone();
+    if perintah == "--help" || perintah == "-h"
+            || perintah == "bantuan" {
+        bantuan();
+        return;
+    }
+    if perintah == "server" || perintah == "deploy-server" {
+        let mut port: i64 = parse_i64(env_atau("PORT",
+            "18096")).unwrap_or(18096);
+        let mut data: String = env_atau("DZECK_DEPLOY_DATA",
+            "dzeck-deploy-data");
+        let mut i: i64 = 2;
+        while i < ke_i64(a.len()) {
+            if a[i] == "--port" && i + 1 < ke_i64(a.len()) {
+                port = parse_i64(a[i + 1].clone())
+                    .unwrap_or(port);
+                i = i + 1;
+            } else if a[i] == "--data"
+                    && i + 1 < ke_i64(a.len()) {
+                data = a[i + 1].clone();
+                i = i + 1;
+            }
+            i = i + 1;
+        }
+        if port < 1 || port > 65535 {
+            cetak("error: port platform tidak sah: "
+                + to_string(port));
+            exit(2);
+        }
+        cmd_server(port, tanpa_garis_akhir(data));
+        return;
+    }
+    // Opsi bersama klien.
+    let mut server: String = tanpa_garis_akhir(
+        env_atau("DZECK_DEPLOY_SERVER", ""));
+    let mut token: String = token_klien();
+    let mut mode: String = "produksi";
+    let mut nama: String = "";
+    let mut binary: String = "";
+    let mut batas_chunk: i64 = 0;
+    let mut env_list: Vec<String> = Vec::new();
+    let mut posisional: Vec<String> = Vec::new();
+    let mut mulai: i64 = 1;
+    if perintah == "daftar" || perintah == "hapus"
+            || perintah == "log" || perintah == "rollback"
+            || perintah == "status" {
+        mulai = 2;
+    }
+    let mut i: i64 = mulai;
+    while i < ke_i64(a.len()) {
+        if a[i] == "--server" && i + 1 < ke_i64(a.len()) {
+            server = tanpa_garis_akhir(a[i + 1].clone());
+            i = i + 1;
+        } else if a[i] == "--token"
+                && i + 1 < ke_i64(a.len()) {
+            token = a[i + 1].clone();
+            i = i + 1;
+        } else if a[i] == "--nama"
+                && i + 1 < ke_i64(a.len()) {
+            nama = a[i + 1].clone();
+            i = i + 1;
+        } else if a[i] == "--binary"
+                && i + 1 < ke_i64(a.len()) {
+            binary = a[i + 1].clone();
+            i = i + 1;
+        } else if a[i] == "--env" && i + 1 < ke_i64(a.len()) {
+            env_list.push(a[i + 1].clone());
+            i = i + 1;
+        } else if a[i] == "--simulasi-putus"
+                && i + 1 < ke_i64(a.len()) {
+            batas_chunk = parse_i64(a[i + 1].clone())
+                .unwrap_or(0);
+            i = i + 1;
+        } else if a[i] == "--produksi" {
+            mode = "produksi";
+        } else if a[i] == "--pratinjau" {
+            mode = "pratinjau";
+        } else if a[i].starts_with("--") {
+            cetak("error: opsi tidak dikenal: " + a[i].clone());
+            bantuan();
+            exit(2);
+        } else {
+            posisional.push(a[i].clone());
+        }
+        i = i + 1;
+    }
+    if perintah == "daftar" || perintah == "hapus"
+            || perintah == "log" || perintah == "rollback"
+            || perintah == "status" {
+        let mut argumen: String = "";
+        if ke_i64(posisional.len()) > 0 {
+            argumen = posisional[0].clone();
+        }
+        cmd_sederhana(perintah, argumen, server, token);
+        return;
+    }
+    let mut dir: String = ".";
+    if ke_i64(posisional.len()) > 0 {
+        dir = posisional[0].clone();
+    }
+    cmd_deploy(tanpa_garis_akhir(dir), mode, nama, server,
+        token, env_list, binary, batas_chunk, dir_exe);
+}

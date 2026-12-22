@@ -211,7 +211,7 @@ done
 if [ $ok -eq 0 ] \
    && grep -qx "Preview: http://localhost:$PORT_DEV" "$TMP/dev.log" \
    && grep -q 'Halo Preview' "$TMP/awal.html" \
-   && grep -q "EventSource('/__dzeck_reload')" "$TMP/awal.html"; then
+   && grep -q '__dzeck_reload.js' "$TMP/awal.html"; then
     catat "dev: Preview URL tercetak + skrip hot-reload tersisip" 0
 else
     catat "dev: Preview URL + injeksi" 1
@@ -222,7 +222,7 @@ if curl -si -m 5 "http://127.0.0.1:$PORT_DEV/__dzeck_reload" \
         >"$TMP/reload0.txt" 2>/dev/null \
    && grep -qi '^Content-Type: text/event-stream' "$TMP/reload0.txt" \
    && grep -qx 'retry: 500' "$TMP/reload0.txt" \
-   && grep -qx 'data: 0' "$TMP/reload0.txt"; then
+   && grep -qx 'data: {"versi":"0","galat":""}' "$TMP/reload0.txt"; then
     catat "dev: /__dzeck_reload SSE versi 0 + retry" 0
 else
     catat "dev: /__dzeck_reload versi 0" 1
@@ -251,7 +251,7 @@ while [ $i -lt 30 ]; do
     JUMLAH_PREVIEW="$(grep -c "^Preview: http://localhost:$PORT_DEV\$" \
         "$TMP/dev.log")"
     if curl -s -m 5 "http://127.0.0.1:$PORT_DEV/__dzeck_reload" \
-            2>/dev/null | grep -qx 'data: 1'; then
+            2>/dev/null | grep -qx 'data: {"versi":"1","galat":""}'; then
         VERSI_OK=0
     fi
     if [ "$JUMLAH_PREVIEW" -ge 2 ] && [ "$VERSI_OK" -eq 0 ]; then

@@ -20,6 +20,12 @@
 //                          {"peran":"asisten","teks":"Halo!"}]}
 //        "riwayat" opsional; dikirim UI dari memori browser,
 //        server tidak menyimpan apa pun (stateless).
+//   POST /api/chat/aliran -> SSE port yang sama (tanpa port
+//        kedua): event mulai -> potongan xN -> selesai.
+//        Bila env DZECK_AI_URL terpasang, jawaban diteruskan
+//        streaming dari API eksternal itu (chunked didekode
+//        per potongan); tanpa env, jawaban lokal dialirkan
+//        kata demi kata. UI memakai endpoint aliran ini.
 //   rute lain -> 404 JSON; metode salah di /api/chat -> 405.
 //
 // Yang bisa dijawab lokal: sapaan, "fib 10" (Fibonacci
@@ -33,6 +39,7 @@
 
 use stdlib::http;
 use stdlib::json;
+use stdlib::server;
 use stdlib::waktu;
 
 // --- Halaman UI (dipecah kecil-kecil) -------------------------
@@ -122,20 +129,47 @@ fn halaman_skrip() -> String {
 }
 
 fn halaman_skrip2() -> String {
+    // Streaming SSE dari /api/chat/aliran (port yang sama):
+    // event potongan ditampilkan begitu tiba.
     return "function kirim(teks){"
         + "if(!teks){return;}"
         + "tambah('pengguna',teks);masukan.value='';tombol.disabled=true;"
-        + "fetch('/api/chat',{method:'POST',"
+        + "var gelembung=document.createElement('div');"
+        + "gelembung.className='pesan asisten';"
+        + "kotak.appendChild(gelembung);var jawaban='';"
+        + "fetch('/api/chat/aliran',{method:'POST',"
         + "headers:{'Content-Type':'application/json'},"
         + "body:JSON.stringify({pesan:teks,riwayat:riwayat})})"
-        + ".then(function(r){return r.json();})"
-        + ".then(function(d){"
-        + "var j=d.jawaban||d.error||'Tidak ada jawaban.';"
-        + "tambah('asisten',j);"
+        + ".then(function(r){"
+        + "if(!r.ok||!r.body){return r.json().then(function(d){"
+        + "jawaban=d.error||'Tidak ada jawaban.';"
+        + "gelembung.textContent=jawaban;});}"
+        + "var pembaca=r.body.getReader();"
+        + "var dekoder=new TextDecoder();var sisa='';"
+        + "function baca(){return pembaca.read().then(function(h){"
+        + "if(h.done){return;}"
+        + "sisa+=dekoder.decode(h.value,{stream:true});"
+        + "var blok=sisa.split('\\n\\n');sisa=blok.pop();"
+        + "blok.forEach(function(b){"
+        + "var nama='';var data='';"
+        + "b.split('\\n').forEach(function(l){"
+        + "if(l.indexOf('event: ')===0){nama=l.slice(7);}"
+        + "if(l.indexOf('data: ')===0){data+=l.slice(6);}});"
+        + "if(nama==='potongan'&&data){try{"
+        + "jawaban+=JSON.parse(data).teks||'';"
+        + "gelembung.textContent=jawaban;"
+        + "window.scrollTo(0,document.body.scrollHeight);"
+        + "}catch(e){}}});"
+        + "return baca();});}"
+        + "return baca();})"
+        + ".then(function(){"
+        + "if(!jawaban){jawaban='Tidak ada jawaban.';"
+        + "gelembung.textContent=jawaban;}"
         + "riwayat.push({peran:'pengguna',teks:teks});"
-        + "riwayat.push({peran:'asisten',teks:j});})"
+        + "riwayat.push({peran:'asisten',teks:jawaban});})"
         + ".catch(function(){"
-        + "tambah('asisten','Gagal menghubungi server DZECK.');})"
+        + "gelembung.textContent="
+        + "'Gagal menghubungi server DZECK.';})"
         + ".then(function(){tombol.disabled=false;masukan.focus();});}"
         + "</script></body></html>";
 }
@@ -282,9 +316,15 @@ fn json_galat(status: i64, pesan: String) -> String {
     return http::respon_json(status, json::stringify(objek));
 }
 
-fn api_chat(body: String) -> String {
+// [pesan, jumlah_riwayat, terakhir, galat]
+fn urai_pesan(body: String) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
     if !json::valid(&body) {
-        return json_galat(400, "body bukan JSON yang sah");
+        hasil.push("");
+        hasil.push("0");
+        hasil.push("");
+        hasil.push("body bukan JSON yang sah");
+        return hasil;
     }
     let data: json::Json = json::parse(&body);
     let mut pesan: String = json::sebagai_teks(
@@ -293,7 +333,11 @@ fn api_chat(body: String) -> String {
         pesan = json::sebagai_teks(json::field(&data, "message"));
     }
     if trim(pesan.clone()) == "" {
-        return json_galat(400, "pesan wajib diisi");
+        hasil.push("");
+        hasil.push("0");
+        hasil.push("");
+        hasil.push("pesan wajib diisi");
+        return hasil;
     }
     // Riwayat dari request: hitung + cari teks pengguna terakhir.
     let riwayat: json::Json = json::field(&data, "riwayat");
@@ -313,7 +357,21 @@ fn api_chat(body: String) -> String {
         }
         i = i + 1;
     }
-    let jawaban: String = jawaban_lokal(pesan, jumlah, terakhir);
+    hasil.push(pesan);
+    hasil.push(to_string(jumlah));
+    hasil.push(terakhir);
+    hasil.push("");
+    return hasil;
+}
+
+fn api_chat(body: String) -> String {
+    let urai: Vec<String> = urai_pesan(body);
+    if urai[3].clone() != "" {
+        return json_galat(400, urai[3].clone());
+    }
+    let jumlah: i64 = parse_i64(urai[1].clone()).unwrap_or(0);
+    let jawaban: String = jawaban_lokal(urai[0].clone(),
+        jumlah, urai[2].clone());
     let mut objek: json::Json = json::objek_kosong();
     objek = json::tambah_field(objek, "jawaban",
         json::dari_teks(jawaban));
@@ -339,7 +397,92 @@ fn handler(request: String) -> String {
         }
         return api_chat(req.body.clone());
     }
+    if req.path == "/api/chat/aliran" {
+        // POST sah ditangani handler aliran; sampai sini
+        // berarti metode salah atau body tidak sah.
+        if req.method != "POST" {
+            return json_galat(405,
+                "pakai POST untuk /api/chat/aliran");
+        }
+        let urai: Vec<String> = urai_pesan(req.body.clone());
+        return json_galat(400, urai[3].clone());
+    }
     return json_galat(404, "rute tidak ditemukan");
+}
+
+// Satu event potongan SSE berisi {"teks":"..."}.
+fn kirim_potongan(handle: i64, teks: String, id: i64) -> bool {
+    let mut objek: json::Json = json::objek_kosong();
+    objek = json::tambah_field(objek, "teks",
+        json::dari_teks(teks));
+    return server::aliran_sse(handle, "potongan",
+        json::stringify(objek), id);
+}
+
+// POST /api/chat/aliran: SSE di port yang sama dengan
+// halaman/API (server::layani_aliran). false = teruskan ke
+// handler lama (405/400/404 JSON seperti biasa).
+fn aliran(request: String, handle: i64) -> bool {
+    let req: http::Permintaan = http::parse(&request);
+    if req.path != "/api/chat/aliran" || req.method != "POST" {
+        return false;
+    }
+    let urai: Vec<String> = urai_pesan(req.body.clone());
+    if urai[3].clone() != "" {
+        return false;
+    }
+    if !server::aliran_mulai(handle, 200,
+            "text/event-stream; charset=utf-8") {
+        return true;
+    }
+    server::aliran_sse(handle, "mulai",
+        "{\"model\":\"dzeck-lokal\"}", 1);
+    let mut id: i64 = 2;
+    let ai_url: String = env_var("DZECK_AI_URL").unwrap_or("");
+    if ai_url.clone() != "" {
+        // Teruskan streaming API eksternal: potongan chunked
+        // diteruskan begitu tiba lewat callback.
+        let cb: fn(String) -> i64 =
+            |potongan: String| -> i64 {
+                if kirim_potongan(handle, potongan, 0 - 1) {
+                    return 0;
+                }
+                return 1;
+            };
+        let status: i64 = http::http_permintaan_aliran(
+            ai_url, "POST", req.body.clone(),
+            "application/json", "", cb);
+        if status == 0 {
+            kirim_potongan(handle,
+                "API eksternal (DZECK_AI_URL) tidak "
+                + "terjangkau.", id);
+        }
+    } else {
+        let jumlah: i64 =
+            parse_i64(urai[1].clone()).unwrap_or(0);
+        let jawaban: String = jawaban_lokal(urai[0].clone(),
+            jumlah, urai[2].clone());
+        // Alirkan kata demi kata (jeda kecil supaya terlihat
+        // mengalir, bukan sekaligus).
+        let kata: Vec<String> = split(jawaban, " ");
+        let mut i: i64 = 0;
+        while i < parse_i64(to_string(kata.len()))
+                .unwrap_or(0) {
+            let mut teks: String = kata[i].clone();
+            if i > 0 {
+                teks = " " + teks;
+            }
+            if !kirim_potongan(handle, teks, id) {
+                return true;
+            }
+            id = id + 1;
+            sleep_ms(30);
+            i = i + 1;
+        }
+    }
+    server::aliran_sse(handle, "selesai", "{}", id);
+    server::aliran_selesai(handle);
+    return true;
 }
 
 fn main() {
@@ -353,5 +496,8 @@ fn main() {
         port = parse_i64(argumen[1].clone()).unwrap_or(18082);
     }
     println("Chat DZECK di http://127.0.0.1:" + to_string(port));
-    http_serve(port, handler);
+    // Satu port untuk halaman, API JSON, dan SSE aliran.
+    if !server::layani_aliran(port, handler, aliran) {
+        exit(1);
+    }
 }

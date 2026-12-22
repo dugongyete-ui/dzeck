@@ -75,12 +75,17 @@ token_csrf() {
 
 # --- 0. Berkas template + panduan ada --------------------------------
 for t in website blog toko booking game-ular game-2d gui-audio; do
-    if [ -f "templates/$t/main.dzeck" ] \
-        && [ -f "templates/$t/README.md" ] \
-        && grep -q "rantai-dzeck.sh" "templates/$t/README.md"; then
-        catat "berkas: templates/$t main.dzeck + README (perintah rantai)" 0
+    if { [ -f "templates/$t/main.dzeck" ] \
+            || { [ -f "templates/$t/app/page.dzeck" ] \
+                && [ -f "templates/$t/app/layout.dzeck" ] \
+                && [ -f "templates/$t/app/api/route.dzeck" ] \
+                && [ -f "templates/$t/dzeck.toml" ] \
+                && [ ! -e "templates/$t/main.dzeck" ]; }; } \
+            && [ -f "templates/$t/README.md" ] \
+            && grep -q "rantai-dzeck.sh" "templates/$t/README.md"; then
+        catat "berkas: templates/$t struktur + README (perintah rantai)" 0
     else
-        catat "berkas: templates/$t main.dzeck + README (perintah rantai)" 1
+        catat "berkas: templates/$t struktur + README (perintah rantai)" 1
     fi
 done
 if [ -f templates/README.md ] && [ -f docs/MULAI.md ] \
@@ -96,7 +101,22 @@ else
 fi
 
 # --- 1. Semua template terbangun rantai DZECK -------------------------
-for t in website blog toko booking game-ular game-2d gui-audio; do
+# Website struktur app/: bangun salinannya lewat kerangka
+# (rute/entry hasil generate tidak mengotori repo).
+bangun tools/kerangka.dzeck "$TMP/kerangka" >"$TMP/kerangka.build.log" 2>&1
+cp -r templates/website "$TMP/website-src"
+if DZECKC_DZECK="$AKAR/bootstrap/dzeckc-dzeck" \
+        ASM_DZECK="$AKAR/bootstrap/asm-dzeck" \
+        LINK_DZECK="$AKAR/bootstrap/link-dzeck" \
+        DZECK_STDLIB="$AKAR/stdlib" \
+        "$TMP/kerangka" bangun "$TMP/website-src" "$TMP/website" \
+        >"$TMP/website.build.log" 2>&1; then
+    catat "bangun: templates/website (app/ lewat kerangka)" 0
+else
+    catat "bangun: templates/website (app/ lewat kerangka)" 1
+    tail -n 5 "$TMP/website.build.log"
+fi
+for t in blog toko booking game-ular game-2d gui-audio; do
     if bangun "templates/$t/main.dzeck" "$TMP/$t" \
             >"$TMP/$t.build.log" 2>&1; then
         catat "bangun: templates/$t" 0
@@ -115,7 +135,7 @@ if mulai_server "$TMP/website" "$PORT"; then
     grep -q "website DZECK saya" "$TMP/website-beranda.html" \
         && grep -q 'name="_csrf"' "$TMP/website-beranda.html"
     catat "website: GET / beranda + form CSRF" $?
-    curl -sf "$DASAR/tentang" | grep -q "satu berkas main.dzeck"
+    curl -sf "$DASAR/tentang" | grep -q "struktur app/ terpecah"
     catat "website: GET /tentang" $?
     [ "$(curl -sf "$DASAR/api/halo")" = '{"pesan":"Halo dari DZECK"}' ]
     catat "website: GET /api/halo JSON" $?
@@ -374,19 +394,26 @@ fi
 cp -r templates/website "$TMP/website-saya"
 cp -r templates/game-ular "$TMP/game-saya"
 SALIN_OK=0
-for pasangan in "website-saya website" "game-saya game-ular"; do
-    set -- $pasangan
-    if ! (cd "$TMP/$1" && \
+# Website app/ dibangun kerangka; game satu berkas rantai.
+if ! DZECKC_DZECK="$AKAR/bootstrap/dzeckc-dzeck" \
+        ASM_DZECK="$AKAR/bootstrap/asm-dzeck" \
+        LINK_DZECK="$AKAR/bootstrap/link-dzeck" \
+        DZECK_STDLIB="$AKAR/stdlib" \
+        "$TMP/kerangka" bangun "$TMP/website-saya" \
+        "$TMP/website-saya/website" >"$TMP/salin-website.log" 2>&1; then
+    SALIN_OK=1
+    tail -n 5 "$TMP/salin-website.log"
+fi
+if ! (cd "$TMP/game-saya" && \
         DZECKC_DZECK="$AKAR/bootstrap/dzeckc-dzeck" \
         ASM_DZECK="$AKAR/bootstrap/asm-dzeck" \
         LINK_DZECK="$AKAR/bootstrap/link-dzeck" \
         DZECK_STDLIB="$AKAR/stdlib" \
-            sh "$AKAR/scripts/rantai-dzeck.sh" main.dzeck "$2") \
-            >"$TMP/salin-$2.log" 2>&1; then
-        SALIN_OK=1
-        tail -n 5 "$TMP/salin-$2.log"
-    fi
-done
+            sh "$AKAR/scripts/rantai-dzeck.sh" main.dzeck game-ular) \
+            >"$TMP/salin-game-ular.log" 2>&1; then
+    SALIN_OK=1
+    tail -n 5 "$TMP/salin-game-ular.log"
+fi
 catat "salin: template di luar repo terbangun rantai repo" $SALIN_OK
 "$TMP/game-saya/game-ular" --uji >"$TMP/salin-uji.txt" 2>&1
 KODE=$?

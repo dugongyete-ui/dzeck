@@ -1,91 +1,66 @@
-# Template Website DZECK
+# Template website DZECK (struktur `app/`)
 
-Website satu berkas: halaman beranda + tentang, API JSON,
-dan form sapaan yang dilindungi CSRF. Dibangun di atas
-`stdlib::kerangka` (routing, form, cookie, header keamanan).
+Website umum bersih berstruktur terpecah seperti Next.js,
+dikompilasi menjadi satu executable oleh rantai DZECK
+tanpa cc:
 
-## 1. Salin
-
-Dari akar repo DZECK, salin folder ini jadi proyek Anda
-(nama folder bebas):
-
-```sh
-cp -r templates/website ~/proyek-saya
-cd ~/proyek-saya
+```
+dzeck.toml               konfigurasi proyek ([web] csrf dll)
+app/
+  layout.dzeck           pembungkus semua halaman:
+                         pub fn layout(judul, isi) -> String
+  page.dzeck             GET / (beranda)
+  tentang/page.dzeck     GET /tentang
+  api/route.dzeck        GET /api (indeks API JSON)
+  api/halo/route.dzeck   GET /api/halo
+  api/sapa/route.dzeck   GET /api/sapa?nama=Budi
+  kirim/route.dzeck      POST /kirim (form, CSRF)
 ```
 
-Isinya hanya `main.dzeck` (seluruh program) dan README ini.
-Tidak ada dependensi lain selain stdlib DZECK.
+Halaman baru = folder baru berisi `page.dzeck`
+(`app/kontak/page.dzeck` -> `/kontak`); API baru =
+`app/api/<nama>/route.dzeck`; metode ditulis komentar
+`// metode: POST` di atas berkas (bawaan GET). Handler:
 
-## 2. Bangun (dari akar repo DZECK)
+```dzeck
+use stdlib::kerangka;
 
-```sh
-DZECKC_DZECK=bootstrap/dzeckc-dzeck \
-ASM_DZECK=bootstrap/asm-dzeck \
-LINK_DZECK=bootstrap/link-dzeck \
-DZECK_STDLIB=$PWD/stdlib \
-    sh scripts/rantai-dzeck.sh templates/website/main.dzeck website
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let isi: String = "<h1>Halo</h1>";
+    return layout("Judul tab", isi);
+}
 ```
 
-Sudah disalin keluar repo dan DZECK terpasang
-(`sh install.sh` dari repo, lihat `docs/MULAI.md`)? Dari
-dalam folder salinan cukup:
+`ctx` berisi metode/path/query/header/body; bantuannya:
+`kerangka::html/json/teks(status, ...)`,
+`kerangka::query(&ctx, "nama")`, `kerangka::form(&ctx, "nama")`,
+`kerangka::escape_html(...)`, segmen dinamis
+`app/produk/[id]/page.dzeck` + `kerangka::param(&ctx, "id")`.
+
+## Jalankan
 
 ```sh
-dzeckc main.dzeck -o website
+dzeck dev        # Preview: http://localhost:3000
+                 # hot reload + overlay galat otomatis
+dzeck dev --senyap          # tanpa log request
+dzeck bangun     # executable produksi ./<nama-proyek>
+dzeck doctor     # periksa rantai/stdlib/port
+dzeck service semua   # unit systemd + Dockerfile/compose
+dzeck tunnel 3000     # bagikan preview (docs/TUNNEL.md)
+dzeck deploy          # platform lokal/self-host (docs/DEPLOY.md)
 ```
 
-Belum terpasang, tapi repo DZECK ada di komputer? Arahkan
-rantai ke repo itu (ganti path-nya):
+Ubah berkas mana pun di `app/` lalu simpan: server
+dibangun ulang dan browser me-refresh sendiri; galat
+kompilasi tampil sebagai overlay di browser. Berkas
+`rute.dzeck`/`entry.dzeck` dibangkitkan alat — jangan
+disunting. Panduan lengkap: `docs/PREVIEW.md` di repo
+DZECK. Proyek lama satu berkas `main.dzeck` tetap
+didukung `dzeck dev`/`bangun`, template ini saja yang
+kini berstruktur `app/` sebagai bawaan.
 
-```sh
-DZECK_REPO=$HOME/dzeck
-DZECKC_DZECK=$DZECK_REPO/bootstrap/dzeckc-dzeck \
-ASM_DZECK=$DZECK_REPO/bootstrap/asm-dzeck \
-LINK_DZECK=$DZECK_REPO/bootstrap/link-dzeck \
-DZECK_STDLIB=$DZECK_REPO/stdlib \
-    sh $DZECK_REPO/scripts/rantai-dzeck.sh main.dzeck website
-```
-
-## 3. Jalankan
-
-```sh
-./website 8080
-```
-
-Buka http://127.0.0.1:8080/ di browser. Berhenti dengan
-Ctrl+C. Port bisa diganti angka lain, atau lewat env
-`PORT=9000 ./website`.
-
-Coba API-nya dari terminal lain:
-
-```sh
-curl http://127.0.0.1:8080/api/halo
-curl "http://127.0.0.1:8080/api/sapa?nama=Budi"
-```
-
-## 4. Ubah apa
-
-Semua di `main.dzeck`, tiap fungsi satu rute:
-
-- Teks beranda dan form: fungsi `beranda()`.
-- Halaman tentang: fungsi `tentang()`.
-- API baru: buat fungsi seperti `api_halo()`, lalu daftarkan
-  satu baris `app.get("/api/...", fungsi_anda);` di
-  `handler()` paling bawah.
-- Form POST baru: buat fungsi seperti `kirim()`, daftarkan
-  `app.post(...)`, dan jangan lupa `kerangka::csrf_field(token)`
-  di dalam form HTML-nya (tanpa itu POST ditolak 403).
-- Tampilan semua halaman: fungsi `halaman()` (CSS di sana).
-- Tampilkan teks dari pengunjung selalu lewat
-  `kerangka::escape_html(...)` supaya HTML mereka tidak
-  dijalankan browser orang lain.
-
-## Batas
-
-- Form hanya menampilkan pesan kembali, belum disimpan.
-  Simpan ke SQLite: lihat `examples/situs_lengkap/` dan
-  `stdlib::db`. Contoh lebih besar: `examples/website.dzeck`.
-- Server bawaan `http_serve` sederhana (satu request per
-  koneksi); untuk produksi lihat `stdlib::server` dan
-  `docs/PRODUKSI.md`.
+Tanpa installer, dari akar repo DZECK bangun lewat rantai
+DZECK (`scripts/rantai-dzeck.sh`): bangun `tools/kerangka.dzeck`
+lalu `kerangka bangun templates/website /tmp/website`
+dengan env `DZECKC_DZECK`/`ASM_DZECK`/`LINK_DZECK`/
+`DZECK_STDLIB` menunjuk bootstrap + stdlib repo.

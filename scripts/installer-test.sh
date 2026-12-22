@@ -36,7 +36,7 @@ if HOME="$TMP/home1" sh install.sh >"$TMP/install1.log" 2>&1 \
         && [ -x "$TMP/home1/.local/dzeck/bin/fmt" ] \
         && [ -x "$TMP/home1/.local/dzeck/bin/dzeck" ] \
         && [ -x "$TMP/home1/.local/dzeck/bin/kerangka" ] \
-        && [ -f "$TMP/home1/.local/dzeck/templates/website/main.dzeck" ] \
+        && [ -f "$TMP/home1/.local/dzeck/templates/website/app/page.dzeck" ] \
         && [ -f "$TMP/home1/.local/dzeck/examples/toko/main.dzeck" ] \
         && grep -q "SHA-256 bibit bootstrap/dzeckc-dzeck cocok" \
             "$TMP/install1.log" \

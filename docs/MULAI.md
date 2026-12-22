@@ -67,32 +67,29 @@ dzeck dev
 ```
 
 Buka URL Preview di browser: ada halaman beranda, halaman
-`/tentang`, API di `/api/halo`, dan form sapaan. Ubah
-`main.dzeck` lalu simpan — server dibangun ulang dan
-di-restart otomatis (refresh browser). Berhenti dengan
-Ctrl+C. Port lain: `dzeck dev 8080`. Produksi:
-`dzeck bangun` menghasilkan executable `./website-saya`.
+`/tentang`, API di `/api` + `/api/halo`, dan form sapaan.
+Struktur proyeknya terpecah seperti Next.js:
+`app/page.dzeck` (beranda), `app/layout.dzeck` (pembungkus
+semua halaman), `app/tentang/page.dzeck`,
+`app/api/route.dzeck` (API), `dzeck.toml` (konfigurasi).
+Ubah berkas mana pun lalu simpan — server dibangun ulang
+dan browser me-refresh sendiri (hot reload); galat
+kompilasi tampil sebagai overlay di browser. Berhenti
+dengan Ctrl+C. Port lain: `dzeck dev 8080`, log request
+dimatikan dengan `--senyap`. Produksi: `dzeck bangun`
+menghasilkan executable `./website-saya`. Proyek lama satu
+berkas `main.dzeck` tetap bisa `dzeck dev`/`bangun`.
 
 Template lain tinggal diganti namanya: `blog`, `toko`,
 `booking`, `game-ular`, `game-2d`, `gui-audio`, `android`
 (lihat `dzeck template`).
 
-Belum memasang DZECK? Bangun dari repo tanpa install —
-dari akar repo:
-
-```sh
-DZECKC_DZECK=bootstrap/dzeckc-dzeck \
-ASM_DZECK=bootstrap/asm-dzeck \
-LINK_DZECK=bootstrap/link-dzeck \
-DZECK_STDLIB=$PWD/stdlib \
-    sh scripts/rantai-dzeck.sh templates/website/main.dzeck website
-./website 8080
-```
-
-Ubah website Anda: buka `main.dzeck`, ganti teks di fungsi
-`beranda()`, simpan — `dzeck dev` membangun ulang sendiri. Tiap fungsi adalah satu halaman/rute;
-daftarkan rute baru di `handler()` paling bawah. Penjelasan
-lengkap: `templates/website/README.md`.
+Ubah website Anda: buka `app/page.dzeck`, ganti teksnya,
+simpan — `dzeck dev` membangun ulang sendiri dan browser
+me-refresh. Halaman baru = folder baru berisi `page.dzeck`
+(mis. `app/kontak/page.dzeck` -> `/kontak`); API baru =
+`app/api/<nama>/route.dzeck`. Penjelasan lengkap:
+`templates/website/README.md`.
 
 Template web lain, cara yang sama persis:
 

@@ -1,0 +1,13 @@
+# Proyek DZECK — struktur app/ terpecah seperti Next.js.
+[proyek]
+nama = "website"
+template = "website"
+port = 3000
+
+[web]
+struktur = "app"
+csrf = true
+header_keamanan = true
+
+[deploy]
+nama = "website"

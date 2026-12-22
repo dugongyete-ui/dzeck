@@ -85,8 +85,15 @@ fn k_trait() -> i32 { return 57; }
 fn k_slice() -> i32 { return 58; }
 fn k_atribut() -> i32 { return 59; }
 
-struct Token { kind: i32, text: String, num: i64 }
-struct Node { kind: i32, name: String, extra: String, num: i64, kids: Vec<Node> }
+struct Token { kind: i32, text: String, num: i64, baris: i64, kolom: i64 }
+struct Node {
+    kind: i32, name: String, extra: String, num: i64,
+    kids: Vec<Node>,
+    // Posisi sumber untuk diagnostik (P0.3): berkas asal node
+    // (modul/stdlib bisa beda berkas), baris/kolom 1-based;
+    // baris 0 = node sintetis tanpa posisi.
+    berkas: String, baris: i64, kolom: i64
+}
 struct StructDef { name: String, fields: Vec<String>, ftys: Vec<String>, tparams: String }
 struct FnDef { name: String, ret: String, ptys: Vec<String> }
 struct EnumDef { name: String, variants: Vec<String>, payloads: Vec<String>, tparams: String }
@@ -104,6 +111,9 @@ struct Parser {
     makro_nama: Vec<String>, makro_param: Vec<String>,
     makro_toks: Vec<Token>, makro_mulai: Vec<usize>,
     makro_akhir: Vec<usize>, makro_seq: i32, ekspansi: i32,
+    // Berkas yang sedang di-parse + posisi token terakhir
+    // dikonsumsi (untuk cap posisi node, P0.3).
+    berkas: String, terakhir_baris: i64, terakhir_kolom: i64,
     // Kedalaman rekursi parser saat ini (audit fase 88/89):
     // masukan bersarang sangat dalam (kurung/unary/blok/pola)
     // ditolak dengan diagnostik, bukan segfault stack.
@@ -141,11 +151,51 @@ struct Gen {
     atributs: Vec<String>,
     // Batch compiler2: 1 bila --opt / --sanitize aktif.
     opt: i32,
-    sanitize: i32
+    sanitize: i32,
+    // Nama fungsi yang pasti tidak kembali (badan berakhir
+    // exit/panic/return di semua jalur, mis. pembungkus
+    // gagal(...)); dihitung hitung_berhenti sebelum cek
+    // semantik untuk merge cabang if (P0.3).
+    berhenti: Vec<String>
 }
 
 fn node(kind: i32, name: String) -> Node {
-    return Node { kind: kind, name: name, extra: "", num: 0, kids: Vec::new() };
+    return Node {
+        kind: kind, name: name, extra: "", num: 0,
+        kids: Vec::new(), berkas: "", baris: 0, kolom: 0
+    };
+}
+
+// Node dengan cap posisi token terakhir dikonsumsi parser.
+fn node_di(p: &Parser, kind: i32, name: String) -> Node {
+    let mut n: Node = node(kind, name);
+    n.berkas = p.berkas.clone();
+    n.baris = p.terakhir_baris;
+    n.kolom = p.terakhir_kolom;
+    return n;
+}
+
+// Cap ulang posisi node ke token terakhir dikonsumsi
+// (mis. sesudah nama let/fn terbaca).
+fn cap_pos(p: &Parser, n: &mut Node) {
+    n.berkas = p.berkas.clone();
+    n.baris = p.terakhir_baris;
+    n.kolom = p.terakhir_kolom;
+}
+
+// Cap posisi asal ke node sintetis (turunan/async) yang
+// belum berposisi, rekursif ke anaknya.
+fn cap_dari(n: &mut Node, asal: &Node) {
+    if n.baris == 0 {
+        n.berkas = asal.berkas.clone();
+        n.baris = asal.baris;
+        n.kolom = asal.kolom;
+    }
+    let mut i: usize = 0;
+    while i < n.kids.len() {
+        cap_dari(&mut n.kids[i], asal);
+        i = i + 1;
+    }
 }
 
 fn gagal(pesan: String) {
@@ -156,6 +206,208 @@ fn gagal(pesan: String) {
 fn gagal_kode(kode: String, pesan: String) {
     println("error[" + kode + "]: " + pesan);
     exit(1);
+}
+
+// ---------- Diagnostik ber-lokasi (P0.3) ----------
+// Semua galat berkode E0xxx/E1xxx dicetak dengan
+// berkas:baris:kolom, cuplikan 1-3 baris sumber, tanda ^
+// di kolom galat, dan saran perbaikan singkat Indonesia.
+// Berkas dibaca ulang saat galat (jalur dingin), jadi node
+// cukup menyimpan berkas+baris+kolom, bukan isi sumbernya.
+
+fn ulang_teks(n: i64, c: String) -> String {
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < n {
+        hasil.push_str(c.clone());
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn saran_diag(kode: &String) -> String {
+    if kode.clone() == "E0101" {
+        return "periksa tanda baca/kurung di sekitar tanda ^;"
+            + " bandingkan bentuknya dengan llms.txt";
+    }
+    if kode.clone() == "E0201" {
+        return "periksa ejaan nama itu, atau deklarasikan"
+            + " dulu dengan let sebelum dipakai";
+    }
+    if kode.clone() == "E0202" {
+        return "periksa ejaan nama fungsi itu, atau"
+            + " definisikan fungsinya dulu";
+    }
+    if kode.clone() == "E0203" {
+        return "ganti salah satu nama agar tidak ganda"
+            + " di lingkup yang sama";
+    }
+    if kode.clone() == "E0204" {
+        return "periksa ejaan nama tipe itu, atau"
+            + " definisikan tipenya dulu";
+    }
+    if kode.clone() == "E0205" {
+        return "samakan tipe nilai dengan tipe yang"
+            + " diharapkan (konversi eksplisit bila perlu)";
+    }
+    if kode.clone() == "E0206" {
+        return "tulis 'let mut' bila variabel memang diubah,"
+            + " atau buat variabel baru untuk nilai baru";
+    }
+    if kode.clone() == "E0207" {
+        return "isi variabel itu sebelum dipakai,"
+            + " di semua jalur cabang";
+    }
+    if kode.clone() == "E0208" {
+        return "sesuaikan jumlah argumen dengan"
+            + " definisi fungsinya";
+    }
+    if kode.clone() == "E0209" {
+        return "pindahkan break/continue itu ke dalam"
+            + " perulangan";
+    }
+    if kode.clone() == "E0210" {
+        return "samakan nilai return dengan tipe"
+            + " kembalian fungsi";
+    }
+    if kode.clone() == "E0212" {
+        return "gunakan bentuk yang didukung compiler;"
+            + " lihat batas jujur di README/llms.txt";
+    }
+    if kode.clone() == "E0213" {
+        return "beri anotasi tipe, mis. let x: i64 = ...;";
+    }
+    if kode.clone() == "E0214" {
+        return "tulis fn main() { ... } tanpa parameter"
+            + " dan tanpa nilai kembalian";
+    }
+    if kode.clone() == "E0216" {
+        return "gunakan tipe yang dapat melintasi FFI"
+            + " (bukan i128/dyn)";
+    }
+    if kode.clone() == "E0217" {
+        return "tambah lengan untuk semua varian,"
+            + " atau lengan _ sebagai penangkap sisa";
+    }
+    if kode.clone() == "E0218" {
+        return "tambah impl trait itu untuk tipe tersebut";
+    }
+    if kode.clone() == "E0219" {
+        return "periksa bentuk makro/escape itu"
+            + " mengikuti llms.txt";
+    }
+    if kode.clone() == "E0220" {
+        return "periksa nama dan argumen atribut itu"
+            + " mengikuti llms.txt";
+    }
+    if kode.clone() == "E0221" {
+        return "pecah ekspresi itu menjadi variabel"
+            + " atau fungsi antara";
+    }
+    if kode.clone() == "E0501" {
+        return "gunakan .clone() bila nilai lama masih"
+            + " dibutuhkan, atau pinjam dengan &";
+    }
+    if kode.clone() == "E0502" {
+        return "akhiri pinjaman sebelumnya sebelum"
+            + " meminjam lagi; pinjaman &mut harus eksklusif";
+    }
+    if kode.clone() == "E0503" {
+        return "clone nilai field/indeks itu, atau"
+            + " pindahkan variabel utuhnya";
+    }
+    if kode.clone() == "E0504" {
+        return "kembalikan referensi yang hidup lebih lama"
+            + " (dari parameter), bukan variabel lokal";
+    }
+    return "periksa baris bertanda ^ dan sesuaikan"
+        + " dengan llms.txt";
+}
+
+// Potongan satu baris sumber untuk cuplikan: karakter
+// [mulai, akhir), tab menjadi satu spasi agar ^ sejajar.
+fn diag_potong(isi: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(isi.clone());
+    let mut hasil: String = "";
+    let mut i: i64 = mulai;
+    while i < akhir && i < to_i64(cs.len()) {
+        if cs[to_usize_from_i64(i)] == '\t' {
+            hasil.push_str(" ");
+        } else if cs[to_usize_from_i64(i)] != '\r' {
+            hasil.push_str(to_string(cs[to_usize_from_i64(i)]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn diag_cetak(kode: String, pesan: String, berkas: String,
+        baris: i64, kolom: i64) {
+    println("error[" + kode.clone() + "]: " + pesan);
+    if baris <= 0 {
+        println("   = saran: " + saran_diag(&kode));
+        return;
+    }
+    let nama_berkas: String = if berkas == "" {
+        "<sumber>"
+    } else {
+        berkas.clone()
+    };
+    println("  --> " + nama_berkas + ":" + to_string(baris)
+        + ":" + to_string(kolom));
+    let lebar: i64 = to_i64(chars(to_string(baris + 1)).len());
+    let tepi: String = ulang_teks(lebar + 2, " ");
+    let isi: String = read_file(berkas).unwrap_or("");
+    if isi != "" {
+        let baris_baris: Vec<String> = split(isi, "\n");
+        // Jendela untuk baris sangat panjang: 120 karakter
+        // di sekitar kolom galat.
+        let mut mulai: i64 = 0;
+        if kolom > 61 { mulai = kolom - 61; }
+        let akhir: i64 = mulai + 120;
+        println(tepi.clone() + "|");
+        let mut n: i64 = baris - 1;
+        while n <= baris + 1 {
+            if n >= 1 && n <= to_i64(baris_baris.len()) {
+                let teks_baris: String =
+                    baris_baris[to_usize_from_i64(n - 1)].clone();
+                let panjang: i64 =
+                    to_i64(chars(teks_baris.clone()).len());
+                let mut tampil: String =
+                    diag_potong(&teks_baris, mulai, akhir);
+                if mulai > 0 && panjang > mulai {
+                    tampil = "..." + tampil;
+                }
+                if panjang > akhir {
+                    tampil.push_str("...");
+                }
+                let nomor: String = to_string(n);
+                let pad: String = ulang_teks(
+                    lebar - to_i64(chars(nomor.clone()).len()),
+                    " ");
+                println(pad + nomor + " | " + tampil);
+                if n == baris {
+                    let mut geser: i64 = kolom - 1 - mulai;
+                    if mulai > 0 { geser = geser + 3; }
+                    if geser < 0 { geser = 0; }
+                    println(tepi.clone() + "| "
+                        + ulang_teks(geser, " ") + "^");
+                }
+            }
+            n = n + 1;
+        }
+    }
+    println(tepi + "= saran: " + saran_diag(&kode));
+}
+
+fn diag_gagal(kode: String, pesan: String, berkas: String,
+        baris: i64, kolom: i64) {
+    diag_cetak(kode, pesan, berkas, baris, kolom);
+    exit(1);
+}
+
+fn diag_node(n: &Node, kode: String, pesan: String) {
+    diag_gagal(kode, pesan, n.berkas.clone(), n.baris, n.kolom);
 }
 
 // Codepoint char untuk lexer (literal char non-ASCII).
@@ -170,6 +422,7 @@ extern "C" {
         -> fn(i64, i64, i64, i64) -> i64;
     fn strncat(dst: String, src: String, n: i64) -> i64;
     fn strndup(s: *mut i64, n: i64) -> String;
+    fn readlink(path: String, buf: *mut i64, n: i64) -> i64;
 }
 
 // String satu karakter dari codepoint (untuk decode escape
@@ -312,12 +565,38 @@ fn to_i64(x: usize) -> i64 {
     return hasil;
 }
 
-fn lex(src: &String) -> Vec<Token> {
+fn ambil_pos(a: &Vec<i64>, i: usize) -> i64 {
+    if i < a.len() { return a[i]; }
+    return a[a.len() - 1];
+}
+
+// Lexer mencatat baris/kolom 1-based tiap token (P0.3)
+// dari peta posisi per karakter yang dihitung sekali.
+fn lex(src: &String, berkas: &String) -> Vec<Token> {
     let mut toks: Vec<Token> = Vec::new();
     let cs: Vec<char> = chars(src.clone());
     let n: usize = cs.len();
+    let mut baris_di: Vec<i64> = Vec::new();
+    let mut kolom_di: Vec<i64> = Vec::new();
+    let mut pb: i64 = 1;
+    let mut pk: i64 = 1;
+    let mut pi: usize = 0;
+    while pi < n {
+        baris_di.push(pb);
+        kolom_di.push(pk);
+        if cs[pi] == '\n' {
+            pb = pb + 1;
+            pk = 1;
+        } else {
+            pk = pk + 1;
+        }
+        pi = pi + 1;
+    }
+    baris_di.push(pb);
+    kolom_di.push(pk);
     let mut i: usize = 0;
     while i < n {
+        let mulai: usize = i;
         let c: char = cs[i];
         if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
             i = i + 1;
@@ -350,14 +629,14 @@ fn lex(src: &String) -> Vec<Token> {
                     i = i + 1;
                 }
             }
-            toks.push(Token { kind: 3, text: teks, num: 0 });
+            toks.push(Token { kind: 3, text: teks, num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
         } else if is_alpha(c) {
             let mut teks: String = "";
             while i < n && (is_alpha(cs[i]) || is_digit(cs[i])) {
                 teks.push_str(to_string(cs[i]));
                 i = i + 1;
             }
-            toks.push(Token { kind: 1, text: teks, num: 0 });
+            toks.push(Token { kind: 1, text: teks, num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
         } else if is_digit(c) {
             let mut nilai: i64 = 0;
             let mut teks: String = "";
@@ -383,7 +662,7 @@ fn lex(src: &String) -> Vec<Token> {
                     teks.push_str(to_string(cs[i]));
                     i = i + 1;
                 }
-                toks.push(Token { kind: 2, text: teks, num: nilai });
+                toks.push(Token { kind: 2, text: teks, num: nilai, baris: baris_di[mulai], kolom: kolom_di[mulai] });
             } else {
                 while i < n && (is_digit(cs[i]) || cs[i] == '_') {
                     if cs[i] != '_' {
@@ -424,9 +703,9 @@ fn lex(src: &String) -> Vec<Token> {
                     i = i + 1;
                 }
                 if float {
-                    toks.push(Token { kind: 6, text: teks, num: 0 });
+                    toks.push(Token { kind: 6, text: teks, num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
                 } else {
-                    toks.push(Token { kind: 2, text: teks, num: nilai });
+                    toks.push(Token { kind: 2, text: teks, num: nilai, baris: baris_di[mulai], kolom: kolom_di[mulai] });
                 }
             }
         } else if c == '"' {
@@ -458,29 +737,29 @@ fn lex(src: &String) -> Vec<Token> {
                                 d = char_code(cs[i]) - 55;
                             }
                             if d < 0 {
-                                gagal_kode("E0219",
-                                    "escape unicode tidak sah: digit heksadesimal diharapkan di dalam kurung kurawal");
+                                diag_gagal("E0219",
+                                    "escape unicode tidak sah: digit heksadesimal diharapkan di dalam kurung kurawal", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                             }
                             kode_u = kode_u * 16 + d;
                             digit_u = digit_u + 1;
                             i = i + 1;
                         }
                         if i >= n || digit_u == 0 || digit_u > 6 {
-                            gagal_kode("E0219",
-                                "escape unicode tidak sah: tulis 1-6 digit heksadesimal di dalam kurung kurawal");
+                            diag_gagal("E0219",
+                                "escape unicode tidak sah: tulis 1-6 digit heksadesimal di dalam kurung kurawal", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                         }
                         if kode_u > 1114111
                             || (kode_u >= 55296 && kode_u <= 57343) {
-                            gagal_kode("E0219",
-                                "escape unicode di luar rentang Unicode yang sah (maksimum U+10FFFF, bukan surrogate)");
+                            diag_gagal("E0219",
+                                "escape unicode di luar rentang Unicode yang sah (maksimum U+10FFFF, bukan surrogate)", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                         }
                         teks.push_str(string_dari_kode(kode_u));
                     }
                     else if e == 'x' {
                         // Dua digit heksadesimal ASCII.
                         if i + 2 >= n {
-                            gagal_kode("E0219",
-                                "escape heksadesimal tidak lengkap: tulis dua digit heksadesimal sesudah garis miring x");
+                            diag_gagal("E0219",
+                                "escape heksadesimal tidak lengkap: tulis dua digit heksadesimal sesudah garis miring x", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                         }
                         let mut kode_x: i64 = 0;
                         let mut q: usize = 1;
@@ -495,15 +774,15 @@ fn lex(src: &String) -> Vec<Token> {
                                 d = char_code(h) - 55;
                             }
                             if d < 0 {
-                                gagal_kode("E0219",
-                                    "escape heksadesimal tidak sah: dua digit heksadesimal diharapkan");
+                                diag_gagal("E0219",
+                                    "escape heksadesimal tidak sah: dua digit heksadesimal diharapkan", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                             }
                             kode_x = kode_x * 16 + d;
                             q = q + 1;
                         }
                         if kode_x > 127 {
-                            gagal_kode("E0219",
-                                "escape heksadesimal hanya untuk ASCII (00-7F); gunakan escape unicode untuk kode yang lebih besar");
+                            diag_gagal("E0219",
+                                "escape heksadesimal hanya untuk ASCII (00-7F); gunakan escape unicode untuk kode yang lebih besar", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                         }
                         teks.push_str(string_dari_kode(kode_x));
                         i = i + 2;
@@ -520,9 +799,10 @@ fn lex(src: &String) -> Vec<Token> {
                 }
             }
             i = i + 1;
-            toks.push(Token { kind: 3, text: teks, num: 0 });
+            toks.push(Token { kind: 3, text: teks, num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
         } else if c == 'r' && i + 1 < n && cs[i + 1] == '#' {
-            gagal("string mentah belum didukung compiler DZECK");
+            diag_gagal("E0101", "string mentah belum didukung compiler DZECK",
+                berkas.clone(), baris_di[mulai], kolom_di[mulai]);
             i = i + 1;
         } else if c == '\'' && i + 1 < n && is_alpha(cs[i + 1])
             && !(i + 2 < n && cs[i + 2] == '\'') {
@@ -533,7 +813,7 @@ fn lex(src: &String) -> Vec<Token> {
                 teks.push_str(to_string(cs[i]));
                 i = i + 1;
             }
-            toks.push(Token { kind: 1, text: teks, num: 0 });
+            toks.push(Token { kind: 1, text: teks, num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
         } else if c == '\'' {
             i = i + 1;
             let mut kode: i64 = 0;
@@ -550,8 +830,8 @@ fn lex(src: &String) -> Vec<Token> {
                         if cs[i] >= 'a' && cs[i] <= 'f' { d = char_code(cs[i]) - 87; }
                         if cs[i] >= 'A' && cs[i] <= 'F' { d = char_code(cs[i]) - 55; }
                         if d < 0 {
-                            gagal_kode("E0219",
-                                "escape unicode pada literal char tidak sah: digit heksadesimal diharapkan");
+                            diag_gagal("E0219",
+                                "escape unicode pada literal char tidak sah: digit heksadesimal diharapkan", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                         }
                         kode = kode * 16 + d;
                         digit_u = digit_u + 1;
@@ -560,14 +840,14 @@ fn lex(src: &String) -> Vec<Token> {
                     if i >= n || digit_u == 0 || digit_u > 6
                         || kode > 1114111
                         || (kode >= 55296 && kode <= 57343) {
-                        gagal_kode("E0219",
-                            "escape unicode pada literal char di luar rentang Unicode yang sah (1-6 digit, maksimum U+10FFFF, bukan surrogate)");
+                        diag_gagal("E0219",
+                            "escape unicode pada literal char di luar rentang Unicode yang sah (1-6 digit, maksimum U+10FFFF, bukan surrogate)", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                     }
                 }
                 else if e == 'x' {
                     if i + 2 >= n {
-                        gagal_kode("E0219",
-                            "escape heksadesimal pada literal char tidak lengkap: tulis dua digit heksadesimal");
+                        diag_gagal("E0219",
+                            "escape heksadesimal pada literal char tidak lengkap: tulis dua digit heksadesimal", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                     }
                     kode = 0;
                     let mut q: usize = 1;
@@ -578,15 +858,15 @@ fn lex(src: &String) -> Vec<Token> {
                         if h >= 'a' && h <= 'f' { d = char_code(h) - 87; }
                         if h >= 'A' && h <= 'F' { d = char_code(h) - 55; }
                         if d < 0 {
-                            gagal_kode("E0219",
-                                "escape heksadesimal pada literal char tidak sah: dua digit heksadesimal diharapkan");
+                            diag_gagal("E0219",
+                                "escape heksadesimal pada literal char tidak sah: dua digit heksadesimal diharapkan", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                         }
                         kode = kode * 16 + d;
                         q = q + 1;
                     }
                     if kode > 127 {
-                        gagal_kode("E0219",
-                            "escape heksadesimal hanya untuk ASCII (00-7F); gunakan escape unicode untuk kode yang lebih besar");
+                        diag_gagal("E0219",
+                            "escape heksadesimal hanya untuk ASCII (00-7F); gunakan escape unicode untuk kode yang lebih besar", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                     }
                     i = i + 2;
                 }
@@ -602,7 +882,7 @@ fn lex(src: &String) -> Vec<Token> {
                 i = i + 1;
             }
             if i < n && cs[i] == '\'' { i = i + 1; }
-            toks.push(Token { kind: 4, text: "", num: kode });
+            toks.push(Token { kind: 4, text: "", num: kode, baris: baris_di[mulai], kolom: kolom_di[mulai] });
         } else {
             let mut teks: String = to_string(c);
             if c == '.' && i + 2 < n && cs[i + 1] == '.' && cs[i + 2] == '.' {
@@ -623,10 +903,10 @@ fn lex(src: &String) -> Vec<Token> {
                 }
             }
             i = i + 1;
-            toks.push(Token { kind: 5, text: teks, num: 0 });
+            toks.push(Token { kind: 5, text: teks, num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
         }
     }
-    toks.push(Token { kind: 0, text: "", num: 0 });
+    toks.push(Token { kind: 0, text: "", num: 0, baris: baris_di[n], kolom: kolom_di[n] });
     return toks;
 }
 
@@ -643,7 +923,15 @@ fn peek3_text(p: &Parser) -> String {
     return "";
 }
 fn advance(p: &mut Parser) {
+    p.terakhir_baris = p.toks[p.pos].baris;
+    p.terakhir_kolom = p.toks[p.pos].kolom;
     if p.pos + 1 < p.toks.len() { p.pos = p.pos + 1; }
+}
+
+// Galat parser/lexer ber-lokasi token yang sedang dilihat.
+fn gagal_parser(p: &Parser, kode: String, pesan: String) {
+    diag_gagal(kode, pesan, p.berkas.clone(),
+        p.toks[p.pos].baris, p.toks[p.pos].kolom);
 }
 fn accept(p: &mut Parser, teks: String) -> bool {
     if peek_sym(p) == teks && peek_kind(p) != 3 {
@@ -654,12 +942,12 @@ fn accept(p: &mut Parser, teks: String) -> bool {
 }
 fn expect(p: &mut Parser, teks: String) {
     if !accept(p, teks.clone()) {
-        gagal("diduga '" + teks + "', ditemukan '" + peek_sym(p) + "'");
+        gagal_parser(p, "E0101", "diduga '" + teks + "', ditemukan '" + peek_sym(p) + "'");
     }
 }
 fn expect_ident(p: &mut Parser) -> String {
     if peek_kind(p) != 1 {
-        gagal("diduga nama, ditemukan '" + peek_sym(p) + "'");
+        gagal_parser(p, "E0101", "diduga nama, ditemukan '" + peek_sym(p) + "'");
     }
     let nama: String = peek_text(p);
     advance(p);
@@ -773,7 +1061,7 @@ fn skip_generics(p: &mut Parser) -> String {
 }
 
 fn parse_program(p: &mut Parser) -> Node {
-    let mut prog: Node = node(k_program(), "");
+    let mut prog: Node = node_di(p, k_program(), "");
     while peek_kind(p) != 0 {
         prog.kids.push(parse_item(p));
     }
@@ -799,7 +1087,10 @@ fn parse_program(p: &mut Parser) -> Node {
 // diganti namanya.
 
 fn salin_token(t: &Token) -> Token {
-    return Token { kind: t.kind, text: t.text.clone(), num: t.num };
+    return Token {
+        kind: t.kind, text: t.text.clone(), num: t.num,
+        baris: t.baris, kolom: t.kolom
+    };
 }
 
 fn pisahkan_makro(p: &mut Parser) {
@@ -828,20 +1119,20 @@ fn pisahkan_makro(p: &mut Parser) {
                     tingkat_atas = true;
                 }
                 if prev == "]" {
-                    gagal_kode("E0220",
+                    gagal_parser(p, "E0220",
                         "atribut tidak dapat dipakai pada definisi makro");
                 }
             }
             if tingkat_atas {
                 let mut j: usize = awal + 1;
                 if j >= total || p.toks[j].kind != 1 {
-                    gagal_kode("E0219",
+                    gagal_parser(p, "E0219",
                         "definisi makro harus berbentuk: makro nama(parameter) { ekspresi }");
                 }
                 let nama: String = p.toks[j].text.clone();
                 j = j + 1;
                 if j >= total || p.toks[j].text != "(" {
-                    gagal_kode("E0219",
+                    gagal_parser(p, "E0219",
                         "definisi makro '" + nama.clone()
                         + "' harus diikuti daftar parameter dalam kurung");
                 }
@@ -849,14 +1140,14 @@ fn pisahkan_makro(p: &mut Parser) {
                 let mut params: Vec<String> = Vec::new();
                 while j < total && p.toks[j].text != ")" {
                     if p.toks[j].kind != 1 {
-                        gagal_kode("E0219",
+                        gagal_parser(p, "E0219",
                             "parameter makro '" + nama.clone()
                             + "' harus berupa nama");
                     }
                     let mut q: usize = 0;
                     while q < params.len() {
                         if params[q] == p.toks[j].text.clone() {
-                            gagal_kode("E0219",
+                            gagal_parser(p, "E0219",
                                 "parameter makro '" + nama.clone()
                                 + "' ganda: " + p.toks[j].text.clone());
                         }
@@ -869,13 +1160,13 @@ fn pisahkan_makro(p: &mut Parser) {
                     }
                 }
                 if j >= total {
-                    gagal_kode("E0219",
+                    gagal_parser(p, "E0219",
                         "daftar parameter makro '" + nama.clone()
                         + "' tidak ditutup kurung");
                 }
                 j = j + 1;
                 if j >= total || p.toks[j].text != "{" {
-                    gagal_kode("E0219",
+                    gagal_parser(p, "E0219",
                         "badan makro '" + nama.clone()
                         + "' harus berupa ekspresi dalam kurung kurawal");
                 }
@@ -894,19 +1185,19 @@ fn pisahkan_makro(p: &mut Parser) {
                     j = j + 1;
                 }
                 if dalam != 0 {
-                    gagal_kode("E0219",
+                    gagal_parser(p, "E0219",
                         "badan makro '" + nama.clone()
                         + "' tidak ditutup kurung kurawal");
                 }
                 if jumlah_badan == 0 {
-                    gagal_kode("E0219",
+                    gagal_parser(p, "E0219",
                         "badan makro '" + nama.clone()
                         + "' kosong; tulis satu ekspresi");
                 }
                 let mut q: usize = 0;
                 while q < p.makro_nama.len() {
                     if p.makro_nama[q] == nama.clone() {
-                        gagal_kode("E0219",
+                        gagal_parser(p, "E0219",
                             "makro '" + nama.clone()
                             + "' didefinisikan lebih dari sekali");
                     }
@@ -948,13 +1239,13 @@ fn cari_makro(p: &Parser, nama: &String) -> i32 {
 fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
     let mi: i32 = cari_makro(p, &nama);
     if mi < 0 {
-        gagal_kode("E0219", "makro '" + nama.clone()
+        gagal_parser(p, "E0219", "makro '" + nama.clone()
             + "' tidak terdefinisi; definisikan dahulu dengan: makro "
             + nama.clone() + "(parameter) { ekspresi }");
     }
     expect(p, "!");
     if peek_sym(p) != "(" {
-        gagal_kode("E0219", "makro '" + nama.clone()
+        gagal_parser(p, "E0219", "makro '" + nama.clone()
             + "' dipanggil dengan bentuk " + nama.clone()
             + "!(argumen)");
     }
@@ -969,7 +1260,7 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
     arg_mulai.push(0);
     while true {
         if peek_kind(p) == 0 {
-            gagal_kode("E0219", "panggilan makro '" + nama.clone()
+            gagal_parser(p, "E0219", "panggilan makro '" + nama.clone()
                 + "' tidak ditutup kurung");
         }
         let teks: String = peek_sym(p);
@@ -989,7 +1280,7 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
             if teks == ")" || teks == "]" || teks == "}" {
                 dalam = dalam - 1;
                 if dalam < 0 {
-                    gagal_kode("E0219",
+                    gagal_parser(p, "E0219",
                         "kurung tidak seimbang pada panggilan makro '"
                         + nama.clone() + "'");
                 }
@@ -1013,7 +1304,7 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
     let mut a: usize = 0;
     while a < arg_mulai.len() {
         if arg_mulai[a] == arg_akhir[a] {
-            gagal_kode("E0219", "argumen makro '" + nama.clone()
+            gagal_parser(p, "E0219", "argumen makro '" + nama.clone()
                 + "' kosong; tiap argumen harus berupa ekspresi");
         }
         a = a + 1;
@@ -1024,7 +1315,7 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
         params = split_csv(&param_csv);
     }
     if arg_mulai.len() != params.len() {
-        gagal_kode("E0219", "makro '" + nama.clone()
+        gagal_parser(p, "E0219", "makro '" + nama.clone()
             + "' menerima " + to_string(params.len())
             + " argumen, diberikan " + to_string(arg_mulai.len()));
     }
@@ -1059,7 +1350,7 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
         let mut r: usize = 0;
         while r < params.len() {
             if lokal[q] == params[r].clone() {
-                gagal_kode("E0219", "parameter makro '" + nama.clone()
+                gagal_parser(p, "E0219", "parameter makro '" + nama.clone()
                     + "' bernama '" + lokal[q].clone()
                     + "' dibayangi let/for di badan makro; ganti salah satu namanya");
             }
@@ -1068,13 +1359,16 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
         q = q + 1;
     }
     if p.ekspansi >= 64 {
-        gagal_kode("E0219", "ekspansi makro '" + nama.clone()
+        gagal_parser(p, "E0219", "ekspansi makro '" + nama.clone()
             + "' terlalu dalam (maksimum 64); periksa makro yang memanggil dirinya sendiri");
     }
     p.makro_seq = p.makro_seq + 1;
     let seq: i32 = p.makro_seq;
     let mut hasil_toks: Vec<Token> = Vec::new();
-    hasil_toks.push(Token { kind: 5, text: "(", num: 0 });
+    hasil_toks.push(Token {
+        kind: 5, text: "(", num: 0,
+        baris: p.terakhir_baris, kolom: p.terakhir_kolom
+    });
     b = mulai;
     while b < akhir {
         let tok: Token = salin_token(&p.makro_toks[b]);
@@ -1093,7 +1387,8 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
             while r < params.len() && !diganti {
                 if tok.text == params[r].clone() {
                     hasil_toks.push(Token {
-                        kind: 5, text: "(", num: 0
+                        kind: 5, text: "(", num: 0,
+                        baris: tok.baris, kolom: tok.kolom
                     });
                     let mut t: usize = arg_mulai[r];
                     while t < arg_akhir[r] {
@@ -1101,7 +1396,8 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
                         t = t + 1;
                     }
                     hasil_toks.push(Token {
-                        kind: 5, text: ")", num: 0
+                        kind: 5, text: ")", num: 0,
+                        baris: tok.baris, kolom: tok.kolom
                     });
                     diganti = true;
                 }
@@ -1114,7 +1410,7 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
                         kind: 1,
                         text: lokal[r].clone() + "__makro"
                             + to_string(seq) + "_" + to_string(r),
-                        num: 0
+                        num: 0, baris: tok.baris, kolom: tok.kolom
                     });
                     diganti = true;
                 }
@@ -1126,7 +1422,10 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
         }
         b = b + 1;
     }
-    hasil_toks.push(Token { kind: 5, text: ")", num: 0 });
+    hasil_toks.push(Token {
+        kind: 5, text: ")", num: 0,
+        baris: p.terakhir_baris, kolom: p.terakhir_kolom
+    });
     // Sisipkan hasil ekspansi di posisi kini lalu parse
     // sebagai ekspresi berkurung biasa.
     let mut baru: Vec<Token> = Vec::new();
@@ -1166,7 +1465,8 @@ fn ekspansi_makro(p: &mut Parser, nama: String) -> Node {
 // tetapi belum mengubah codegen/runner; cfg dan turunan
 // berpengaruh nyata, usang memberi peringatan kompilasi.
 
-fn cfg_target_nilai(nilai: &String) -> i32 {
+fn cfg_target_nilai(nilai: &String, berkas: &String,
+        baris: i64, kolom: i64) -> i32 {
     if nilai.clone() == "linux" || nilai.clone() == "x86_64"
         || nilai.clone() == "unix" || nilai.clone() == "debug" {
         return 1;
@@ -1176,29 +1476,41 @@ fn cfg_target_nilai(nilai: &String) -> i32 {
         || nilai.clone() == "aarch64" || nilai.clone() == "rilis" {
         return 0;
     }
-    gagal_kode("E0220", "nilai cfg '" + nilai.clone()
-        + "' tidak dikenal; yang dikenal: linux, x86_64, unix, debug, windows, macos, wasm, arm64, rilis");
+    diag_gagal("E0220", "nilai cfg '" + nilai.clone()
+        + "' tidak dikenal; yang dikenal: linux, x86_64, unix, debug, windows, macos, wasm, arm64, rilis",
+        berkas.clone(), baris, kolom);
     return 0;
 }
 
 // Evaluasi cfg dari token argumen. Hasil dikodekan
 // posisi_baru * 2 + nilai (0/1) agar tanpa parameter &mut.
-fn cfg_eval(toks: &Vec<Token>, pos: usize) -> i64 {
+fn ambil_pos_tok(toks: &Vec<Token>, pos: usize) -> i64 {
+    if pos < toks.len() { return toks[pos].baris; }
+    if toks.len() > 0 { return toks[toks.len() - 1].baris; }
+    return 0;
+}
+fn ambil_pos_tok_kolom(toks: &Vec<Token>, pos: usize) -> i64 {
+    if pos < toks.len() { return toks[pos].kolom; }
+    if toks.len() > 0 { return toks[toks.len() - 1].kolom; }
+    return 0;
+}
+fn cfg_eval(toks: &Vec<Token>, pos: usize,
+        berkas: &String) -> i64 {
     if pos >= toks.len() || toks[pos].kind != 1 {
-        gagal_kode("E0220",
-            "cfg harus berbentuk cfg(target = \"linux\"), cfg(linux), cfg(bukan(...)), cfg(semua(...)), atau cfg(salah_satu(...))");
+        diag_gagal("E0220",
+            "cfg harus berbentuk cfg(target = \"linux\"), cfg(linux), cfg(bukan(...)), cfg(semua(...)), atau cfg(salah_satu(...))", berkas.clone(), ambil_pos_tok(toks, pos), ambil_pos_tok_kolom(toks, pos));
     }
     let nama: String = toks[pos].text.clone();
     if nama == "bukan" || nama == "semua" || nama == "salah_satu" {
         if pos + 1 >= toks.len() || toks[pos + 1].text != "(" {
-            gagal_kode("E0220", "cfg " + nama.clone()
-                + " harus diikuti kurung berisi syarat cfg");
+            diag_gagal("E0220", "cfg " + nama.clone()
+                + " harus diikuti kurung berisi syarat cfg", berkas.clone(), ambil_pos_tok(toks, pos), ambil_pos_tok_kolom(toks, pos));
         }
         let mut j: usize = pos + 2;
         let mut hasil: bool = nama == "semua";
         let mut jumlah: i64 = 0;
         while j < toks.len() && toks[j].text != ")" {
-            let sub: i64 = cfg_eval(toks, j);
+            let sub: i64 = cfg_eval(toks, j, berkas);
             let nilai: bool = sub % 2 == 1;
             j = to_usize_from_i64(sub / 2);
             jumlah = jumlah + 1;
@@ -1211,8 +1523,8 @@ fn cfg_eval(toks: &Vec<Token>, pos: usize) -> i64 {
         }
         if j >= toks.len() || jumlah == 0
             || (nama == "bukan" && jumlah != 1) {
-            gagal_kode("E0220", "cfg " + nama.clone()
-                + " berisi syarat yang tidak sah");
+            diag_gagal("E0220", "cfg " + nama.clone()
+                + " berisi syarat yang tidak sah", berkas.clone(), ambil_pos_tok(toks, pos), ambil_pos_tok_kolom(toks, pos));
         }
         let mut kode: i64 = to_i64(j + 1) * 2;
         if hasil { kode = kode + 1; }
@@ -1220,17 +1532,19 @@ fn cfg_eval(toks: &Vec<Token>, pos: usize) -> i64 {
     }
     if pos + 1 < toks.len() && toks[pos + 1].text == "=" {
         if nama != "target" {
-            gagal_kode("E0220", "kunci cfg '" + nama.clone()
-                + "' tidak dikenal; gunakan target = \"...\"");
+            diag_gagal("E0220", "kunci cfg '" + nama.clone()
+                + "' tidak dikenal; gunakan target = \"...\"", berkas.clone(), ambil_pos_tok(toks, pos), ambil_pos_tok_kolom(toks, pos));
         }
         if pos + 2 >= toks.len() || toks[pos + 2].kind != 3 {
-            gagal_kode("E0220",
-                "cfg target harus berbentuk target = \"linux\"");
+            diag_gagal("E0220",
+                "cfg target harus berbentuk target = \"linux\"", berkas.clone(), ambil_pos_tok(toks, pos), ambil_pos_tok_kolom(toks, pos));
         }
-        let nilai: i32 = cfg_target_nilai(&toks[pos + 2].text);
+        let nilai: i32 = cfg_target_nilai(&toks[pos + 2].text,
+            berkas, toks[pos + 2].baris, toks[pos + 2].kolom);
         return to_i64(pos + 3) * 2 + to_i64_from_i32(nilai);
     }
-    let nilai2: i32 = cfg_target_nilai(&nama);
+    let nilai2: i32 = cfg_target_nilai(&nama, berkas,
+        toks[pos].baris, toks[pos].kolom);
     return to_i64(pos + 1) * 2 + to_i64_from_i32(nilai2);
 }
 
@@ -1263,7 +1577,7 @@ fn parse_atribut(p: &mut Parser) -> String {
         || nama == "usang" || nama == "sebaris"
         || nama == "izinkan" || nama == "uji";
     if !dikenal {
-        gagal_kode("E0220", "atribut '" + nama.clone()
+        gagal_parser(p, "E0220", "atribut '" + nama.clone()
             + "' tidak dikenal; atribut yang dikenal: cfg, turunan, usang, sebaris, izinkan, uji");
     }
     let mut arg_toks: Vec<Token> = Vec::new();
@@ -1271,7 +1585,7 @@ fn parse_atribut(p: &mut Parser) -> String {
         let mut dalam: i32 = 1;
         while dalam > 0 {
             if peek_kind(p) == 0 {
-                gagal_kode("E0220", "atribut '" + nama.clone()
+                gagal_parser(p, "E0220", "atribut '" + nama.clone()
                     + "' tidak ditutup kurung");
             }
             let teks: String = peek_sym(p);
@@ -1290,19 +1604,19 @@ fn parse_atribut(p: &mut Parser) -> String {
     expect(p, "]");
     if nama == "cfg" {
         if arg_toks.len() == 0 {
-            gagal_kode("E0220",
+            gagal_parser(p, "E0220",
                 "atribut cfg wajib berisi syarat, mis. cfg(target = \"linux\")");
         }
-        let hasil: i64 = cfg_eval(&arg_toks, 0);
+        let hasil: i64 = cfg_eval(&arg_toks, 0, &p.berkas);
         if to_usize_from_i64(hasil / 2) != arg_toks.len() {
-            gagal_kode("E0220", "syarat cfg tidak sah");
+            gagal_parser(p, "E0220", "syarat cfg tidak sah");
         }
         if hasil % 2 == 1 { return "cfg|1"; }
         return "cfg|0";
     }
     if nama == "sebaris" || nama == "uji" {
         if arg_toks.len() > 0 {
-            gagal_kode("E0220", "atribut '" + nama.clone()
+            gagal_parser(p, "E0220", "atribut '" + nama.clone()
                 + "' tidak menerima argumen");
         }
         return nama + "|";
@@ -1312,7 +1626,7 @@ fn parse_atribut(p: &mut Parser) -> String {
         if arg_toks.len() == 1 && arg_toks[0].kind == 3 {
             return "usang|" + arg_toks[0].text.clone();
         }
-        gagal_kode("E0220",
+        gagal_parser(p, "E0220",
             "atribut usang menerima satu pesan string opsional, mis. usang(\"gunakan fungsi_baru\")");
     }
     if nama == "izinkan" {
@@ -1320,7 +1634,7 @@ fn parse_atribut(p: &mut Parser) -> String {
             && (arg_toks[0].kind == 1 || arg_toks[0].kind == 3) {
             return "izinkan|" + arg_toks[0].text.clone();
         }
-        gagal_kode("E0220",
+        gagal_parser(p, "E0220",
             "atribut izinkan menerima satu nama, mis. izinkan(nama_tidak_terpakai)");
     }
     // turunan(Sama, Debug)
@@ -1330,23 +1644,23 @@ fn parse_atribut(p: &mut Parser) -> String {
         if arg_toks[i].kind == 1 {
             let d: String = arg_toks[i].text.clone();
             if d != "Sama" && d != "Debug" {
-                gagal_kode("E0220", "turunan '" + d.clone()
+                gagal_parser(p, "E0220", "turunan '" + d.clone()
                     + "' tidak dikenal; turunan yang dikenal: Sama, Debug");
             }
             if daftar.contains(d.clone()) {
-                gagal_kode("E0220", "turunan '" + d.clone()
+                gagal_parser(p, "E0220", "turunan '" + d.clone()
                     + "' disebut lebih dari sekali");
             }
             if daftar != "" { daftar.push_str(","); }
             daftar.push_str(d);
         } else if arg_toks[i].text != "," {
-            gagal_kode("E0220",
+            gagal_parser(p, "E0220",
                 "atribut turunan berisi daftar nama dipisah koma, mis. turunan(Sama, Debug)");
         }
         i = i + 1;
     }
     if daftar == "" {
-        gagal_kode("E0220",
+        gagal_parser(p, "E0220",
             "atribut turunan wajib berisi nama, mis. turunan(Sama, Debug)");
     }
     return "turunan|" + daftar;
@@ -1392,7 +1706,7 @@ fn field_akses(pemilik: String, field: String) -> Node {
 fn buat_turunan(item: &Node, daftar: &Vec<String>) -> Node {
     let owner: String = item.name.clone();
     if item.extra != "" {
-        gagal_kode("E0220", "turunan pada struct generik '"
+        diag_node(item, "E0220", "turunan pada struct generik '"
             + owner.clone()
             + "' belum didukung; tulis metode sama/debug sendiri");
     }
@@ -1449,7 +1763,7 @@ fn buat_turunan(item: &Node, daftar: &Vec<String>) -> Node {
                 let fty: String = item.kids[i].extra.clone();
                 if !is_numeric_ty(&fty) && fty != "bool"
                     && fty != "char" && fty != "String" {
-                    gagal_kode("E0220", "turunan(Debug) belum mendukung field '"
+                    diag_node(item, "E0220", "turunan(Debug) belum mendukung field '"
                         + field.clone() + "' bertipe " + fty
                         + "; tulis metode debug sendiri");
                 }
@@ -1489,6 +1803,7 @@ fn buat_turunan(item: &Node, daftar: &Vec<String>) -> Node {
         }
         d = d + 1;
     }
+    cap_dari(&mut imp, item);
     return imp;
 }
 
@@ -1542,7 +1857,7 @@ fn parse_item(p: &mut Parser) -> Node {
     while i < atributs.len() {
         if atributs[i] == "cfg|0" {
             lewati_item(p);
-            return node(k_program(), "");
+            return node_di(p, k_program(), "");
         }
         i = i + 1;
     }
@@ -1558,7 +1873,7 @@ fn parse_item(p: &mut Parser) -> Node {
             let mut q: usize = 0;
             while q < sudah.len() {
                 if sudah[q] == jenis.clone() {
-                    gagal_kode("E0220", "atribut '" + jenis.clone()
+                    gagal_parser(p, "E0220", "atribut '" + jenis.clone()
                         + "' dipakai lebih dari sekali pada item yang sama");
                 }
                 q = q + 1;
@@ -1567,7 +1882,7 @@ fn parse_item(p: &mut Parser) -> Node {
         }
         if jenis == "turunan" {
             if item.kind != k_struct() {
-                gagal_kode("E0220",
+                gagal_parser(p, "E0220",
                     "atribut turunan hanya untuk struct");
             }
             turunan_daftar = split_csv(&arg);
@@ -1575,21 +1890,21 @@ fn parse_item(p: &mut Parser) -> Node {
         if jenis == "usang" || jenis == "sebaris"
             || jenis == "uji" {
             if item.kind != k_fn() {
-                gagal_kode("E0220", "atribut '" + jenis.clone()
+                gagal_parser(p, "E0220", "atribut '" + jenis.clone()
                     + "' hanya untuk fungsi biasa");
             }
             if jenis == "uji"
                 && (item.kids.len() != 1 || item.extra != "unit") {
-                gagal_kode("E0220", "fungsi uji '" + item.name.clone()
+                gagal_parser(p, "E0220", "fungsi uji '" + item.name.clone()
                     + "' harus tanpa parameter dan tanpa nilai kembalian");
             }
-            let mut rec: Node = node(k_atribut(),
+            let mut rec: Node = node_di(p, k_atribut(),
                 generic_base(&item.name));
             rec.extra = atributs[i].clone();
             records.push(rec);
         }
         if jenis == "izinkan" {
-            let mut rec: Node = node(k_atribut(),
+            let mut rec: Node = node_di(p, k_atribut(),
                 generic_base(&item.name));
             rec.extra = atributs[i].clone();
             records.push(rec);
@@ -1599,7 +1914,7 @@ fn parse_item(p: &mut Parser) -> Node {
     if records.len() == 0 && turunan_daftar.len() == 0 {
         return item;
     }
-    let mut prog: Node = node(k_program(), "");
+    let mut prog: Node = node_di(p, k_program(), "");
     i = 0;
     while i < records.len() {
         prog.kids.push(clone_node(&records[i]));
@@ -1617,7 +1932,7 @@ fn parse_item(p: &mut Parser) -> Node {
 fn parse_item_dalam(p: &mut Parser) -> Node {
     accept(p, "pub");
     if accept(p, "mod") {
-        let n: Node = node(k_mod(), expect_ident(p));
+        let n: Node = node_di(p, k_mod(), expect_ident(p));
         expect(p, ";");
         return n;
     }
@@ -1628,24 +1943,24 @@ fn parse_item_dalam(p: &mut Parser) -> Node {
             path.push_str(expect_ident(p));
         }
         expect(p, ";");
-        return node(k_use(), path);
+        return node_di(p, k_use(), path);
     }
     if accept(p, "extern") {
         // extern "C" { fn nama(...) -> T; }
         advance(p);
         expect(p, "{");
-        let mut n: Node = node(k_extern(), "C");
+        let mut n: Node = node_di(p, k_extern(), "C");
         while !accept(p, "}") {
             accept(p, "pub");
             expect(p, "fn");
-            let mut f: Node = node(k_fn(), expect_ident(p));
+            let mut f: Node = node_di(p, k_fn(), expect_ident(p));
             f.extra = "unit";
             expect(p, "(");
             while !accept(p, ")") {
                 if accept(p, "...") {
                     f.num = 1;
                 } else {
-                    let mut param: Node = node(k_param(), "");
+                    let mut param: Node = node_di(p, k_param(), "");
                     if accept(p, "mut") { param.num = 1; }
                     param.name = expect_ident(p);
                     expect(p, ":");
@@ -1664,25 +1979,25 @@ fn parse_item_dalam(p: &mut Parser) -> Node {
         expect(p, "fn");
         let inner: Node = parse_fn_item(p, "");
         // Desugar: __async_nama + wrapper thread_spawn.
-        let mut prog: Node = node(k_program(), "");
+        let mut prog: Node = node_di(p, k_program(), "");
         let mut dalam: Node = clone_node(&inner);
         dalam.name = "__async_" + inner.name.clone();
         prog.kids.push(dalam);
-        let mut bungkus: Node = node(k_fn(), inner.name.clone());
+        let mut bungkus: Node = node_di(p, k_fn(), inner.name.clone());
         bungkus.extra = "i64";
         let mut i: usize = 0;
         while i + 1 < inner.kids.len() {
             bungkus.kids.push(clone_node(&inner.kids[i]));
             i = i + 1;
         }
-        let mut blok: Node = node(k_block(), "");
-        let mut ret: Node = node(k_return(), "");
-        let mut spawn: Node = node(k_call(), "thread_spawn");
-        spawn.kids.push(node(k_var(), "__async_" + inner.name.clone()));
+        let mut blok: Node = node_di(p, k_block(), "");
+        let mut ret: Node = node_di(p, k_return(), "");
+        let mut spawn: Node = node_di(p, k_call(), "thread_spawn");
+        spawn.kids.push(node_di(p, k_var(), "__async_" + inner.name.clone()));
         if inner.kids.len() > 1 {
-            spawn.kids.push(node(k_var(), inner.kids[0].name.clone()));
+            spawn.kids.push(node_di(p, k_var(), inner.kids[0].name.clone()));
         } else {
-            let mut nol: Node = node(k_int(), "");
+            let mut nol: Node = node_di(p, k_int(), "");
             nol.num = 0;
             spawn.kids.push(nol);
         }
@@ -1693,12 +2008,12 @@ fn parse_item_dalam(p: &mut Parser) -> Node {
         return prog;
     }
     if accept(p, "struct") {
-        let mut n: Node = node(k_struct(), expect_ident(p));
+        let mut n: Node = node_di(p, k_struct(), expect_ident(p));
         n.extra = skip_generics(p);
         expect(p, "{");
         while !accept(p, "}") {
             accept(p, "pub");
-            let mut f: Node = node(k_fielddef(), expect_ident(p));
+            let mut f: Node = node_di(p, k_fielddef(), expect_ident(p));
             expect(p, ":");
             f.extra = parse_type(p);
             n.kids.push(f);
@@ -1707,7 +2022,7 @@ fn parse_item_dalam(p: &mut Parser) -> Node {
         return n;
     }
     if accept(p, "const") {
-        let mut n: Node = node(k_const(), expect_ident(p));
+        let mut n: Node = node_di(p, k_const(), expect_ident(p));
         expect(p, ":");
         n.extra = parse_type(p);
         expect(p, "=");
@@ -1716,11 +2031,11 @@ fn parse_item_dalam(p: &mut Parser) -> Node {
         return n;
     }
     if accept(p, "enum") {
-        let mut n: Node = node(k_enum(), expect_ident(p));
+        let mut n: Node = node_di(p, k_enum(), expect_ident(p));
         n.extra = skip_generics(p);
         expect(p, "{");
         while !accept(p, "}") {
-            let mut v: Node = node(k_variant(), expect_ident(p));
+            let mut v: Node = node_di(p, k_variant(), expect_ident(p));
             if accept(p, "(") {
                 let mut payload: String = "";
                 while !accept(p, ")") {
@@ -1736,12 +2051,12 @@ fn parse_item_dalam(p: &mut Parser) -> Node {
         return n;
     }
     if accept(p, "trait") {
-        let mut n: Node = node(k_trait(), expect_ident(p));
+        let mut n: Node = node_di(p, k_trait(), expect_ident(p));
         expect(p, "{");
         while !accept(p, "}") {
             accept(p, "pub");
             if peek_sym(p) == "#" {
-                gagal_kode("E0220",
+                gagal_parser(p, "E0220",
                     "atribut pada metode trait belum didukung; letakkan atribut pada item tingkat atas");
             }
             expect(p, "fn");
@@ -1759,14 +2074,14 @@ fn parse_item_dalam(p: &mut Parser) -> Node {
             owner = expect_ident(p);
         }
         skip_generics(p);
-        let mut n: Node = node(k_impl(), owner.clone());
+        let mut n: Node = node_di(p, k_impl(), owner.clone());
         // extra impl: "Trait|T,U" (trait kosong untuk impl biasa).
         n.extra = trait_name + "|" + tparams;
         expect(p, "{");
         while !accept(p, "}") {
             accept(p, "pub");
             if peek_sym(p) == "#" {
-                gagal_kode("E0220",
+                gagal_parser(p, "E0220",
                     "atribut pada metode impl belum didukung; letakkan atribut pada item tingkat atas");
             }
             expect(p, "fn");
@@ -1777,19 +2092,19 @@ fn parse_item_dalam(p: &mut Parser) -> Node {
     if accept(p, "fn") {
         return parse_fn_item(p, "");
     }
-    gagal("item tidak dikenal: " + peek_sym(p));
-    return node(k_program(), "");
+    gagal_parser(p, "E0101", "item tidak dikenal: " + peek_sym(p));
+    return node_di(p, k_program(), "");
 }
 
 // Tanda tangan metode trait: fn nama(&self, x: T) -> R;
 fn parse_trait_fn(p: &mut Parser) -> Node {
-    let mut n: Node = node(k_fn(), expect_ident(p));
+    let mut n: Node = node_di(p, k_fn(), expect_ident(p));
     n.extra = "unit";
     expect(p, "(");
     while !accept(p, ")") {
         if peek_sym(p) == "self" {
             advance(p);
-            let mut param: Node = node(k_param(), "self");
+            let mut param: Node = node_di(p, k_param(), "self");
             param.extra = "Self";
             param.num = 4;
             n.kids.push(param);
@@ -1798,7 +2113,7 @@ fn parse_trait_fn(p: &mut Parser) -> Node {
             if peek_kind(p) == 1 && peek_text(p).starts_with("'") {
                 advance(p);
             }
-            let mut param: Node = node(k_param(), "self");
+            let mut param: Node = node_di(p, k_param(), "self");
             param.num = 4;
             param.extra = "&Self";
             if accept(p, "mut") {
@@ -1808,7 +2123,7 @@ fn parse_trait_fn(p: &mut Parser) -> Node {
             expect(p, "self");
             n.kids.push(param);
         } else {
-            let mut param: Node = node(k_param(), "");
+            let mut param: Node = node_di(p, k_param(), "");
             if accept(p, "mut") { param.num = 1; }
             param.name = expect_ident(p);
             expect(p, ":");
@@ -1820,7 +2135,7 @@ fn parse_trait_fn(p: &mut Parser) -> Node {
     if accept(p, "->") { n.extra = parse_type(p); }
     if accept(p, ";") {
         n.num = 0;
-        n.kids.push(node(k_block(), ""));
+        n.kids.push(node_di(p, k_block(), ""));
     } else {
         // Metode default trait: badan diberikan di trait,
         // disintesis ke setiap impl yang tidak menimpanya.
@@ -1833,7 +2148,9 @@ fn parse_trait_fn(p: &mut Parser) -> Node {
 fn parse_fn_item(p: &mut Parser, owner: String) -> Node {
     let nama_dasar: String = expect_ident(p);
     let mut nama: String = nama_dasar.clone();
-    if owner != "" { nama = owner.clone() + "__" + nama_dasar; }
+    if owner != "" {
+        nama = owner.clone() + "__" + nama_dasar.clone();
+    }
     if accept(p, "<") {
         let mut params: String = "<";
         while !accept(p, ">") {
@@ -1876,13 +2193,13 @@ fn parse_fn_item(p: &mut Parser, owner: String) -> Node {
             nama.push_str(params);
         }
     }
-    let mut n: Node = node(k_fn(), nama);
+    let mut n: Node = node_di(p, k_fn(), nama);
     n.extra = "unit";
     expect(p, "(");
     while !accept(p, ")") {
         if peek_sym(p) == "self" {
             advance(p);
-            let mut param: Node = node(k_param(), "self");
+            let mut param: Node = node_di(p, k_param(), "self");
             param.extra = owner.clone();
             param.num = 4;
             n.kids.push(param);
@@ -1891,14 +2208,14 @@ fn parse_fn_item(p: &mut Parser, owner: String) -> Node {
             if peek_kind(p) == 1 && peek_text(p).starts_with("'") {
                 advance(p);
             }
-            let mut param: Node = node(k_param(), "self");
+            let mut param: Node = node_di(p, k_param(), "self");
             param.num = 4;
             if accept(p, "mut") { param.num = 5; }
             expect(p, "self");
             param.extra = owner.clone();
             n.kids.push(param);
         } else {
-            let mut param: Node = node(k_param(), "");
+            let mut param: Node = node_di(p, k_param(), "");
             if accept(p, "mut") { param.num = 1; }
             param.name = expect_ident(p);
             expect(p, ":");
@@ -1924,15 +2241,15 @@ fn parse_fn_item(p: &mut Parser, owner: String) -> Node {
 fn jaga_dalam(p: &mut Parser) {
     p.dalam = p.dalam + 1;
     if p.dalam > 256 {
-        gagal_kode("E0221", "ekspresi/blok bersarang terlalu "
+        gagal_parser(p, "E0221", "ekspresi/blok bersarang terlalu "
             + "dalam (maks 256 tingkat); pecah menjadi "
             + "variabel atau fungsi antara");
     }
 }
 
-fn jaga_rantai(jumlah: i32) {
+fn jaga_rantai(p: &Parser, jumlah: i32) {
     if jumlah > 200 {
-        gagal_kode("E0221", "rantai operator/postfix terlalu "
+        gagal_parser(p, "E0221", "rantai operator/postfix terlalu "
             + "panjang dalam satu ekspresi (maks 200); pecah "
             + "menjadi variabel antara");
     }
@@ -1948,13 +2265,13 @@ fn parse_pattern(p: &mut Parser) -> Node {
 fn parse_pattern_dalam(p: &mut Parser) -> Node {
     let kind: i32 = peek_kind(p);
     if accept(p, "-") {
-        let mut n: Node = node(k_pattern(), "literal");
+        let mut n: Node = node_di(p, k_pattern(), "literal");
         if peek_kind(p) == 6 {
-            let mut lit: Node = node(k_float(), "-" + peek_text(p));
+            let mut lit: Node = node_di(p, k_float(), "-" + peek_text(p));
             advance(p);
             n.kids.push(lit);
         } else {
-            let mut lit: Node = node(k_int(), "");
+            let mut lit: Node = node_di(p, k_int(), "");
             lit.num = 0 - p.toks[p.pos].num;
             lit.extra = "-" + p.toks[p.pos].text.clone();
             advance(p);
@@ -1963,37 +2280,37 @@ fn parse_pattern_dalam(p: &mut Parser) -> Node {
         return n;
     }
     if kind == 2 || kind == 3 || kind == 4 || kind == 6 {
-        let mut n: Node = node(k_pattern(), "literal");
+        let mut n: Node = node_di(p, k_pattern(), "literal");
         if kind == 2 {
-            let mut lit: Node = node(k_int(), "");
+            let mut lit: Node = node_di(p, k_int(), "");
             lit.num = p.toks[p.pos].num;
             lit.extra = p.toks[p.pos].text.clone();
             n.kids.push(lit);
         }
-        if kind == 3 { n.kids.push(node(k_str(), peek_text(p))); }
+        if kind == 3 { n.kids.push(node_di(p, k_str(), peek_text(p))); }
         if kind == 4 {
-            let mut lit: Node = node(k_char(), "");
+            let mut lit: Node = node_di(p, k_char(), "");
             lit.num = p.toks[p.pos].num;
             n.kids.push(lit);
         }
-        if kind == 6 { n.kids.push(node(k_float(), peek_text(p))); }
+        if kind == 6 { n.kids.push(node_di(p, k_float(), peek_text(p))); }
         advance(p);
         return n;
     }
     let nama: String = expect_ident(p);
     if nama == "_" {
-        return node(k_pattern(), "wildcard");
+        return node_di(p, k_pattern(), "wildcard");
     }
     if nama == "true" || nama == "false" {
-        let mut n: Node = node(k_pattern(), "literal");
-        let mut lit: Node = node(k_bool(), nama.clone());
+        let mut n: Node = node_di(p, k_pattern(), "literal");
+        let mut lit: Node = node_di(p, k_bool(), nama.clone());
         if nama == "true" { lit.num = 1; }
         n.kids.push(lit);
         return n;
     }
     if accept(p, "::") {
         let varian: String = expect_ident(p);
-        let mut n: Node = node(k_pattern(), "variant");
+        let mut n: Node = node_di(p, k_pattern(), "variant");
         n.extra = nama + "::" + varian;
         if accept(p, "(") {
             while !accept(p, ")") {
@@ -2004,17 +2321,17 @@ fn parse_pattern_dalam(p: &mut Parser) -> Node {
         }
         return n;
     }
-    let mut n: Node = node(k_pattern(), "binding");
+    let mut n: Node = node_di(p, k_pattern(), "binding");
     n.extra = nama;
     return n;
 }
 
 fn parse_match(p: &mut Parser) -> Node {
-    let mut n: Node = node(k_match(), "");
+    let mut n: Node = node_di(p, k_match(), "");
     n.kids.push(parse_expr(p));
     expect(p, "{");
     while !accept(p, "}") {
-        let mut arm: Node = node(k_arm(), "");
+        let mut arm: Node = node_di(p, k_arm(), "");
         arm.kids.push(parse_pattern(p));
         expect(p, "=>");
         if peek_sym(p) == "{" {
@@ -2037,7 +2354,7 @@ fn parse_block(p: &mut Parser) -> Node {
 
 fn parse_block_dalam(p: &mut Parser) -> Node {
     expect(p, "{");
-    let mut n: Node = node(k_block(), "");
+    let mut n: Node = node_di(p, k_block(), "");
     while peek_sym(p) != "}" && peek_kind(p) != 0 {
         n.kids.push(parse_stmt(p));
     }
@@ -2047,7 +2364,8 @@ fn parse_block_dalam(p: &mut Parser) -> Node {
 
 fn parse_stmt(p: &mut Parser) -> Node {
     if accept(p, "const") {
-        let mut n: Node = node(k_let(), expect_ident(p));
+        let mut n: Node = node_di(p, k_let(), expect_ident(p));
+        cap_pos(p, &mut n);
         n.num = 2;
         if accept(p, ":") { n.extra = parse_type(p); }
         if accept(p, "=") { n.kids.push(parse_expr(p)); }
@@ -2055,37 +2373,40 @@ fn parse_stmt(p: &mut Parser) -> Node {
         return n;
     }
     if accept(p, "let") {
-        let mut n: Node = node(k_let(), "");
+        let mut n: Node = node_di(p, k_let(), "");
         if accept(p, "mut") { n.num = 1; }
         n.name = expect_ident(p);
+        cap_pos(p, &mut n);
         if accept(p, ":") { n.extra = parse_type(p); }
         if accept(p, "=") { n.kids.push(parse_expr(p)); }
         expect(p, ";");
         return n;
     }
     if accept(p, "return") {
-        let mut n: Node = node(k_return(), "");
+        let mut n: Node = node_di(p, k_return(), "");
         if peek_sym(p) != ";" { n.kids.push(parse_expr(p)); }
         expect(p, ";");
         return n;
     }
     if accept(p, "break") {
+        let n: Node = node_di(p, k_break(), "");
         expect(p, ";");
-        return node(k_break(), "");
+        return n;
     }
     if accept(p, "continue") {
+        let n: Node = node_di(p, k_continue(), "");
         expect(p, ";");
-        return node(k_continue(), "");
+        return n;
     }
     if peek_sym(p) == "while" || peek_sym(p) == "loop" || peek_sym(p) == "for" || peek_sym(p) == "if" || peek_sym(p) == "match" {
         let n: Node = parse_expr(p);
-        let mut s: Node = node(k_exprstmt(), "");
+        let mut s: Node = node_di(p, k_exprstmt(), "");
         if accept(p, ";") { s.num = 1; }
         s.kids.push(n);
         return s;
     }
     let e: Node = parse_expr(p);
-    let mut s: Node = node(k_exprstmt(), "");
+    let mut s: Node = node_di(p, k_exprstmt(), "");
     if accept(p, ";") { s.num = 1; }
     s.kids.push(e);
     return s;
@@ -2104,12 +2425,12 @@ fn parse_assign(p: &mut Parser) -> Node {
     if t == "=" || t == "+=" || t == "-=" || t == "*=" || t == "/=" || t == "%=" {
         advance(p);
         let kanan: Node = parse_expr(p);
-        let mut n: Node = node(k_assign(), "");
+        let mut n: Node = node_di(p, k_assign(), "");
         if t == "=" {
             n.kids.push(kiri);
             n.kids.push(kanan);
         } else {
-            let mut op: Node = node(k_binary(), to_string(t[0]));
+            let mut op: Node = node_di(p, k_binary(), to_string(t[0]));
             op.kids.push(clone_node(&kiri));
             op.kids.push(kanan);
             n.kids.push(kiri);
@@ -2123,7 +2444,8 @@ fn parse_assign(p: &mut Parser) -> Node {
 fn clone_node(n: &Node) -> Node {
     let mut hasil: Node = Node {
         kind: n.kind, name: n.name.clone(), extra: n.extra.clone(),
-        num: n.num, kids: Vec::new()
+        num: n.num, kids: Vec::new(),
+        berkas: n.berkas.clone(), baris: n.baris, kolom: n.kolom
     };
     let mut i: usize = 0;
     while i < n.kids.len() {
@@ -2138,8 +2460,8 @@ fn parse_or(p: &mut Parser) -> Node {
     let mut rantai: i32 = 0;
     while accept(p, "||") {
         rantai = rantai + 1;
-        jaga_rantai(rantai);
-        let mut n: Node = node(k_binary(), "||");
+        jaga_rantai(p, rantai);
+        let mut n: Node = node_di(p, k_binary(), "||");
         n.kids.push(kiri);
         n.kids.push(parse_and(p));
         kiri = n;
@@ -2152,8 +2474,8 @@ fn parse_and(p: &mut Parser) -> Node {
     let mut rantai: i32 = 0;
     while accept(p, "&&") {
         rantai = rantai + 1;
-        jaga_rantai(rantai);
-        let mut n: Node = node(k_binary(), "&&");
+        jaga_rantai(p, rantai);
+        let mut n: Node = node_di(p, k_binary(), "&&");
         n.kids.push(kiri);
         n.kids.push(parse_eq(p));
         kiri = n;
@@ -2166,10 +2488,10 @@ fn parse_eq(p: &mut Parser) -> Node {
     let mut rantai: i32 = 0;
     while peek_sym(p) == "==" || peek_sym(p) == "!=" {
         rantai = rantai + 1;
-        jaga_rantai(rantai);
+        jaga_rantai(p, rantai);
         let op: String = peek_sym(p);
         advance(p);
-        let mut n: Node = node(k_binary(), op);
+        let mut n: Node = node_di(p, k_binary(), op);
         n.kids.push(kiri);
         n.kids.push(parse_cmp(p));
         kiri = n;
@@ -2182,10 +2504,10 @@ fn parse_cmp(p: &mut Parser) -> Node {
     let mut rantai: i32 = 0;
     while peek_sym(p) == "<" || peek_sym(p) == ">" || peek_sym(p) == "<=" || peek_sym(p) == ">=" {
         rantai = rantai + 1;
-        jaga_rantai(rantai);
+        jaga_rantai(p, rantai);
         let op: String = peek_sym(p);
         advance(p);
-        let mut n: Node = node(k_binary(), op);
+        let mut n: Node = node_di(p, k_binary(), op);
         n.kids.push(kiri);
         n.kids.push(parse_add(p));
         kiri = n;
@@ -2198,10 +2520,10 @@ fn parse_add(p: &mut Parser) -> Node {
     let mut rantai: i32 = 0;
     while peek_sym(p) == "+" || peek_sym(p) == "-" {
         rantai = rantai + 1;
-        jaga_rantai(rantai);
+        jaga_rantai(p, rantai);
         let op: String = peek_sym(p);
         advance(p);
-        let mut n: Node = node(k_binary(), op);
+        let mut n: Node = node_di(p, k_binary(), op);
         n.kids.push(kiri);
         n.kids.push(parse_mul(p));
         kiri = n;
@@ -2214,10 +2536,10 @@ fn parse_mul(p: &mut Parser) -> Node {
     let mut rantai: i32 = 0;
     while peek_sym(p) == "*" || peek_sym(p) == "/" || peek_sym(p) == "%" {
         rantai = rantai + 1;
-        jaga_rantai(rantai);
+        jaga_rantai(p, rantai);
         let op: String = peek_sym(p);
         advance(p);
-        let mut n: Node = node(k_binary(), op);
+        let mut n: Node = node_di(p, k_binary(), op);
         n.kids.push(kiri);
         n.kids.push(parse_unary(p));
         kiri = n;
@@ -2236,7 +2558,7 @@ fn parse_unary_dalam(p: &mut Parser) -> Node {
     let t: String = peek_sym(p);
     if t == "-" || t == "!" || t == "*" {
         advance(p);
-        let mut n: Node = node(k_unary(), t);
+        let mut n: Node = node_di(p, k_unary(), t);
         n.kids.push(parse_unary(p));
         return n;
     }
@@ -2244,7 +2566,7 @@ fn parse_unary_dalam(p: &mut Parser) -> Node {
         advance(p);
         let mut op: String = "&";
         if accept(p, "mut") { op = "&mut"; }
-        let mut n: Node = node(k_unary(), op);
+        let mut n: Node = node_di(p, k_unary(), op);
         n.kids.push(parse_unary(p));
         return n;
     }
@@ -2264,16 +2586,16 @@ fn parse_postfix(p: &mut Parser) -> Node {
     let mut rantai: i32 = 0;
     while true {
         rantai = rantai + 1;
-        jaga_rantai(rantai);
+        jaga_rantai(p, rantai);
         if accept(p, ".") {
             let nama: String = expect_ident(p);
             if peek_sym(p) == "(" {
-                let mut n: Node = node(k_method(), nama);
+                let mut n: Node = node_di(p, k_method(), nama);
                 n.kids.push(e);
                 parse_args(p, &mut n);
                 e = n;
             } else {
-                let mut n: Node = node(k_field(), nama);
+                let mut n: Node = node_di(p, k_field(), nama);
                 n.kids.push(e);
                 e = n;
             }
@@ -2281,11 +2603,11 @@ fn parse_postfix(p: &mut Parser) -> Node {
             if peek_sym(p) == ".." || peek_sym(p) == "..=" {
                 let inklusif: bool = peek_sym(p) == "..=";
                 advance(p);
-                let mut n: Node = node(k_slice(), "");
+                let mut n: Node = node_di(p, k_slice(), "");
                 n.num = 0;
                 if inklusif { n.num = 1; }
                 n.kids.push(e);
-                let mut nol: Node = node(k_int(), "");
+                let mut nol: Node = node_di(p, k_int(), "");
                 nol.num = 0;
                 nol.extra = "0";
                 let nol2: Node = clone_node(&nol);
@@ -2303,13 +2625,13 @@ fn parse_postfix(p: &mut Parser) -> Node {
                 if peek_sym(p) == ".." || peek_sym(p) == "..=" {
                     let inklusif: bool = peek_sym(p) == "..=";
                     advance(p);
-                    let mut n: Node = node(k_slice(), "");
+                    let mut n: Node = node_di(p, k_slice(), "");
                     n.num = 2;
                     if inklusif { n.num = 3; }
                     n.kids.push(e);
                     n.kids.push(awal);
                     if peek_sym(p) == "]" {
-                        let mut nol: Node = node(k_int(), "");
+                        let mut nol: Node = node_di(p, k_int(), "");
                         nol.num = 0;
                         nol.extra = "0";
                         n.kids.push(nol);
@@ -2320,7 +2642,7 @@ fn parse_postfix(p: &mut Parser) -> Node {
                     expect(p, "]");
                     e = n;
                 } else {
-                    let mut n: Node = node(k_index(), "");
+                    let mut n: Node = node_di(p, k_index(), "");
                     n.kids.push(e);
                     n.kids.push(awal);
                     expect(p, "]");
@@ -2337,24 +2659,24 @@ fn parse_postfix(p: &mut Parser) -> Node {
 fn parse_primary(p: &mut Parser) -> Node {
     let kind: i32 = peek_kind(p);
     if kind == 2 {
-        let mut n: Node = node(k_int(), "");
+        let mut n: Node = node_di(p, k_int(), "");
         n.num = p.toks[p.pos].num;
         n.extra = p.toks[p.pos].text.clone();
         advance(p);
         return n;
     }
     if kind == 3 {
-        let n: Node = node(k_str(), peek_text(p));
+        let n: Node = node_di(p, k_str(), peek_text(p));
         advance(p);
         return n;
     }
     if kind == 6 {
-        let n: Node = node(k_float(), peek_text(p));
+        let n: Node = node_di(p, k_float(), peek_text(p));
         advance(p);
         return n;
     }
     if kind == 4 {
-        let mut n: Node = node(k_char(), "");
+        let mut n: Node = node_di(p, k_char(), "");
         n.num = p.toks[p.pos].num;
         advance(p);
         return n;
@@ -2365,7 +2687,7 @@ fn parse_primary(p: &mut Parser) -> Node {
         return e;
     }
     if accept(p, "[") {
-        let mut n: Node = node(k_veclit(), "");
+        let mut n: Node = node_di(p, k_veclit(), "");
         while !accept(p, "]") {
             n.kids.push(parse_expr(p));
             accept(p, ",");
@@ -2376,7 +2698,7 @@ fn parse_primary(p: &mut Parser) -> Node {
         return parse_block(p);
     }
     if accept(p, "if") {
-        let mut n: Node = node(k_if(), "");
+        let mut n: Node = node_di(p, k_if(), "");
         n.kids.push(parse_expr(p));
         n.kids.push(parse_block(p));
         if accept(p, "else") {
@@ -2395,16 +2717,16 @@ fn parse_primary(p: &mut Parser) -> Node {
         return parse_block(p);
     }
     if accept(p, "await") {
-        let mut n: Node = node(k_await(), "");
+        let mut n: Node = node_di(p, k_await(), "");
         n.kids.push(parse_unary(p));
         return n;
     }
     if peek_sym(p) == "|" {
         advance(p);
-        let mut n: Node = node(k_closure(), "");
+        let mut n: Node = node_di(p, k_closure(), "");
         n.extra = "i64";
         while !accept(p, "|") {
-            let mut param: Node = node(k_param(), expect_ident(p));
+            let mut param: Node = node_di(p, k_param(), expect_ident(p));
             param.extra = "i64";
             if accept(p, ":") { param.extra = parse_type(p); }
             n.kids.push(param);
@@ -2414,8 +2736,8 @@ fn parse_primary(p: &mut Parser) -> Node {
         if peek_sym(p) == "{" {
             n.kids.push(parse_block(p));
         } else {
-            let mut blok: Node = node(k_block(), "");
-            let mut ret: Node = node(k_return(), "");
+            let mut blok: Node = node_di(p, k_block(), "");
+            let mut ret: Node = node_di(p, k_return(), "");
             ret.kids.push(parse_expr(p));
             blok.kids.push(ret);
             n.kids.push(blok);
@@ -2423,12 +2745,12 @@ fn parse_primary(p: &mut Parser) -> Node {
         return n;
     }
     if accept(p, "loop") {
-        let mut n: Node = node(k_loop(), "");
+        let mut n: Node = node_di(p, k_loop(), "");
         n.kids.push(parse_block(p));
         return n;
     }
     if accept(p, "while") {
-        let mut n: Node = node(k_while(), "");
+        let mut n: Node = node_di(p, k_while(), "");
         n.kids.push(parse_expr(p));
         n.kids.push(parse_block(p));
         return n;
@@ -2443,16 +2765,16 @@ fn parse_primary(p: &mut Parser) -> Node {
             // .. tanpa akhir berjalan terus sampai break.
             let inklusif: bool = peek_sym(p) == "..=";
             advance(p);
-            let mut n: Node = node(k_forrange(), nama);
+            let mut n: Node = node_di(p, k_forrange(), nama);
             n.num = mut_flag;
             if inklusif { n.num = n.num + 1; }
-            let mut nol: Node = node(k_int(), "");
+            let mut nol: Node = node_di(p, k_int(), "");
             nol.num = 0;
             nol.extra = "0";
             n.kids.push(nol);
             if peek_sym(p) == "{" {
                 n.num = n.num + 4;
-                let mut nol2: Node = node(k_int(), "");
+                let mut nol2: Node = node_di(p, k_int(), "");
                 nol2.num = 0;
                 nol2.extra = "0";
                 n.kids.push(nol2);
@@ -2466,14 +2788,14 @@ fn parse_primary(p: &mut Parser) -> Node {
         if peek_sym(p) == ".." || peek_sym(p) == "..=" {
             let inklusif: bool = peek_sym(p) == "..=";
             advance(p);
-            let mut n: Node = node(k_forrange(), nama);
+            let mut n: Node = node_di(p, k_forrange(), nama);
             n.num = mut_flag;
             if inklusif { n.num = n.num + 1; }
             n.kids.push(awal);
             if peek_sym(p) == "{" {
                 // a.. : tanpa batas akhir (sampai break).
                 n.num = n.num + 4;
-                let mut nol: Node = node(k_int(), "");
+                let mut nol: Node = node_di(p, k_int(), "");
                 nol.num = 0;
                 nol.extra = "0";
                 n.kids.push(nol);
@@ -2483,7 +2805,7 @@ fn parse_primary(p: &mut Parser) -> Node {
             n.kids.push(parse_block(p));
             return n;
         }
-        let mut n: Node = node(k_foriter(), nama);
+        let mut n: Node = node_di(p, k_foriter(), nama);
         n.num = mut_flag;
         n.kids.push(awal);
         n.kids.push(parse_block(p));
@@ -2492,13 +2814,13 @@ fn parse_primary(p: &mut Parser) -> Node {
     if kind == 1 {
         let nama: String = expect_ident(p);
         if nama == "null" {
-            let mut n: Node = node(k_int(), "");
+            let mut n: Node = node_di(p, k_int(), "");
             n.num = 0;
             n.extra = "*mut unit";
             return n;
         }
         if nama == "true" || nama == "false" {
-            let mut n: Node = node(k_bool(), nama.clone());
+            let mut n: Node = node_di(p, k_bool(), nama.clone());
             if nama == "true" { n.num = 1; }
             return n;
         }
@@ -2513,9 +2835,9 @@ fn parse_primary(p: &mut Parser) -> Node {
             }
             if peek_sym(p) == "{" && peek3_text(p) == ":" {
                 advance(p);
-                let mut n: Node = node(k_structlit(), path);
+                let mut n: Node = node_di(p, k_structlit(), path);
                 while !accept(p, "}") {
-                    let mut fv: Node = node(k_fieldval(), expect_ident(p));
+                    let mut fv: Node = node_di(p, k_fieldval(), expect_ident(p));
                     expect(p, ":");
                     fv.kids.push(parse_expr(p));
                     n.kids.push(fv);
@@ -2523,20 +2845,20 @@ fn parse_primary(p: &mut Parser) -> Node {
                 }
                 return n;
             }
-            let mut n: Node = node(k_pathcall(), path);
+            let mut n: Node = node_di(p, k_pathcall(), path);
             if peek_sym(p) == "(" { parse_args(p, &mut n); }
             return n;
         }
         if peek_sym(p) == "(" {
-            let mut n: Node = node(k_call(), nama);
+            let mut n: Node = node_di(p, k_call(), nama);
             parse_args(p, &mut n);
             return n;
         }
         if peek_sym(p) == "{" && peek3_text(p) == ":" {
             advance(p);
-            let mut n: Node = node(k_structlit(), nama);
+            let mut n: Node = node_di(p, k_structlit(), nama);
             while !accept(p, "}") {
-                let mut fv: Node = node(k_fieldval(), expect_ident(p));
+                let mut fv: Node = node_di(p, k_fieldval(), expect_ident(p));
                 expect(p, ":");
                 fv.kids.push(parse_expr(p));
                 n.kids.push(fv);
@@ -2544,10 +2866,10 @@ fn parse_primary(p: &mut Parser) -> Node {
             }
             return n;
         }
-        return node(k_var(), nama);
+        return node_di(p, k_var(), nama);
     }
-    gagal("ekspresi tidak dikenal: " + peek_sym(p) + " di token " + to_string(p.pos));
-    return node(k_int(), "");
+    gagal_parser(p, "E0101", "ekspresi tidak dikenal: " + peek_sym(p) + " di token " + to_string(p.pos));
+    return node_di(p, k_int(), "");
 }
 
 // ---------- Codegen ----------
@@ -3189,10 +3511,54 @@ fn path_segmen(path: &String, idx: usize) -> String {
     return "";
 }
 
+// Direktori executable yang sebenarnya (P0.3): argv[0]
+// bisa nama polos tanpa '/' bila dipanggil lewat PATH,
+// sehingga dirname(argv[0]) tidak menunjuk ke mana-mana.
+// Urutan: /proc/self/exe (Linux, menyelesaikan symlink),
+// dirname(argv[0]) bila memuat '/', lalu cari argv[0] di
+// PATH. "" bila semuanya gagal.
+fn dir_exe_nyata() -> String {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 512 {
+        buf.push(0);
+        i = i + 1;
+    }
+    let n: i64 = readlink("/proc/self/exe", &mut buf[0], 4096);
+    if n > 0 {
+        let nyata: String = strndup(&mut buf[0], n);
+        if nyata.contains("/") {
+            return dirname(&nyata);
+        }
+    }
+    let argv: Vec<String> = args();
+    let exe: String = argv[0].clone();
+    if exe.contains("/") {
+        return dirname(&exe);
+    }
+    let path_env: String = env_var("PATH").unwrap_or("");
+    let entri: Vec<String> = split(path_env, ":");
+    let mut j: usize = 0;
+    while j < entri.len() {
+        let dir: String = if entri[j] == "" {
+            "."
+        } else {
+            entri[j].clone()
+        };
+        if file_exists(dir.clone() + "/" + exe.clone()) {
+            return dir;
+        }
+        j = j + 1;
+    }
+    return "";
+}
+
 // Cari berkas modul stdlib: use stdlib::teks; membaca teks.dzeck dari
 // (berurutan) $DZECK_STDLIB, ./stdlib, <dir sumber>/stdlib,
 // <dir sumber>/../stdlib, <dir executable>/stdlib, dan
-// <dir executable>/../stdlib.
+// <dir executable>/../stdlib. Dir executable diselesaikan
+// lewat dir_exe_nyata (/proc/self/exe lalu PATH) agar
+// panggilan nama polos lewat PATH tetap menemukan stdlib.
 fn stdlib_path(modul: &String, dir: &String) -> String {
     let berkas: String = modul.clone() + ".dzeck";
     let dari_env: Option<String> = env_var("DZECK_STDLIB");
@@ -3203,13 +3569,19 @@ fn stdlib_path(modul: &String, dir: &String) -> String {
     let argv: Vec<String> = args();
     let exe: String = argv[0].clone();
     let exe_dir: String = dirname(&exe);
-    let kandidat: Vec<String> = [
+    let exe_nyata: String = dir_exe_nyata();
+    let mut kandidat: Vec<String> = [
         "stdlib/" + berkas.clone(),
         dir.clone() + "/stdlib/" + berkas.clone(),
         dir.clone() + "/../stdlib/" + berkas.clone(),
         exe_dir.clone() + "/stdlib/" + berkas.clone(),
         exe_dir.clone() + "/../stdlib/" + berkas.clone()
     ];
+    if exe_nyata != "" {
+        kandidat.push(exe_nyata.clone() + "/stdlib/"
+            + berkas.clone());
+        kandidat.push(exe_nyata + "/../stdlib/" + berkas.clone());
+    }
     let mut i: usize = 0;
     while i < kandidat.len() {
         if file_exists(kandidat[i].clone()) {
@@ -3482,15 +3854,19 @@ fn load_program(path: String) -> Node {
     }
     let src: String = isi_opt.unwrap_or("");
     let mut parser: Parser = Parser {
-        toks: lex(&src), pos: 0,
+        toks: lex(&src, &path), pos: 0,
         makro_nama: Vec::new(), makro_param: Vec::new(),
         makro_toks: Vec::new(), makro_mulai: Vec::new(),
         makro_akhir: Vec::new(), makro_seq: 0, ekspansi: 0,
-        dalam: 0
+        dalam: 0, berkas: path.clone(),
+        terakhir_baris: 1, terakhir_kolom: 1
     };
     pisahkan_makro(&mut parser);
     let prog: Node = parse_program(&mut parser);
     let mut hasil: Node = node(k_program(), "");
+    hasil.berkas = path.clone();
+    hasil.baris = 1;
+    hasil.kolom = 1;
     let dir: String = dirname(&path);
     let mut mods: Vec<String> = Vec::new();
     let mut mi: usize = 0;
@@ -3641,12 +4017,25 @@ struct Sem {
     ret: String, fname: String, tparams: Vec<String>,
     bounds: Vec<String>, body_depth: i32,
     // Peta lifetime parameter: "x='a,y='b" dan lifetime kembalian.
-    lts: String, ret_lt: String
+    lts: String, ret_lt: String,
+    // Konteks diagnostik (P0.3): posisi node terakhir yang
+    // sedang diperiksa, dipakai sem_error.
+    diag_berkas: String, diag_baris: i64, diag_kolom: i64
 }
 
-fn sem_error(code: String, pesan: String) {
-    println("error[" + code + "]: " + pesan);
-    exit(1);
+fn sem_error(s: &Sem, code: String, pesan: String) {
+    diag_gagal(code, pesan, s.diag_berkas.clone(),
+        s.diag_baris, s.diag_kolom);
+}
+
+// Catat posisi node yang sedang diperiksa sebagai konteks
+// diagnostik; node sintetis (baris 0) tidak menimpa.
+fn sem_cap(s: &mut Sem, n: &Node) {
+    if n.baris > 0 {
+        s.diag_berkas = n.berkas.clone();
+        s.diag_baris = n.baris;
+        s.diag_kolom = n.kolom;
+    }
 }
 
 // ---------- Saran perbaikan nama mirip (did-you-mean) ----------
@@ -4239,7 +4628,7 @@ fn sem_unify(s: &Sem, a: &String, b: &String) -> String {
 
 fn sem_expect(s: &Sem, dari: &String, ke: &String, konteks: String) {
     if !sem_assignable(s, dari, ke) {
-        sem_error("E0205", "tipe tidak cocok pada " + konteks
+        sem_error(s, "E0205", "tipe tidak cocok pada " + konteks
             + ": diduga " + ke.clone() + ", ditemukan " + dari.clone());
     }
 }
@@ -4256,13 +4645,13 @@ fn sem_find(s: &Sem, nama: &String) -> i32 {
 fn sem_declare(s: &mut Sem, nama: String, ty: String, mutable: i32,
                init: i32, alias: i32, kind: i32) {
     if sem_is_builtin(&nama) {
-        sem_error("E0203", "'" + nama.clone()
+        sem_error(s, "E0203", "'" + nama.clone()
             + "' adalah nama bawaan (builtin) dan tidak dapat dipakai sebagai nama variabel");
     }
     let mut i: usize = 0;
     while i < s.vars.len() {
         if s.vars[i].depth == s.depth && s.vars[i].name == nama.clone() {
-            sem_error("E0203", "'" + nama.clone()
+            sem_error(s, "E0203", "'" + nama.clone()
                 + "' sudah dideklarasikan di lingkup yang sama");
         }
         i = i + 1;
@@ -4440,7 +4829,7 @@ fn sem_check_return_ref(s: &Sem, n: &Node) {
             }
         }
         if !cocok && !asal.starts_with("lokal:") {
-            sem_error("E0504", "referensi kembalian berlifetime "
+            diag_node(n, "E0504", "referensi kembalian berlifetime "
                 + s.ret_lt.clone() + " pada fungsi '"
                 + s.fname.clone()
                 + "' harus berasal dari parameter berlifetime "
@@ -4455,7 +4844,7 @@ fn sem_check_return_ref(s: &Sem, n: &Node) {
             nama.push_str(to_string(asal[i]));
             i = i + 1;
         }
-        sem_error("E0504", "tidak dapat mengembalikan referensi ke variabel lokal '"
+        diag_node(n, "E0504", "tidak dapat mengembalikan referensi ke variabel lokal '"
             + nama + "' dari fungsi '" + s.fname.clone()
             + "': variabel itu mati di akhir fungsi sehingga referensinya dangling; kembalikan nilai owned atau pinjam dari parameter");
     }
@@ -4473,7 +4862,7 @@ fn sem_check_no_borrow(s: &Sem, target: &Node, aksi: String) {
             let mut jenis: String = "variabel";
             if s.borrows[i].kind == 1 { jenis = "field"; }
             if s.borrows[i].kind == 2 { jenis = "indeks"; }
-            sem_error("E0502", "tidak dapat " + aksi
+            diag_node(target, "E0502", "tidak dapat " + aksi
                 + " pada '" + akar.clone()
                 + "' selagi ada pinjaman " + jenis
                 + " aktif: mutasi dapat membuat pinjaman itu dangling (mis. Vec realokasi saat push); akhiri pinjaman dulu atau clone nilainya");
@@ -4617,16 +5006,17 @@ fn sem_pin_borrows(s: &mut Sem, dari: usize) {
 }
 
 // Validasi koersi &T -> &dyn Trait: trait ada dan T mengimpl-nya.
-fn sem_check_dyn_coerce(g: &Gen, dari: &String, ke: &String) {
+fn sem_check_dyn_coerce(g: &Gen, s: &Sem, dari: &String,
+        ke: &String) {
     if !is_dyn_ty(ke) { return; }
     if ke.starts_with("&mut") {
-        sem_error("E0212",
+        sem_error(s, "E0212",
             "&mut dyn Trait belum didukung; gunakan &dyn Trait");
     }
     let trait_name: String = dyn_trait_of(ke);
     if find_trait(g, &trait_name) < 0 {
         let kandidat_tr: Vec<String> = kandidat_trait(g);
-        sem_error("E0204", "trait '" + trait_name.clone()
+        sem_error(s, "E0204", "trait '" + trait_name.clone()
             + "' tidak terdefinisi (dipakai sebagai &dyn "
             + trait_name.clone() + ")"
             + saran_nama(&trait_name, &kandidat_tr));
@@ -4636,13 +5026,13 @@ fn sem_check_dyn_coerce(g: &Gen, dari: &String, ke: &String) {
         let owner: String = ty_base(dari);
         let si: i32 = find_struct(g, &owner);
         if si >= 0 && g.structs[to_usize(si)].tparams != "" {
-            sem_error("E0212", "&dyn " + trait_name.clone()
+            sem_error(s, "E0212", "&dyn " + trait_name.clone()
                 + " untuk tipe generik " + owner.clone()
                 + " belum didukung; gunakan bound generik T: "
                 + trait_name.clone());
         }
         if !trait_terpenuhi(g, &owner, &trait_name) {
-            sem_error("E0218", "tipe " + owner.clone()
+            sem_error(s, "E0218", "tipe " + owner.clone()
                 + " tidak mengimpl trait '" + trait_name.clone()
                 + "' sehingga tidak dapat menjadi &dyn "
                 + trait_name.clone() + "; tambahkan impl "
@@ -4660,7 +5050,7 @@ fn sem_check_mutable_root(s: &Sem, n: &Node, aksi: String) {
     let boleh: bool = v.ty.starts_with("&mut ")
         || (v.mutable == 1 && v.kind != 2);
     if !boleh {
-        sem_error("E0206", aksi + " membutuhkan variabel 'let mut', tetapi '"
+        diag_node(n, "E0206", aksi + " membutuhkan variabel 'let mut', tetapi '"
             + akar + "' tidak mut");
     }
 }
@@ -4668,31 +5058,32 @@ fn sem_check_mutable_root(s: &Sem, n: &Node, aksi: String) {
 // Tandai nilai heap sebagai dipindahkan; tolak move keluar
 // field/indeks/deref/alias (E0503) dan move selagi dipinjam (E0502).
 fn sem_mark_move(g: &Gen, s: &mut Sem, n: &Node, ty: &String, tegas: i32) {
+    sem_cap(s, n);
     // i128/u128 dan &dyn bersifat Copy (kotak disalin dalam
     // saat konteks owned), bukan move.
     if is128_ty(ty) || is_dyn_ty(ty) { return; }
     if !sem_is_heap(g, s, ty) { return; }
     if n.kind == k_field() || n.kind == k_index() {
         if tegas == 1 && !ty_has_tparam(ty, &s.tparams) {
-            sem_error("E0503", "nilai " + ty.clone()
+            sem_error(s, "E0503", "nilai " + ty.clone()
                 + " tidak dapat dipindahkan keluar dari field/indeks; gunakan .clone()");
         }
         return;
     }
     if n.kind == k_unary() && n.name == "*" && tegas == 1 {
-        sem_error("E0503", "nilai " + ty.clone()
+        sem_error(s, "E0503", "nilai " + ty.clone()
             + " tidak dapat dipindahkan keluar dari referensi; gunakan .clone()");
     }
     if n.kind == k_var() {
         let vi: i32 = sem_find(s, &n.name);
         if vi < 0 { return; }
         if tegas == 1 && s.vars[to_usize(vi)].alias == 1 {
-            sem_error("E0503", "nilai '" + n.name.clone()
+            sem_error(s, "E0503", "nilai '" + n.name.clone()
                 + "' adalah pinjaman dari pemilik lain dan tidak dapat dipindahkan; gunakan .clone()");
         }
         if s.vars[to_usize(vi)].moved == 0 {
             if sem_borrow_state(s, &n.name) != 0 {
-                sem_error("E0502", "variabel '" + n.name.clone()
+                sem_error(s, "E0502", "variabel '" + n.name.clone()
                     + "' tidak dapat dipindahkan selagi dipinjam");
             }
             s.vars[to_usize(vi)].moved = 1;
@@ -4715,7 +5106,7 @@ fn sem_args(g: &Gen, s: &mut Sem, n: &Node, mulai: usize,
     let jumlah: usize = n.kids.len() - mulai;
     if (!variadic && jumlah != ptys.len())
         || (variadic && jumlah < ptys.len()) {
-        sem_error("E0208", konteks.clone() + " menerima "
+        sem_error(s, "E0208", konteks.clone() + " menerima "
             + to_string(ptys.len()) + " argumen, diberikan "
             + to_string(jumlah));
     }
@@ -4732,7 +5123,7 @@ fn sem_args(g: &Gen, s: &mut Sem, n: &Node, mulai: usize,
             aty = sem_expr_move(g, s, &n.kids[mulai + i], pty.clone());
         }
         if i < ptys.len() {
-            sem_check_dyn_coerce(g, &aty, &pty);
+            sem_check_dyn_coerce(g, s, &aty, &pty);
             sem_expect(s, &aty, &pty,
                 "argumen " + konteks.clone());
         }
@@ -4753,7 +5144,7 @@ fn sem_block(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             && stmt.num == 0 {
             if is_ref(&expected) || is_dyn_ty(&expected) {
                 hasil = sem_expr(g, s, &stmt.kids[0], expected.clone());
-                sem_check_dyn_coerce(g, &hasil, &expected);
+                sem_check_dyn_coerce(g, s, &hasil, &expected);
                 if s.depth == s.body_depth {
                     sem_check_return_ref(s, &stmt.kids[0]);
                 }
@@ -4773,6 +5164,7 @@ fn sem_block(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
 }
 
 fn sem_stmt(g: &Gen, s: &mut Sem, n: &Node) {
+    sem_cap(s, n);
     if n.kind == k_let() {
         let annotated: String = strip_lt(&n.extra);
         let mut init_ty: String = "";
@@ -4785,7 +5177,7 @@ fn sem_stmt(g: &Gen, s: &mut Sem, n: &Node) {
             }
         }
         if is_dyn_ty(&annotated) && n.kids.len() > 0 {
-            sem_check_dyn_coerce(g, &init_ty, &annotated);
+            sem_check_dyn_coerce(g, s, &init_ty, &annotated);
         }
         if is_ref(&annotated) || is_dyn_ty(&annotated)
             || is_ref(&init_ty) || is_dyn_ty(&init_ty) {
@@ -4802,11 +5194,11 @@ fn sem_stmt(g: &Gen, s: &mut Sem, n: &Node) {
         }
         if annotated == "" {
             if n.kids.len() == 0 {
-                sem_error("E0213", "tipe variabel '" + n.name.clone()
+                sem_error(s, "E0213", "tipe variabel '" + n.name.clone()
                     + "' tidak dapat disimpulkan: beri anotasi tipe atau nilai awal");
             }
             if init_ty == "unit" {
-                sem_error("E0205", "variabel '" + n.name.clone()
+                sem_error(s, "E0205", "variabel '" + n.name.clone()
                     + "' tidak dapat diisi nilai unit (ekspresi tanpa nilai)");
             }
             ty = init_ty;
@@ -4836,14 +5228,14 @@ fn sem_stmt(g: &Gen, s: &mut Sem, n: &Node) {
             } else {
                 ty = sem_expr_move(g, s, &n.kids[0], ret_now.clone());
             }
-            sem_check_dyn_coerce(g, &ty, &ret_now);
+            sem_check_dyn_coerce(g, s, &ty, &ret_now);
             sem_check_return_ref(s, &n.kids[0]);
             if !sem_assignable(s, &ty, &ret_now) {
-                sem_error("E0210", "'return' pada fungsi '" + s.fname.clone()
+                sem_error(s, "E0210", "'return' pada fungsi '" + s.fname.clone()
                     + "' mengembalikan " + ty + ", diduga " + s.ret.clone());
             }
         } else if s.ret != "unit" {
-            sem_error("E0210", "'return' tanpa nilai pada fungsi '"
+            sem_error(s, "E0210", "'return' tanpa nilai pada fungsi '"
                 + s.fname.clone() + "' yang harus mengembalikan "
                 + s.ret.clone());
         }
@@ -4851,13 +5243,13 @@ fn sem_stmt(g: &Gen, s: &mut Sem, n: &Node) {
     }
     if n.kind == k_break() {
         if s.loops == 0 {
-            sem_error("E0209", "'break' hanya boleh di dalam perulangan");
+            sem_error(s, "E0209", "'break' hanya boleh di dalam perulangan");
         }
         return;
     }
     if n.kind == k_continue() {
         if s.loops == 0 {
-            sem_error("E0209", "'continue' hanya boleh di dalam perulangan");
+            sem_error(s, "E0209", "'continue' hanya boleh di dalam perulangan");
         }
         return;
     }
@@ -4868,33 +5260,115 @@ fn sem_stmt(g: &Gen, s: &mut Sem, n: &Node) {
     sem_expr(g, s, n, "");
 }
 
-fn sem_definitely_returns(n: &Node) -> bool {
-    if n.kind == k_return() { return true; }
+// Hitung fungsi yang pasti tidak kembali: badan fungsi
+// pasti berhenti (exit/panic/return semua jalur) atau
+// memanggil fungsi berhenti lain di semua jalur. Fixpoint
+// karena pembungkus bisa berlapis (gagal_baris -> gagal).
+fn hitung_berhenti(g: &mut Gen, prog: &Node) {
+    let mut berubah: bool = true;
+    while berubah {
+        berubah = false;
+        let mut i: usize = 0;
+        while i < prog.kids.len() {
+            let item: &Node = &prog.kids[i];
+            if item.kind == k_fn() && item.kids.len() > 0 {
+                let mut sudah: bool = false;
+                let mut j: usize = 0;
+                while j < g.berhenti.len() {
+                    if g.berhenti[j] == item.name.clone() {
+                        sudah = true;
+                    }
+                    j = j + 1;
+                }
+                if !sudah && sem_definitely_returns(g,
+                        &item.kids[item.kids.len() - 1]) {
+                    g.berhenti.push(item.name.clone());
+                    berubah = true;
+                }
+            }
+            if item.kind == k_impl() {
+                let mut j: usize = 0;
+                while j < item.kids.len() {
+                    let m: &Node = &item.kids[j];
+                    if m.kids.len() > 0 {
+                        let mut sudah: bool = false;
+                        let mut q: usize = 0;
+                        while q < g.berhenti.len() {
+                            if g.berhenti[q] == m.name.clone() {
+                                sudah = true;
+                            }
+                            q = q + 1;
+                        }
+                        if !sudah && sem_definitely_returns(g,
+                                &m.kids[m.kids.len() - 1]) {
+                            g.berhenti.push(m.name.clone());
+                            berubah = true;
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+}
+
+// True bila node pasti tidak jatuh ke pernyataan sesudahnya:
+// return, break/continue (keluar perulangan/blok ini), atau
+// panggilan exit/panic bawaan. Dipakai merge cabang if
+// (P0.3): cabang yang pasti berhenti tidak menyumbang state
+// move/init ke sesudah if, mis. pola galat
+// if !sah { cetak("..." + nama); exit(1); } pakai(nama);
+fn sem_definitely_returns(g: &Gen, n: &Node) -> bool {
+    if n.kind == k_return() || n.kind == k_break()
+        || n.kind == k_continue() {
+        return true;
+    }
+    if n.kind == k_call()
+        && (n.name == "exit" || n.name == "panic") {
+        return true;
+    }
+    if n.kind == k_call() || n.kind == k_pathcall() {
+        // Panggilan fungsi yang pasti tidak kembali
+        // (pembungkus gagal/exit) juga berhenti.
+        let dua_titik: String = "::";
+        let garis: String = "__";
+        let nama: String =
+            ganti_teks(&n.name, &dua_titik, &garis);
+        let mut i: usize = 0;
+        while i < g.berhenti.len() {
+            if g.berhenti[i] == nama.clone()
+                || g.berhenti[i] == generic_base(&nama) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
     if n.kind == k_exprstmt() && n.kids.len() > 0 {
-        return sem_definitely_returns(&n.kids[0]);
+        return sem_definitely_returns(g, &n.kids[0]);
     }
     if n.kind == k_block() {
         let mut i: usize = 0;
         while i < n.kids.len() {
-            if sem_definitely_returns(&n.kids[i]) { return true; }
+            if sem_definitely_returns(g, &n.kids[i]) { return true; }
             i = i + 1;
         }
         return false;
     }
     if n.kind == k_if() && n.kids.len() > 2 {
-        return sem_definitely_returns(&n.kids[1])
-            && sem_definitely_returns(&n.kids[2]);
+        return sem_definitely_returns(g, &n.kids[1])
+            && sem_definitely_returns(g, &n.kids[2]);
     }
     if n.kind == k_match() && n.kids.len() > 1 {
         let mut i: usize = 1;
         while i < n.kids.len() {
-            if !sem_definitely_returns(&n.kids[i].kids[1]) { return false; }
+            if !sem_definitely_returns(g, &n.kids[i].kids[1]) { return false; }
             i = i + 1;
         }
         return true;
     }
     if n.kind == k_loop() {
-        return sem_definitely_returns(&n.kids[0])
+        return sem_definitely_returns(g, &n.kids[0])
             && !sem_has_own_break(&n.kids[0]);
     }
     return false;
@@ -4915,6 +5389,7 @@ fn sem_has_own_break(n: &Node) -> bool {
     return false;
 }
 fn sem_pattern(g: &Gen, s: &mut Sem, pat: &Node, ty: String) {
+    sem_cap(s, pat);
     if pat.name == "wildcard" { return; }
     if pat.name == "binding" {
         let mut alias: i32 = 0;
@@ -4925,7 +5400,7 @@ fn sem_pattern(g: &Gen, s: &mut Sem, pat: &Node, ty: String) {
     if pat.name == "literal" {
         let lit_ty: String = sem_expr(g, s, &pat.kids[0], ty.clone());
         if sem_unify(s, &lit_ty, &ty) == "" {
-            sem_error("E0205", "pola bertipe " + lit_ty
+            sem_error(s, "E0205", "pola bertipe " + lit_ty
                 + " tidak cocok dengan nilai match " + ty);
         }
         return;
@@ -4939,7 +5414,7 @@ fn sem_pattern(g: &Gen, s: &mut Sem, pat: &Node, ty: String) {
                 payloads.push(inner_part(&ty, 0));
             } else if varian != "None" {
                 let kandidat_opt: Vec<String> = ["Some", "None"];
-                sem_error("E0201", "Option tidak memiliki varian '"
+                sem_error(s, "E0201", "Option tidak memiliki varian '"
                     + varian.clone() + "'"
                     + saran_nama(&varian, &kandidat_opt));
             }
@@ -4956,7 +5431,7 @@ fn sem_pattern(g: &Gen, s: &mut Sem, pat: &Node, ty: String) {
                     let kandidat_t: Vec<String> = kandidat_tipe(g);
                     saran = saran_nama(&enum_nama, &kandidat_t);
                 }
-                sem_error("E0201", "enum '" + enum_nama
+                sem_error(s, "E0201", "enum '" + enum_nama
                     + "' tidak memiliki varian '" + varian + "'"
                     + saran);
             }
@@ -4974,7 +5449,7 @@ fn sem_pattern(g: &Gen, s: &mut Sem, pat: &Node, ty: String) {
             }
         }
         if pat.kids.len() != payloads.len() {
-            sem_error("E0208", "pola varian membutuhkan "
+            sem_error(s, "E0208", "pola varian membutuhkan "
                 + to_string(payloads.len()) + " pengikatan, diberikan "
                 + to_string(pat.kids.len()));
         }
@@ -5076,6 +5551,7 @@ fn payload_ty_of(g: &Gen, enum_nama: &String, varian: &String,
 }
 
 fn sem_match(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
+    sem_cap(s, n);
     let scrut_ty: String = sem_expr(g, s, &n.kids[0], "");
     let mut hasil: String = expected.clone();
     let mut pats: Vec<Node> = Vec::new();
@@ -5097,15 +5573,16 @@ fn sem_match(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         } else {
             let gabung: String = sem_unify(s, &hasil, &arm_ty);
             if gabung == "" {
-                sem_error("E0205", "lengan match bertipe " + arm_ty
+                sem_error(s, "E0205", "lengan match bertipe " + arm_ty
                     + " tidak cocok dengan lengan sebelumnya " + hasil);
             }
             hasil = gabung;
         }
         i = i + 1;
     }
+    sem_cap(s, n);
     if scrut_ty != "!" && !sem_exhaustive(g, &pats, &scrut_ty) {
-        sem_error("E0217", "match atas '" + scrut_ty
+        sem_error(s, "E0217", "match atas '" + scrut_ty
             + "' belum lengkap; ada kemungkinan nilai yang belum ditangani (tambah lengan varian yang kurang atau '_')");
     }
     // Nilai yang di-match dimiliki match (dibebaskan sesudahnya),
@@ -5121,18 +5598,19 @@ fn sem_match(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
 }
 
 fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
+    if n.kids.len() > 0 { sem_cap(s, &n.kids[0]); }
     let target: &Node = &n.kids[0];
     if target.kind == k_var() {
         let vi: i32 = sem_find(s, &target.name);
         if vi < 0 {
             sem_expr(g, s, &n.kids[1], "");
             if find_fn(g, &target.name) >= 0 {
-                sem_error("E0206", "tidak dapat menugaskan nilai ke fungsi '"
+                sem_error(s, "E0206", "tidak dapat menugaskan nilai ke fungsi '"
                     + target.name.clone() + "'");
             }
             let kandidat_v: Vec<String> = kandidat_variabel(g, s);
             let nama_salah: String = target.name.clone();
-            sem_error("E0201", "variabel '" + target.name.clone()
+            sem_error(s, "E0201", "variabel '" + target.name.clone()
                 + "' tidak terdefinisi"
                 + saran_nama(&nama_salah, &kandidat_v));
         }
@@ -5142,7 +5620,7 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
         let moved: i32 = s.vars[to_usize(vi)].moved;
         let kind: i32 = s.vars[to_usize(vi)].kind;
         if sem_borrow_state(s, &target.name) != 0 {
-            sem_error("E0502", "variabel '" + target.name.clone()
+            sem_error(s, "E0502", "variabel '" + target.name.clone()
                 + "' tidak dapat diubah selagi dipinjam");
         }
         let mut vt: String = "";
@@ -5152,7 +5630,7 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
         } else {
             vt = sem_expr_move(g, s, &n.kids[1], ty.clone());
         }
-        sem_check_dyn_coerce(g, &vt, &ty);
+        sem_check_dyn_coerce(g, s, &vt, &ty);
         if is_ref(&ty) || is_dyn_ty(&ty) {
             sem_set_holder(s, borrow_awal, &target.name);
             if n.kids[1].kind == k_var() {
@@ -5160,21 +5638,22 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
                 sem_add_holder(s, &asal_nama, &target.name);
             }
         }
+        sem_cap(s, target);
         sem_expect(s, &vt, &ty, "penugasan ke '" + target.name.clone() + "'");
         if kind == 2 || (mutable == 0 && init == 1 && moved == 0) {
             if kind == 2 {
-                sem_error("E0206", "konstanta '" + target.name.clone()
+                sem_error(s, "E0206", "konstanta '" + target.name.clone()
                     + "' tidak dapat diubah");
             }
             if kind == 1 || kind == 4 {
-                sem_error("E0206", "parameter '" + target.name.clone()
+                sem_error(s, "E0206", "parameter '" + target.name.clone()
                     + "' tidak dapat diubah");
             }
             if kind == 3 {
-                sem_error("E0206", "variabel perulangan '"
+                sem_error(s, "E0206", "variabel perulangan '"
                     + target.name.clone() + "' tidak dapat diubah");
             }
-            sem_error("E0206", "variabel '" + target.name.clone()
+            sem_error(s, "E0206", "variabel '" + target.name.clone()
                 + "' tidak dapat diubah karena dideklarasikan tanpa 'mut' (tulis 'let mut "
                 + target.name.clone() + "')");
         }
@@ -5195,7 +5674,7 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
         sem_check_no_borrow(s, &target.kids[0], "menugaskan field");
         let borrow_awal: usize = s.borrows.len();
         let vt: String = sem_expr_move(g, s, &n.kids[1], fty.clone());
-        sem_check_dyn_coerce(g, &vt, &fty);
+        sem_check_dyn_coerce(g, s, &vt, &fty);
         if is_ref(&fty) || is_dyn_ty(&fty) {
             sem_pin_borrows(s, borrow_awal);
         }
@@ -5213,14 +5692,14 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
             if mi < 0 {
                 sem_expr(g, s, &target.kids[1], "");
                 sem_expr(g, s, &n.kids[1], "");
-                sem_error("E0205", "tipe " + bty.clone()
+                sem_error(s, "E0205", "tipe " + bty.clone()
                     + " tidak dapat ditugaskan lewat indeks; definisikan metode 'taruh' pada impl "
                     + b + " untuk memakai penugasan indeks pada tipe ini");
                 return "!";
             }
             if g.methods[to_usize(mi)].has_self == 0
                 || g.methods[to_usize(mi)].ptys.len() != 3 {
-                sem_error("E0205",
+                sem_error(s, "E0205",
                     "metode 'taruh' untuk penugasan indeks pada "
                     + bty.clone()
                     + " harus menerima self, indeks, dan nilai");
@@ -5236,14 +5715,14 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
             let ity: String = sem_expr(g, s, &target.kids[1],
                 pty_idx.clone());
             if !sem_assignable(s, &ity, &pty_idx) {
-                sem_error("E0205", "indeks " + bty.clone()
+                sem_error(s, "E0205", "indeks " + bty.clone()
                     + " mengharapkan " + pty_idx.clone()
                     + " lewat metode 'taruh', ditemukan " + ity);
             }
             let vt: String = sem_expr_move(g, s, &n.kids[1],
                 pty_nilai.clone());
             if !sem_assignable(s, &vt, &pty_nilai) {
-                sem_error("E0205", "nilai penugasan indeks "
+                sem_error(s, "E0205", "nilai penugasan indeks "
                     + bty.clone() + " mengharapkan "
                     + pty_nilai.clone()
                     + " lewat metode 'taruh', ditemukan " + vt);
@@ -5252,18 +5731,18 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         let ity: String = sem_expr(g, s, &target.kids[1], "i64");
         if !is_int_ty(&ity) && ity != "!" {
-            sem_error("E0205", "indeks harus bilangan bulat, ditemukan "
+            sem_error(s, "E0205", "indeks harus bilangan bulat, ditemukan "
                 + ity);
         }
         if is128_ty(&ity) {
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "indeks i128/u128 belum didukung; gunakan indeks i64/usize");
         }
         let mut ety: String = "!";
         if bty_raw.starts_with("*mut ") {
             ety = base_ty(&bty_raw);
         } else if bty_raw.starts_with("*const ") {
-            sem_error("E0502",
+            sem_error(s, "E0502",
                 "tidak dapat menulis lewat pointer *const (gunakan *mut)");
         } else if bty.starts_with("Vec<") {
             sem_check_mutable_root(s, &target.kids[0],
@@ -5272,12 +5751,12 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
                 "menugaskan indeks");
             ety = elem_ty(&bty);
         } else if bty != "!" {
-            sem_error("E0205", "tipe " + bty
+            sem_error(s, "E0205", "tipe " + bty
                 + " tidak dapat ditugaskan lewat indeks");
         }
         let borrow_awal: usize = s.borrows.len();
         let vt: String = sem_expr_move(g, s, &n.kids[1], ety.clone());
-        sem_check_dyn_coerce(g, &vt, &ety);
+        sem_check_dyn_coerce(g, s, &vt, &ety);
         if is_ref(&ety) || is_dyn_ty(&ety) {
             sem_pin_borrows(s, borrow_awal);
         }
@@ -5286,19 +5765,19 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
     }
     if target.kind == k_slice() {
         sem_expr(g, s, &n.kids[1], "");
-        sem_error("E0212",
+        sem_error(s, "E0212",
             "penugasan ke slice belum didukung: slice DZECK adalah salinan Vec/String baru, bukan view; tugaskan elemennya satu per satu");
         return "!";
     }
     if target.kind == k_unary() && target.name == "*" {
         let tty: String = sem_expr(g, s, &target.kids[0], "");
         if tty.starts_with("&") && !tty.starts_with("&mut ") {
-            sem_error("E0502",
+            sem_error(s, "E0502",
                 "tidak dapat menulis lewat referensi & (gunakan &mut)");
         }
         if !tty.starts_with("&mut ") && !tty.starts_with("*mut ")
             && tty != "!" {
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "penugasan '*' hanya untuk referensi &mut atau *mut");
         }
         let inner: String = base_ty(&tty);
@@ -5307,7 +5786,7 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
         return vt;
     }
     let vt: String = sem_expr(g, s, &n.kids[1], "");
-    sem_error("E0212",
+    sem_error(s, "E0212",
         "target penugasan harus berupa variabel, field, atau indeks");
     return vt;
 }
@@ -5320,7 +5799,7 @@ fn sem_field_ty(g: &Gen, s: &Sem, bty: &String, field: &String) -> String {
         if fi < 0 {
             let kandidat_f: Vec<String> =
                 g.structs[to_usize(si)].fields.clone();
-            sem_error("E0201", "struct '" + b.clone()
+            sem_error(s, "E0201", "struct '" + b.clone()
                 + "' tidak memiliki field '" + field.clone() + "'"
                 + saran_nama(field, &kandidat_f));
         }
@@ -5331,13 +5810,13 @@ fn sem_field_ty(g: &Gen, s: &Sem, bty: &String, field: &String) -> String {
         return subst_all(&mentah, &tparams, &targs);
     }
     if find_enum(g, &b) >= 0 {
-        sem_error("E0205", "enum '" + b
+        sem_error(s, "E0205", "enum '" + b
             + "' tidak memiliki field; gunakan match untuk membaca isinya");
     }
     if bty.clone() == "!" || ty_has_tparam(bty, &s.tparams) {
         return "!";
     }
-    sem_error("E0205", "tipe " + bty.clone() + " tidak memiliki field '"
+    sem_error(s, "E0205", "tipe " + bty.clone() + " tidak memiliki field '"
         + field.clone() + "'");
     return "!";
 }
@@ -5421,10 +5900,11 @@ fn peringatan_usang(g: &Gen, target: &String, tampil: &String) {
 }
 
 fn sem_call(g: &Gen, s: &mut Sem, n: &Node) -> String {
+    sem_cap(s, n);
     let nama: String = n.name.clone();
     if nama == "print" || nama == "println" || nama == "to_string" {
         if n.kids.len() != 1 {
-            sem_error("E0208", "'" + nama.clone()
+            sem_error(s, "E0208", "'" + nama.clone()
                 + "' menerima tepat 1 argumen, diberikan "
                 + to_string(n.kids.len()));
         }
@@ -5435,7 +5915,7 @@ fn sem_call(g: &Gen, s: &mut Sem, n: &Node) -> String {
         if !is_numeric_ty(&aty) && aty != "bool" && aty != "char"
             && aty != "String" && aty != "!"
             && !ty_has_tparam(&aty, &s.tparams) {
-            sem_error("E0205", "'" + nama.clone()
+            sem_error(s, "E0205", "'" + nama.clone()
                 + "' tidak dapat dipakai pada " + aty);
         }
         if nama == "to_string" { return "String"; }
@@ -5488,11 +5968,11 @@ fn sem_call(g: &Gen, s: &mut Sem, n: &Node) -> String {
     if vi >= 0 && s.vars[to_usize(vi)].ty.starts_with("fn(") {
         let fty: String = s.vars[to_usize(vi)].ty.clone();
         if s.vars[to_usize(vi)].moved == 1 {
-            sem_error("E0501", "variabel '" + nama
+            sem_error(s, "E0501", "variabel '" + nama
                 + "' sudah dipindahkan (move) ke pemilik lain dan tidak dapat dipakai lagi; gunakan .clone() bila masih dibutuhkan");
         }
         if s.vars[to_usize(vi)].init == 0 {
-            sem_error("E0207", "variabel '" + nama
+            sem_error(s, "E0207", "variabel '" + nama
                 + "' dipakai sebelum diisi nilai");
         }
         let mut params_teks: String = "";
@@ -5587,10 +6067,10 @@ fn sem_call(g: &Gen, s: &mut Sem, n: &Node) -> String {
         i = i + 1;
     }
     if vi >= 0 {
-        sem_error("E0202", "'" + nama + "' adalah variabel, bukan fungsi");
+        sem_error(s, "E0202", "'" + nama + "' adalah variabel, bukan fungsi");
     }
     let kandidat_fn: Vec<String> = kandidat_fungsi(g);
-    sem_error("E0202", "fungsi '" + nama.clone()
+    sem_error(s, "E0202", "fungsi '" + nama.clone()
         + "' tidak terdefinisi"
         + saran_nama(&nama, &kandidat_fn));
     return "!";
@@ -5755,7 +6235,7 @@ fn sem_check_bounds(g: &Gen, s: &Sem, nama_fn: String,
                 if j == daftar.len() || daftar[j] == '+' {
                     if trait_name != ""
                         && !trait_terpenuhi(g, &owner, &trait_name) {
-                        sem_error("E0218", "tipe " + targ.clone()
+                        sem_error(s, "E0218", "tipe " + targ.clone()
                             + " tidak memenuhi bound trait '"
                             + trait_name.clone() + "' untuk parameter '"
                             + param.clone() + "' pada fungsi '"
@@ -5883,7 +6363,7 @@ fn sem_trait_method(g: &Gen, s: &mut Sem, n: &Node,
         let kosong_nama: String = "";
         let kandidat_mt: Vec<String> =
             kandidat_metode_trait(g, &kosong_nama);
-        sem_error("E0201", "parameter generik '" + rty.clone()
+        sem_error(s, "E0201", "parameter generik '" + rty.clone()
             + "' dengan bound trait-nya tidak memiliki metode '"
             + m.clone() + "'" + saran_nama(m, &kandidat_mt));
     }
@@ -5891,19 +6371,20 @@ fn sem_trait_method(g: &Gen, s: &mut Sem, n: &Node,
 }
 
 fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
+    sem_cap(s, n);
     let recv_raw: String = sem_expr(g, s, &n.kids[0], "");
     let rty: String = base_ty(&recv_raw);
     let m: String = n.name.clone();
     if is_dyn_ty(&recv_raw) {
         if recv_raw.starts_with("&mut") {
-            sem_error("E0212",
+            sem_error(s, "E0212",
                 "&mut dyn Trait belum didukung; gunakan &dyn Trait");
         }
         let trait_name: String = dyn_trait_of(&recv_raw);
         let ti: i32 = find_trait(g, &trait_name);
         if ti < 0 {
             let kandidat_tr: Vec<String> = kandidat_trait(g);
-            sem_error("E0204", "trait '" + trait_name.clone()
+            sem_error(s, "E0204", "trait '" + trait_name.clone()
                 + "' tidak terdefinisi (dipakai sebagai &dyn "
                 + trait_name.clone() + ")"
                 + saran_nama(&trait_name, &kandidat_tr));
@@ -5914,7 +6395,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             if sig_part(&sig, 0) == m.clone() {
                 let ret_sig: String = sig_part(&sig, 1);
                 if ret_sig.contains("Self") {
-                    sem_error("E0212", "metode trait '" + m.clone()
+                    sem_error(s, "E0212", "metode trait '" + m.clone()
                         + "' mengembalikan Self sehingga tidak aman "
                         + "untuk &dyn " + trait_name.clone()
                         + " (object safety); gunakan bound generik");
@@ -5924,7 +6405,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
                     split_semicolon(&ptys_teks);
                 if ptys_sig.len() > 0
                     && ptys_sig[0] == "&mut Self" {
-                    sem_error("E0212", "metode trait '" + m.clone()
+                    sem_error(s, "E0212", "metode trait '" + m.clone()
                         + "' memakai &mut self sehingga tidak dapat "
                         + "dipanggil lewat &dyn " + trait_name.clone()
                         + "; gunakan bound generik atau &self");
@@ -5933,7 +6414,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
                 let mut q: usize = 1;
                 while q < ptys_sig.len() {
                     if ptys_sig[q].contains("Self") {
-                        sem_error("E0212", "metode trait '" + m.clone()
+                        sem_error(s, "E0212", "metode trait '" + m.clone()
                             + "' menerima Self sehingga tidak aman "
                             + "untuk &dyn " + trait_name.clone()
                             + " (object safety); gunakan bound generik");
@@ -5949,7 +6430,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         let kandidat_mt: Vec<String> =
             kandidat_metode_trait(g, &trait_name);
-        sem_error("E0201", "trait '" + trait_name.clone()
+        sem_error(s, "E0201", "trait '" + trait_name.clone()
             + "' tidak memiliki metode '" + m.clone()
             + "' (dipanggil lewat &dyn " + trait_name.clone() + ")"
             + saran_nama(&m, &kandidat_mt));
@@ -5983,7 +6464,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             "len", "is_empty", "contains", "starts_with",
             "push_str", "clone"
         ];
-        sem_error("E0201", "String tidak memiliki metode '"
+        sem_error(s, "E0201", "String tidak memiliki metode '"
             + m.clone() + "'" + saran_nama(&m, &kandidat_str));
     }
     if rty.starts_with("Vec<") {
@@ -6026,7 +6507,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         if m == "contains" {
             if is_heap_ty(g, &ety) && ety != "String" {
-                sem_error("E0205", "Vec::contains belum mendukung elemen "
+                sem_error(s, "E0205", "Vec::contains belum mendukung elemen "
                     + ety.clone() + "; bandingkan field/isinya");
             }
             let ptys: Vec<String> = [ety];
@@ -6037,17 +6518,17 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             "push", "pop", "len", "is_empty", "get", "set",
             "contains", "clone"
         ];
-        sem_error("E0201", "Vec tidak memiliki metode '"
+        sem_error(s, "E0201", "Vec tidak memiliki metode '"
             + m.clone() + "'" + saran_nama(&m, &kandidat_vec));
     }
     if rty.starts_with("Map<") {
         let kty: String = map_key_ty(&rty);
         let vty: String = map_val_ty(&rty);
         if is_float_ty(&kty) {
-            sem_error("E0205", "kunci Map tidak boleh float");
+            sem_error(s, "E0205", "kunci Map tidak boleh float");
         }
         if is128_ty(&kty) {
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "kunci Map i128/u128 belum didukung; gunakan kunci i64/String (nilai Map boleh i128/u128)");
         }
         if m == "insert" {
@@ -6084,7 +6565,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             "insert", "get", "contains_key", "remove", "len",
             "is_empty", "clone"
         ];
-        sem_error("E0201", "Map tidak memiliki metode '"
+        sem_error(s, "E0201", "Map tidak memiliki metode '"
             + m.clone() + "'" + saran_nama(&m, &kandidat_map));
     }
     if rty.starts_with("Option<") {
@@ -6103,14 +6584,14 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         let kandidat_option: Vec<String> = [
             "is_some", "is_none", "unwrap_or", "clone"
         ];
-        sem_error("E0201", "Option tidak memiliki metode '"
+        sem_error(s, "E0201", "Option tidak memiliki metode '"
             + m.clone() + "'" + saran_nama(&m, &kandidat_option));
     }
     let b: String = ty_base(&rty);
     let mi: i32 = find_method(g, &b, &m);
     if mi >= 0 {
         if g.methods[to_usize(mi)].has_self == 0 {
-            sem_error("E0202", "'" + b + "::" + m.clone()
+            sem_error(s, "E0202", "'" + b + "::" + m.clone()
                 + "' adalah fungsi terkait; panggil lewat nama tipenya");
         }
         if g.methods[to_usize(mi)].has_self == 2 {
@@ -6169,13 +6650,14 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         return "!";
     }
     let kandidat_m: Vec<String> = kandidat_metode(g, &b);
-    sem_error("E0201", "tipe " + rty.clone()
+    sem_error(s, "E0201", "tipe " + rty.clone()
         + " tidak memiliki metode '" + m.clone() + "'"
         + saran_nama(&m, &kandidat_m));
     return "!";
 }
 
 fn sem_pathcall(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
+    sem_cap(s, n);
     if n.name == "Vec::new" || n.name == "Map::new" {
         let kosong: Vec<String> = Vec::new();
         sem_args(g, s, n, 0, &kosong, n.name.clone(), 1, false);
@@ -6185,12 +6667,12 @@ fn sem_pathcall(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         if n.name == "Map::new" && expected.starts_with("Map<") {
             return expected;
         }
-        sem_error("E0213", "tipe " + n.name.clone()
+        sem_error(s, "E0213", "tipe " + n.name.clone()
             + " tidak dapat disimpulkan; beri anotasi tipe");
     }
     if n.name == "Option::Some" {
         if n.kids.len() != 1 {
-            sem_error("E0208", "Option::Some menerima 1 argumen, diberikan "
+            sem_error(s, "E0208", "Option::Some menerima 1 argumen, diberikan "
                 + to_string(n.kids.len()));
         }
         let mut dalam_expected: String = "";
@@ -6215,7 +6697,7 @@ fn sem_pathcall(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         if vi < 0 {
             let kandidat_v: Vec<String> =
                 kandidat_varian(g, &kiri);
-            sem_error("E0201", "enum '" + kiri.clone()
+            sem_error(s, "E0201", "enum '" + kiri.clone()
                 + "' tidak memiliki varian '" + kanan.clone() + "'"
                 + saran_nama(&kanan, &kandidat_v));
         }
@@ -6257,7 +6739,7 @@ fn sem_pathcall(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
     let mi: i32 = find_method(g, &kiri, &kanan);
     if mi >= 0 {
         if g.methods[to_usize(mi)].has_self != 0 {
-            sem_error("E0202", "'" + n.name.clone()
+            sem_error(s, "E0202", "'" + n.name.clone()
                 + "' adalah metode; panggil lewat nilai, mis. nilai."
                 + kanan + "()");
         }
@@ -6300,12 +6782,13 @@ fn sem_pathcall(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
     }
     let kandidat_j: Vec<String> = kandidat_jalur(g);
     let nama_salah: String = nama_tampil_fungsi(n.name.clone());
-    sem_error("E0202", "fungsi '" + nama_salah.clone()
+    sem_error(s, "E0202", "fungsi '" + nama_salah.clone()
         + "' tidak terdefinisi"
         + saran_nama(&nama_salah, &kandidat_j));
     return "!";
 }
 fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
+    sem_cap(s, n);
     if n.kind == k_int() {
         // extra = teks literal; "*mut unit" untuk null.
         if n.extra.starts_with("*") { return n.extra.clone(); }
@@ -6313,23 +6796,23 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         let suffix: String = lit_suffix(&teks);
         let kelas: i32 = lit_kelas(&teks);
         if kelas == 3 {
-            sem_error("E0205", "literal integer '" + teks.clone()
+            sem_error(s, "E0205", "literal integer '" + teks.clone()
                 + "' melebihi rentang u128");
         }
         if suffix != "" {
             if !is_int_ty(&suffix) {
-                sem_error("E0205", "akhiran literal '" + suffix.clone()
+                sem_error(s, "E0205", "akhiran literal '" + suffix.clone()
                     + "' tidak dikenal; gunakan akhiran tipe integer mis. i64, u128");
             }
             if suffix == "i128" && kelas == 2 {
-                sem_error("E0205", "literal '" + teks.clone()
+                sem_error(s, "E0205", "literal '" + teks.clone()
                     + "' melebihi rentang i128; gunakan akhiran u128");
             }
             return suffix;
         }
         if is128_ty(&expected) {
             if expected == "i128" && kelas == 2 {
-                sem_error("E0205", "literal '" + teks.clone()
+                sem_error(s, "E0205", "literal '" + teks.clone()
                     + "' melebihi rentang i128; gunakan tipe u128");
             }
             return expected;
@@ -6344,7 +6827,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         }
         if is_float_ty(&expected) {
             if kelas > 0 {
-                sem_error("E0205", "literal integer '" + teks.clone()
+                sem_error(s, "E0205", "literal integer '" + teks.clone()
                     + "' terlalu besar untuk tipe float; gunakan i128/u128");
             }
             return expected;
@@ -6364,11 +6847,11 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         let vi: i32 = sem_find(s, &n.name);
         if vi >= 0 {
             if s.vars[to_usize(vi)].moved == 1 {
-                sem_error("E0501", "variabel '" + n.name.clone()
+                sem_error(s, "E0501", "variabel '" + n.name.clone()
                     + "' sudah dipindahkan (move) ke pemilik lain dan tidak dapat dipakai lagi; gunakan .clone() bila masih dibutuhkan");
             }
             if s.vars[to_usize(vi)].init == 0 {
-                sem_error("E0207", "variabel '" + n.name.clone()
+                sem_error(s, "E0207", "variabel '" + n.name.clone()
                     + "' dipakai sebelum diisi nilai");
             }
             return s.vars[to_usize(vi)].ty.clone();
@@ -6397,7 +6880,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             return "fn(i64)->i64";
         }
         if sem_is_builtin(&n.name) {
-            sem_error("E0202", "'" + n.name.clone()
+            sem_error(s, "E0202", "'" + n.name.clone()
                 + "' adalah fungsi bawaan dan tidak dapat dipakai sebagai nilai");
         }
         let mut kandidat_var: Vec<String> =
@@ -6409,7 +6892,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             ki = ki + 1;
         }
         let nama_salah: String = n.name.clone();
-        sem_error("E0201", "variabel '" + n.name.clone()
+        sem_error(s, "E0201", "variabel '" + n.name.clone()
             + "' tidak terdefinisi"
             + saran_nama(&nama_salah, &kandidat_var));
         return "!";
@@ -6423,7 +6906,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         sem_expect(s, &cty, &bool_ty, "kondisi 'if'");
         let sebelum: Vec<i32> = sem_snapshot(s);
         let then_ty: String = sem_block(g, s, &n.kids[1], expected.clone());
-        let then_ret: bool = sem_definitely_returns(&n.kids[1]);
+        let then_ret: bool = sem_definitely_returns(g, &n.kids[1]);
         let state_then: Vec<i32> = sem_snapshot(s);
         sem_restore(s, &sebelum);
         if n.kids.len() > 2 {
@@ -6437,7 +6920,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             } else {
                 else_ty = sem_expr(g, s, &n.kids[2], else_expected);
             }
-            let else_ret: bool = sem_definitely_returns(&n.kids[2]);
+            let else_ret: bool = sem_definitely_returns(g, &n.kids[2]);
             let state_else: Vec<i32> = sem_snapshot(s);
             if then_ret && !else_ret {
                 sem_restore(s, &state_else);
@@ -6448,13 +6931,24 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             }
             let gabung: String = sem_unify(s, &then_ty, &else_ty);
             if gabung == "" {
-                sem_error("E0205", "di fungsi '" + s.fname.clone()
+                sem_error(s, "E0205", "di fungsi '" + s.fname.clone()
                     + "': cabang 'if' bertipe " + then_ty
                     + " tetapi cabang 'else' bertipe " + else_ty);
             }
             return gabung;
         }
-        sem_restore(s, &sebelum);
+        // P0.3: if tanpa else — jalur sesudah if bisa datang
+        // dari cabang then ATAU melewatinya, jadi state-nya
+        // gabungan keduanya (move di cabang = sudah move
+        // sesudahnya; init hanya bila init di kedua jalur).
+        // Dulu state sebelum cabang dipulihkan utuh sehingga
+        // use-after-move lolos E0501 (double-free runtime).
+        // Cabang yang pasti return tidak mencapai sesudah if.
+        if then_ret {
+            sem_restore(s, &sebelum);
+        } else {
+            sem_merge(s, &sebelum, &state_then);
+        }
         return "unit";
     }
     if n.kind == k_while() {
@@ -6481,12 +6975,12 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         let ety: String = sem_expr(g, s, &n.kids[1], sty.clone());
         let gabung: String = sem_unify(s, &sty, &ety);
         if is128_ty(&gabung) {
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "rentang i128/u128 belum didukung; gunakan rentang i64/usize");
         }
         if gabung == "" || !is_int_ty(&gabung) {
             if sty != "!" && ety != "!" {
-                sem_error("E0205",
+                sem_error(s, "E0205",
                     "rentang hanya untuk bilangan bulat, ditemukan " + sty);
             }
         }
@@ -6513,7 +7007,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         } else if ity == "String" {
             elem = "char";
         } else if ity != "!" {
-            sem_error("E0212",
+            sem_error(s, "E0212",
                 "'for' hanya dapat mengiterasi rentang, Vec, atau String, ditemukan "
                 + ity);
         }
@@ -6536,12 +7030,12 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             let mutable: bool = n.name == "&mut";
             let oty: String = sem_expr(g, s, &n.kids[0], "");
             if is_ref(&oty) {
-                sem_error("E0502",
+                sem_error(s, "E0502",
                     "tidak dapat meminjam referensi dari referensi");
             }
             let akar: String = sem_root_name(&n.kids[0]);
             if akar == "" {
-                sem_error("E0502",
+                sem_error(s, "E0502",
                     "hanya variabel/field/indeks yang dapat dipinjam dengan &");
             }
             let vi: i32 = sem_find(s, &akar);
@@ -6549,17 +7043,17 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
                 let vty: String = s.vars[to_usize(vi)].ty.clone();
                 if mutable && s.vars[to_usize(vi)].mutable == 0
                     && !vty.starts_with("&mut ") {
-                    sem_error("E0502",
+                    sem_error(s, "E0502",
                         "pinjaman &mut membutuhkan variabel 'let mut', tetapi '"
                         + akar.clone() + "' tidak mut");
                 }
                 let state: i32 = sem_borrow_state(s, &akar);
                 if mutable && state != 0 {
-                    sem_error("E0502", "variabel '" + akar.clone()
+                    sem_error(s, "E0502", "variabel '" + akar.clone()
                         + "' sudah dipinjam; pinjaman &mut harus eksklusif");
                 }
                 if !mutable && state >= 2 {
-                    sem_error("E0502", "variabel '" + akar.clone()
+                    sem_error(s, "E0502", "variabel '" + akar.clone()
                         + "' sedang dipinjam &mut; tidak dapat dipinjam lagi");
                 }
             }
@@ -6569,7 +7063,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
                 } else {
                     "&" + oty.clone()
                 };
-                sem_check_dyn_coerce(g, &dari, &expected);
+                sem_check_dyn_coerce(g, s, &dari, &expected);
             }
             let mut mut_flag: i32 = 0;
             if mutable { mut_flag = 1; }
@@ -6589,7 +7083,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
                 return base_ty(&oty);
             }
             if oty == "!" { return "!"; }
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "operator '*' hanya untuk referensi, ditemukan " + oty);
             return "!";
         }
@@ -6611,27 +7105,27 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
                 if mi >= 0 {
                     if g.methods[to_usize(mi)].has_self == 0
                         || g.methods[to_usize(mi)].ptys.len() != 1 {
-                        sem_error("E0205",
+                        sem_error(s, "E0205",
                             "metode 'negasi' untuk operator '-' pada "
                             + oty.clone()
                             + " harus menerima self tanpa argumen lain");
                     }
                     return g.methods[to_usize(mi)].ret.clone();
                 }
-                sem_error("E0205",
+                sem_error(s, "E0205",
                     "operator '-' tidak dapat dipakai pada "
                     + oty.clone()
                     + "; definisikan metode 'negasi' pada impl "
                     + b + " untuk memakai negasi pada tipe ini");
             }
-            sem_error("E0205", "operator '-' tidak dapat dipakai pada " + oty);
+            sem_error(s, "E0205", "operator '-' tidak dapat dipakai pada " + oty);
             return "!";
         }
         if n.name == "!" {
             let oty_raw: String = sem_expr(g, s, &n.kids[0], "bool");
             let oty: String = base_ty(&oty_raw);
             if oty == "bool" || oty == "!" { return "bool"; }
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "operator '!' hanya untuk bool, ditemukan " + oty);
             return "!";
         }
@@ -6658,7 +7152,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             if mi >= 0 {
                 if g.methods[to_usize(mi)].has_self == 0
                     || g.methods[to_usize(mi)].ptys.len() != 2 {
-                    sem_error("E0205",
+                    sem_error(s, "E0205",
                         "metode 'ambil' untuk indeks pada "
                         + bty.clone()
                         + " harus menerima self dan tepat satu argumen indeks");
@@ -6668,7 +7162,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
                 let ity: String = sem_expr(g, s, &n.kids[1],
                     pty.clone());
                 if !sem_assignable(s, &ity, &pty) {
-                    sem_error("E0205", "indeks " + bty.clone()
+                    sem_error(s, "E0205", "indeks " + bty.clone()
                         + " mengharapkan " + pty.clone()
                         + " lewat metode 'ambil', ditemukan " + ity);
                 }
@@ -6678,25 +7172,25 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
                 return g.methods[to_usize(mi)].ret.clone();
             }
             sem_expr(g, s, &n.kids[1], "");
-            sem_error("E0205", "tipe " + bty.clone()
+            sem_error(s, "E0205", "tipe " + bty.clone()
                 + " tidak dapat diindeks; definisikan metode 'ambil' pada impl "
                 + b + " untuk memakai indeks pada tipe ini");
             return "!";
         }
         let ity: String = sem_expr(g, s, &n.kids[1], "i64");
         if !is_int_ty(&ity) && ity != "!" {
-            sem_error("E0205", "indeks harus bilangan bulat, ditemukan "
+            sem_error(s, "E0205", "indeks harus bilangan bulat, ditemukan "
                 + ity);
         }
         if is128_ty(&ity) {
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "indeks i128/u128 belum didukung; gunakan indeks i64/usize");
         }
         if bty_raw.starts_with("*") { return base_ty(&bty_raw); }
         if bty.starts_with("Vec<") { return elem_ty(&bty); }
         if bty == "String" { return "char"; }
         if bty == "!" { return "!"; }
-        sem_error("E0205", "tipe " + bty
+        sem_error(s, "E0205", "tipe " + bty
             + " tidak dapat diindeks; hanya Vec, String, dan pointer");
         return "!";
     }
@@ -6708,19 +7202,19 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         let ety: String = sem_expr(g, s, &n.kids[2], "i64");
         if (!is_int_ty(&sty) && sty != "!")
             || (!is_int_ty(&ety) && ety != "!") {
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "batas slice harus bilangan bulat, ditemukan "
                 + sty + " dan " + ety);
         }
         if is128_ty(&sty) || is128_ty(&ety) {
-            sem_error("E0205",
+            sem_error(s, "E0205",
                 "batas slice i128/u128 belum didukung; gunakan i64/usize");
         }
         if bty.starts_with("Vec<") || bty == "String" {
             return bty;
         }
         if bty == "!" { return "!"; }
-        sem_error("E0205", "tipe " + bty
+        sem_error(s, "E0205", "tipe " + bty
             + " tidak dapat di-slice; hanya Vec dan String");
         return "!";
     }
@@ -6741,7 +7235,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             } else {
                 let gabung: String = sem_unify(s, &elem, &ety);
                 if gabung == "" {
-                    sem_error("E0205",
+                    sem_error(s, "E0205",
                         "elemen koleksi bertipe tidak seragam: " + elem
                         + " dan " + ety);
                 }
@@ -6751,7 +7245,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         }
         if elem == "" {
             if expected.starts_with("Vec<") { return expected; }
-            sem_error("E0213",
+            sem_error(s, "E0213",
                 "tipe elemen koleksi kosong tidak dapat disimpulkan; beri anotasi Vec<T>");
             return "!";
         }
@@ -6794,8 +7288,8 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         s.body_depth = simpan_bd;
         if n.extra != "unit"
             && !sem_assignable(s, &body_ty, &n.extra)
-            && !sem_definitely_returns(&n.kids[n.kids.len() - 1]) {
-            sem_error("E0210", "closure harus mengembalikan "
+            && !sem_definitely_returns(g, &n.kids[n.kids.len() - 1]) {
+            sem_error(s, "E0210", "closure harus mengembalikan "
                 + n.extra.clone() + ", tetapi berakhir dengan " + body_ty);
         }
         sem_pop(s);
@@ -6810,7 +7304,7 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         hasil.push_str(n.extra.clone());
         return hasil;
     }
-    sem_error("E0212", "node ekspresi tidak dikenal");
+    sem_error(s, "E0212", "node ekspresi tidak dikenal");
     return "!";
 }
 
@@ -6872,6 +7366,7 @@ fn petunjuk_overload(g: &Gen, ty: &String, op: &String) -> String {
 }
 
 fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
+    sem_cap(s, n);
     let op: String = n.name.clone();
     if op == "&&" || op == "||" {
         let lt_raw: String = sem_expr(g, s, &n.kids[0], "bool");
@@ -6881,7 +7376,7 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         if (lt == "bool" || lt == "!") && (rt == "bool" || rt == "!") {
             return "bool";
         }
-        sem_error("E0205", "operator '" + op
+        sem_error(s, "E0205", "operator '" + op
             + "' tidak dapat dipakai pada " + lt + " dan " + rt);
         return "!";
     }
@@ -6917,10 +7412,10 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             if lt == rt || lt == "unit" || rt == "unit" {
                 return "i64";
             }
-            sem_error("E0205", "selisih pointer hanya untuk pointer "
+            sem_error(s, "E0205", "selisih pointer hanya untuk pointer "
                 + "sejenis, ditemukan " + lt_raw + " dan " + rt_raw);
         }
-        sem_error("E0205", "operator '" + op
+        sem_error(s, "E0205", "operator '" + op
             + "' tidak dapat dipakai pada pointer " + lt_raw
             + " dan " + rt_raw
             + "; yang didukung: pointer +/- bilangan bulat, selisih pointer sejenis, perbandingan");
@@ -6931,12 +7426,12 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         let b: String = ty_base(&lt);
         let mi: i32 = find_method(g, &b, &metode_over);
         if g.methods[to_usize(mi)].has_self == 0 {
-            sem_error("E0205", "metode '" + metode_over.clone()
+            sem_error(s, "E0205", "metode '" + metode_over.clone()
                 + "' untuk operator '" + op.clone() + "' pada "
                 + lt.clone() + " harus menerima self");
         }
         if g.methods[to_usize(mi)].ptys.len() != 2 {
-            sem_error("E0205", "metode '" + metode_over.clone()
+            sem_error(s, "E0205", "metode '" + metode_over.clone()
                 + "' untuk operator '" + op.clone() + "' pada "
                 + lt.clone()
                 + " harus menerima tepat satu argumen selain self");
@@ -6949,7 +7444,7 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         let pty: String = subst_all(&pty_mentah, &tparams,
             &recv_args);
         if !sem_assignable(s, &rt_raw, &pty) {
-            sem_error("E0205", "operator '" + op.clone()
+            sem_error(s, "E0205", "operator '" + op.clone()
                 + "' pada " + lt.clone() + " mengharapkan argumen "
                 + pty.clone() + " lewat metode '"
                 + metode_over.clone() + "', ditemukan " + rt_raw);
@@ -6962,7 +7457,7 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             &recv_args);
         if (op == "==" || op == "!=" || op == "<" || op == ">"
             || op == "<=" || op == ">=") && ret != "bool" {
-            sem_error("E0205", "metode '" + metode_over.clone()
+            sem_error(s, "E0205", "metode '" + metode_over.clone()
                 + "' untuk operator '" + op.clone() + "' pada "
                 + lt.clone() + " harus mengembalikan bool, bukan "
                 + ret);
@@ -6972,7 +7467,7 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
     if (lt_raw.starts_with("&") || rt_raw.starts_with("&"))
         && (op == "+" || op == "-" || op == "*" || op == "/"
             || op == "%") {
-        sem_error("E0205", "referensi " + lt_raw
+        sem_error(s, "E0205", "referensi " + lt_raw
             + " tidak dapat diarimetika dengan '" + op
             + "'; gunakan pointer *mut untuk aritmetika pointer");
         return "!";
@@ -7002,7 +7497,7 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             && find_enum(g, &gabung_base) < 0 {
             return "bool";
         }
-        sem_error("E0205", "operator '" + op.clone()
+        sem_error(s, "E0205", "operator '" + op.clone()
             + "' tidak dapat dipakai pada " + lt.clone()
             + " dan " + rt + petunjuk_overload(g, &lt, &op));
         return "!";
@@ -7013,7 +7508,7 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             || gabung == "String" || ty_has_tparam(&gabung, &s.tparams)) {
             return "bool";
         }
-        sem_error("E0205", "operator '" + op.clone()
+        sem_error(s, "E0205", "operator '" + op.clone()
             + "' tidak dapat dipakai pada " + lt.clone()
             + " dan " + rt + petunjuk_overload(g, &lt, &op));
         return "!";
@@ -7028,7 +7523,7 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         if gabung != "" { return gabung; }
     }
     if lt == "!" || rt == "!" { return "!"; }
-    sem_error("E0205", "operator '" + op.clone()
+    sem_error(s, "E0205", "operator '" + op.clone()
         + "' tidak dapat dipakai pada " + lt.clone()
         + " dan " + rt + petunjuk_overload(g, &lt, &op));
     return "!";
@@ -7036,6 +7531,7 @@ fn sem_binary(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
 
 fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
                  expected: String) -> String {
+    sem_cap(s, n);
     let si: i32 = find_struct(g, &n.name);
     if si < 0 {
         let mut i: usize = 0;
@@ -7045,7 +7541,7 @@ fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
         }
         let kandidat_t: Vec<String> = kandidat_tipe(g);
         let nama_salah: String = n.name.clone();
-        sem_error("E0204", "struct '" + n.name.clone()
+        sem_error(s, "E0204", "struct '" + n.name.clone()
             + "' tidak terdefinisi"
             + saran_nama(&nama_salah, &kandidat_t));
         return "!";
@@ -7069,7 +7565,7 @@ fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
         let mut j: usize = 0;
         while j < seen.len() {
             if seen[j] == fname.clone() {
-                sem_error("E0203", "field '" + fname.clone()
+                sem_error(s, "E0203", "field '" + fname.clone()
                     + "' diisi lebih dari sekali");
             }
             j = j + 1;
@@ -7080,7 +7576,7 @@ fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
             sem_expr(g, s, &n.kids[i].kids[0], "");
             let kandidat_f: Vec<String> =
                 g.structs[to_usize(si)].fields.clone();
-            sem_error("E0201", "struct '" + n.name.clone()
+            sem_error(s, "E0201", "struct '" + n.name.clone()
                 + "' tidak memiliki field '" + fname.clone() + "'"
                 + saran_nama(&fname, &kandidat_f));
         }
@@ -7092,7 +7588,7 @@ fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
         } else {
             vt = sem_expr_move(g, s, &n.kids[i].kids[0], fty.clone());
         }
-        sem_check_dyn_coerce(g, &vt, &fty);
+        sem_check_dyn_coerce(g, s, &vt, &fty);
         if is_ref(&fty) || is_dyn_ty(&fty) {
             let pin: String = "@simpan";
             let mut bi: usize = 0;
@@ -7126,7 +7622,7 @@ fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
             i = i + 1;
         }
         if !ada {
-            sem_error("E0205", "literal struct '" + n.name.clone()
+            sem_error(s, "E0205", "literal struct '" + n.name.clone()
                 + "' kekurangan field '" + fname + "'");
         }
         j = j + 1;
@@ -7155,16 +7651,19 @@ fn sem_check_fn(g: &Gen, n: &Node, tparams: Vec<String>,
         vars: Vec::new(), borrows: Vec::new(), depth: 0, loops: 0,
         ret: strip_lt(&n.extra), fname: n.name.clone(),
         tparams: tparams, bounds: bounds, body_depth: 0,
-        lts: "", ret_lt: lt_of(&n.extra)
+        lts: "", ret_lt: lt_of(&n.extra),
+        diag_berkas: n.berkas.clone(), diag_baris: n.baris,
+        diag_kolom: n.kolom
     };
     if is_dyn_ty(&s.ret) {
         let ret_dyn: String = s.ret.clone();
-        sem_check_dyn_coerce(g, &ret_dyn, &ret_dyn);
+        sem_check_dyn_coerce(g, &s, &ret_dyn, &ret_dyn);
     }
     sem_push(&mut s);
     let mut i: usize = 0;
     while i + 1 < n.kids.len() {
         let param: &Node = &n.kids[i];
+        sem_cap(&mut s, param);
         let plt: String = lt_of(&param.extra);
         if plt != "" && param.name != "self" {
             if s.lts != "" { s.lts.push_str(","); }
@@ -7173,7 +7672,7 @@ fn sem_check_fn(g: &Gen, n: &Node, tparams: Vec<String>,
         }
         if is_dyn_ty(&param.extra) {
             let pty_dyn: String = strip_lt(&param.extra);
-            sem_check_dyn_coerce(g, &pty_dyn, &pty_dyn);
+            sem_check_dyn_coerce(g, &s, &pty_dyn, &pty_dyn);
         }
         if param.name == "self" {
             let mut mutable: i32 = 0;
@@ -7196,9 +7695,10 @@ fn sem_check_fn(g: &Gen, n: &Node, tparams: Vec<String>,
     let ret_bersih: String = strip_lt(&n.extra);
     let body_ty: String = sem_block(g, &mut s, body, ret_bersih.clone());
     sem_pop(&mut s);
+    sem_cap(&mut s, n);
     if ret_bersih != "unit" && !sem_assignable(&s, &body_ty, &ret_bersih)
-        && !sem_definitely_returns(body) {
-        sem_error("E0210", "fungsi '" + n.name.clone()
+        && !sem_definitely_returns(g, body) {
+        sem_error(&s, "E0210", "fungsi '" + n.name.clone()
             + "' harus mengembalikan " + ret_bersih.clone()
             + ", tetapi jalur ini berakhir dengan " + body_ty);
     }
@@ -7220,7 +7720,7 @@ fn sem_check_traits(g: &Gen, prog: &Node) {
                 j = j + 1;
             }
             if hitung > 1 {
-                sem_error("E0203", "trait '" + item.name.clone()
+                diag_node(item, "E0203", "trait '" + item.name.clone()
                     + "' didefinisikan lebih dari sekali");
             }
             // Metode trait ganda.
@@ -7229,7 +7729,7 @@ fn sem_check_traits(g: &Gen, prog: &Node) {
                 let mut k: usize = j + 1;
                 while k < item.kids.len() {
                     if item.kids[k].name == item.kids[j].name.clone() {
-                        sem_error("E0203", "metode trait '"
+                        diag_node(item, "E0203", "metode trait '"
                             + item.kids[j].name.clone()
                             + "' didefinisikan lebih dari sekali");
                     }
@@ -7243,7 +7743,7 @@ fn sem_check_traits(g: &Gen, prog: &Node) {
             let ti: i32 = find_trait(g, &trait_name);
             if ti < 0 {
                 let kandidat_tr: Vec<String> = kandidat_trait(g);
-                sem_error("E0204", "trait '" + trait_name.clone()
+                diag_node(item, "E0204", "trait '" + trait_name.clone()
                     + "' tidak terdefinisi"
                     + saran_nama(&trait_name, &kandidat_tr));
             }
@@ -7257,7 +7757,7 @@ fn sem_check_traits(g: &Gen, prog: &Node) {
                 j = j + 1;
             }
             if hitung > 1 {
-                sem_error("E0203", "impl " + trait_name.clone()
+                diag_node(item, "E0203", "impl " + trait_name.clone()
                     + " for " + item.name.clone()
                     + " didefinisikan lebih dari sekali");
             }
@@ -7286,18 +7786,18 @@ fn sem_check_traits(g: &Gen, prog: &Node) {
                     k = k + 1;
                 }
                 if ketemu < 0 {
-                    sem_error("E0218", "impl " + trait_name.clone()
+                    diag_node(item, "E0218", "impl " + trait_name.clone()
                         + " for " + item.name.clone()
                         + " kekurangan metode trait '" + nama_m.clone() + "'");
                 }
                 let metode: &Node = &item.kids[to_usize(ketemu)];
                 if strip_lt(&metode.extra) != ret_m.clone() {
-                    sem_error("E0205", "metode trait '" + nama_m.clone()
+                    diag_node(item, "E0205", "metode trait '" + nama_m.clone()
                         + "' harus mengembalikan " + ret_m.clone()
                         + ", ditemukan " + metode.extra.clone());
                 }
                 if metode.kids.len() - 1 != ptys_m.len() {
-                    sem_error("E0208", "metode trait '" + nama_m.clone()
+                    diag_node(item, "E0208", "metode trait '" + nama_m.clone()
                         + "' menerima " + to_string(ptys_m.len())
                         + " parameter (termasuk self), ditemukan "
                         + to_string(metode.kids.len() - 1));
@@ -7311,7 +7811,7 @@ fn sem_check_traits(g: &Gen, prog: &Node) {
                     }
                     if strip_lt(&metode.kids[q].extra)
                         != dugaan.clone() {
-                        sem_error("E0205", "parameter metode trait '"
+                        diag_node(item, "E0205", "parameter metode trait '"
                             + nama_m.clone() + "' diduga " + dugaan
                             + ", ditemukan "
                             + metode.kids[q].extra.clone());
@@ -7339,7 +7839,7 @@ fn sem_check_traits(g: &Gen, prog: &Node) {
                     k = k + 1;
                 }
                 if !ada {
-                    sem_error("E0201", "metode '" + nama_impl
+                    diag_node(item, "E0201", "metode '" + nama_impl
                         + "' bukan bagian trait " + trait_name.clone()
                         + "; pindahkan ke impl " + item.name.clone()
                         + " biasa");
@@ -7365,7 +7865,7 @@ fn sem_check_program(g: &Gen, prog: &Node) {
             let mut j: usize = 0;
             while j < nama_tipe.len() {
                 if nama_tipe[j] == item.name.clone() {
-                    sem_error("E0203", "tipe '" + item.name.clone()
+                    diag_node(item, "E0203", "tipe '" + item.name.clone()
                         + "' didefinisikan lebih dari sekali");
                 }
                 j = j + 1;
@@ -7378,12 +7878,12 @@ fn sem_check_program(g: &Gen, prog: &Node) {
                 while k < seen.len() {
                     if seen[k] == item.kids[j].name.clone() {
                         if item.kind == k_struct() {
-                            sem_error("E0203", "field '"
+                            diag_node(&item.kids[j], "E0203", "field '"
                                 + item.kids[j].name.clone() + "' pada struct '"
                                 + item.name.clone()
                                 + "' didefinisikan lebih dari sekali");
                         }
-                        sem_error("E0203", "varian '"
+                        diag_node(&item.kids[j], "E0203", "varian '"
                             + item.kids[j].name.clone() + "' pada enum '"
                             + item.name.clone()
                             + "' didefinisikan lebih dari sekali");
@@ -7397,13 +7897,13 @@ fn sem_check_program(g: &Gen, prog: &Node) {
         if item.kind == k_fn() {
             let item_base: String = generic_base(&item.name);
             if sem_is_builtin(&item_base) {
-                sem_error("E0203", "'" + generic_base(&item.name)
+                diag_node(item, "E0203", "'" + generic_base(&item.name)
                     + "' adalah nama bawaan (builtin) dan tidak dapat didefinisikan ulang");
             }
             let mut j: usize = 0;
             while j < nama_fn.len() {
                 if nama_fn[j] == item.name.clone() {
-                    sem_error("E0203", "fungsi '" + item.name.clone()
+                    diag_node(item, "E0203", "fungsi '" + item.name.clone()
                         + "' didefinisikan lebih dari sekali");
                 }
                 j = j + 1;
@@ -7412,7 +7912,7 @@ fn sem_check_program(g: &Gen, prog: &Node) {
             if item.name == "main" {
                 ada_main = true;
                 if item.kids.len() != 1 || item.extra != "unit" {
-                    sem_error("E0214",
+                    diag_node(item, "E0214",
                         "fungsi 'main' harus tanpa parameter dan tanpa nilai kembalian: fn main() { ... }");
                 }
             }
@@ -7424,7 +7924,7 @@ fn sem_check_program(g: &Gen, prog: &Node) {
                 let mut k: usize = 0;
                 while k < nama_metode.len() {
                     if nama_metode[k] == kunci.clone() {
-                        sem_error("E0203", "metode '" + kunci.clone()
+                        diag_node(item, "E0203", "metode '" + kunci.clone()
                             + "' didefinisikan lebih dari sekali");
                     }
                     k = k + 1;
@@ -7437,13 +7937,13 @@ fn sem_check_program(g: &Gen, prog: &Node) {
             let mut j: usize = 0;
             while j < item.kids.len() {
                 if item.kids[j].name == "main" {
-                    sem_error("E0214",
+                    diag_node(item, "E0214",
                         "fungsi 'main' tidak dapat dideklarasikan sebagai extern; main harus ditulis dalam DZECK");
                 }
                 let mut k: usize = 0;
                 while k < nama_fn.len() {
                     if nama_fn[k] == item.kids[j].name.clone() {
-                        sem_error("E0203", "fungsi '"
+                        diag_node(item, "E0203", "fungsi '"
                             + item.kids[j].name.clone()
                             + "' didefinisikan lebih dari sekali");
                     }
@@ -7456,7 +7956,7 @@ fn sem_check_program(g: &Gen, prog: &Node) {
         i = i + 1;
     }
     if !ada_main {
-        sem_error("E0214",
+        diag_node(prog, "E0214",
             "program wajib memiliki fungsi 'main': fn main() { ... }");
     }
     // Badan fungsi/metode/konstanta.
@@ -7488,7 +7988,7 @@ fn sem_check_program(g: &Gen, prog: &Node) {
         }
         if item.kind == k_const()
             && (is128_ty(&item.extra) || is_dyn_ty(&item.extra)) {
-            sem_error("E0212", "const bertipe " + item.extra.clone()
+            diag_node(item, "E0212", "const bertipe " + item.extra.clone()
                 + " belum didukung; gunakan let di dalam fungsi");
         }
         if item.kind == k_extern() {
@@ -7496,7 +7996,7 @@ fn sem_check_program(g: &Gen, prog: &Node) {
             while j < item.kids.len() {
                 let f: &Node = &item.kids[j];
                 if is128_ty(&f.extra) || is_dyn_ty(&f.extra) {
-                    sem_error("E0216", "tipe " + f.extra.clone()
+                    diag_node(f, "E0216", "tipe " + f.extra.clone()
                         + " tidak dapat melintasi FFI extern \"C\" pada fungsi '"
                         + f.name.clone() + "'");
                 }
@@ -7504,7 +8004,7 @@ fn sem_check_program(g: &Gen, prog: &Node) {
                 while q < f.kids.len() {
                     if is128_ty(&f.kids[q].extra)
                         || is_dyn_ty(&f.kids[q].extra) {
-                        sem_error("E0216", "tipe "
+                        diag_node(&f.kids[q], "E0216", "tipe "
                             + f.kids[q].extra.clone()
                             + " tidak dapat melintasi FFI extern \"C\" pada fungsi '"
                             + f.name.clone() + "'");
@@ -7519,7 +8019,9 @@ fn sem_check_program(g: &Gen, prog: &Node) {
                 vars: Vec::new(), borrows: Vec::new(), depth: 0,
                 loops: 0, ret: "unit", fname: item.name.clone(),
                 tparams: Vec::new(), bounds: Vec::new(), body_depth: 0,
-                lts: "", ret_lt: ""
+                lts: "", ret_lt: "",
+                diag_berkas: item.berkas.clone(),
+                diag_baris: item.baris, diag_kolom: item.kolom
             };
             let vt: String = sem_expr(g, &mut s, &item.kids[0],
                 item.extra.clone());
@@ -8269,7 +8771,8 @@ fn gen_program(prog: &Node, opt: i32, sanitize: i32) -> String {
         loops: Vec::new(), loop_break_marks: Vec::new(),
         loop_cont_marks: Vec::new(), helpers: Vec::new(),
         slot: 0, label: 0, depth: 0, owned: 0, call_bytes: 0, ret: "unit", epilog: "", hint: "",
-        atributs: Vec::new(), opt: opt, sanitize: sanitize
+        atributs: Vec::new(), opt: opt, sanitize: sanitize,
+        berhenti: Vec::new()
     };
     let mut i: usize = 0;
     while i < prog.kids.len() {
@@ -8425,6 +8928,7 @@ fn gen_program(prog: &Node, opt: i32, sanitize: i32) -> String {
     }
     // Cek semantik + ownership sebelum codegen: program yang
     // ditolak tidak menghasilkan assembly.
+    hitung_berhenti(&mut g, prog);
     sem_check_program(&g, prog);
     // Optimasi bekerja pada salinan AST sesudah cek semantik,
     // jadi penolakan program tidak berubah oleh --opt.
@@ -8920,7 +9424,7 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
             ins(g, "mov QWORD PTR [rax+8], 0");
             return "fn(i64)->i64";
         }
-        gagal("variabel tidak dikenal: " + n.name.clone());
+        diag_node(n, "E0299", "variabel tidak dikenal: " + n.name.clone());
         return "i64";
     }
     if n.kind == k_block() {
@@ -9357,7 +9861,7 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
         if ei >= 0 {
             let tag: i32 = variant_index(g, &kiri, &kanan);
             if tag < 0 {
-                gagal("varian tidak dikenal: " + n.name.clone());
+                diag_node(n, "E0299", "varian tidak dikenal: " + n.name.clone());
             }
             ins(g, "mov rdi, " + to_string(to_i32(n.kids.len()) + 1));
             emit_call(g, "dzeck_rt_alloc");
@@ -9395,7 +9899,7 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
             cleanup_call_args(g);
             return g.fns[to_usize(mfi)].ret.clone();
         }
-        gagal("path call tidak dikenal: " + n.name.clone());
+        diag_node(n, "E0299", "path call tidak dikenal: " + n.name.clone());
         return "unit";
     }
     if n.kind == k_match() {
@@ -9478,7 +9982,7 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
     if n.kind == k_call() {
         return gen_call(g, n);
     }
-    gagal("node tidak dikenal kind=" + to_string(n.kind));
+    diag_node(n, "E0299", "node tidak dikenal kind=" + to_string(n.kind));
     return "unit";
 }
 
@@ -9521,7 +10025,7 @@ fn gen_addr_dalam(g: &mut Gen, n: &Node) -> String {
         emit_call(g, "dzeck_rt_vec_elem_addr");
         return "&" + elem_ty(&bty);
     }
-    gagal("hanya variabel/field/indeks yang dapat dipinjam");
+    diag_node(n, "E0299", "hanya variabel/field/indeks yang dapat dipinjam");
     return "&i64";
 }
 
@@ -10271,7 +10775,7 @@ fn gen_assign(g: &mut Gen, n: &Node) -> String {
         ins(g, "mov rax, rcx");
         return ty;
     }
-    gagal("target penugasan tidak dikenal");
+    diag_node(n, "E0299", "target penugasan tidak dikenal");
     return "unit";
 }
 
@@ -10737,7 +11241,7 @@ fn gen_method(g: &mut Gen, n: &Node, owned_ctx: i32) -> String {
         emit_call(g, "dzeck_rt_option_is_none");
         return "bool";
     }
-    gagal("metode tidak dikenal: " + n.name.clone());
+    diag_node(n, "E0299", "metode tidak dikenal: " + n.name.clone());
     return "unit";
 }
 
@@ -11294,14 +11798,14 @@ fn gen_call(g: &mut Gen, n: &Node) -> String {
             g.pending.push(inst);
         }
         finish_call_args(g, n.kids.len());
-        emit_call(g, "dzeck_" + mangled);
+        emit_call(g, "dzeck_" + mangled.clone());
         cleanup_call_args(g);
-        let fi2: i32 = find_fn(g, &inst.name);
+        let fi2: i32 = find_fn(g, &mangled);
         return g.fns[to_usize(fi2)].ret.clone();
     }
     let fi: i32 = find_fn(g, &n.name);
     if fi < 0 {
-        gagal("fungsi tidak dikenal: " + n.name.clone());
+        diag_node(n, "E0299", "fungsi tidak dikenal: " + n.name.clone());
     }
     let ptys_u: Vec<String> = g.fns[to_usize(fi)].ptys.clone();
     gen_call_args_mode(g, n, 0, &ptys_u, 1);

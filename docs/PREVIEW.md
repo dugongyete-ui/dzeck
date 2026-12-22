@@ -1,126 +1,186 @@
 # Preview website, SSE, state global, dan teks
 
-Panduan fitur preview seperti Next.js + laporan: dev server
-dengan Preview URL dan hot reload browser, Server-Sent Events
-(SSE) streaming, state global aman-thread, dan fungsi teks
-padanan `replace`/`index_of`/`substring`. Contoh gabungan:
-`examples/preview.dzeck`; tesnya `sh scripts/preview-test.sh`
-(12/12).
+Panduan dev experience seperti Next.js: struktur proyek
+`app/` terpecah (bawaan `dzeck new website`), `dzeck dev`
+dengan hot reload browser otomatis + overlay galat,
+streaming SSE/chunked di port yang sama, state global
+aman-thread, dan fungsi teks padanan
+`replace`/`index_of`/`substring`. Tes:
+`sh scripts/dev-ux-test.sh`, `sh scripts/doctor-test.sh`,
+`sh scripts/streaming-test.sh`, `sh scripts/preview-test.sh`.
 
-## 1. Dev server + Preview URL + hot reload browser
+## 1. Struktur proyek: `app/` terpecah (bawaan)
 
-```sh
-./kerangka dev examples/situs 18080
-# [dev] membangun examples/situs ...
-# Preview: http://localhost:18080
-# [dev] server jalan di http://127.0.0.1:18080 (pid ...); ...
+`dzeck new situs-saya` membuat proyek seperti Next.js:
+
+```
+situs-saya/
+  dzeck.toml               konfigurasi proyek
+  app/
+    layout.dzeck           pembungkus semua halaman:
+                           pub fn layout(judul, isi)
+    page.dzeck             GET /
+    tentang/page.dzeck     GET /tentang
+    api/route.dzeck        GET /api
+    api/halo/route.dzeck   GET /api/halo
+    kirim/route.dzeck      POST /kirim (// metode: POST)
 ```
 
-Buka URL Preview di browser. Setiap berkas `app/**` atau
-`main.dzeck` berubah, alat membangkitkan ulang `rute.dzeck`,
-membangun binary baru, mengganti server, mencetak lagi
-`Preview: http://localhost:<port>`, dan browser me-reload
-dirinya sendiri — tanpa refresh manual.
+Konvensi routing berkas (generator `kerangka buat`):
+`page.dzeck` = halaman folder itu, `route.dzeck` = handler
+API folder itu, `layout.dzeck` (hanya `app/layout.dzeck`)
+membungkus halaman yang memanggil `layout("Judul", isi)`,
+`[id]/page.dzeck` menangkap segmen, `[...sisa]` catch-all.
+Konvensi lama `app/index.dzeck`, `app/tentang.dzeck`,
+`app/api/produk.dzeck` tetap sah. Opsi `dzeck.toml`:
+`[web] csrf = true` / `header_keamanan = true` menyalakan
+CSRF + header keamanan di rute hasil bangkitan. Berkas
+`rute.dzeck` + `entry.dzeck` dibangkitkan alat (jangan
+disunting, masuk .gitignore); hasil akhir tetap satu binary.
 
-Cara kerjanya:
+Proyek satu berkas `main.dzeck` lama tetap didukung penuh
+oleh `dzeck dev`/`bangun` (kompatibilitas), hanya bukan
+bawaan lagi. Tabel rute dev untuk satu berkas dipindai dari
+pola `app.get("/x")`/`req.path == "/x"` atau anotasi
+komentar `// rute: POST /api/chat`.
 
-- `kerangka dev` menjalankan server anak dengan env
-  `DZECK_DEV=1` dan `DZECK_DEV_VERSI=<nomor bangun>` (naik
-  tiap hot reload).
-- `rute.dzeck` hasil `kerangka buat` memanggil
-  `kerangka::dev_respons_reload(request)` sebelum routing dan
-  `kerangka::dev_sisip(respons)` sesudahnya.
-- `dev_sisip` menyisipkan skrip kecil sebelum `</body>` pada
-  respons `text/html` (Content-Length dihitung ulang). Skrip
-  membuka `EventSource('/__dzeck_reload')`.
-- `GET /__dzeck_reload` menjawab satu event SSE:
+## 2. `dzeck dev`: hot reload + overlay + log
 
-  ```http
-  HTTP/1.1 200 OK
-  Content-Type: text/event-stream; charset=utf-8
-  Cache-Control: no-cache
+```sh
+cd situs-saya
+dzeck dev            # atau: dzeck dev <dir> <port> [--senyap]
+#   ▲ DZECK dev — situs-saya
+#   - Struktur: app/ (page/layout/route)
+#   - Preview: http://localhost:3000
+# Preview: http://localhost:3000
+#   ✓ siap dalam 1,2 dtk
+#   Rute:
+#     GET   /
+#     GET   /api/halo
+#     POST  /kirim
+#   Hot reload aktif: ubah berkas, browser me-refresh sendiri.
+#   GET / 200 3ms
+```
 
-  retry: 500
-  data: 0
-  ```
+Cara kerjanya: `dzeck dev` menjalankan proksi dev di port
+publik dan server anak di port internal (argumen port +
+env `PORT` diteruskan; aplikasi wajib menerima salah
+satunya). Proksi menyisipkan
+`<script src="/__dzeck_reload.js"></script>` ke respons
+`text/html` (same-origin, lolos CSP `script-src 'self'`),
+menjawab `GET /__dzeck_reload` dengan satu event SSE
+`data: {"versi":"N","galat":"..."}` + `retry: 500`, dan
+meneruskan streaming SSE/chunked apa adanya potongan demi
+potongan. Berkas `app/**`, `main.dzeck`, modul `.dzeck`
+lain, atau `dzeck.toml` berubah -> bangun ulang -> restart
+anak -> versi naik -> browser `location.reload()` sendiri.
 
-  Lalu koneksi tutup; EventSource reconnect sendiri tiap
-  ~500 ms. Sesudah hot reload, server baru menjawab versi
-  berbeda (`data: 1`, dst.) dan skrip memanggil
-  `location.reload()`. Model satu event + retry ini sengaja:
-  handler situs berbentuk `fn(String) -> String` di satu port
-  yang sama dengan halaman, jadi menahan aliran terbuka akan
-  memblokir server halaman. Aliran SSE yang ditahan terbuka
-  sungguhan ada di `stdlib::sse` (port sendiri, bagian 2).
+Bangun ulang gagal: server lama tetap jalan, pesan
+kompilator (dengan lokasi dari compiler) tampil sebagai
+overlay galat di semua halaman browser dan di terminal;
+perbaiki berkas lalu simpan, overlay hilang dan halaman
+me-reload. Bangun awal gagal pun proksi tetap hidup
+menyajikan halaman overlay sampai berkas diperbaiki.
+Log request singkat `GET / 200 3ms` (endpoint reload tidak
+dilog); `--senyap` mematikannya. Produksi (`dzeck bangun`)
+bersih: tidak ada sisipan/endpoint reload.
 
-Di produksi (`kerangka bangun`, env dev tidak diset) tidak ada
-sisipan skrip dan `/__dzeck_reload` menjawab 404 seperti rute
-tidak dikenal lain. Jangan set `DZECK_DEV=1` di produksi:
-endpoint versi dan skrip reload akan ikut aktif.
+`kerangka dev <dir> <port>` tetap ada sebagai alat tingkat
+rendah proyek `app/` (sisipan lewat `kerangka::dev_sisip`
+di rute hasil bangkitan, env `DZECK_DEV=1` +
+`DZECK_DEV_VERSI`); `stdlib::server` juga menyisipkan
+skrip yang sama bila `DZECK_DEV=1` tanpa proksi. Env
+internal `DZECK_DEV_PROKSI=1` mematikan sisipan di
+server/rute karena proksi `dzeck dev` yang menyisipkan
+(supaya tidak dobel). Jangan set `DZECK_DEV=1` di produksi.
 
-Batas: halaman tanpa `</body>` atau bukan `text/html` tidak
-disisipi; polling EventSource tiap 500 ms per tab terbuka;
-pemantauan berkas tetap polling mtime+ukuran 500 ms (bukan
-inotify), seperti sebelumnya.
+`dzeck doctor [dir]`: periksa rantai dzeckc/asm/link, hash
+bibit vs `SHA256SUMS`, stdlib, templates,
+libz/libssl/sqlite, port 3000 bebas, struktur proyek —
+✓/✗/⚠ per item + saran, exit 1 bila ada yang gagal.
+`dzeck info [dir]`: versi, target, rantai, jumlah modul
+stdlib, struktur + tabel rute proyek.
+`dzeck service systemd|docker|semua [dir] [--nama X]
+[--port N] [--paksa]`: generate `<nama>.service` /
+`Dockerfile` + `docker-compose.yml` untuk binary produksi
+(bangun dulu dengan `dzeck bangun`).
 
-## 2. SSE streaming — `stdlib::sse`
+Batas jujur dev: pemantauan berkas polling 400 ms (bukan
+inotify); respons HTML chunked dari anak tidak disisipi
+skrip (anak DZECK mengirim Content-Length); proksi dev
+memaksa `Connection: close` ke browser dan membuang
+`Accept-Encoding` ke anak (dev saja); body request
+> 16 MiB tidak diteruskan utuh; aplikasi yang menghardcode
+port tanpa membaca argumen/env `PORT` tidak terjangkau
+proksi (halaman galat 502 menjelaskan).
 
-Handler `fn(String) -> String` tidak bisa mengalirkan event
-satu per satu (respons terkirim sesudah handler kembali), jadi
-`stdlib::sse` memegang socket-nya sendiri dan men-`write`
-tiap event begitu dibuat:
+## 3. Streaming port yang sama — `server::layani_aliran`
+
+Handler lama `fn(String) -> String` tetap jalan tanpa
+edit. Untuk streaming, daftarkan handler aliran kedua;
+ia dipanggil lebih dulu, kembalikan `false` untuk
+meneruskan ke handler lama:
 
 ```dzeck
-use stdlib::sse;
+use stdlib::server;
 
-fn data_ke(i: i64) -> String {
-    return "{\"ke\":" + to_string(i + 1) + "}";
+fn aliran(request: String, h: i64) -> bool {
+    if !request.contains("/api/aliran") {
+        return false;
+    }
+    server::aliran_mulai(h, 200,
+        "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "mulai", "{}", 1);
+    sleep_ms(200);
+    server::aliran_sse(h, "potongan", "{\"teks\":\"halo\"}", 2);
+    server::aliran_sse(h, "selesai", "{}", 3);
+    server::aliran_selesai(h);
+    return true;
 }
 
 fn main() {
-    // 5 event "pesan", jeda 200 ms antar-event, lalu tutup.
-    sse::layani(18081, "pesan", 5, 200, data_ke);
+    server::layani_aliran(8080, handler, aliran);
 }
 ```
 
-```sh
-curl -N http://127.0.0.1:18081/events
-# id: 1
-# event: pesan
-# data: {"ke":1}
-#
-# id: 2
-# ... berurutan sampai id: 5 (terbukti ~0,8 detik untuk
-# 5 event berjeda 200 ms: event sampai satu per satu,
-# bukan dibuffer lalu dikirim sekaligus)
-```
+Tiap `aliran_kirim`/`aliran_sse` adalah satu chunk HTTP
+yang ditulis (flush) saat itu juga di port yang sama
+dengan halaman — EventSource/fetch streaming langsung
+jalan di balik proksi/reverse-proxy satu port, tanpa port
+kedua. Varian `layani_aliran_konfig`, `layani_tls_aliran`,
+`layani_tls_aliran_konfig`; rate limit, CORS, keep-alive
+(lanjut sesudah chunk penutup), dan TLS berlaku juga ke
+aliran; gzip tidak diterapkan ke aliran. Contoh nyata:
+`examples/chatgpt.dzeck` `POST /api/chat/aliran` (SSE
+mulai/potongan/selesai; env `DZECK_AI_URL` meneruskan
+streaming API eksternal). Batas: handler aliran fungsi
+polos (tanpa capture closure, sama seperti handler lama),
+handle hanya sah selama handler berjalan, `true` tanpa
+`aliran_mulai` dijawab 500.
 
-API:
+Klien: `http::http_permintaan_aliran(url, method, body,
+content_type, header_tambahan, callback)` meneruskan body
+respons (chunked didekode, http maupun https terverifikasi)
+ke callback potongan demi potongan begitu tiba; callback
+kembali 0 = lanjut, selain itu berhenti. Closure boleh
+menangkap handle aliran server untuk forwarding. Respons
+chunked juga didekode transparan di `http_get`/`https_get`
+dan `body_dari_respons`; `http::dekode_chunked` tersedia
+langsung. Varian `..._tanpa_verifikasi` hanya untuk
+self-signed lokal.
 
-- `layani(port, nama, jumlah, jeda_ms, penghasil)` — server
-  SSE, thread per koneksi. `jumlah > 0`: kirim sejumlah itu
-  event (`id` 1..jumlah, `penghasil(0..jumlah-1)`), lalu
-  tutup. `jumlah <= 0`: mengalir tanpa batas sampai klien
-  putus. Memblokir selamanya bila start berhasil; `false` +
-  pesan Indonesia bila port/bind/listen gagal.
-- `format_event(nama, data, id)` — satu blok event; data
-  multi-baris menjadi beberapa baris `data:`; nama kosong =
-  event tanpa nama (`onmessage`); `id < 0` tanpa baris id;
-  CR/LF di nama dibuang (anti injeksi baris event).
-- `format_komentar(teks)` — `: teks` (heartbeat).
-- `format_retry(ms)` — jeda reconnect EventSource.
-- `kepala_respons()`, `kirim_teks(fd, teks)`,
-  `kirim_event(fd, nama, data, id)` — primitif untuk server
-  socket buatan sendiri.
+## 4. SSE port terpisah — `stdlib::sse` (lama)
 
-Batas jujur: penghasil `fn(i64) -> String` bukan closure —
-keadaan per-koneksi lewat state global (bagian 3) atau
-dihitung dari indeks; semua koneksi menerima urutan yang sama;
-tidak ada pub/sub per topik, replay `Last-Event-ID`, atau
-autentikasi; data ber-NUL terpotong; HTTP polos tanpa TLS
-(taruh di belakang reverse proxy HTTPS di produksi).
+`stdlib::sse::layani(port, nama, jumlah, jeda_ms,
+penghasil)` tetap ada untuk server SSE mandiri di port
+sendiri; untuk aplikasi web pakai aliran port-sama di
+atas. API format: `format_event`, `format_komentar`,
+`format_retry`, `kepala_respons`, `kirim_teks`,
+`kirim_event`. Batas: penghasil `fn(i64) -> String` bukan
+closure, semua koneksi urutan sama, tanpa pub/sub/replay/
+autentikasi/TLS (taruh di belakang reverse proxy HTTPS).
 
-## 3. State global aman-thread — `stdlib::global`
+## 5. State global aman-thread — `stdlib::global`
 
 DZECK belum punya global mut, jadi state bersama antar-thread
 (mis. handler `server::layani` yang serentak) disimpan di blok
@@ -163,7 +223,7 @@ kecil, bukan cache besar); satu mutex untuk seluruh peta;
 `bebas` hanya sesudah semua thread pemakai join; ukuran
 `pthread_mutex_t` glibc x86-64.
 
-## 4. Teks: indeks / subteks / ganti — `stdlib::teks`
+## 6. Teks: indeks / subteks / ganti — `stdlib::teks`
 
 Metode String bawaan compiler saat ini `starts_with`,
 `contains`, `ends_with`, `push_str`, `clone`, `len`.

@@ -2025,8 +2025,8 @@ fn install_satu(pemilik: String, nama: String, versi: String,
         la = la + 1;
     }
     if json::sebagai_bool(json::field(&data, "deprecated")) {
-        println("peringatan: " + lengkap.clone() + " " + versi
-            + " deprecated: " + json::sebagai_teks(
+        println("peringatan: " + lengkap.clone() + " "
+            + versi.clone() + " deprecated: " + json::sebagai_teks(
                 json::field(&data, "alasan_deprecated")));
     }
     let berkas: json::Json = json::field(&data, "berkas");

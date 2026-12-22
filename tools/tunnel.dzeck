@@ -1,0 +1,1592 @@
+// tools/tunnel.dzeck — `dzeck tunnel` (alias `dzeck share`)
+// P0.1: URL publik sementara untuk dev lewat reverse-tunnel
+// pola ngrok, 100% DZECK. Panduan: docs/TUNNEL.md.
+// Tes: sh scripts/tunnel-test.sh (10/10 lawan server lokal).
+//
+//   dzeck tunnel 3000                 klien: teruskan
+//                                     localhost:3000
+//   dzeck tunnel-server [--port N]    server koordinasi
+//                                     (self-host)
+//   tunnel server [--port N]          sama, langsung
+//   tunnel <port> [--server host:port] [--menit N]
+//                 [--detik N] [--sub nama] [--tahan]
+//
+// Arsitektur: klien membuka koneksi KELUAR (kontrol) ke
+// server koordinasi; mesin dev tidak perlu port publik.
+// Tiap request publik: server meminta klien lewat koneksi
+// kontrol membuka koneksi data baru keluar, lalu byte
+// diteruskan mentah dua arah begitu datang (streaming
+// SSE/chunked utuh, biner utuh). Autentikasi token lewat
+// tantangan nonce: klien mengirim SHA-256(token:nonce),
+// token mentah tidak lewat kabel. Subdomain acak
+// [a-z0-9-], masa berlaku bawaan 60 menit (maks 24 jam),
+// maks 2 tunnel aktif per token, batas bandwidth per
+// tunnel (env DZECK_TUNNEL_BATAS_BYTE, bawaan 100 MiB).
+// Koneksi kontrol putus -> klien menyambung ulang otomatis
+// dan meminta subdomain yang sama. Ctrl-C mengirim
+// SELESAI; server menandai tunnel selesai/kedaluwarsa dan
+// request berikutnya dijawab pesan jelas, bukan hang.
+//
+// Env klien: DZECK_TUNNEL_SERVER (host:port koordinasi),
+// DZECK_TUNNEL_TOKEN. Env server: PORT,
+// DZECK_TUNNEL_TOKEN / DZECK_TUNNEL_TOKENS (daftar koma),
+// DZECK_TUNNEL_DOMAIN (bawaan localhost),
+// DZECK_TUNNEL_SKEMA (http bawaan; https hanya bila di
+// depan server ada proxy TLS + DNS wildcard).
+//
+// Batas jujur: BELUM ada server koordinasi publik DZECK
+// yang live (butuh hosting + domain + DNS wildcard +
+// sertifikat TLS); tanpa --server/env klien menolak
+// dengan pesan jelas, bukan mengarang URL. Protokol
+// kontrol/data TCP polos: token terlindung hash tantangan,
+// tetapi isi HTTP dan rahasia per-tunnel tidak terenkripsi
+// di kabel — untuk publik wajib TLS di depan server
+// koordinasi dan jaringan privat/TLS antara klien-server.
+// Routing publik: Host <sub>.<domain> atau cadangan
+// path /t/<sub>/... bila DNS wildcard belum ada.
+
+use stdlib::sha256;
+use stdlib::auth;
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn bind(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn listen(fd: i32, antre: i32) -> i32;
+    fn accept(fd: i32, addr: *mut i64, len: *mut i64) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn close(fd: i32) -> i32;
+    fn shutdown(fd: i32, how: i32) -> i32;
+    fn poll(fds: *mut i64, n: i64, timeout: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn gethostbyname(nama: String) -> *mut i64;
+    fn signal(nomor: i32, penangan: fn(i64) -> i64) -> i64;
+    // strlen/strncpy dinyatakan stdlib::sha256/auth.
+    fn strdup(s: *mut i64) -> String;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64) -> i64;
+    fn memset(dst: *mut i64, c: i32, n: i64) -> i64;
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    fn fflush(stream: *mut i64) -> i32;
+    fn getenv(nama: String) -> *mut i64;
+    fn setenv(nama: String, nilai: String, timpa: i32) -> i32;
+    fn _exit(kode: i32) -> i64;
+    // Cast *mut i64 <-> i64 (pola stdlib::sse/server).
+    fn labs(p: *mut i64) -> i64;
+    fn abs(x: i64) -> i32;
+    fn llabs(x: i64) -> *mut i64;
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+    fn pthread_mutex_init(m: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_mutex_lock(m: *mut i64) -> i32;
+    fn pthread_mutex_unlock(m: *mut i64) -> i32;
+}
+
+// --- Util teks ---------------------------------------------------------
+
+fn cetak(pesan: String) {
+    println(pesan);
+    fflush(null);
+}
+
+fn ke_i64(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+fn panjang_teks(s: &String) -> i64 {
+    return ke_i64(chars(s.clone()).len());
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < ke_i64(cs.len()) {
+        if i >= mulai && i < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: i64 = dari;
+    while i + ke_i64(ps.len()) <= ke_i64(cs.len()) {
+        let mut cocok: bool = true;
+        let mut j: i64 = 0;
+        while j < ke_i64(ps.len()) {
+            if cs[i + j] != ps[j] {
+                cocok = false;
+            }
+            j = j + 1;
+        }
+        if cocok {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sub_valid(s: &String) -> bool {
+    let n: i64 = panjang_teks(s);
+    if n < 1 || n > 40 {
+        return false;
+    }
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '-';
+        if !ok {
+            return false;
+        }
+        if (i == 0 || i == n - 1) && c == '-' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn berakhir_dengan(s: &String, akhiran: String) -> bool {
+    let n: i64 = panjang_teks(s);
+    let m: i64 = panjang_teks(&akhiran);
+    if m > n {
+        return false;
+    }
+    return potong(s, n - m, n) == akhiran;
+}
+
+fn env_atau(nama: String, bawaan: String) -> String {
+    let v: Option<String> = env_var(nama);
+    if v.is_some() {
+        let isi: String = v.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return bawaan;
+}
+
+// --- Blok heap + mutex -------------------------------------------------
+
+fn baca_i64(blok: i64, offset: i64) -> i64 {
+    let p: *mut i64 = llabs(blok + offset);
+    return *p;
+}
+
+fn tulis_i64(blok: i64, offset: i64, nilai: i64) {
+    let p: *mut i64 = llabs(blok + offset);
+    *p = nilai;
+}
+
+fn blok_baru(jumlah_byte: i64) -> i64 {
+    let p: *mut i64 = calloc(jumlah_byte, 1);
+    if p == null {
+        return 0;
+    }
+    return labs(p);
+}
+
+// Salin teks ke buffer tetap 256 byte di alamat; kosongkan dulu.
+fn simpan_teks(alamat: i64, teks: String) {
+    memset(llabs(alamat), 0, 256);
+    let n: i64 = strlen(teks.clone());
+    if n > 255 {
+        strncpy(llabs(alamat), teks, 255);
+    } else if n > 0 {
+        strncpy(llabs(alamat), teks, n);
+    }
+}
+
+fn ambil_teks(alamat: i64) -> String {
+    if alamat == 0 {
+        return "";
+    }
+    return strdup(llabs(alamat));
+}
+
+fn kunci(state: i64) {
+    pthread_mutex_lock(llabs(state));
+}
+
+fn buka(state: i64) {
+    pthread_mutex_unlock(llabs(state));
+}
+
+// --- Socket ------------------------------------------------------------
+
+fn alamat_teks(s: String) -> i64 {
+    return strncat(s, "", 0);
+}
+
+fn kirim_raw(fd: i64, alamat: i64, panjang: i64) -> bool {
+    let mut terkirim: i64 = 0;
+    while terkirim < panjang {
+        let n: i64 = write(abs(fd),
+            llabs(alamat + terkirim), panjang - terkirim);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn kirim_teks(fd: i64, teks: String) -> bool {
+    let total: i64 = strlen(teks.clone());
+    let dasar: i64 = alamat_teks(teks);
+    return kirim_raw(fd, dasar, total);
+}
+
+fn pasang_batas(fd: i32, detik: i64) {
+    let mut batas: Vec<i64> = [detik, 0];
+    setsockopt(fd, 1, 20, &mut batas[0], 16);
+    setsockopt(fd, 1, 21, &mut batas[0], 16);
+}
+
+// Sambung TCP host:port; -1 bila gagal (tanpa hang panjang:
+// gethostbyname/connect mengikuti batas sistem operasi).
+fn sambung(host: String, port: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memcpy(&mut daftar[0], llabs(ent[3]), 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memcpy(&mut alamat_ip[0], llabs(daftar[0]), 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0
+    ];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+fn dengar(port: i64) -> i32 {
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    let mut satu: Vec<i64> = [1];
+    setsockopt(fd, 1, 2, &mut satu[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [2 + port_be * 65536, 0];
+    if bind(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    if listen(fd, 128) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+struct HasilBaris {
+    teks: String,
+    status: i64 // 0 putus, 1 baris, 2 timeout
+}
+
+// Baca satu baris (byte demi byte supaya tidak menelan byte
+// sesudahnya); timeout_ms per penantian poll.
+fn baca_baris(fd: i64, timeout_ms: i64) -> HasilBaris {
+    let mut hasil: String = "";
+    loop {
+        let mut pfd: Vec<i64> = [fd + 4294967296];
+        let siap: i32 = poll(&mut pfd[0], 1, abs(timeout_ms));
+        if siap == 0 {
+            return HasilBaris { teks: hasil, status: 2 };
+        }
+        if siap < 0 {
+            return HasilBaris { teks: hasil, status: 0 };
+        }
+        let buf: i64 = blok_baru(8);
+        let n: i64 = recv(abs(fd), llabs(buf), 1, 0);
+        if n <= 0 {
+            free(llabs(buf));
+            return HasilBaris { teks: hasil, status: 0 };
+        }
+        let c: String = strndup(llabs(buf), 1);
+        free(llabs(buf));
+        if c == "\n" {
+            return HasilBaris { teks: trim(hasil), status: 1 };
+        }
+        if c != "\r" {
+            hasil.push_str(c);
+        }
+        if panjang_teks(&hasil) > 8192 {
+            return HasilBaris { teks: hasil, status: 0 };
+        }
+    }
+    return HasilBaris { teks: hasil, status: 0 };
+}
+
+fn byte_raw(alamat: i64, i: i64) -> i64 {
+    let p: *mut i64 = llabs(alamat + (i / 8) * 8);
+    let mut kata: i64 = *p;
+    let mut geser: i64 = 0;
+    while geser < i % 8 {
+        let sisa: i64 = kata % 256;
+        if kata >= 0 {
+            kata = (kata - sisa) / 256;
+        } else if sisa < 0 {
+            kata = kata / 256 - 1 + 72057594037927936;
+        } else {
+            kata = kata / 256 + 72057594037927936;
+        }
+        geser = geser + 1;
+    }
+    let mut b: i64 = kata % 256;
+    if b < 0 {
+        b = b + 256;
+    }
+    return b;
+}
+
+// Indeks sesudah penutup kepala (\r\n\r\n atau \n\n); -1 belum.
+fn akhir_kepala(alamat: i64, panjang: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i + 1 < panjang {
+        if byte_raw(alamat, i) == 10
+            && byte_raw(alamat, i + 1) == 10 {
+            return i + 2;
+        }
+        if i + 3 < panjang && byte_raw(alamat, i) == 13
+            && byte_raw(alamat, i + 1) == 10
+            && byte_raw(alamat, i + 2) == 13
+            && byte_raw(alamat, i + 3) == 10 {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+struct Kepala {
+    ptr: i64,
+    len: i64,
+    akhir: i64, // indeks sesudah baris kosong; -1 tidak ada
+    ok: bool
+}
+
+// Baca awalan (baris pertama sudah terbaca) + sisa kepala
+// mentah sampai baris kosong; byte body yang ikut datang
+// tetap di buffer yang sama (mentah, aman biner).
+fn baca_kepala(fd: i64, awalan: String) -> Kepala {
+    let kapasitas: i64 = 131072;
+    let buf: i64 = blok_baru(kapasitas);
+    if buf == 0 {
+        return Kepala { ptr: 0, len: 0, akhir: 0 - 1,
+            ok: false };
+    }
+    let mut len: i64 = 0;
+    let awal: String = awalan + "\r\n";
+    let n_awal: i64 = strlen(awal.clone());
+    memcpy(llabs(buf), llabs(alamat_teks(awal)), n_awal);
+    len = n_awal;
+    let mulai: i64 = time_ms();
+    loop {
+        let akhir: i64 = akhir_kepala(buf, len);
+        if akhir >= 0 {
+            return Kepala { ptr: buf, len: len,
+                akhir: akhir, ok: true };
+        }
+        if len >= kapasitas - 8192
+            || time_ms() - mulai > 15000 {
+            return Kepala { ptr: buf, len: len,
+                akhir: 0 - 1, ok: len > n_awal };
+        }
+        let mut pfd: Vec<i64> = [fd + 4294967296];
+        let siap: i32 = poll(&mut pfd[0], 1, 1000);
+        if siap < 0 {
+            return Kepala { ptr: buf, len: len,
+                akhir: 0 - 1, ok: false };
+        }
+        if siap > 0 {
+            let n: i64 = recv(abs(fd), llabs(buf + len),
+                8192, 0);
+            if n <= 0 {
+                return Kepala { ptr: buf, len: len,
+                    akhir: akhir_kepala(buf, len),
+                    ok: len > n_awal };
+            }
+            len = len + n;
+        }
+    }
+    return Kepala { ptr: buf, len: len, akhir: 0 - 1,
+        ok: false };
+}
+
+// Teruskan byte dua arah begitu datang (streaming).
+// state/slot >= 0: hitung bandwidth + tegakkan batas.
+// Berhenti bila kedua arah EOF, idle > 300 detik, atau
+// batas bandwidth terlampaui.
+fn relay(fd_a: i64, fd_b: i64, state: i64, slot: i64) {
+    let buf: i64 = blok_baru(16384);
+    if buf == 0 {
+        return;
+    }
+    let mut a_hidup: bool = true;
+    let mut b_hidup: bool = true;
+    let mut aktivitas: i64 = time_ms();
+    while a_hidup || b_hidup {
+        if time_ms() - aktivitas > 300000 {
+            break;
+        }
+        if state != 0 && slot >= 0 {
+            kunci(state);
+            let slot_ptr: i64 = baca_i64(state, 104)
+                + slot * 128;
+            let total: i64 = baca_i64(slot_ptr, 24);
+            let batas: i64 = baca_i64(state, 72);
+            buka(state);
+            if batas > 0 && total > batas {
+                break;
+            }
+        }
+        let mut pfd: Vec<i64> = [0, 0];
+        if a_hidup {
+            pfd.set(0, fd_a + 4294967296);
+        } else {
+            pfd.set(0, 0 - 1);
+        }
+        if b_hidup {
+            pfd.set(1, fd_b + 4294967296);
+        } else {
+            pfd.set(1, 0 - 1);
+        }
+        let siap: i32 = poll(&mut pfd[0], 2, 1000);
+        if siap < 0 {
+            break;
+        }
+        if siap == 0 {
+            continue;
+        }
+        let mut arah: i64 = 0;
+        while arah < 2 {
+            let kejadian: i64 = (pfd[arah] / 281474976710656)
+                % 65536;
+            if kejadian != 0 {
+                let dari: i64 = if arah == 0 { fd_a } else { fd_b };
+                let ke: i64 = if arah == 0 { fd_b } else { fd_a };
+                let n: i64 = recv(abs(dari), llabs(buf),
+                    16384, 0);
+                if n <= 0 {
+                    if arah == 0 {
+                        a_hidup = false;
+                    } else {
+                        b_hidup = false;
+                    }
+                    shutdown(abs(ke), 1);
+                } else {
+                    aktivitas = time_ms();
+                    if state != 0 && slot >= 0 {
+                        kunci(state);
+                        let slot_ptr: i64 =
+                            baca_i64(state, 104) + slot * 128;
+                        tulis_i64(slot_ptr, 24,
+                            baca_i64(slot_ptr, 24) + n);
+                        buka(state);
+                    }
+                    if !kirim_raw(ke, buf, n) {
+                        if arah == 0 {
+                            b_hidup = false;
+                        } else {
+                            a_hidup = false;
+                        }
+                        shutdown(abs(dari), 1);
+                    }
+                }
+            }
+            arah = arah + 1;
+        }
+    }
+    free(llabs(buf));
+}
+
+fn kirim_respons(fd: i64, status: i64, tipe: String,
+        isi: String) {
+    let mut alasan: String = "OK";
+    if status == 400 { alasan = "Bad Request"; }
+    if status == 404 { alasan = "Not Found"; }
+    if status == 410 { alasan = "Gone"; }
+    if status == 429 { alasan = "Too Many Requests"; }
+    if status == 502 { alasan = "Bad Gateway"; }
+    let mut kepala: String = "HTTP/1.1 " + to_string(status)
+        + " " + alasan + "\r\n";
+    kepala.push_str("Content-Type: " + tipe + "\r\n");
+    kepala.push_str("Content-Length: "
+        + to_string(strlen(isi.clone())) + "\r\n");
+    kepala.push_str("X-Content-Type-Options: nosniff\r\n");
+    kepala.push_str("Connection: close\r\n\r\n");
+    kirim_teks(fd, kepala);
+    kirim_teks(fd, isi);
+}
+
+// --- Server koordinasi -------------------------------------------------
+// State (byte): 0 mutex, 48 domain*, 56 skema*, 64 port,
+// 72 batas_byte, 80 token_daftar*, 96 penghitung_request,
+// 104 slot*, 112 pending*.
+// Slot tunnel (stride 128): 0 status (0 kosong, 1 aktif,
+// 2 selesai, 3 kedaluwarsa), 8 fd_kontrol, 16 kedaluwarsa_ms,
+// 24 byte_terpakai, 32 sub*, 40 pemilik*, 48 rahasia*.
+// Pending request (stride 96): 0 status (0 kosong,
+// 1 menunggu data, 2 relay, 3 selesai, 4 batal),
+// 8 id_request, 16 fd_publik, 24 slot, 32 awal*, 40 awal_len.
+
+fn slot_ptr(state: i64, i: i64) -> i64 {
+    return baca_i64(state, 104) + i * 128;
+}
+
+fn pending_ptr(state: i64, i: i64) -> i64 {
+    return baca_i64(state, 112) + i * 96;
+}
+
+// Wajib mutex terkunci.
+fn cari_slot(state: i64, sub: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < 128 {
+        let sp: i64 = slot_ptr(state, i);
+        if baca_i64(sp, 0) != 0
+            && ambil_teks(baca_i64(sp, 32)) == sub.clone() {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn url_tunnel(state: i64, sub: String) -> String {
+    let domain: String = ambil_teks(baca_i64(state, 48));
+    let skema: String = ambil_teks(baca_i64(state, 56));
+    let port: i64 = baca_i64(state, 64);
+    let mut url: String = skema.clone() + "://" + sub
+        + "." + domain;
+    let port_bawaan: bool = (skema == "https" && port == 443)
+        || (skema == "http" && port == 80);
+    if !port_bawaan {
+        url.push_str(":");
+        url.push_str(to_string(port));
+    }
+    url.push_str("/");
+    return url;
+}
+
+fn tangani_kontrol(state: i64, fd: i64) {
+    let nonce: String = auth::token_acak(16);
+    if nonce == "" || !kirim_teks(fd, "TANTANGAN " + nonce.clone() + "\n") {
+        close(abs(fd));
+        return;
+    }
+    let jawab: HasilBaris = baca_baris(fd, 10000);
+    if jawab.status != 1 {
+        close(abs(fd));
+        return;
+    }
+    let bagian: Vec<String> = split(jawab.teks.clone(), " ");
+    if ke_i64(bagian.len()) < 4 || bagian[0] != "DAFTAR" {
+        kirim_teks(fd, "DITOLAK protokol tidak dikenal\n");
+        close(abs(fd));
+        return;
+    }
+    let hash_klien: String = bagian[1].clone();
+    let detik: i64 = parse_i64(bagian[2].clone()).unwrap_or(0);
+    let mut sub_diminta: String = bagian[3].clone();
+    if sub_diminta == "-" {
+        sub_diminta = "";
+    }
+    if detik < 1 || detik > 86400 {
+        kirim_teks(fd, "DITOLAK masa berlaku harus antara "
+            + "1 detik dan 24 jam\n");
+        close(abs(fd));
+        return;
+    }
+    if sub_diminta != "" && !sub_valid(&sub_diminta) {
+        kirim_teks(fd, "DITOLAK subdomain tidak sah "
+            + "(hanya a-z, 0-9, -)\n");
+        close(abs(fd));
+        return;
+    }
+    // Verifikasi token lewat hash tantangan.
+    let daftar_token: String = ambil_teks(baca_i64(state, 80));
+    let token_list: Vec<String> = split(daftar_token, ",");
+    let mut pemilik: String = "";
+    let mut i: i64 = 0;
+    while i < ke_i64(token_list.len()) {
+        let token: String = trim(token_list[i].clone());
+        if token != "" {
+            let hitung: String = sha256::hex(
+                token.clone() + ":" + nonce.clone());
+            if auth::sama_konstan(&hitung, &hash_klien) {
+                let hash_token: String = sha256::hex(token);
+                pemilik = potong(&hash_token, 0, 16);
+            }
+        }
+        i = i + 1;
+    }
+    if pemilik == "" {
+        kirim_teks(fd, "DITOLAK token salah: token tunnel "
+            + "tidak dikenal server koordinasi\n");
+        close(abs(fd));
+        return;
+    }
+    // Alokasi slot + kuota (maks 2 aktif per token).
+    kunci(state);
+    let mut slot: i64 = 0 - 1;
+    let mut ganti_fd_lama: i64 = 0 - 1;
+    if sub_diminta != "" {
+        let ada: i64 = cari_slot(state, sub_diminta.clone());
+        if ada >= 0 {
+            let sp: i64 = slot_ptr(state, ada);
+            let status: i64 = baca_i64(sp, 0);
+            let pemilik_lama: String =
+                ambil_teks(baca_i64(sp, 40));
+            if status != 1 || pemilik_lama == pemilik.clone() {
+                slot = ada;
+                if status == 1 {
+                    ganti_fd_lama = baca_i64(sp, 8);
+                }
+            }
+        }
+    }
+    let mut aktif_milik: i64 = 0;
+    i = 0;
+    while i < 128 {
+        let sp: i64 = slot_ptr(state, i);
+        if baca_i64(sp, 0) == 1 && i != slot
+            && ambil_teks(baca_i64(sp, 40)) == pemilik.clone() {
+            aktif_milik = aktif_milik + 1;
+        }
+        i = i + 1;
+    }
+    if aktif_milik >= 2 {
+        buka(state);
+        kirim_teks(fd, "DITOLAK kuota tunnel penuh: maks 2 "
+            + "tunnel aktif per token; tutup tunnel lain dulu\n");
+        close(abs(fd));
+        return;
+    }
+    if slot < 0 {
+        i = 0;
+        while i < 128 && slot < 0 {
+            if baca_i64(slot_ptr(state, i), 0) == 0 {
+                slot = i;
+            }
+            i = i + 1;
+        }
+        if slot < 0 {
+            // Pakai ulang slot selesai/kedaluwarsa tertua.
+            i = 0;
+            while i < 128 && slot < 0 {
+                if baca_i64(slot_ptr(state, i), 0) != 1 {
+                    slot = i;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    if slot < 0 {
+        buka(state);
+        kirim_teks(fd, "DITOLAK server koordinasi penuh\n");
+        close(abs(fd));
+        return;
+    }
+    let sp: i64 = slot_ptr(state, slot);
+    let mut sub: String = sub_diminta.clone();
+    if sub == "" || (baca_i64(sp, 0) == 1
+        && ambil_teks(baca_i64(sp, 40)) != pemilik.clone()) {
+        let acak1: String = auth::token_acak(8);
+        sub = "dz-" + potong(&acak1, 0, 10);
+        while cari_slot(state, sub.clone()) >= 0 {
+            let acak2: String = auth::token_acak(8);
+            sub = "dz-" + potong(&acak2, 0, 10);
+        }
+    }
+    let rahasia: String = auth::token_acak(16);
+    tulis_i64(sp, 0, 1);
+    tulis_i64(sp, 8, fd);
+    tulis_i64(sp, 16, time_ms() + detik * 1000);
+    tulis_i64(sp, 24, 0);
+    simpan_teks(baca_i64(sp, 32), sub.clone());
+    simpan_teks(baca_i64(sp, 40), pemilik.clone());
+    simpan_teks(baca_i64(sp, 48), rahasia.clone());
+    let url: String = url_tunnel(state, sub.clone());
+    let mut ok: String = "OK " + sub.clone() + " " + url.clone();
+    ok.push_str(" ");
+    ok.push_str(rahasia);
+    ok.push_str(" ");
+    ok.push_str(to_string(detik));
+    ok.push_str("\n");
+    kirim_teks(fd, ok);
+    buka(state);
+    if ganti_fd_lama > 0 && ganti_fd_lama != fd {
+        shutdown(abs(ganti_fd_lama), 2);
+        close(abs(ganti_fd_lama));
+    }
+    cetak("[tunnel-server] tunnel aktif " + url
+        + " (" + to_string(detik) + " detik)");
+    // Loop kontrol: PING/SELESAI/kedaluwarsa/putus.
+    loop {
+        let baris: HasilBaris = baca_baris(fd, 1000);
+        kunci(state);
+        let sp2: i64 = slot_ptr(state, slot);
+        let milik_kita: bool = baca_i64(sp2, 0) == 1
+            && baca_i64(sp2, 8) == fd;
+        if !milik_kita {
+            buka(state);
+            close(abs(fd));
+            return;
+        }
+        if time_ms() >= baca_i64(sp2, 16) {
+            tulis_i64(sp2, 0, 3);
+            kirim_teks(fd, "KEDALUWARSA\n");
+            buka(state);
+            cetak("[tunnel-server] tunnel kedaluwarsa "
+                + sub.clone());
+            close(abs(fd));
+            return;
+        }
+        buka(state);
+        if baris.status == 2 {
+            continue;
+        }
+        if baris.status == 0 {
+            kunci(state);
+            let sp3: i64 = slot_ptr(state, slot);
+            if baca_i64(sp3, 0) == 1
+                && baca_i64(sp3, 8) == fd {
+                tulis_i64(sp3, 0, 2);
+            }
+            buka(state);
+            close(abs(fd));
+            return;
+        }
+        if baris.teks == "SELESAI" {
+            kunci(state);
+            let sp4: i64 = slot_ptr(state, slot);
+            if baca_i64(sp4, 8) == fd {
+                tulis_i64(sp4, 0, 2);
+            }
+            buka(state);
+            cetak("[tunnel-server] tunnel selesai "
+                + sub.clone());
+            close(abs(fd));
+            return;
+        }
+        if baris.teks == "PING" {
+            kunci(state);
+            kirim_teks(fd, "PONG\n");
+            buka(state);
+        }
+    }
+}
+
+fn tangani_data(state: i64, fd: i64, bagian: Vec<String>) {
+    if ke_i64(bagian.len()) < 5 {
+        close(abs(fd));
+        return;
+    }
+    let sub: String = bagian[2].clone();
+    let id_request: i64 = parse_i64(bagian[3].clone())
+        .unwrap_or(0 - 1);
+    let rahasia: String = bagian[4].clone();
+    kunci(state);
+    let slot: i64 = cari_slot(state, sub.clone());
+    let mut sah: bool = false;
+    if slot >= 0 {
+        let sp: i64 = slot_ptr(state, slot);
+        let rahasia_server: String =
+            ambil_teks(baca_i64(sp, 48));
+        sah = baca_i64(sp, 0) == 1
+            && auth::sama_konstan(&rahasia_server, &rahasia);
+    }
+    let mut pending: i64 = 0 - 1;
+    if sah {
+        let mut i: i64 = 0;
+        while i < 256 {
+            let pp: i64 = pending_ptr(state, i);
+            if baca_i64(pp, 0) == 1
+                && baca_i64(pp, 8) == id_request
+                && baca_i64(pp, 24) == slot {
+                pending = i;
+            }
+            i = i + 1;
+        }
+    }
+    if pending < 0 {
+        buka(state);
+        close(abs(fd));
+        return;
+    }
+    let pp: i64 = pending_ptr(state, pending);
+    let fd_publik: i64 = baca_i64(pp, 16);
+    let awal_ptr: i64 = baca_i64(pp, 32);
+    let awal_len: i64 = baca_i64(pp, 40);
+    tulis_i64(pp, 0, 2);
+    tulis_i64(pp, 32, 0);
+    tulis_i64(pp, 48, fd);
+    buka(state);
+    if awal_ptr != 0 {
+        kirim_raw(fd, awal_ptr, awal_len);
+        free(llabs(awal_ptr));
+    }
+    relay(fd, fd_publik, state, slot);
+    close(abs(fd));
+    kunci(state);
+    tulis_i64(pending_ptr(state, pending), 0, 3);
+    buka(state);
+}
+
+// Bangun buffer awal baru: tulis ulang baris pertama (bila
+// path_baru != "") + sisipkan X-Forwarded-* sebelum baris
+// kosong. Mengembalikan [ptr, len]; buffer lama dibebaskan.
+fn susun_awal(kepala: Kepala, baris_pertama: String,
+        path_baru: String, host: String,
+        skema: String) -> Vec<i64> {
+    let mut ptr: i64 = kepala.ptr;
+    let mut len: i64 = kepala.len;
+    let mut akhir: i64 = kepala.akhir;
+    if path_baru != "" {
+        let bagian: Vec<String> = split(baris_pertama, " ");
+        let mut metode: String = "GET";
+        let mut versi: String = "HTTP/1.1";
+        if ke_i64(bagian.len()) > 0 {
+            metode = bagian[0].clone();
+        }
+        if ke_i64(bagian.len()) > 2 {
+            versi = bagian[2].clone();
+        }
+        let mut baris_baru: String = metode + " " + path_baru;
+        baris_baru.push_str(" ");
+        baris_baru.push_str(versi);
+        baris_baru.push_str("\r\n");
+        // Sisa sesudah \n pertama buffer lama.
+        let mut sisa_mulai: i64 = 0;
+        while sisa_mulai < len
+            && byte_raw(ptr, sisa_mulai) != 10 {
+            sisa_mulai = sisa_mulai + 1;
+        }
+        sisa_mulai = sisa_mulai + 1;
+        let n_baru: i64 = strlen(baris_baru.clone());
+        let total: i64 = n_baru + (len - sisa_mulai);
+        let buf: i64 = blok_baru(total + 8);
+        memcpy(llabs(buf),
+            llabs(alamat_teks(baris_baru)), n_baru);
+        if len > sisa_mulai {
+            memcpy(llabs(buf + n_baru),
+                llabs(ptr + sisa_mulai), len - sisa_mulai);
+        }
+        if akhir > 0 {
+            akhir = akhir - sisa_mulai + n_baru;
+        }
+        free(llabs(ptr));
+        ptr = buf;
+        len = total;
+    }
+    if akhir >= 4 && byte_raw(ptr, akhir - 4) == 13 {
+        let mut sisip: String = "X-Forwarded-Host: "
+            + host + "\r\n";
+        sisip.push_str("X-Forwarded-Proto: ");
+        sisip.push_str(skema);
+        sisip.push_str("\r\n");
+        let n_sisip: i64 = strlen(sisip.clone());
+        let pos: i64 = akhir - 2;
+        let buf: i64 = blok_baru(len + n_sisip + 8);
+        memcpy(llabs(buf), llabs(ptr), pos);
+        memcpy(llabs(buf + pos),
+            llabs(alamat_teks(sisip)), n_sisip);
+        memcpy(llabs(buf + pos + n_sisip),
+            llabs(ptr + pos), len - pos);
+        free(llabs(ptr));
+        ptr = buf;
+        len = len + n_sisip;
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    hasil.push(ptr);
+    hasil.push(len);
+    return hasil;
+}
+
+fn tangani_publik(state: i64, fd: i64, baris_pertama: String) {
+    let kepala: Kepala = baca_kepala(fd, baris_pertama.clone());
+    if !kepala.ok {
+        if kepala.ptr != 0 {
+            free(llabs(kepala.ptr));
+        }
+        close(abs(fd));
+        return;
+    }
+    let mut batas_teks: i64 = kepala.len;
+    if kepala.akhir > 0 {
+        batas_teks = kepala.akhir;
+    }
+    if batas_teks > 32768 {
+        batas_teks = 32768;
+    }
+    let teks_kepala: String = strndup(llabs(kepala.ptr),
+        batas_teks);
+    let bagian: Vec<String> = split(baris_pertama.clone(), " ");
+    let mut path: String = "/";
+    if ke_i64(bagian.len()) > 1 {
+        path = bagian[1].clone();
+    }
+    let mut host: String = "";
+    let baris_list: Vec<String> = split(teks_kepala, "\n");
+    let mut i: i64 = 0;
+    while i < ke_i64(baris_list.len()) {
+        let t: String = trim(baris_list[i].clone());
+        if lower(t.clone()).starts_with("host:") {
+            host = lower(trim(potong(&t, 5,
+                panjang_teks(&t))));
+        }
+        i = i + 1;
+    }
+    let titik: i64 = cari(&host, ":", 0);
+    if titik >= 0 {
+        host = potong(&host, 0, titik);
+    }
+    let domain: String = ambil_teks(baca_i64(state, 48));
+    let skema: String = ambil_teks(baca_i64(state, 56));
+    let mut sub: String = "";
+    let mut path_baru: String = "";
+    let akhiran: String = "." + domain.clone();
+    if berakhir_dengan(&host, akhiran.clone()) {
+        sub = potong(&host, 0,
+            panjang_teks(&host) - panjang_teks(&akhiran));
+    } else if path.starts_with("/t/") {
+        let sisa: String = potong(&path, 3,
+            panjang_teks(&path));
+        let garis: i64 = cari(&sisa, "/", 0);
+        if garis >= 0 {
+            sub = potong(&sisa, 0, garis);
+            path_baru = potong(&sisa, garis,
+                panjang_teks(&sisa));
+        } else {
+            sub = sisa.clone();
+            path_baru = "/";
+        }
+    }
+    if sub == "" || !sub_valid(&sub) {
+        if path == "/status" {
+            kunci(state);
+            let mut aktif: i64 = 0;
+            i = 0;
+            while i < 128 {
+                if baca_i64(slot_ptr(state, i), 0) == 1 {
+                    aktif = aktif + 1;
+                }
+                i = i + 1;
+            }
+            buka(state);
+            kirim_respons(fd, 200, "application/json",
+                "{\"ok\":true,\"layanan\":\"tunnel-dzeck\","
+                + "\"tunnel_aktif\":" + to_string(aktif)
+                + "}");
+        } else if path == "/" {
+            kirim_respons(fd, 200,
+                "text/plain; charset=utf-8",
+                "Server koordinasi tunnel DZECK. "
+                + "Buka URL tunnel <sub>." + domain
+                + " atau /t/<sub>/...\n");
+        } else {
+            kirim_respons(fd, 404,
+                "text/plain; charset=utf-8",
+                "tunnel tidak ditemukan: subdomain tidak "
+                + "ada pada URL ini\n");
+        }
+        free(llabs(kepala.ptr));
+        close(abs(fd));
+        return;
+    }
+    let awal: Vec<i64> = susun_awal(kepala,
+        baris_pertama.clone(), path_baru, host.clone(), skema);
+    let awal_ptr: i64 = awal[0];
+    let awal_len: i64 = awal[1];
+    kunci(state);
+    let slot: i64 = cari_slot(state, sub.clone());
+    if slot < 0 {
+        buka(state);
+        kirim_respons(fd, 404, "text/plain; charset=utf-8",
+            "tunnel tidak ditemukan: " + sub
+            + " tidak terdaftar\n");
+        free(llabs(awal_ptr));
+        close(abs(fd));
+        return;
+    }
+    let sp: i64 = slot_ptr(state, slot);
+    let status: i64 = baca_i64(sp, 0);
+    if status == 2 {
+        buka(state);
+        kirim_respons(fd, 404, "text/plain; charset=utf-8",
+            "tunnel selesai: tunnel " + sub
+            + " sudah ditutup pemiliknya\n");
+        free(llabs(awal_ptr));
+        close(abs(fd));
+        return;
+    }
+    if status == 3 || time_ms() >= baca_i64(sp, 16) {
+        tulis_i64(sp, 0, 3);
+        let fd_kontrol: i64 = baca_i64(sp, 8);
+        kirim_teks(fd_kontrol, "KEDALUWARSA\n");
+        buka(state);
+        shutdown(abs(fd_kontrol), 2);
+        close(abs(fd_kontrol));
+        kirim_respons(fd, 410, "text/plain; charset=utf-8",
+            "tunnel kedaluwarsa: masa berlaku tunnel "
+            + sub + " sudah habis\n");
+        free(llabs(awal_ptr));
+        close(abs(fd));
+        return;
+    }
+    let batas: i64 = baca_i64(state, 72);
+    if batas > 0 && baca_i64(sp, 24) > batas {
+        buka(state);
+        kirim_respons(fd, 429, "text/plain; charset=utf-8",
+            "batas bandwidth tunnel terlampaui\n");
+        free(llabs(awal_ptr));
+        close(abs(fd));
+        return;
+    }
+    let mut pending: i64 = 0 - 1;
+    i = 0;
+    while i < 256 && pending < 0 {
+        if baca_i64(pending_ptr(state, i), 0) == 0 {
+            pending = i;
+        }
+        i = i + 1;
+    }
+    if pending < 0 {
+        buka(state);
+        kirim_respons(fd, 502, "text/plain; charset=utf-8",
+            "server koordinasi sibuk, coba lagi\n");
+        free(llabs(awal_ptr));
+        close(abs(fd));
+        return;
+    }
+    let id_request: i64 = baca_i64(state, 96) + 1;
+    tulis_i64(state, 96, id_request);
+    let pp: i64 = pending_ptr(state, pending);
+    tulis_i64(pp, 0, 1);
+    tulis_i64(pp, 8, id_request);
+    tulis_i64(pp, 16, fd);
+    tulis_i64(pp, 24, slot);
+    tulis_i64(pp, 32, awal_ptr);
+    tulis_i64(pp, 40, awal_len);
+    tulis_i64(pp, 48, 0);
+    let fd_kontrol2: i64 = baca_i64(sp, 8);
+    let terkirim: bool = kirim_teks(fd_kontrol2,
+        "SAMBUNG " + to_string(id_request) + "\n");
+    if !terkirim {
+        tulis_i64(sp, 0, 2);
+        tulis_i64(pp, 0, 0);
+        buka(state);
+        kirim_respons(fd, 502, "text/plain; charset=utf-8",
+            "klien tunnel tidak merespons\n");
+        free(llabs(awal_ptr));
+        close(abs(fd));
+        return;
+    }
+    buka(state);
+    // Tunggu koneksi data + relay selesai.
+    let mulai: i64 = time_ms();
+    loop {
+        kunci(state);
+        let st: i64 = baca_i64(pending_ptr(state, pending), 0);
+        buka(state);
+        if st == 3 {
+            break;
+        }
+        if st == 1 && time_ms() - mulai > 10000 {
+            kunci(state);
+            let pp2: i64 = pending_ptr(state, pending);
+            let awal_sisa: i64 = baca_i64(pp2, 32);
+            tulis_i64(pp2, 0, 0);
+            tulis_i64(pp2, 32, 0);
+            buka(state);
+            kirim_respons(fd, 502,
+                "text/plain; charset=utf-8",
+                "klien tunnel tidak merespons\n");
+            if awal_sisa != 0 {
+                free(llabs(awal_sisa));
+            }
+            close(abs(fd));
+            return;
+        }
+        if time_ms() - mulai > 3600000 {
+            break;
+        }
+        sleep_ms(20);
+    }
+    kunci(state);
+    let pp3: i64 = pending_ptr(state, pending);
+    tulis_i64(pp3, 0, 0);
+    tulis_i64(pp3, 32, 0);
+    buka(state);
+    close(abs(fd));
+}
+
+fn pekerja_koneksi(blok: i64) -> i64 {
+    let state: i64 = baca_i64(blok, 0);
+    let fd: i64 = baca_i64(blok, 8);
+    free(llabs(blok));
+    let baris: HasilBaris = baca_baris(fd, 15000);
+    if baris.status != 1 {
+        close(abs(fd));
+        return 1;
+    }
+    if baris.teks == "DZECK-TUNNEL/1 KONTROL" {
+        tangani_kontrol(state, fd);
+    } else if baris.teks.starts_with("DZECK-TUNNEL/1 DATA ") {
+        tangani_data(state, fd, split(baris.teks.clone(), " "));
+    } else if baris.teks.contains(" HTTP/") {
+        tangani_publik(state, fd, baris.teks.clone());
+    } else {
+        kirim_respons(fd, 400, "text/plain; charset=utf-8",
+            "permintaan tidak dikenal\n");
+        close(abs(fd));
+    }
+    return 1;
+}
+
+fn cmd_server(port: i64) {
+    let mut tokens: String =
+        env_atau("DZECK_TUNNEL_TOKENS", "");
+    if tokens == "" {
+        tokens = env_atau("DZECK_TUNNEL_TOKEN", "");
+    }
+    if tokens == "" {
+        cetak("error: token server koordinasi belum diatur; "
+            + "set DZECK_TUNNEL_TOKEN=<token panjang acak> "
+            + "(atau DZECK_TUNNEL_TOKENS=token1,token2) "
+            + "sebelum menjalankan dzeck tunnel-server");
+        exit(1);
+    }
+    let domain: String = lower(env_atau(
+        "DZECK_TUNNEL_DOMAIN", "localhost"));
+    let skema: String = lower(env_atau(
+        "DZECK_TUNNEL_SKEMA", "http"));
+    let batas: i64 = parse_i64(env_atau(
+        "DZECK_TUNNEL_BATAS_BYTE", "104857600"))
+        .unwrap_or(104857600);
+    let state: i64 = blok_baru(256);
+    pthread_mutex_init(llabs(state), null);
+    let domain_buf: i64 = blok_baru(256);
+    simpan_teks(domain_buf, domain.clone());
+    let skema_buf: i64 = blok_baru(256);
+    simpan_teks(skema_buf, skema.clone());
+    let token_buf: i64 = blok_baru(4096);
+    memset(llabs(token_buf), 0, 4096);
+    strncpy(llabs(token_buf), tokens.clone(),
+        strlen(tokens.clone()));
+    tulis_i64(state, 48, domain_buf);
+    tulis_i64(state, 56, skema_buf);
+    tulis_i64(state, 64, port);
+    tulis_i64(state, 72, batas);
+    tulis_i64(state, 80, token_buf);
+    tulis_i64(state, 104, blok_baru(128 * 128));
+    tulis_i64(state, 112, blok_baru(256 * 96));
+    let mut i: i64 = 0;
+    while i < 128 {
+        let sp: i64 = slot_ptr(state, i);
+        tulis_i64(sp, 32, blok_baru(256));
+        tulis_i64(sp, 40, blok_baru(256));
+        tulis_i64(sp, 48, blok_baru(256));
+        i = i + 1;
+    }
+    let fd_dengar: i32 = dengar(port);
+    if fd_dengar < 0 {
+        cetak("error: gagal bind port koordinasi "
+            + to_string(port) + " (sudah dipakai?)");
+        exit(1);
+    }
+    cetak("Server koordinasi tunnel DZECK di port "
+        + to_string(port) + " (domain " + domain.clone()
+        + ", skema " + skema + ")");
+    if domain == "localhost" {
+        cetak("Catatan jujur: URL tunnel hanya lokal; "
+            + "publik butuh hosting server ini + DNS "
+            + "wildcard *.<domain> + TLS proxy. Server "
+            + "koordinasi publik DZECK belum live.");
+    }
+    loop {
+        let mut alamat_klien: Vec<i64> = [0, 0];
+        let mut panjang_alamat: Vec<i64> = [16];
+        let fd: i32 = accept(fd_dengar,
+            &mut alamat_klien[0], &mut panjang_alamat[0]);
+        if fd < 0 {
+            sleep_ms(10);
+        } else {
+            let blok: i64 = blok_baru(16);
+            tulis_i64(blok, 0, state);
+            tulis_i64(blok, 8, fd);
+            thread_spawn(pekerja_koneksi, blok);
+        }
+    }
+}
+
+// --- Klien -------------------------------------------------------------
+// Blok data: 0 host*, 8 port_server, 16 port_lokal,
+// 24 sub*, 32 rahasia*, 40 id_request.
+
+fn pekerja_data(blok: i64) -> i64 {
+    let host: String = ambil_teks(baca_i64(blok, 0));
+    let port_server: i64 = baca_i64(blok, 8);
+    let port_lokal: i64 = baca_i64(blok, 16);
+    let sub: String = ambil_teks(baca_i64(blok, 24));
+    let rahasia: String = ambil_teks(baca_i64(blok, 32));
+    let id_request: i64 = baca_i64(blok, 40);
+    let fd_data: i32 = sambung(host, port_server);
+    if fd_data < 0 {
+        free(llabs(baca_i64(blok, 0)));
+        free(llabs(baca_i64(blok, 24)));
+        free(llabs(baca_i64(blok, 32)));
+        free(llabs(blok));
+        return 1;
+    }
+    let mut baris: String = "DZECK-TUNNEL/1 DATA " + sub;
+    baris.push_str(" ");
+    baris.push_str(to_string(id_request));
+    baris.push_str(" ");
+    baris.push_str(rahasia);
+    baris.push_str("\n");
+    kirim_teks(fd_data, baris);
+    let fd_lokal: i32 = sambung("127.0.0.1", port_lokal);
+    if fd_lokal < 0 {
+        kirim_respons(fd_data, 502,
+            "text/plain; charset=utf-8",
+            "server lokal di port " + to_string(port_lokal)
+            + " tidak merespons; tunnel tetap hidup, "
+            + "jalankan server lokal Anda lalu coba lagi\n");
+        close(fd_data);
+    } else {
+        relay(fd_data, fd_lokal, 0, 0 - 1);
+        close(fd_data);
+        close(fd_lokal);
+    }
+    free(llabs(baca_i64(blok, 0)));
+    free(llabs(baca_i64(blok, 24)));
+    free(llabs(baca_i64(blok, 32)));
+    free(llabs(blok));
+    return 1;
+}
+
+// Ctrl-C / SIGTERM: beri tahu server (SELESAI) lalu keluar,
+// supaya subdomain langsung bebas.
+fn penangan_sinyal(sig: i64) -> i64 {
+    let p: *mut i64 = getenv("DZECK_TUNNEL_FD");
+    if p != null {
+        let fd: i64 = parse_i64(strdup(p)).unwrap_or(0);
+        if fd > 0 {
+            kirim_teks(fd, "SELESAI\n");
+        }
+    }
+    _exit(0);
+    return sig;
+}
+
+fn penangan_abaikan(sig: i64) -> i64 {
+    return sig;
+}
+
+fn cmd_klien(port_lokal: i64, server: String, token: String,
+        detik: i64, sub_diminta: String) {
+    let mut host: String = server.clone();
+    let mut port_server: i64 = 18097;
+    let titik: i64 = cari(&server, ":", 0);
+    if titik >= 0 {
+        host = potong(&server, 0, titik);
+        port_server = parse_i64(potong(&server, titik + 1,
+            panjang_teks(&server))).unwrap_or(18097);
+    }
+    signal(2, penangan_sinyal);  // SIGINT
+    signal(15, penangan_sinyal); // SIGTERM
+    let mut pernah: bool = false;
+    let mut sub: String = sub_diminta.clone();
+    loop {
+        let fd: i32 = sambung(host.clone(), port_server);
+        if fd < 0 {
+            if !pernah {
+                cetak("error: server koordinasi tunnel "
+                    + server.clone() + " tidak terjangkau; "
+                    + "periksa host/port dan pastikan "
+                    + "dzeck tunnel-server berjalan di sana");
+                exit(1);
+            }
+            sleep_ms(1000);
+            continue;
+        }
+        kirim_teks(fd, "DZECK-TUNNEL/1 KONTROL\n");
+        let tantangan: HasilBaris = baca_baris(fd, 10000);
+        if tantangan.status != 1
+            || !tantangan.teks.starts_with("TANTANGAN ") {
+            close(fd);
+            if !pernah {
+                cetak("error: server koordinasi "
+                    + server.clone()
+                    + " tidak menjawab protokol tunnel DZECK");
+                exit(1);
+            }
+            sleep_ms(1000);
+            continue;
+        }
+        let teks_tantangan: String = tantangan.teks.clone();
+        let nonce: String = potong(&teks_tantangan, 10,
+            panjang_teks(&teks_tantangan));
+        let hash: String = sha256::hex(
+            token.clone() + ":" + nonce);
+        let mut minta: String = sub.clone();
+        if minta == "" {
+            minta = "-";
+        }
+        let mut daftar: String = "DAFTAR " + hash;
+        daftar.push_str(" ");
+        daftar.push_str(to_string(detik));
+        daftar.push_str(" ");
+        daftar.push_str(minta);
+        daftar.push_str("\n");
+        kirim_teks(fd, daftar);
+        let jawab: HasilBaris = baca_baris(fd, 10000);
+        if jawab.status == 1
+            && jawab.teks.starts_with("DITOLAK ") {
+            let teks_jawab: String = jawab.teks.clone();
+            cetak("error: " + potong(&teks_jawab, 8,
+                panjang_teks(&teks_jawab)));
+            close(fd);
+            exit(1);
+        }
+        if jawab.status != 1
+            || !jawab.teks.starts_with("OK ") {
+            close(fd);
+            if !pernah {
+                cetak("error: pendaftaran tunnel gagal; "
+                    + "server koordinasi tidak memberi URL");
+                exit(1);
+            }
+            sleep_ms(1000);
+            continue;
+        }
+        let bagian: Vec<String> = split(jawab.teks.clone(), " ");
+        sub = bagian[1].clone();
+        let url: String = bagian[2].clone();
+        let rahasia: String = bagian[3].clone();
+        pernah = true;
+        setenv("DZECK_TUNNEL_FD", to_string(fd), 1);
+        cetak("Tunnel: " + url);
+        cetak("Meneruskan ke http://localhost:"
+            + to_string(port_lokal) + " (berlaku "
+            + to_string(detik / 60) + " menit"
+            + (if detik % 60 != 0 {
+                " " + to_string(detik % 60) + " detik"
+            } else { "" })
+            + ", Ctrl-C berhenti)");
+        let mut hitung_ping: i64 = 0;
+        let mut kedaluwarsa: bool = false;
+        loop {
+            let baris: HasilBaris = baca_baris(fd, 1000);
+            if baris.status == 2 {
+                hitung_ping = hitung_ping + 1;
+                if hitung_ping >= 5 {
+                    hitung_ping = 0;
+                    if !kirim_teks(fd, "PING\n") {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if baris.status == 0 {
+                break;
+            }
+            if baris.teks == "KEDALUWARSA" {
+                kedaluwarsa = true;
+                break;
+            }
+            if baris.teks.starts_with("SAMBUNG ") {
+                let teks_baris: String = baris.teks.clone();
+                let id_request: i64 = parse_i64(potong(
+                    &teks_baris, 8,
+                    panjang_teks(&teks_baris)))
+                    .unwrap_or(0 - 1);
+                let blok: i64 = blok_baru(48);
+                let host_buf: i64 = blok_baru(256);
+                simpan_teks(host_buf, host.clone());
+                let sub_buf: i64 = blok_baru(256);
+                simpan_teks(sub_buf, sub.clone());
+                let rahasia_buf: i64 = blok_baru(256);
+                simpan_teks(rahasia_buf, rahasia.clone());
+                tulis_i64(blok, 0, host_buf);
+                tulis_i64(blok, 8, port_server);
+                tulis_i64(blok, 16, port_lokal);
+                tulis_i64(blok, 24, sub_buf);
+                tulis_i64(blok, 32, rahasia_buf);
+                tulis_i64(blok, 40, id_request);
+                thread_spawn(pekerja_data, blok);
+            }
+        }
+        close(fd);
+        setenv("DZECK_TUNNEL_FD", "0", 1);
+        if kedaluwarsa {
+            cetak("[tunnel] masa berlaku habis; tunnel "
+                + "ditutup server koordinasi");
+            return;
+        }
+        cetak("[tunnel] koneksi koordinasi putus; "
+            + "menyambung ulang...");
+        sleep_ms(1000);
+    }
+}
+
+fn bantuan() {
+    cetak("tunnel — URL publik sementara untuk dev DZECK");
+    cetak("");
+    cetak("pakai:");
+    cetak("  dzeck tunnel <port> [--server host:port]");
+    cetak("             [--menit N] [--detik N] [--sub nama]");
+    cetak("             [--tahan]   (alias: dzeck share)");
+    cetak("  dzeck tunnel-server [--port N]");
+    cetak("             server koordinasi self-host");
+    cetak("");
+    cetak("env: DZECK_TUNNEL_SERVER, DZECK_TUNNEL_TOKEN");
+    cetak("     server: DZECK_TUNNEL_TOKEN(S), "
+        + "DZECK_TUNNEL_DOMAIN,");
+    cetak("             DZECK_TUNNEL_SKEMA, PORT");
+    cetak("");
+    cetak("Catatan jujur: server koordinasi publik DZECK");
+    cetak("belum live; self-host dulu (docs/TUNNEL.md).");
+}
+
+fn main() {
+    signal(13, penangan_abaikan); // SIGPIPE
+    let a: Vec<String> = args();
+    if ke_i64(a.len()) < 2 {
+        bantuan();
+        exit(2);
+    }
+    let perintah: String = a[1].clone();
+    if perintah == "--help" || perintah == "-h"
+        || perintah == "bantuan" {
+        bantuan();
+        return;
+    }
+    if perintah == "server" || perintah == "koordinasi"
+        || perintah == "tunnel-server" {
+        let mut port: i64 = parse_i64(env_atau("PORT", "18097"))
+            .unwrap_or(18097);
+        let mut i: i64 = 2;
+        while i < ke_i64(a.len()) {
+            if a[i] == "--port" && i + 1 < ke_i64(a.len()) {
+                port = parse_i64(a[i + 1].clone())
+                    .unwrap_or(port);
+                i = i + 1;
+            }
+            i = i + 1;
+        }
+        if port < 1 || port > 65535 {
+            cetak("error: port koordinasi tidak sah: "
+                + to_string(port));
+            exit(2);
+        }
+        cmd_server(port);
+        return;
+    }
+    let port_lokal: i64 = parse_i64(perintah.clone())
+        .unwrap_or(0);
+    if port_lokal < 1 || port_lokal > 65535 {
+        cetak("error: port lokal tidak sah: " + perintah
+            + " (pakai: dzeck tunnel <port>)");
+        bantuan();
+        exit(2);
+    }
+    let mut server: String =
+        env_atau("DZECK_TUNNEL_SERVER", "");
+    let mut token: String =
+        env_atau("DZECK_TUNNEL_TOKEN", "");
+    let mut detik: i64 = 3600;
+    let mut sub: String = "";
+    let mut i: i64 = 2;
+    while i < ke_i64(a.len()) {
+        if a[i] == "--server" && i + 1 < ke_i64(a.len()) {
+            server = a[i + 1].clone();
+            i = i + 1;
+        } else if a[i] == "--token"
+            && i + 1 < ke_i64(a.len()) {
+            token = a[i + 1].clone();
+            i = i + 1;
+        } else if a[i] == "--menit"
+            && i + 1 < ke_i64(a.len()) {
+            detik = parse_i64(a[i + 1].clone()).unwrap_or(0)
+                * 60;
+            i = i + 1;
+        } else if a[i] == "--detik"
+            && i + 1 < ke_i64(a.len()) {
+            detik = parse_i64(a[i + 1].clone()).unwrap_or(0);
+            i = i + 1;
+        } else if a[i] == "--sub" && i + 1 < ke_i64(a.len()) {
+            sub = lower(a[i + 1].clone());
+            i = i + 1;
+        } else if a[i] == "--tahan" {
+            // Memang berjalan di depan (foreground).
+        } else {
+            cetak("error: opsi tidak dikenal: " + a[i].clone());
+            bantuan();
+            exit(2);
+        }
+        i = i + 1;
+    }
+    if detik < 1 || detik > 86400 {
+        cetak("error: masa berlaku harus 1 menit..24 jam "
+            + "(--menit N, maks 1440)");
+        exit(2);
+    }
+    if sub != "" && !sub_valid(&sub) {
+        cetak("error: subdomain tidak sah: " + sub
+            + " (hanya a-z, 0-9, -)");
+        exit(2);
+    }
+    if server.starts_with("https://") {
+        cetak("error: server koordinasi https:// belum "
+            + "didukung klien (protokol TCP polos); pakai "
+            + "host:port di jaringan privat");
+        exit(1);
+    }
+    if server.starts_with("http://") {
+        server = potong(&server, 7, panjang_teks(&server));
+        let garis: i64 = cari(&server, "/", 0);
+        if garis >= 0 {
+            server = potong(&server, 0, garis);
+        }
+    }
+    if server == "" {
+        cetak("error: server koordinasi tunnel belum "
+            + "diatur dan server publik DZECK belum live; "
+            + "jalankan dzeck tunnel-server di host Anda, "
+            + "lalu dzeck tunnel " + to_string(port_lokal)
+            + " --server <host:port> "
+            + "(panduan docs/TUNNEL.md)");
+        exit(1);
+    }
+    if token == "" {
+        cetak("error: token tunnel belum ada; set "
+            + "DZECK_TUNNEL_TOKEN=<token dari operator "
+            + "server koordinasi>");
+        exit(1);
+    }
+    cmd_klien(port_lokal, server, token, detik, sub);
+}

@@ -20,9 +20,14 @@
 //     println(http::body_dari_respons(&respons));
 //     let aman: String = http::https_get("https://example.com/");
 //
-// Batas jujur: respons chunked tidak didekode (server DZECK
-// memakai Content-Length), nama host diselesaikan lewat
-// gethostbyname libc (IPv4). Socket client diberi batas
+// Respons Transfer-Encoding: chunked didekode transparan:
+// http_get/https_get mengembalikan body utuh (kepala ditulis
+// ulang dengan Content-Length), body_dari_respons ikut
+// mendekode, dan http_permintaan_aliran mengalirkan body
+// potongan demi potongan ke callback begitu tiba (chunked
+// maupun Content-Length, http maupun https) — untuk
+// forwarding streaming API eksternal. Nama host diselesaikan
+// lewat gethostbyname libc (IPv4). Socket client diberi batas
 // tunggu kirim/terima 30 detik per operasi: server yang
 // menerima koneksi lalu diam membuat client gagal ("")
 // sesudah 30 detik, bukan menggantung selamanya. https_* memakai OpenSSL sistem
@@ -539,13 +544,27 @@ fn kirim_request(url: String, method: String, body: String,
 
 fn kirim_request_header(url: String, method: String, body: String,
         content_type: String, header_tambahan: String) -> String {
+    return kirim_request_dalam(url, method, body, content_type,
+        header_tambahan, callback_kosong, false);
+}
+
+// mode_aliran=true: body diteruskan ke callback potongan
+// demi potongan dan kembalian adalah status sebagai teks
+// ("0" bila gagal); false: respons mentah utuh (chunked
+// sudah dinormalisasi jadi Content-Length).
+fn kirim_request_dalam(url: String, method: String, body: String,
+        content_type: String, header_tambahan: String,
+        callback: fn(String) -> i64,
+        mode_aliran: bool) -> String {
     let u: Url = parse_url(&url);
     // Client polos hanya http://; https:// lewat https_*.
     if !u.sah || u.tls {
+        if mode_aliran { return "0"; }
         return "";
     }
     let fd: i32 = sambung(u.host.clone(), u.port);
     if fd < 0 {
+        if mode_aliran { return "0"; }
         return "";
     }
     let req: String = buat_request(u.host.clone(), u.port,
@@ -557,11 +576,13 @@ fn kirim_request_header(url: String, method: String, body: String,
         let n: i64 = send(fd, sisa.clone(), strlen(sisa), 0);
         if n <= 0 {
             close(fd);
+            if mode_aliran { return "0"; }
             return "";
         }
         terkirim = terkirim + n;
     }
     let mut respons: String = "";
+    let mut dekoder: DekoderAliran = dekoder_baru();
     loop {
         let mut buf: Vec<i64> = Vec::new();
         let mut i: i64 = 0;
@@ -573,10 +594,20 @@ fn kirim_request_header(url: String, method: String, body: String,
         if n <= 0 {
             break;
         }
-        respons.push_str(strndup(&mut buf[0], n));
+        let potongan: String = strndup(&mut buf[0], n);
+        if mode_aliran {
+            if !dekoder.umpan(potongan, callback) {
+                break;
+            }
+        } else {
+            respons.push_str(potongan);
+        }
     }
     close(fd);
-    return respons;
+    if mode_aliran {
+        return to_string(dekoder.status);
+    }
+    return normalisasi_respons(respons);
 }
 
 
@@ -862,13 +893,26 @@ fn kirim_request_tls(url: String, method: String, body: String,
 fn kirim_request_tls_header(url: String, method: String, body: String,
         content_type: String, verifikasi: bool,
         header_tambahan: String) -> String {
+    return kirim_request_tls_dalam(url, method, body,
+        content_type, verifikasi, header_tambahan,
+        callback_kosong, false);
+}
+
+// mode_aliran seperti kirim_request_dalam, lewat TLS.
+fn kirim_request_tls_dalam(url: String, method: String,
+        body: String, content_type: String, verifikasi: bool,
+        header_tambahan: String,
+        callback: fn(String) -> i64,
+        mode_aliran: bool) -> String {
     let u: Url = parse_url(&url);
     if !u.sah || !u.tls {
+        if mode_aliran { return "0"; }
         return "";
     }
     // RTLD_NOW (2) | RTLD_GLOBAL (256).
     let pustaka: *mut i64 = dlopen("libssl.so.3", 258);
     if pustaka == null {
+        if mode_aliran { return "0"; }
         return "";
     }
     // Env closure per fungsi OpenSSL; harus hidup selama pemanggilan,
@@ -933,11 +977,13 @@ fn kirim_request_tls_header(url: String, method: String, body: String,
 
     let fd: i32 = sambung_tls(u.host.clone(), u.port);
     if fd < 0 {
+        if mode_aliran { return "0"; }
         return "";
     }
     let ctx: i64 = ctx_baru(tls_metode(0, 0, 0, 0), 0, 0, 0);
     if ctx == 0 {
         close(fd);
+        if mode_aliran { return "0"; }
         return "";
     }
     if verifikasi {
@@ -947,6 +993,7 @@ fn kirim_request_tls_header(url: String, method: String, body: String,
     if ssl == 0 {
         ctx_bebas(ctx, 0, 0, 0);
         close(fd);
+        if mode_aliran { return "0"; }
         return "";
     }
     ssl_set_fd(ssl, fd, 0, 0);
@@ -961,6 +1008,7 @@ fn kirim_request_tls_header(url: String, method: String, body: String,
     if ssl_connect(ssl, 0, 0, 0) != 1 {
         ssl_bebas(ssl, 0, 0, 0);
         ctx_bebas(ctx, 0, 0, 0);
+        if mode_aliran { return "0"; }
         return "";
     }
     if verifikasi && ssl_hasil_verify(ssl, 0, 0, 0) != 0 {
@@ -968,6 +1016,7 @@ fn kirim_request_tls_header(url: String, method: String, body: String,
         ssl_shutdown(ssl, 0, 0, 0);
         ssl_bebas(ssl, 0, 0, 0);
         ctx_bebas(ctx, 0, 0, 0);
+        if mode_aliran { return "0"; }
         return "";
     }
     let req: String = buat_request(u.host.clone(), u.port,
@@ -985,6 +1034,7 @@ fn kirim_request_tls_header(url: String, method: String, body: String,
         terkirim = terkirim + n;
     }
     let mut respons: String = "";
+    let mut dekoder: DekoderAliran = dekoder_baru();
     if !gagal {
         loop {
             let mut buf: Vec<i64> = Vec::new();
@@ -997,7 +1047,14 @@ fn kirim_request_tls_header(url: String, method: String, body: String,
             if n <= 0 {
                 break;
             }
-            respons.push_str(strndup(&mut buf[0], n));
+            let potongan: String = strndup(&mut buf[0], n);
+            if mode_aliran {
+                if !dekoder.umpan(potongan, callback) {
+                    break;
+                }
+            } else {
+                respons.push_str(potongan);
+            }
         }
     }
     ssl_shutdown(ssl, 0, 0, 0);
@@ -1005,9 +1062,13 @@ fn kirim_request_tls_header(url: String, method: String, body: String,
     ssl_bebas(ssl, 0, 0, 0);
     ctx_bebas(ctx, 0, 0, 0);
     if gagal {
+        if mode_aliran { return "0"; }
         return "";
     }
-    return respons;
+    if mode_aliran {
+        return to_string(dekoder.status);
+    }
+    return normalisasi_respons(respons);
 }
 
 // GET http://... -> respons mentah lengkap ("" bila gagal).
@@ -1067,7 +1128,13 @@ pub fn body_dari_respons(respons: &String) -> String {
     if batas < 0 {
         return "";
     }
-    return potong(respons, batas + lebar, jumlah_karakter(respons));
+    let body: String = potong(respons, batas + lebar,
+        jumlah_karakter(respons));
+    let kepala_respons: String = potong(respons, 0, batas);
+    if kepala_chunked(&kepala_respons) {
+        return dekode_chunked(&body);
+    }
+    return body;
 }
 
 // Request dengan satu header tambahan mentah, mis.
@@ -1076,21 +1143,445 @@ pub fn body_dari_respons(respons: &String) -> String {
 pub fn kirim_dengan_header(url: String, method: String,
         body: String, content_type: String,
         header_tambahan: String) -> String {
-    let mut header: String = header_tambahan.clone();
-    if header != "" && !header.contains("\r\n") {
-        header.push_str("\r\n");
-    }
-    // Hanya tepat satu penutup CRLF di ujung yang boleh.
-    let tanpa_akhir: String = potong(&header, 0,
-        jumlah_karakter(&header) - 2);
-    if header != "" && (tanpa_akhir.contains("\r")
-        || tanpa_akhir.contains("\n")) {
+    let valid: Vec<String> =
+        validasi_header_tambahan(header_tambahan);
+    if valid[0] != "1" {
         return "";
     }
+    let header: String = valid[1].clone();
     if url.starts_with("https://") {
         return kirim_request_tls_header(url, method, body,
             content_type, true, header);
     }
     return kirim_request_header(url, method, body, content_type,
         header);
+}
+
+// --- Dekode chunked + klien aliran (callback per potongan) --------------
+
+// Potong String menurut offset byte (bukan karakter).
+fn potong_byte(s: &String, mulai: i64, akhir: i64) -> String {
+    let byte: Vec<i64> = byte_teks(s.clone());
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: i64 = mulai;
+    while i < akhir && i < strlen(s.clone()) {
+        hasil.push(byte[i]);
+        i = i + 1;
+    }
+    return teks_dari_byte(hasil);
+}
+
+// Dekode body chunked utuh jadi body biasa. Chunk rusak /
+// terpotong: hasil sampai sebelum kerusakan dikembalikan.
+pub fn dekode_chunked(body: &String) -> String {
+    let mut hasil: String = "";
+    let mut pos: i64 = 0;
+    let total: i64 = strlen(body.clone());
+    while pos < total {
+        let sisa: String = potong_byte(body, pos, total);
+        let akhir_baris: i64 = cari(&sisa, "\n", 0);
+        if akhir_baris < 0 {
+            return hasil;
+        }
+        let bagian: Vec<String> = split(
+            trim(potong(&sisa, 0, akhir_baris)), ";");
+        let digit: Vec<char> = chars(trim(bagian[0].clone()));
+        if digit.len() == 0 {
+            return hasil;
+        }
+        let mut ukuran: i64 = 0;
+        let mut d: usize = 0;
+        let mut sah: bool = true;
+        while d < digit.len() {
+            let nilai: i64 = nilai_hex(digit[d]);
+            if nilai < 0 {
+                sah = false;
+            } else {
+                ukuran = ukuran * 16 + nilai;
+            }
+            d = d + 1;
+        }
+        if !sah {
+            return hasil;
+        }
+        pos = pos + akhir_baris + 1;
+        if ukuran == 0 {
+            return hasil;
+        }
+        let ambil: i64 = min_i64(ukuran, total - pos);
+        hasil.push_str(potong_byte(body, pos, pos + ambil));
+        pos = pos + ambil;
+        // Lewati CRLF/LF sesudah data chunk.
+        if pos < total
+                && potong_byte(body, pos, pos + 1) == "\r" {
+            pos = pos + 1;
+        }
+        if pos < total
+                && potong_byte(body, pos, pos + 1) == "\n" {
+            pos = pos + 1;
+        }
+    }
+    return hasil;
+}
+
+// Kepala respons memakai Transfer-Encoding: chunked?
+fn kepala_chunked(kepala: &String) -> bool {
+    let baris: Vec<String> = split(kepala.clone(), "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = lower(trim(baris[i].clone()));
+        if bersih.starts_with("transfer-encoding:")
+                && bersih.contains("chunked") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Respons mentah chunked -> respons biasa: kepala tanpa
+// Transfer-Encoding/Content-Length lama + Content-Length
+// body hasil dekode. Bukan chunked: apa adanya.
+fn normalisasi_respons(respons: String) -> String {
+    let mut batas: i64 = cari(&respons, "\r\n\r\n", 0);
+    let mut lebar: i64 = 4;
+    if batas < 0 {
+        batas = cari(&respons, "\n\n", 0);
+        lebar = 2;
+    }
+    if batas < 0 {
+        return respons;
+    }
+    let kepala: String = potong(&respons, 0, batas);
+    if !kepala_chunked(&kepala) {
+        return respons;
+    }
+    let body_mentah: String = potong(&respons, batas + lebar,
+        jumlah_karakter(&respons));
+    let body: String = dekode_chunked(&body_mentah);
+    let baris: Vec<String> = split(kepala, "\n");
+    let mut kepala_baru: String = "";
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        let kecil: String = lower(bersih.clone());
+        if bersih.clone() != ""
+                && !kecil.starts_with("transfer-encoding:")
+                && !kecil.starts_with("content-length:") {
+            kepala_baru.push_str(bersih);
+            kepala_baru.push_str("\r\n");
+        }
+        i = i + 1;
+    }
+    kepala_baru.push_str("Content-Length: "
+        + to_string(strlen(body.clone())) + "\r\n\r\n");
+    return kepala_baru + body;
+}
+
+// Dekoder aliran inkremental: diumpan potongan recv mentah,
+// memanggil callback untuk tiap potongan body yang terdekode
+// begitu tiba (chunk yang terbelah antar-recv diteruskan
+// sebagai potongan parsial, tidak ditunggu utuh).
+// fase: 0 kepala, 1 ukuran chunk, 2 data chunk, 3 CRLF
+// sesudah data, 4 trailer, 5 selesai, 6 body non-chunked,
+// 7 rusak.
+struct DekoderAliran {
+    fase: i64,
+    buffer: String,
+    sisa_data: i64,
+    status: i64,
+    chunked: bool,
+    content_length: i64,
+    berhenti: bool
+}
+
+impl DekoderAliran {
+    fn kirim(&mut self, potongan: String,
+            callback: fn(String) -> i64) -> bool {
+        if potongan.clone() == "" {
+            return true;
+        }
+        if callback(potongan) != 0 {
+            self.berhenti = true;
+            return false;
+        }
+        return true;
+    }
+
+    // Umpan satu potongan mentah; false = berhenti membaca
+    // (callback minta berhenti, aliran selesai, atau rusak).
+    fn umpan(&mut self, potongan: String,
+            callback: fn(String) -> i64) -> bool {
+        self.buffer.push_str(potongan);
+        loop {
+            if self.fase == 0 {
+                let mut batas: i64 =
+                    cari(&self.buffer, "\r\n\r\n", 0);
+                let mut lebar: i64 = 4;
+                if batas < 0 {
+                    batas = cari(&self.buffer, "\n\n", 0);
+                    lebar = 2;
+                }
+                if batas < 0 {
+                    if strlen(self.buffer.clone()) > 1048576 {
+                        self.fase = 7;
+                        return false;
+                    }
+                    return true;
+                }
+                let kepala: String =
+                    potong(&self.buffer, 0, batas);
+                self.buffer = potong(&self.buffer,
+                    batas + lebar,
+                    jumlah_karakter(&self.buffer));
+                self.status = status_dari_respons(&kepala);
+                if self.status == 100 {
+                    // Interim 100 Continue: kepala berikutnya
+                    // adalah kepala sungguhan.
+                    continue;
+                }
+                self.chunked = kepala_chunked(&kepala);
+                self.content_length = 0 - 1;
+                let baris: Vec<String> = split(kepala, "\n");
+                let mut i: usize = 0;
+                while i < baris.len() {
+                    let bersih: String =
+                        lower(trim(baris[i].clone()));
+                    if bersih.starts_with("content-length:") {
+                        self.content_length = parse_i64(trim(
+                            potong(&bersih, 15,
+                                jumlah_karakter(&bersih))))
+                            .unwrap_or(0 - 1);
+                    }
+                    i = i + 1;
+                }
+                if self.chunked {
+                    self.fase = 1;
+                } else {
+                    self.fase = 6;
+                    self.sisa_data = self.content_length;
+                }
+            } else if self.fase == 1 {
+                let akhir_baris: i64 =
+                    cari(&self.buffer, "\n", 0);
+                if akhir_baris < 0 {
+                    return true;
+                }
+                let bagian: Vec<String> = split(trim(potong(
+                    &self.buffer, 0, akhir_baris)), ";");
+                let digit: Vec<char> =
+                    chars(trim(bagian[0].clone()));
+                let mut ukuran: i64 = 0;
+                let mut d: usize = 0;
+                let mut sah: bool = digit.len() > 0;
+                while d < digit.len() {
+                    let nilai: i64 = nilai_hex(digit[d]);
+                    if nilai < 0 {
+                        sah = false;
+                    } else {
+                        ukuran = ukuran * 16 + nilai;
+                    }
+                    d = d + 1;
+                }
+                if !sah {
+                    self.fase = 7;
+                    return false;
+                }
+                self.buffer = potong(&self.buffer,
+                    akhir_baris + 1,
+                    jumlah_karakter(&self.buffer));
+                if ukuran == 0 {
+                    self.fase = 4;
+                } else {
+                    self.sisa_data = ukuran;
+                    self.fase = 2;
+                }
+            } else if self.fase == 2 {
+                let tersedia: i64 = strlen(self.buffer.clone());
+                if tersedia == 0 {
+                    return true;
+                }
+                let ambil: i64 =
+                    min_i64(self.sisa_data, tersedia);
+                let potongan_data: String = potong_byte(
+                    &self.buffer, 0, ambil);
+                self.buffer = potong_byte(&self.buffer, ambil,
+                    tersedia);
+                self.sisa_data = self.sisa_data - ambil;
+                if !self.kirim(potongan_data, callback) {
+                    return false;
+                }
+                if self.sisa_data == 0 {
+                    self.fase = 3;
+                }
+            } else if self.fase == 3 {
+                // CRLF (atau LF) sesudah data chunk; boleh
+                // terbelah antar-recv.
+                let tersedia: i64 = strlen(self.buffer.clone());
+                if tersedia == 0 {
+                    return true;
+                }
+                let pertama: String =
+                    potong_byte(&self.buffer, 0, 1);
+                if pertama.clone() == "\r" {
+                    if tersedia < 2 {
+                        return true;
+                    }
+                    self.buffer = potong_byte(&self.buffer, 2,
+                        tersedia);
+                } else if pertama == "\n" {
+                    self.buffer = potong_byte(&self.buffer, 1,
+                        tersedia);
+                } else {
+                    self.fase = 7;
+                    return false;
+                }
+                self.fase = 1;
+            } else if self.fase == 4 {
+                let akhir_baris: i64 =
+                    cari(&self.buffer, "\n", 0);
+                if akhir_baris < 0 {
+                    return true;
+                }
+                let baris_trailer: String = trim(potong(
+                    &self.buffer, 0, akhir_baris));
+                self.buffer = potong(&self.buffer,
+                    akhir_baris + 1,
+                    jumlah_karakter(&self.buffer));
+                if baris_trailer == "" {
+                    self.fase = 5;
+                    return false;
+                }
+            } else if self.fase == 6 {
+                let tersedia: i64 = strlen(self.buffer.clone());
+                if tersedia == 0 {
+                    return true;
+                }
+                if self.sisa_data < 0 {
+                    // Tanpa Content-Length: body sampai tutup.
+                    let semua: String = self.buffer.clone();
+                    self.buffer = "";
+                    if !self.kirim(semua, callback) {
+                        return false;
+                    }
+                    return true;
+                }
+                if self.sisa_data == 0 {
+                    self.fase = 5;
+                    return false;
+                }
+                let ambil: i64 =
+                    min_i64(self.sisa_data, tersedia);
+                let potongan_data: String = potong_byte(
+                    &self.buffer, 0, ambil);
+                self.buffer = potong_byte(&self.buffer, ambil,
+                    tersedia);
+                self.sisa_data = self.sisa_data - ambil;
+                if !self.kirim(potongan_data, callback) {
+                    return false;
+                }
+                if self.sisa_data == 0 {
+                    self.fase = 5;
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+fn dekoder_baru() -> DekoderAliran {
+    return DekoderAliran {
+        fase: 0, buffer: "", sisa_data: 0, status: 0,
+        chunked: false, content_length: 0 - 1, berhenti: false
+    };
+}
+
+fn callback_kosong(potongan: String) -> i64 {
+    return 0;
+}
+
+// Validasi header tambahan mentah (satu baris
+// "Nama: nilai\r\n"); mengembalikan [sah, header].
+fn validasi_header_tambahan(header_tambahan: String)
+        -> Vec<String> {
+    let mut header: String = header_tambahan.clone();
+    if header.clone() != "" && !header.contains("\r\n") {
+        header.push_str("\r\n");
+    }
+    let mut hasil: Vec<String> = Vec::new();
+    if header.clone() == "" {
+        hasil.push("1");
+        hasil.push("");
+        return hasil;
+    }
+    let tanpa_akhir: String = potong(&header, 0,
+        jumlah_karakter(&header) - 2);
+    if tanpa_akhir.contains("\r")
+            || tanpa_akhir.contains("\n") {
+        hasil.push("0");
+        hasil.push("");
+        return hasil;
+    }
+    hasil.push("1");
+    hasil.push(header);
+    return hasil;
+}
+
+// Request streaming: body respons diteruskan ke callback
+// potongan demi potongan begitu tiba (chunked didekode,
+// Content-Length dan tutup-koneksi juga dialirkan).
+// callback mengembalikan 0 untuk lanjut, selain itu
+// berhenti membaca. Mengembalikan kode status HTTP, atau 0
+// bila sambungan/handshake/verifikasi gagal sebelum kepala
+// terbaca. URL http:// dan https:// (terverifikasi, proxy
+// env dihormati) sama-sama bisa. Closure callback boleh
+// menangkap variabel lingkungan, mis. handle aliran server:
+//
+//     let cb: fn(String) -> i64 =
+//         |potongan: String| -> i64 {
+//             server::aliran_kirim(handle, potongan);
+//             return 0;
+//         };
+//     let status: i64 = http::http_permintaan_aliran(
+//         url, "POST", body, "application/json", "", cb);
+pub fn http_permintaan_aliran(url: String, method: String,
+        body: String, content_type: String,
+        header_tambahan: String,
+        callback: fn(String) -> i64) -> i64 {
+    return permintaan_aliran_dalam(url, method, body,
+        content_type, header_tambahan, callback, true);
+}
+
+// Sama, tapi https TANPA verifikasi sertifikat (server
+// lokal self-signed saja).
+pub fn http_permintaan_aliran_tanpa_verifikasi(url: String,
+        method: String, body: String, content_type: String,
+        header_tambahan: String,
+        callback: fn(String) -> i64) -> i64 {
+    return permintaan_aliran_dalam(url, method, body,
+        content_type, header_tambahan, callback, false);
+}
+
+fn permintaan_aliran_dalam(url: String, method: String,
+        body: String, content_type: String,
+        header_tambahan: String,
+        callback: fn(String) -> i64,
+        verifikasi: bool) -> i64 {
+    let valid: Vec<String> =
+        validasi_header_tambahan(header_tambahan);
+    if valid[0] != "1" {
+        return 0;
+    }
+    if url.starts_with("https://") {
+        let hasil: String = kirim_request_tls_dalam(url,
+            method, body, content_type, verifikasi,
+            valid[1].clone(), callback, true);
+        return parse_i64(hasil).unwrap_or(0);
+    }
+    let hasil: String = kirim_request_dalam(url, method, body,
+        content_type, valid[1].clone(), callback, true);
+    return parse_i64(hasil).unwrap_or(0);
 }

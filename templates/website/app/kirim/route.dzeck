@@ -1,0 +1,20 @@
+// metode: POST
+// app/kirim/route.dzeck — POST /kirim (form sapaan).
+// CSRF diperiksa kerangka sebelum handler ini jalan.
+
+use stdlib::kerangka;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let nama: String = trim(kerangka::form(&ctx, "nama"));
+    let pesan: String = trim(kerangka::form(&ctx, "pesan"));
+    if nama.clone() == "" || pesan.clone() == "" {
+        return kerangka::html(400,
+            "<h1>400</h1><p>Nama dan pesan wajib diisi.</p>"
+            + "<p><a href=\"/\">Kembali</a></p>");
+    }
+    let isi: String = "<h1>Terima kasih, "
+        + kerangka::escape_html(nama) + "!</h1>"
+        + "<p>Pesan Anda: " + kerangka::escape_html(pesan)
+        + "</p><p><a href=\"/\">Kembali ke beranda</a></p>";
+    return layout("Terima kasih", isi);
+}

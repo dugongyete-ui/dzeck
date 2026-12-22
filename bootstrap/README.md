@@ -4,7 +4,7 @@ Direktori ini berisi tiga binary Linux x86-64:
 
 | Berkas | Sumber DZECK | Peran |
 |--------|--------------|-------|
-| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (15.250 baris) | compiler DZECK |
+| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (15.832 baris) | compiler DZECK |
 | `asm-dzeck` | `tools/asm.dzeck` (2.574 baris) | assembler x86-64 DZECK |
 | `link-dzeck` | `tools/link.dzeck` (1.239 baris) | linker ELF DZECK |
 
@@ -24,7 +24,19 @@ sh scripts/rantai-dzeck.sh examples/hello.dzeck hello
 ./hello
 ```
 
-Bibit diperbarui lagi 2026-12-22 sesudah sumber compiler
+Bibit diperbarui lagi 2026-12-22 pada batch P0.3 (bug
+compiler pengganjal produksi: use-after-move lewat
+konkatenasi dalam argumen di blok if kini ditolak E0501,
+diagnostik E0xxx ber-baris:kolom + cuplikan + ^ + saran,
+resolusi stdlib lewat /proc/self/exe lalu PATH): bibit
+lama mengompilasi sumber baru (genA), genA mengompilasi
+sumber yang sama (genB, binary bibit sekarang), genB
+mengompilasi sumber yang sama lagi menghasilkan binary
+identik byte-per-byte (984.696 byte, assembly 4.701.417
+byte, titik tetap tercapai), dan rantai dari genB
+membangun ulang asm/link identik dengan bibit sebelumnya.
+Tes `scripts/compiler-test.sh` 20/20. Sebelumnya bibit
+diperbarui lagi 2026-12-22 sesudah sumber compiler
 berubah pasca-batch compiler2: bibit lama mengompilasi
 sumber baru (genA), genA mengompilasi sumber yang sama
 (genB, binary bibit sekarang), dan genB mengompilasi
@@ -110,9 +122,9 @@ sha256sum -c SHA256SUMS
 
 Hash yang diharapkan juga tercatat di `SHA256SUMS`:
 
-- `dzeckc-dzeck` — `f0a0ff530a10b397647ca943ab82d193622a897485b16e19b3ee690324f8a437`
-- `asm-dzeck` — `f19bac2ba0421011a99e29659184aa1f5c07898beeed37ab65856d49385b5990`
-- `link-dzeck` — `a25ad840e27fcfc29fdbca42ee733815ecf8d7d5de624da62227ca1438fa56a4`
+- `dzeckc-dzeck` — `222c4ac9e11bd9b617f3c1667a1304cb4d6c10db32b070e57222275cfc07b0a2`
+- `asm-dzeck` — `a481db95dad219767641ae358cd85d519ff441c3be40120a6ff87339d350a0e8`
+- `link-dzeck` — `0c152b1e0be587adc4cd6b09ec2ff8091375ec3f1c9d2f06bddab412091fa5a6`
 
 Verifikasi terkuat bukan hash, melainkan membangun ulang:
 rantai dari bibit ini mengompilasi `selfhost/dzeckc.dzeck`,

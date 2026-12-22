@@ -1,0 +1,21 @@
+// metode: GET
+// app/page.dzeck — beranda GET / (seperti app/page.tsx).
+// Form POST dilindungi CSRF (dzeck.toml [web] csrf = true):
+// csrf_field() wajib ada di setiap form POST.
+
+use stdlib::kerangka;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let token: String = kerangka::csrf_token(&ctx);
+    let isi: String = "<h1>Halo, ini website DZECK saya</h1>"
+        + "<p>Ubah teks ini di app/page.dzeck. Struktur "
+        + "proyek terpecah seperti Next.js: app/page.dzeck, "
+        + "app/layout.dzeck, app/api/route.dzeck.</p>"
+        + "<h2>Kirim sapaan</h2>"
+        + "<form method=\"post\" action=\"/kirim\">"
+        + kerangka::csrf_field(token)
+        + "<label>Nama <input name=\"nama\" required></label>"
+        + "<label>Pesan <textarea name=\"pesan\" rows=\"3\" required></textarea></label>"
+        + "<button type=\"submit\">Kirim</button></form>";
+    return layout("Beranda", isi);
+}

@@ -1,0 +1,14 @@
+// metode: GET
+// app/api/sapa/route.dzeck — GET /api/sapa?nama=Budi.
+// json_escape() menjaga tanda kutip di nama tidak merusak JSON.
+
+use stdlib::kerangka;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let mut nama: String = trim(kerangka::query(&ctx, "nama"));
+    if nama.clone() == "" {
+        nama = "kawan";
+    }
+    return kerangka::json(200, "{\"sapaan\":\"Halo, "
+        + json_escape(nama) + "!\"}");
+}

@@ -1,0 +1,9 @@
+// metode: GET
+// app/api/halo/route.dzeck — GET /api/halo.
+
+use stdlib::kerangka;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    return kerangka::json(200,
+        "{\"pesan\":\"Halo dari DZECK\"}");
+}

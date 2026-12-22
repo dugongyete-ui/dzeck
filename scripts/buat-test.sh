@@ -46,13 +46,18 @@ else
     tail -n 5 "$TMP/bangun-cli.log"
 fi
 DZECK="$TMP/dzeck"
+# Proyek app/ butuh alat kerangka di samping dzeck.
+sh "$AKAR/scripts/rantai-dzeck.sh" "$AKAR/tools/kerangka.dzeck" \
+    "$TMP/kerangka" >"$TMP/bangun-kerangka.log" 2>&1 \
+    || { cat "$TMP/bangun-kerangka.log"; exit 1; }
 cd "$TMP" || exit 1
 
 # --- 1. dzeck new semua template utama ----------------------------
 OK=0
 for t in website blog toko game-ular; do
     if "$DZECK" new "proyek-$t" "$t" >"new-$t.log" 2>&1 \
-            && [ -f "proyek-$t/main.dzeck" ] \
+            && { [ -f "proyek-$t/main.dzeck" ] \
+                || [ -f "proyek-$t/app/page.dzeck" ]; } \
             && [ -f "proyek-$t/README.md" ] \
             && grep -q "template = \"$t\"" "proyek-$t/dzeck.toml"; then
         :
@@ -61,11 +66,17 @@ for t in website blog toko game-ular; do
         echo "  new $t gagal:"; tail -n 3 "new-$t.log"
     fi
 done
-# Bawaan tanpa template = website; alias game = game-ular.
+# Bawaan tanpa template = website struktur app/ terpecah
+# seperti Next.js (page/layout/api-route + dzeck.toml,
+# TANPA main.dzeck); alias game = game-ular.
 "$DZECK" new proyek-bawaan >new-bawaan.log 2>&1 \
     && grep -q 'template = "website"' proyek-bawaan/dzeck.toml \
+    && [ -f proyek-bawaan/app/page.dzeck ] \
+    && [ -f proyek-bawaan/app/layout.dzeck ] \
+    && [ -f proyek-bawaan/app/api/route.dzeck ] \
+    && [ ! -e proyek-bawaan/main.dzeck ] \
     || OK=1
-catat "new: website/blog/toko/game-ular + bawaan website" $OK
+catat "new: website app/ terpecah + blog/toko/game + bawaan" $OK
 
 # --- 2. Penolakan --------------------------------------------------
 OK=0
@@ -108,8 +119,8 @@ else
     tail -n 5 dev.log; echo "health=$SEHAT jawab=$JAWAB"
 fi
 
-# --- 4. Ubah main.dzeck -> bangun ulang otomatis -------------------
-sed -i 's/website DZECK saya/website DZECK Berubah/' proyek-website/main.dzeck
+# --- 4. Ubah app/page.dzeck -> bangun ulang otomatis -------------------
+sed -i 's/website DZECK saya/website DZECK Berubah/' proyek-website/app/page.dzeck
 COBA=0
 BERUBAH=""
 while [ "$COBA" -lt 300 ]; do
@@ -123,9 +134,9 @@ while [ "$COBA" -lt 300 ]; do
 done
 if echo "$BERUBAH" | grep -q "website DZECK Berubah" \
         && grep -q "hot reload selesai" dev.log; then
-    catat "dev: ubah main.dzeck -> bangun ulang + server baru" 0
+    catat "dev: ubah app/page.dzeck -> bangun ulang + hot reload" 0
 else
-    catat "dev: ubah main.dzeck -> bangun ulang + server baru" 1
+    catat "dev: ubah app/page.dzeck -> bangun ulang + hot reload" 1
     tail -n 5 dev.log
 fi
 kill "$DEV_PID" 2>/dev/null || true
