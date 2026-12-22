@@ -69,6 +69,14 @@ sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
   `docs/EKOSISTEM.md`, tes `scripts/ekosistem-test.sh`.
 - `doc.dzeck` — dokumentasi HTML dari `///` + item `pub`:
   `doc <dir-paket|berkas.dzeck> [keluaran.html]`.
+- `indeks_dok.dzeck` — indeks pencarian dokumentasi:
+  `indeks_dok buat <keluaran.json> <berkas.md>...` menulis
+  indeks JSON `stdlib::cari_dok` (judul dari baris `#`
+  pertama) untuk pencarian sisi klien situs statis;
+  `indeks_dok cari <kueri> <berkas.md>...` hasil
+  berperingkat + saran. `docs/indeks-cari.json` dibangkitkan
+  dari `docs/*.md` dan dimuat `docs/index.html`. Panduan
+  `docs/SITUS.md`, tes `scripts/situs-test.sh`.
 - `debug.dzeck` — debugger DZECK: `debug <berkas.dzeck>
   [--jejak] [--break <baris>]...` kompilasi rantai DZECK,
   jalankan, laporan exit/panic(101)/sinyal; jejak/breakpoint

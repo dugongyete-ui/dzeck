@@ -1,0 +1,880 @@
+// stdlib/dns.dzeck — klien DNS (RFC 1035) murni DZECK di
+// atas socket UDP/TCP libc + stdlib::bytes. Query dibangun
+// dan respons diurai sendiri, termasuk pointer kompresi
+// nama; tidak bergantung pada gethostbyname untuk nama yang
+// ditanyakan (gethostbyname hanya dipakai bila alamat
+// server DNS sendiri diberikan sebagai nama host).
+//
+//     use stdlib::dns;
+//     fn main() {
+//         // Server dari /etc/resolv.conf (atau 8.8.8.8).
+//         let hasil: dns::Hasil = dns::tanya_nama(
+//             dns::server_bawaan(), "example.com", "A");
+//         if hasil.galat != "" {
+//             println("gagal: " + hasil.galat);
+//             return;
+//         }
+//         let mut i: usize = 0;
+//         while i < hasil.jawaban.len() {
+//             println(hasil.jawaban[i].nama.clone() + " "
+//                 + hasil.jawaban[i].tipe_nama.clone() + " "
+//                 + hasil.jawaban[i].data.clone());
+//             i = i + 1;
+//         }
+//         // Jalan pintas alamat IPv4 saja:
+//         println(dns::cari_a("example.com").len());
+//     }
+//
+// Tipe yang data-nya diformat khusus: A, AAAA, NS, CNAME,
+// PTR, MX, TXT, SOA, SRV. Tipe lain tetap dikembalikan
+// dengan data berupa hex RDATA mentahnya. Bila respons UDP
+// bertanda terpotong (TC), tanya() otomatis mengulang
+// lewat TCP seperti resolver sungguhan.
+//
+// Batas jujur:
+// - Tanpa DNSSEC (validasi tanda tangan), tanpa EDNS0
+//   (pesan UDP dibatasi 512 byte oleh server lama; TC
+//   ditangani lewat TCP), tanpa DoH/DoT, tanpa cache.
+// - Nama hanya ASCII label [A-Za-z0-9_-]; nama
+//   internasional harus sudah berbentuk punycode (xn--...)
+//   dari pemanggil, modul ini tidak mengkode IDNA.
+// - Server DNS IPv4 saja (alamat literal atau nama host
+//   yang diselesaikan gethostbyname); AAAA sebagai isi
+//   jawaban tetap diurai penuh.
+// - AAAA diformat delapan grup hex penuh tanpa kompresi
+//   "::" (mis. 2001:db8:0:0:0:0:0:1) supaya tidak ambigu.
+// - TXT: string-string karakternya digabung langsung
+//   tanpa pemisah, sesuai makna semantiknya.
+
+use stdlib::bytes;
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    // send() lewat dlsym seperti stdlib::redis: deklarasi
+    // extern send(String) memotong di NUL pertama, padahal
+    // paket DNS penuh byte 0x00.
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn gethostbyname(nama: String) -> *mut i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+    fn getpid() -> i32;
+}
+
+// Satu rekaman sumber daya dari respons.
+pub struct Rekaman {
+    pub nama: String,
+    pub tipe: i64,
+    pub tipe_nama: String,
+    pub kelas: i64,
+    pub ttl: i64,
+    // Isi terformat menurut tipe (lihat kepala berkas);
+    // tipe tak dikenal: hex RDATA mentah.
+    pub data: String
+}
+
+// Hasil satu pertanyaan DNS. galat kosong berarti respons
+// diterima dan terurai; rcode bukan nol (mis. 3 NXDOMAIN)
+// BUKAN galat transport — periksa rcode sendiri.
+pub struct Hasil {
+    pub id: i64,
+    pub rcode: i64,
+    pub terpotong: bool,
+    pub jawaban: Vec<Rekaman>,
+    pub otoritas: Vec<Rekaman>,
+    pub tambahan: Vec<Rekaman>,
+    pub galat: String
+}
+
+fn hasil_galat(pesan: String) -> Hasil {
+    return Hasil { id: 0, rcode: 0, terpotong: false,
+        jawaban: Vec::new(), otoritas: Vec::new(),
+        tambahan: Vec::new(), galat: pesan };
+}
+
+// --- Tipe rekaman ------------------------------------------------------
+
+// Nomor tipe dari nama ("A", "AAAA", "MX", ... huruf besar/
+// kecil bebas). -1 bila tidak dikenal.
+pub fn tipe_dari_nama(nama: String) -> i64 {
+    let n: String = upper(trim(nama));
+    if n == "A" { return 1; }
+    if n == "NS" { return 2; }
+    if n == "CNAME" { return 5; }
+    if n == "SOA" { return 6; }
+    if n == "PTR" { return 12; }
+    if n == "MX" { return 15; }
+    if n == "TXT" { return 16; }
+    if n == "AAAA" { return 28; }
+    if n == "SRV" { return 33; }
+    if n == "ANY" { return 255; }
+    return 0 - 1;
+}
+
+// Nama tipe dari nomornya; tipe tak dikenal "TYPE<n>".
+pub fn nama_tipe(tipe: i64) -> String {
+    if tipe == 1 { return "A"; }
+    if tipe == 2 { return "NS"; }
+    if tipe == 5 { return "CNAME"; }
+    if tipe == 6 { return "SOA"; }
+    if tipe == 12 { return "PTR"; }
+    if tipe == 15 { return "MX"; }
+    if tipe == 16 { return "TXT"; }
+    if tipe == 28 { return "AAAA"; }
+    if tipe == 33 { return "SRV"; }
+    if tipe == 255 { return "ANY"; }
+    return "TYPE" + to_string(tipe);
+}
+
+// Nama terbalik untuk query PTR alamat IPv4:
+// "192.0.2.1" -> "1.2.0.192.in-addr.arpa". "" bila bukan
+// alamat IPv4 sah.
+pub fn ptr_nama(ip: String) -> String {
+    let bagian: Vec<String> = split(trim(ip), ".");
+    if bagian.len() != 4 {
+        return "";
+    }
+    let mut oktet: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let teks: String = trim(bagian[i].clone());
+        if teks == "" {
+            return "";
+        }
+        let cs: Vec<char> = chars(teks.clone());
+        let mut j: usize = 0;
+        while j < cs.len() {
+            if cs[j] < '0' || cs[j] > '9' {
+                return "";
+            }
+            j = j + 1;
+        }
+        let nilai: i64 = parse_i64(teks).unwrap_or(0 - 1);
+        if nilai < 0 || nilai > 255 {
+            return "";
+        }
+        oktet.push(nilai);
+        i = i + 1;
+    }
+    return to_string(oktet[3]) + "." + to_string(oktet[2])
+        + "." + to_string(oktet[1]) + "."
+        + to_string(oktet[0]) + ".in-addr.arpa";
+}
+
+// --- Membangun query ---------------------------------------------------
+
+fn label_sah(label: &String) -> bool {
+    let cs: Vec<char> = chars(label.clone());
+    if cs.len() == 0 || cs.len() > 63 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let boleh: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_';
+        if !boleh {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Paket query satu pertanyaan kelas IN dengan RD=1.
+// Bytes kosong bila nama/tipe tidak sah (nama kosong,
+// label > 63, total > 253, karakter di luar ASCII label,
+// tipe di luar 1..65535). Nama "." menanyakan akar.
+pub fn buat_query(id: i64, nama: String,
+        tipe: i64) -> bytes::Bytes {
+    let mut q: bytes::Bytes = bytes::baru();
+    if tipe < 1 || tipe > 65535 {
+        return q;
+    }
+    let bersih: String = trim(nama);
+    if bersih == "" {
+        return q;
+    }
+    let id16: i64 = ((id % 65536) + 65536) % 65536;
+    q.push(id16 / 256);
+    q.push(id16 % 256);
+    q.push(1);            // flags: RD=1
+    q.push(0);
+    q.push(0); q.push(1); // QDCOUNT=1
+    q.push(0); q.push(0); // ANCOUNT
+    q.push(0); q.push(0); // NSCOUNT
+    q.push(0); q.push(0); // ARCOUNT
+    if bersih != "." {
+        let mut teks: String = bersih.clone();
+        // Titik di akhir (nama absolut) dibuang; label
+        // kosong di tengah tetap ditolak label_sah.
+        let cs: Vec<char> = chars(teks.clone());
+        if cs[cs.len() - 1] == '.' {
+            let mut tanpa: String = "";
+            let mut i: usize = 0;
+            while i + 1 < cs.len() {
+                tanpa.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            teks = tanpa;
+        }
+        if teks == "" {
+            q.bebas();
+            return bytes::baru();
+        }
+        let label: Vec<String> = split(teks, ".");
+        let mut total: i64 = 1;
+        let mut i: usize = 0;
+        while i < label.len() {
+            if !label_sah(&label[i]) {
+                q.bebas();
+                return bytes::baru();
+            }
+            total = total + 1 + strlen(label[i].clone());
+            if total > 255 {
+                q.bebas();
+                return bytes::baru();
+            }
+            q.push(strlen(label[i].clone()));
+            q.push_string(&label[i]);
+            i = i + 1;
+        }
+    }
+    q.push(0);
+    q.push(tipe / 256);
+    q.push(tipe % 256);
+    q.push(0);
+    q.push(1); // kelas IN
+    return q;
+}
+
+// --- Mengurai respons --------------------------------------------------
+
+fn u16_pada(data: &bytes::Bytes, pos: i64) -> i64 {
+    return data.ambil(pos) * 256 + data.ambil(pos + 1);
+}
+
+fn u32_pada(data: &bytes::Bytes, pos: i64) -> i64 {
+    return data.ambil(pos) * 16777216
+        + data.ambil(pos + 1) * 65536
+        + data.ambil(pos + 2) * 256 + data.ambil(pos + 3);
+}
+
+struct NamaUrai {
+    nama: String,
+    berikut: i64,
+    galat: String
+}
+
+// Baca nama di pos, mengikuti pointer kompresi. berikut =
+// posisi sesudah nama di tempat asalnya (sesudah pointer
+// pertama bila ada). Nama dikembalikan tanpa titik akhir;
+// akar menjadi ".".
+fn baca_nama(data: &bytes::Bytes, pos: i64) -> NamaUrai {
+    let mut hasil: String = "";
+    let mut berikut: i64 = 0 - 1;
+    let mut p: i64 = pos;
+    let mut lompat: i64 = 0;
+    loop {
+        if p < 0 || p >= data.panjang() {
+            return NamaUrai { nama: "", berikut: pos,
+                galat: "nama DNS menunjuk keluar paket" };
+        }
+        let panjang: i64 = data.ambil(p);
+        if panjang == 0 {
+            if berikut < 0 {
+                berikut = p + 1;
+            }
+            break;
+        }
+        if panjang >= 192 {
+            if p + 1 >= data.panjang() {
+                return NamaUrai { nama: "", berikut: pos,
+                    galat: "pointer kompresi DNS terpotong" };
+            }
+            if berikut < 0 {
+                berikut = p + 2;
+            }
+            lompat = lompat + 1;
+            if lompat > 32 {
+                return NamaUrai { nama: "", berikut: pos,
+                    galat: "pointer kompresi DNS berputar" };
+            }
+            p = (panjang - 192) * 256 + data.ambil(p + 1);
+            continue;
+        }
+        if panjang > 63 {
+            return NamaUrai { nama: "", berikut: pos,
+                galat: "jenis label DNS tidak dikenal" };
+        }
+        if p + 1 + panjang > data.panjang() {
+            return NamaUrai { nama: "", berikut: pos,
+                galat: "label DNS terpotong" };
+        }
+        if hasil != "" {
+            hasil.push_str(".");
+        }
+        let mut potong: bytes::Bytes =
+            data.potong(p + 1, p + 1 + panjang);
+        hasil.push_str(potong.ke_string());
+        potong.bebas();
+        p = p + 1 + panjang;
+    }
+    if hasil == "" {
+        hasil = ".";
+    }
+    return NamaUrai { nama: hasil, berikut: berikut,
+        galat: "" };
+}
+
+fn hex_grup(nilai: i64) -> String {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    if nilai == 0 {
+        return "0";
+    }
+    let mut sisa: i64 = nilai;
+    let mut terbalik: String = "";
+    while sisa > 0 {
+        terbalik.push_str(to_string(cs[sisa % 16]));
+        sisa = sisa / 16;
+    }
+    let ts: Vec<char> = chars(terbalik);
+    let mut hasil: String = "";
+    let mut i: usize = ts.len();
+    while i > 0 {
+        i = i - 1;
+        hasil.push_str(to_string(ts[i]));
+    }
+    return hasil;
+}
+
+// Format RDATA satu rekaman; galat terisi bila RDATA tidak
+// sesuai tipe/panjangnya.
+fn format_rdata(data: &bytes::Bytes, tipe: i64, mulai: i64,
+        panjang: i64) -> NamaUrai {
+    let akhir: i64 = mulai + panjang;
+    if tipe == 1 {
+        if panjang != 4 {
+            return NamaUrai { nama: "", berikut: akhir,
+                galat: "RDATA A bukan 4 byte" };
+        }
+        return NamaUrai {
+            nama: to_string(data.ambil(mulai)) + "."
+                + to_string(data.ambil(mulai + 1)) + "."
+                + to_string(data.ambil(mulai + 2)) + "."
+                + to_string(data.ambil(mulai + 3)),
+            berikut: akhir, galat: "" };
+    }
+    if tipe == 28 {
+        if panjang != 16 {
+            return NamaUrai { nama: "", berikut: akhir,
+                galat: "RDATA AAAA bukan 16 byte" };
+        }
+        let mut hasil: String = "";
+        let mut g: i64 = 0;
+        while g < 8 {
+            if g > 0 {
+                hasil.push_str(":");
+            }
+            hasil.push_str(hex_grup(
+                u16_pada(data, mulai + g * 2)));
+            g = g + 1;
+        }
+        return NamaUrai { nama: hasil, berikut: akhir,
+            galat: "" };
+    }
+    if tipe == 2 || tipe == 5 || tipe == 12 {
+        let n: NamaUrai = baca_nama(data, mulai);
+        if n.galat != "" {
+            return n;
+        }
+        return NamaUrai { nama: n.nama.clone(), berikut: akhir,
+            galat: "" };
+    }
+    if tipe == 15 {
+        if panjang < 3 {
+            return NamaUrai { nama: "", berikut: akhir,
+                galat: "RDATA MX terpotong" };
+        }
+        let n: NamaUrai = baca_nama(data, mulai + 2);
+        if n.galat != "" {
+            return n;
+        }
+        return NamaUrai {
+            nama: to_string(u16_pada(data, mulai)) + " "
+                + n.nama.clone(),
+            berikut: akhir, galat: "" };
+    }
+    if tipe == 33 {
+        if panjang < 7 {
+            return NamaUrai { nama: "", berikut: akhir,
+                galat: "RDATA SRV terpotong" };
+        }
+        let n: NamaUrai = baca_nama(data, mulai + 6);
+        if n.galat != "" {
+            return n;
+        }
+        return NamaUrai {
+            nama: to_string(u16_pada(data, mulai)) + " "
+                + to_string(u16_pada(data, mulai + 2)) + " "
+                + to_string(u16_pada(data, mulai + 4)) + " "
+                + n.nama.clone(),
+            berikut: akhir, galat: "" };
+    }
+    if tipe == 6 {
+        let mname: NamaUrai = baca_nama(data, mulai);
+        if mname.galat != "" {
+            return mname;
+        }
+        let rname: NamaUrai = baca_nama(data, mname.berikut);
+        if rname.galat != "" {
+            return rname;
+        }
+        if rname.berikut + 20 > akhir {
+            return NamaUrai { nama: "", berikut: akhir,
+                galat: "RDATA SOA terpotong" };
+        }
+        let dasar: i64 = rname.berikut;
+        return NamaUrai {
+            nama: mname.nama.clone() + " " + rname.nama.clone() + " "
+                + to_string(u32_pada(data, dasar)) + " "
+                + to_string(u32_pada(data, dasar + 4)) + " "
+                + to_string(u32_pada(data, dasar + 8)) + " "
+                + to_string(u32_pada(data, dasar + 12)) + " "
+                + to_string(u32_pada(data, dasar + 16)),
+            berikut: akhir, galat: "" };
+    }
+    if tipe == 16 {
+        let mut hasil: String = "";
+        let mut p: i64 = mulai;
+        while p < akhir {
+            let n: i64 = data.ambil(p);
+            if p + 1 + n > akhir {
+                return NamaUrai { nama: "", berikut: akhir,
+                    galat: "string TXT terpotong" };
+            }
+            let mut potong: bytes::Bytes =
+                data.potong(p + 1, p + 1 + n);
+            hasil.push_str(potong.ke_string());
+            potong.bebas();
+            p = p + 1 + n;
+        }
+        return NamaUrai { nama: hasil, berikut: akhir,
+            galat: "" };
+    }
+    let mut mentah: bytes::Bytes = data.potong(mulai, akhir);
+    let teks_hex: String = mentah.hex();
+    mentah.bebas();
+    return NamaUrai { nama: teks_hex, berikut: akhir,
+        galat: "" };
+}
+
+struct DaftarUrai {
+    rekaman: Vec<Rekaman>,
+    berikut: i64,
+    galat: String
+}
+
+fn baca_rekaman(data: &bytes::Bytes, pos: i64,
+        jumlah: i64) -> DaftarUrai {
+    let mut daftar: Vec<Rekaman> = Vec::new();
+    let mut p: i64 = pos;
+    let mut i: i64 = 0;
+    while i < jumlah {
+        let n: NamaUrai = baca_nama(data, p);
+        if n.galat != "" {
+            return DaftarUrai { rekaman: daftar,
+                berikut: p, galat: n.galat.clone() };
+        }
+        p = n.berikut;
+        if p + 10 > data.panjang() {
+            return DaftarUrai { rekaman: daftar,
+                berikut: p,
+                galat: "kepala rekaman DNS terpotong" };
+        }
+        let tipe: i64 = u16_pada(data, p);
+        let kelas: i64 = u16_pada(data, p + 2);
+        let ttl: i64 = u32_pada(data, p + 4);
+        let rdlen: i64 = u16_pada(data, p + 8);
+        let rdata: i64 = p + 10;
+        if rdata + rdlen > data.panjang() {
+            return DaftarUrai { rekaman: daftar,
+                berikut: p,
+                galat: "RDATA rekaman DNS terpotong" };
+        }
+        let isi: NamaUrai =
+            format_rdata(data, tipe, rdata, rdlen);
+        if isi.galat != "" {
+            return DaftarUrai { rekaman: daftar,
+                berikut: p, galat: isi.galat.clone() };
+        }
+        daftar.push(Rekaman { nama: n.nama.clone(), tipe: tipe,
+            tipe_nama: nama_tipe(tipe), kelas: kelas,
+            ttl: ttl, data: isi.nama.clone() });
+        p = rdata + rdlen;
+        i = i + 1;
+    }
+    return DaftarUrai { rekaman: daftar, berikut: p,
+        galat: "" };
+}
+
+// Urai paket respons DNS utuh (tanpa transport). Paket
+// query (QR=0) ditolak; pertanyaan di dalamnya dilewati.
+pub fn urai_respons(data: &bytes::Bytes) -> Hasil {
+    if data.panjang() < 12 {
+        return hasil_galat(
+            "paket DNS lebih pendek dari kepala 12 byte");
+    }
+    if data.ambil(2) < 128 {
+        return hasil_galat(
+            "paket DNS bukan respons (bit QR kosong)");
+    }
+    let mut hasil: Hasil = Hasil {
+        id: u16_pada(data, 0),
+        rcode: data.ambil(3) % 16,
+        terpotong: data.ambil(2) % 4 >= 2,
+        jawaban: Vec::new(), otoritas: Vec::new(),
+        tambahan: Vec::new(), galat: "" };
+    let qd: i64 = u16_pada(data, 4);
+    let an: i64 = u16_pada(data, 6);
+    let ns: i64 = u16_pada(data, 8);
+    let ar: i64 = u16_pada(data, 10);
+    let mut p: i64 = 12;
+    let mut i: i64 = 0;
+    while i < qd {
+        let n: NamaUrai = baca_nama(data, p);
+        if n.galat != "" {
+            hasil.galat = n.galat.clone();
+            return hasil;
+        }
+        p = n.berikut + 4;
+        if p > data.panjang() {
+            hasil.galat = "pertanyaan DNS terpotong";
+            return hasil;
+        }
+        i = i + 1;
+    }
+    let jawaban: DaftarUrai = baca_rekaman(data, p, an);
+    if jawaban.galat != "" {
+        hasil.galat = jawaban.galat.clone();
+        return hasil;
+    }
+    hasil.jawaban = jawaban.rekaman.clone();
+    let otoritas: DaftarUrai =
+        baca_rekaman(data, jawaban.berikut, ns);
+    if otoritas.galat != "" {
+        hasil.galat = otoritas.galat.clone();
+        return hasil;
+    }
+    hasil.otoritas = otoritas.rekaman.clone();
+    let tambahan: DaftarUrai =
+        baca_rekaman(data, otoritas.berikut, ar);
+    if tambahan.galat != "" {
+        hasil.galat = tambahan.galat.clone();
+        return hasil;
+    }
+    hasil.tambahan = tambahan.rekaman.clone();
+    return hasil;
+}
+
+// --- Transport ---------------------------------------------------------
+
+// Kata alamat IPv4 (byte pertama di byte rendah) dari
+// literal "a.b.c.d" atau nama host; -1 bila gagal.
+fn alamat_server(server: String) -> i64 {
+    let ip: String = ptr_nama(server.clone());
+    if ip != "" {
+        let bagian: Vec<String> = split(trim(server), ".");
+        let a: i64 = parse_i64(bagian[0].clone()).unwrap_or(0);
+        let b: i64 = parse_i64(bagian[1].clone()).unwrap_or(0);
+        let c: i64 = parse_i64(bagian[2].clone()).unwrap_or(0);
+        let d: i64 = parse_i64(bagian[3].clone()).unwrap_or(0);
+        return a + b * 256 + c * 65536 + d * 16777216;
+    }
+    let h: *mut i64 = gethostbyname(server);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memmove(&mut daftar[0], ent[3], 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memmove(&mut alamat_ip[0], daftar[0], 4);
+    return alamat_ip[0];
+}
+
+fn pasang_batas(fd: i32, batas_detik: i64) {
+    let mut batas: i64 = batas_detik;
+    if batas <= 0 {
+        batas = 5;
+    }
+    let mut tv: Vec<i64> = [batas, 0];
+    setsockopt(fd, 1, 20, &mut tv[0], 16);
+    setsockopt(fd, 1, 21, &mut tv[0], 16);
+}
+
+fn kirim_bytes(fd: i32, data: &bytes::Bytes) -> bool {
+    let mut env_send: Vec<i64> = [dlsym(null, "send"), 0];
+    if env_send[0] == 0 {
+        return false;
+    }
+    let send_fn: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_send[0], null, 0);
+    let total: i64 = data.panjang();
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let n: i64 = send_fn(fd,
+            labs(data.data) + terkirim, total - terkirim, 0);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn soket_sambung(jenis: i32, kata_ip: i64, port: i64,
+        batas_detik: i64) -> i32 {
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + kata_ip * 4294967296, 0];
+    let fd: i32 = socket(2, jenis, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    pasang_batas(fd, batas_detik);
+    return fd;
+}
+
+// Baca tepat n byte dari TCP; Bytes lebih pendek bila
+// koneksi putus/timeout.
+fn baca_tepat(fd: i32, n: i64) -> bytes::Bytes {
+    let mut hasil: bytes::Bytes = bytes::baru();
+    while hasil.panjang() < n {
+        if !hasil.cadangkan(n) {
+            break;
+        }
+        let dapat: i64 = recv(fd,
+            llabs(labs(hasil.data) + hasil.len),
+            n - hasil.len, 0);
+        if dapat <= 0 {
+            break;
+        }
+        hasil.len = hasil.len + dapat;
+    }
+    return hasil;
+}
+
+fn tanya_tcp(kata_ip: i64, port: i64, query: &bytes::Bytes,
+        batas_detik: i64) -> Hasil {
+    let fd: i32 = soket_sambung(1, kata_ip, port,
+        batas_detik);
+    if fd < 0 {
+        return hasil_galat(
+            "tidak bisa menyambung TCP ke server DNS");
+    }
+    let mut paket: bytes::Bytes = bytes::baru();
+    paket.push(query.panjang() / 256);
+    paket.push(query.panjang() % 256);
+    paket.push_bytes(query);
+    if !kirim_bytes(fd, &paket) {
+        close(fd);
+        paket.bebas();
+        return hasil_galat("gagal mengirim query DNS TCP");
+    }
+    paket.bebas();
+    let mut kepala: bytes::Bytes = baca_tepat(fd, 2);
+    if kepala.panjang() < 2 {
+        close(fd);
+        kepala.bebas();
+        return hasil_galat(
+            "respons DNS TCP kosong atau timeout");
+    }
+    let panjang: i64 =
+        kepala.ambil(0) * 256 + kepala.ambil(1);
+    kepala.bebas();
+    let mut isi: bytes::Bytes = baca_tepat(fd, panjang);
+    close(fd);
+    if isi.panjang() < panjang {
+        isi.bebas();
+        return hasil_galat("respons DNS TCP terpotong");
+    }
+    let hasil: Hasil = urai_respons(&isi);
+    isi.bebas();
+    return hasil;
+}
+
+// Tanya satu nama/tipe ke server DNS tertentu. UDP dulu
+// (2 percobaan, batas_detik per percobaan; <= 0 berarti
+// 5 detik), respons ber-ID lain diabaikan, dan TC=1
+// diulang lewat TCP. ID query diturunkan dari waktu+pid.
+pub fn tanya(server: String, port: i64, nama: String,
+        tipe: i64, batas_detik: i64) -> Hasil {
+    if trim(server.clone()) == "" {
+        return hasil_galat("alamat server DNS kosong");
+    }
+    if port < 1 || port > 65535 {
+        return hasil_galat("port DNS " + to_string(port)
+            + " tidak sah");
+    }
+    let id: i64 = (time_ms() + getpid() * 7919) % 65536;
+    let mut query: bytes::Bytes = buat_query(id, nama.clone(),
+        tipe);
+    if query.panjang() == 0 {
+        return hasil_galat("nama DNS '" + nama
+            + "' atau tipe " + to_string(tipe)
+            + " tidak sah");
+    }
+    let kata_ip: i64 = alamat_server(server.clone());
+    if kata_ip < 0 {
+        query.bebas();
+        return hasil_galat("server DNS '" + server
+            + "' tidak dikenal");
+    }
+    let fd: i32 = soket_sambung(2, kata_ip, port,
+        batas_detik);
+    if fd < 0 {
+        query.bebas();
+        return hasil_galat(
+            "tidak bisa membuka socket UDP DNS");
+    }
+    let mut percobaan: i64 = 0;
+    while percobaan < 2 {
+        if !kirim_bytes(fd, &query) {
+            close(fd);
+            query.bebas();
+            return hasil_galat(
+                "gagal mengirim query DNS UDP");
+        }
+        loop {
+            let mut buf: bytes::Bytes = bytes::baru();
+            if !buf.cadangkan(65535) {
+                close(fd);
+                query.bebas();
+                return hasil_galat("kehabisan memori DNS");
+            }
+            let n: i64 = recv(fd, buf.data, 65535, 0);
+            if n <= 0 {
+                buf.bebas();
+                break;
+            }
+            buf.len = n;
+            let hasil: Hasil = urai_respons(&buf);
+            buf.bebas();
+            if hasil.galat != "" {
+                close(fd);
+                query.bebas();
+                return hasil;
+            }
+            if hasil.id != id {
+                // Paket nyasar/terlambat: tunggu berikutnya
+                // sampai batas socket habis.
+                continue;
+            }
+            close(fd);
+            if hasil.terpotong {
+                let tcp: Hasil = tanya_tcp(kata_ip, port,
+                    &query, batas_detik);
+                query.bebas();
+                return tcp;
+            }
+            query.bebas();
+            return hasil;
+        }
+        percobaan = percobaan + 1;
+    }
+    close(fd);
+    query.bebas();
+    return hasil_galat("server DNS " + server + ":"
+        + to_string(port) + " tidak menjawab");
+}
+
+// Jalan pintas port 53, batas 5 detik, tipe dari nama.
+pub fn tanya_nama(server: String, nama: String,
+        tipe_nama: String) -> Hasil {
+    let tipe: i64 = tipe_dari_nama(tipe_nama.clone());
+    if tipe < 0 {
+        return hasil_galat("tipe DNS '" + tipe_nama
+            + "' tidak dikenal");
+    }
+    return tanya(server, 53, nama, tipe, 5);
+}
+
+// Server DNS bawaan: nameserver pertama /etc/resolv.conf
+// bila ada, selain itu 8.8.8.8.
+pub fn server_bawaan() -> String {
+    let isi: Option<String> =
+        read_file("/etc/resolv.conf");
+    if isi.is_some() {
+        let baris: Vec<String> =
+            split(isi.unwrap_or(""), "\n");
+        let mut i: usize = 0;
+        while i < baris.len() {
+            let bersih: String = trim(baris[i].clone());
+            if bersih.starts_with("nameserver") {
+                let sisa: String = trim(potong_awal(
+                    &bersih, 10));
+                let kata: Vec<String> = split(sisa, " ");
+                if kata.len() > 0
+                        && trim(kata[0].clone()) != "" {
+                    return trim(kata[0].clone());
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return "8.8.8.8";
+}
+
+fn potong_awal(s: &String, mulai: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+// Semua alamat IPv4 (rekaman A) nama lewat server bawaan.
+// Kosong bila gagal/NXDOMAIN — pakai tanya_nama() bila butuh
+// alasan kegagalannya.
+pub fn cari_a(nama: String) -> Vec<String> {
+    let hasil: Hasil = tanya_nama(server_bawaan(), nama, "A");
+    let mut daftar: Vec<String> = Vec::new();
+    if hasil.galat != "" {
+        return daftar;
+    }
+    let mut i: usize = 0;
+    while i < hasil.jawaban.len() {
+        if hasil.jawaban[i].tipe == 1 {
+            daftar.push(hasil.jawaban[i].data.clone());
+        }
+        i = i + 1;
+    }
+    return daftar;
+}

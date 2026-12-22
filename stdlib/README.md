@@ -35,6 +35,9 @@ menyebut jalur-jalur itu.
 
 - `teks.dzeck` — `balik`, `hitung_kata`, `hitung_huruf`,
   `pad_kiri`, `pad_kanan`, `ulangi`.
+- `grafem.dzeck` — klaster grafem Unicode subset UAX #29:
+  `daftar`, `jumlah`, `pada`, `iris`, `balik`,
+  `kode_poin`, `dari_kode_poin`, `sah_utf8`.
 - `daftar.dzeck` — `jumlah`, `rata_rata`, `maks`, `min`,
   `saring_genap`, `saring_ganjil`, `urutkan` untuk `Vec<i64>`.
 - `matematika.dzeck` — `faktorial`, `fib`, `gcd`, `pangkat`,
@@ -56,6 +59,50 @@ menyebut jalur-jalur itu.
   `http_proxy`/`HTTP_PROXY`) format `http://user:pass@host:port`
   lewat CONNECT tunnel + Proxy-Authorization Basic, dengan
   `no_proxy`/`NO_PROXY` untuk melewati proxy.
+- `dns.dzeck` — klien DNS RFC 1035 murni DZECK (UDP, TC
+  diulang lewat TCP): `tanya(server, port, nama, tipe,
+  batas)`/`tanya_nama(server, nama, "A")` mengembalikan
+  `Hasil{rcode, jawaban, otoritas, tambahan, galat}` dengan
+  rekaman A/AAAA/NS/CNAME/PTR/MX/TXT/SOA/SRV terformat
+  (tipe lain hex RDATA), pointer kompresi diurai,
+  `server_bawaan()` dari `/etc/resolv.conf`,
+  `cari_a(nama)`, `ptr_nama(ip)`, dan `buat_query`/
+  `urai_respons` untuk tes tanpa jaringan. Tanpa
+  DNSSEC/EDNS0/DoH/DoT/cache; nama ASCII/punycode saja.
+- `ws_klien.dzeck` — klien WebSocket RFC 6455 pasangan
+  server `ws.dzeck`: `sambung(url)`/`sambung_dengan(url,
+  header_tambahan, batas)` handshake terverifikasi
+  (101 + Sec-WebSocket-Accept dihitung ulang, kunci acak
+  getrandom), `kirim_teks`/`kirim_biner`/`ping` frame
+  selalu bermask, `terima()` merangkai fragmentasi dan
+  membalas ping otomatis, close server jadi pesan
+  `tutup` berkode, `tutup()`/`tutup_dengan(kode, alasan)`.
+  `buat_frame`/`urai_frame` diekspos untuk tes kabel.
+  ws:// polos saja (wss:// ditolak jelas), tanpa ekstensi.
+- `kolam_http.dzeck` — kolam koneksi HTTP/1.1 keep-alive:
+  `buat_bawaan()`/`buat(konfig)`, `get`/`post`/`minta`
+  memakai ulang socket per host:port (statistik
+  `dibuat`/`dipakai_ulang`/`dibuang`, `dari_kolam` per
+  respons), body Content-Length + chunked didekode,
+  respons sela 1xx dilewati, koneksi basi dicoba ulang
+  sekali untuk metode idempoten. `urai_respons` diekspos
+  untuk tes. http:// polos saja, satu kolam per thread.
+- `orm.dzeck` — ORM/query builder lanjut di atas
+  `db.dzeck`: `model(db, tabel, kolom, kunci)`,
+  `buat_tabel`, `sisip` (id terbukti)/`sisip_banyak`
+  (nilai rata per baris), `cari_id`/`perbarui_id`/
+  `hapus_id`/`semua`/`jumlah`, dan `query()` berantai
+  `pilih`/`dimana`/`atau_dimana`/`dimana_dalam`/
+  `dimana_null`/`dimana_antara`/`gabung`/`gabung_kiri`/
+  `kelompok`/`saring_agregat`/`urut`/`batas`/`geser`
+  lalu `sql()`/`jalankan()`/`pertama()`/`hitung()`/
+  `ada()`/`perbarui()`/`hapus()` (syarat wajib), nilai
+  bertipe `nilai_teks/angka/nyata/bool/null` selalu
+  ter-escape, `transaksi(db, daftar_sql)` terverifikasi
+  commit/rollback. Contoh keempat modul:
+  `examples/jaringan_web.dzeck`, tesnya
+  `sh scripts/jaringan-web-test.sh`, dokumen
+  `docs/JARINGAN_WEB.md`.
 
 - `jembatan.dzeck` — jembatan runtime diperluas:
   `perl_eval`/`perl_eval_arg`/`perl_eval_json`,
@@ -146,6 +193,33 @@ menyebut jalur-jalur itu.
   `tambah_header_keamanan`, `respon_dengan_header`.
   Contoh: `examples/keamanan_web.dzeck`, tesnya
   `sh scripts/keamanan2-test.sh`.
+- `komponen.dzeck` — template komponen bernama/bersarang
+  (`Registri.daftar/render`, `{{kunci}}` ter-escape,
+  `{{{kunci}}}` mentah, `{{slot}}`, `{{>komponen}}` maks 8
+  tingkat) + aksesibilitas situs: `tata_letak` (skip link,
+  landmark header/main/footer, lang/dir), `navigasi`
+  (aria-label + aria-current), `kartu` (article), 
+  `formulir_cari` (role=search), `isian` (label +
+  aria-describedby/aria-invalid), `peringatan` (role=alert),
+  `status` (role=status), `gambar` (alt eksplisit), dan
+  `periksa_html` pemeriksa aksesibilitas heuristik (lang,
+  title, h1 tunggal, main, alt, label input, teks
+  tautan/tombol, tabindex positif; bukan audit WCAG penuh).
+- `i18n.dzeck` — internasionalisasi: `Kamus` terjemahan
+  rantai cadangan persis -> bahasa dasar -> bawaan -> kunci,
+  `tf` penanda {0}/{1}, `tambah_dari_teks` format
+  kunci=nilai, `negosiasi_bahasa` Accept-Language nilai q,
+  `arah` rtl/ltr, `nama_bahasa`, `kategori_jamak`/
+  `bentuk_jamak` one/other, `format_angka` pemisah ribuan
+  setempat.
+- `cari_dok.dzeck` — indeks pencarian dokumentasi:
+  `Indeks.tambah/tambah_markdown`, `cari` berperingkat
+  (judul 5x isi, awalan kata, bonus frasa, kata henti
+  id/en diabaikan) -> `Vec<Hasil{skor,judul,url,cuplikan}>`,
+  `saran` kata mirip, `indeks_json`/`cari_json` untuk
+  situs statis. Alatnya `tools/indeks_dok.dzeck`, contoh
+  gabungan blog+toko+chat `examples/situs_lengkap/`,
+  panduan `docs/SITUS.md`, tes `scripts/situs-test.sh` 38/38.
 - `saluran.dzeck` — channel antar-thread nilai `i64` dengan
   pthread mutex/cond per saluran lewat FFI (mutex global
   builtin tidak cukup): `buat(kapasitas)` (kapasitas > 0
@@ -333,6 +407,52 @@ menyebut jalur-jalur itu.
   mengembalikan metadata ancillary. Contoh gabungan:
   `examples/media.dzeck`; tes dua arah lawan Python:
   `sh scripts/media-test.sh`.
+- `wav.dzeck` — audio WAV baca/tulis murni DZECK di atas
+  `bytes`: `Audio { laju, kanal, bit, format, sampel,
+  sampel_pecahan }` (format 1 PCM 8/16/24/32 bertanda
+  terpusat, format 3 float 32/64), `buat_pcm/
+  buat_pecahan/nada` (sinus PCM16), metode
+  `jumlah_frame/durasi_detik/nilai/nilai_pecahan/puncak`,
+  `baca/baca_berkas` RIFF+RIFX, WAVE_FORMAT_EXTENSIBLE
+  termasuk 24-in-32, chunk asing dilewati, data sebelum
+  fmt/data ganda, ukuran streaming; `buat/
+  buat_ke_berkas` WAV kanonis, sampel luar rentang galat.
+  Belum: mu-law/a-law/ADPCM/MP3-dalam-WAV dan RF64
+  (ditolak jelas), streaming, metadata LIST.
+- `pdf.dzeck` — penulis PDF 1.4 subset di atas
+  `bytes`/`arsip`/`jpeg`/`grafem`: `pembuat()` ->
+  `PembuatPdf`, `atur_judul/atur_penulis` (metadata
+  UTF-16BE Unicode penuh), `halaman_baru(lebar, tinggi)`
+  titik asal kiri-bawah, `teks/teks_tebal/teks_warna/
+  teks_dengan` font standar Type1 Helvetica/Times/
+  Courier, `garis/persegi/lingkaran` (+`_warna`),
+  `gambar_rgb/gambar_abu` FlateDecode, `gambar_jpeg`
+  DCTDecode tanpa decode ulang, `buat()` deterministik
+  + `tulis_ke_berkas`. Batas: teks halaman hanya WinAnsi
+  (di luar itu `false`, tidak ditulis), tanpa font
+  tertanam/metrik, enkripsi, formulir, anotasi, CMYK.
+- `jpeg.dzeck` — decoder JPEG baseline subset di atas
+  `bytes`, hasil `png::Gambar`: `baca/baca_berkas` SOF0/
+  SOF1 Huffman 8 bit, abu/YCbCr/RGB/CMYK-YCCK Adobe,
+  sampling H/V 1..4 (4:4:4/4:2:2/4:2:0/4:1:1),
+  restart marker, scan non-interleaved, kuantisasi
+  8/16 bit, IDCT float separabel, upsampling nearest;
+  `info/info_berkas` ukuran+sampling tanpa dekode
+  (progresif terbaca, `progresif=true`). Belum:
+  progresif/lossless/aritmetik/12 bit (ditolak jelas),
+  encoder, fancy upsampling, EXIF.
+- `grafem.dzeck` — klaster grafem Unicode UAX #29
+  subset: `daftar/jumlah/pada/iris/balik` (bendera RI,
+  emoji ZWJ + modifier kulit, aksen gabungan, keycap,
+  CRLF, Hangul jamo, SpacingMark, konjungsi Indic GB9c,
+  tag subdivisi), `kode_poin/dari_kode_poin/sah_utf8`.
+  Tabel Extend/SpacingMark Unicode 15.0 (Mn+Me/Mc) +
+  pengecualian kurasi. Belum: tabel UAX #29 penuh
+  (Extended_Pictographic per blok, Indic kurasi),
+  normalisasi/case folding/lebar tampilan.
+  Contoh gabungan empat modul di atas:
+  `examples/media2.dzeck`; panduan `docs/MEDIA.md`;
+  tes `sh scripts/media2-test.sh`.
 - `tui.dzeck` — antarmuka terminal layar-penuh di atas
   `terminal`: `mulai()`/`selesai()` layar alternatif +
   sembunyi/tampil kursor (bentuk murni `urutan_*`),

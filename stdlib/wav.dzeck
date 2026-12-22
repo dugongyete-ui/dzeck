@@ -1,0 +1,849 @@
+// stdlib/wav.dzeck — audio WAV (RIFF/WAVE) baca/tulis murni
+// DZECK di atas stdlib::bytes. Tidak ada libsndfile: chunk
+// RIFF, sampel PCM/float, dan IEEE-754 semuanya kode DZECK
+// di berkas ini (extern hanya llrint/sin libm, sama seperti
+// modul lain memakai extern libc).
+//
+//     use stdlib::wav;
+//     fn main() {
+//         // Nada sinus 440 Hz, 1 detik, mono 44100 Hz.
+//         let audio: wav::Audio =
+//             wav::nada(44100, 1, 440.0, 1.0, 0.5);
+//         wav::buat_ke_berkas("nada.wav", &audio);
+//         let baca: wav::HasilAudio =
+//             wav::baca_berkas("nada.wav");
+//         println(to_string(baca.audio.jumlah_frame()));
+//         println(baca.audio.durasi_detik());   // 1
+//     }
+//
+// Representasi:
+// - format 1 = PCM bulat: sampel interleaved per kanal di
+//   `sampel`, bertanda dan terpusat di nol untuk semua bit
+//   depth (8 bit di berkas tak bertanda 0..255 disimpan
+//   sebagai -128..127; 16/24/32 bit apa adanya).
+// - format 3 = IEEE float: sampel di `sampel_pecahan`
+//   (nilai apa adanya, biasanya -1.0..1.0; NaN/Inf dari
+//   berkas dipertahankan). bit = 32 atau 64.
+// - `nilai_pecahan(frame, kanal)` menormalkan keduanya ke
+//   sekitar -1.0..1.0 untuk pemrosesan.
+//
+// Baca (baca/baca_berkas) menerima berkas alat lain:
+// - RIFF little-endian dan RIFX big-endian.
+// - fmt PCM (1), float (3), dan WAVE_FORMAT_EXTENSIBLE
+//   (0xfffe) dengan SubFormat PCM/float, termasuk
+//   validBitsPerSample < container (mis. 24-in-32).
+// - Chunk asing (LIST, fact, bext, JUNK, ...) dilewati,
+//   chunk ganjil berpadding, data boleh sebelum fmt dan
+//   boleh lebih dari satu (digabung), ukuran RIFF/data
+//   0xffffffff ala streaming dibaca sampai ujung berkas.
+//
+// Tulis (buat/buat_ke_berkas): WAV kanonis 44 byte header
+// (fmt 16 byte, satu data, padding bila ganjil), selalu
+// RIFF little-endian. Sampel di luar rentang bit depth
+// adalah galat, bukan dipotong diam-diam.
+//
+// Batas jujur:
+// - Format terkompresi (mu-law 6, a-law 7, ADPCM, MP3
+//   dalam WAV, ...) ditolak dengan galat jelas, tidak
+//   didekode. RF64/ds64 (>4 GiB) juga ditolak jelas.
+// - Semua di memori sekaligus; total sampel dibatasi
+//   268435456. Metadata LIST INFO tidak dikembalikan dan
+//   tidak ditulis; channel mask extensible tidak
+//   dipertahankan (tulis selalu fmt polos).
+
+use stdlib::bytes;
+
+extern "C" {
+    fn llrint(x: f64) -> i64;
+    fn sin(x: f64) -> f64;
+}
+
+pub struct Audio {
+    // Sampel per detik per kanal (mis. 44100).
+    pub laju: i64,
+    pub kanal: i64,
+    // Bit per sampel: PCM 8/16/24/32, float 32/64.
+    pub bit: i64,
+    // 1 = PCM bulat, 3 = IEEE float.
+    pub format: i64,
+    // PCM: frame*kanal nilai bertanda interleaved.
+    pub sampel: Vec<i64>,
+    // Float: frame*kanal nilai interleaved.
+    pub sampel_pecahan: Vec<f64>
+}
+
+pub struct HasilAudio {
+    pub audio: Audio,
+    pub galat: String
+}
+
+fn jumlah_vec(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn jumlah_vec_f64(v: &Vec<f64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn ke_f64(n: i64) -> f64 {
+    return parse_f64(to_string(n)).unwrap_or(0.0);
+}
+
+fn audio_kosong() -> Audio {
+    return Audio {
+        laju: 0, kanal: 0, bit: 0, format: 0,
+        sampel: Vec::new(), sampel_pecahan: Vec::new()
+    };
+}
+
+fn galat_audio(pesan: String) -> HasilAudio {
+    return HasilAudio { audio: audio_kosong(), galat: pesan };
+}
+
+impl Audio {
+    // Jumlah frame (satu frame = satu sampel per kanal).
+    pub fn jumlah_frame(&self) -> i64 {
+        if self.kanal <= 0 {
+            return 0;
+        }
+        if self.format == 3 {
+            return jumlah_vec_f64(&self.sampel_pecahan)
+                / self.kanal;
+        }
+        return jumlah_vec(&self.sampel) / self.kanal;
+    }
+
+    // Durasi dalam detik (0 bila laju tidak sah).
+    pub fn durasi_detik(&self) -> f64 {
+        if self.laju <= 0 {
+            return 0.0;
+        }
+        return ke_f64(self.jumlah_frame())
+            / ke_f64(self.laju);
+    }
+
+    // Sampel PCM mentah frame/kanal; 0 bila di luar rentang
+    // atau format float (pakai nilai_pecahan).
+    pub fn nilai(&self, frame: i64, kanal: i64) -> i64 {
+        if frame < 0 || kanal < 0 || kanal >= self.kanal
+            || frame >= self.jumlah_frame() {
+            return 0;
+        }
+        return self.sampel[frame * self.kanal + kanal];
+    }
+
+    // Sampel ternormalisasi sekitar -1.0..1.0: PCM dibagi
+    // 2^(bit-1), float apa adanya. 0 di luar rentang.
+    pub fn nilai_pecahan(&self, frame: i64, kanal: i64)
+            -> f64 {
+        if frame < 0 || kanal < 0 || kanal >= self.kanal
+            || frame >= self.jumlah_frame() {
+            return 0.0;
+        }
+        let idx: i64 = frame * self.kanal + kanal;
+        if self.format == 3 {
+            return self.sampel_pecahan[idx];
+        }
+        let mut skala: f64 = 128.0;
+        if self.bit == 16 {
+            skala = 32768.0;
+        } else if self.bit == 24 {
+            skala = 8388608.0;
+        } else if self.bit == 32 {
+            skala = 2147483648.0;
+        }
+        return ke_f64(self.sampel[idx]) / skala;
+    }
+
+    // Nilai mutlak ternormalisasi terbesar (0.0 bila kosong;
+    // bisa > 1.0 untuk float yang memang begitu).
+    pub fn puncak(&self) -> f64 {
+        let mut maks: f64 = 0.0;
+        let frame: i64 = self.jumlah_frame();
+        let mut f: i64 = 0;
+        while f < frame {
+            let mut k: i64 = 0;
+            while k < self.kanal {
+                let mut v: f64 = self.nilai_pecahan(f, k);
+                if v < 0.0 {
+                    v = 0.0 - v;
+                }
+                if v > maks {
+                    maks = v;
+                }
+                k = k + 1;
+            }
+            f = f + 1;
+        }
+        return maks;
+    }
+}
+
+// Audio PCM dari daftar sampel interleaved (disalin).
+// Validasi rentang dilakukan buat(), bukan di sini.
+pub fn buat_pcm(laju: i64, kanal: i64, bit: i64,
+        sampel: &Vec<i64>) -> Audio {
+    let mut salin: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    let n: i64 = jumlah_vec(sampel);
+    while i < n {
+        salin.push(sampel[i]);
+        i = i + 1;
+    }
+    return Audio {
+        laju: laju, kanal: kanal, bit: bit, format: 1,
+        sampel: salin, sampel_pecahan: Vec::new()
+    };
+}
+
+// Audio float32 dari daftar sampel interleaved (disalin).
+pub fn buat_pecahan(laju: i64, kanal: i64,
+        sampel: &Vec<f64>) -> Audio {
+    let mut salin: Vec<f64> = Vec::new();
+    let mut i: i64 = 0;
+    let n: i64 = jumlah_vec_f64(sampel);
+    while i < n {
+        salin.push(sampel[i]);
+        i = i + 1;
+    }
+    return Audio {
+        laju: laju, kanal: kanal, bit: 32, format: 3,
+        sampel: Vec::new(), sampel_pecahan: salin
+    };
+}
+
+// Nada sinus PCM16 semua kanal sama. amplitudo dijepit
+// 0.0..1.0; parameter tidak sah menghasilkan audio kosong
+// berformat PCM16 (buat() akan menolaknya dengan galat).
+pub fn nada(laju: i64, kanal: i64, frekuensi: f64,
+        durasi_detik: f64, amplitudo: f64) -> Audio {
+    let mut sampel: Vec<i64> = Vec::new();
+    if laju <= 0 || kanal <= 0 || durasi_detik <= 0.0 {
+        return buat_pcm(laju, kanal, 16, &sampel);
+    }
+    let mut amp: f64 = amplitudo;
+    if amp < 0.0 {
+        amp = 0.0;
+    }
+    if amp > 1.0 {
+        amp = 1.0;
+    }
+    let frame: i64 = llrint(ke_f64(laju) * durasi_detik);
+    let mut f: i64 = 0;
+    while f < frame {
+        let fase: f64 = 6.283185307179586 * frekuensi
+            * ke_f64(f) / ke_f64(laju);
+        let v: i64 = llrint(sin(fase) * amp * 32767.0);
+        let mut k: i64 = 0;
+        while k < kanal {
+            sampel.push(v);
+            k = k + 1;
+        }
+        f = f + 1;
+    }
+    return buat_pcm(laju, kanal, 16, &sampel);
+}
+
+// --- IEEE-754 -------------------------------------------------
+
+// Dekode float dari bit mentah: exp_bit 8/frac 23 (f32)
+// atau exp 11/frac 52 (f64). mantissa = bit pecahan sebagai
+// bilangan bulat (untuk f64 bisa > i64? tidak: 52 bit muat).
+fn float_dari_bit(tanda: i64, eksponen: i64, mantissa: f64,
+        exp_bit: i64, frac_bit: i64) -> f64 {
+    let bias: i64 = (1 * pow2_i64(exp_bit - 1)) - 1;
+    let maks_exp: i64 = pow2_i64(exp_bit) - 1;
+    let mut hasil: f64 = 0.0;
+    if eksponen == maks_exp {
+        if mantissa == 0.0 {
+            hasil = 1.0 / 0.0;
+        } else {
+            hasil = 0.0 / 0.0;
+        }
+    } else if eksponen == 0 {
+        // Subnormal (atau nol): tanpa bit implisit.
+        hasil = mantissa / pow_f64(2.0, ke_f64(frac_bit))
+            * pow_f64(2.0, ke_f64(1 - bias));
+    } else {
+        hasil = (1.0 + mantissa
+                / pow_f64(2.0, ke_f64(frac_bit)))
+            * pow_f64(2.0, ke_f64(eksponen - bias));
+    }
+    if tanda != 0 {
+        return 0.0 - hasil;
+    }
+    return hasil;
+}
+
+fn pow2_i64(n: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        hasil = hasil * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Encode float ke (tanda, eksponen, mantissa bulat) dengan
+// pembulatan ke terdekat (llrint, ties-to-even). Nilai di
+// luar rentang menjadi Inf; terlalu kecil menjadi subnormal
+// atau nol bertanda.
+fn float_ke_bit(x: f64, exp_bit: i64, frac_bit: i64)
+        -> Vec<i64> {
+    let bias: i64 = pow2_i64(exp_bit - 1) - 1;
+    let maks_exp: i64 = pow2_i64(exp_bit) - 1;
+    let mut tanda: i64 = 0;
+    let mut v: f64 = x;
+    if v < 0.0 || (v == 0.0 && 1.0 / v < 0.0) {
+        tanda = 1;
+        v = 0.0 - v;
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    hasil.push(tanda);
+    if v != v {
+        // NaN: eksponen maks, mantissa bit tertinggi.
+        hasil.push(maks_exp);
+        hasil.push(pow2_i64(frac_bit - 1));
+        return hasil;
+    }
+    if v == 0.0 {
+        hasil.push(0);
+        hasil.push(0);
+        return hasil;
+    }
+    // Normalisasi v = m * 2^e dengan m di [1, 2).
+    let mut e: i64 = 0;
+    let mut m: f64 = v;
+    while m >= 2.0 {
+        m = m / 2.0;
+        e = e + 1;
+    }
+    while m < 1.0 {
+        m = m * 2.0;
+        e = e - 1;
+    }
+    if e + bias >= maks_exp {
+        hasil.push(maks_exp);
+        hasil.push(0);
+        return hasil;
+    }
+    if e + bias <= 0 {
+        // Subnormal: geser mantissa ke bawah.
+        let geser: i64 = 1 - bias - e;
+        if geser > frac_bit + 1 {
+            hasil.push(0);
+            hasil.push(0);
+            return hasil;
+        }
+        let mant: i64 = llrint(m
+            * pow_f64(2.0, ke_f64(frac_bit - geser)));
+        if mant >= pow2_i64(frac_bit) {
+            // Membulat naik menjadi normal terkecil.
+            hasil.push(1);
+            hasil.push(0);
+            return hasil;
+        }
+        hasil.push(0);
+        hasil.push(mant);
+        return hasil;
+    }
+    let mut mant: i64 = llrint((m - 1.0)
+        * pow_f64(2.0, ke_f64(frac_bit)));
+    if mant >= pow2_i64(frac_bit) {
+        mant = 0;
+        e = e + 1;
+        if e + bias >= maks_exp {
+            hasil.push(maks_exp);
+            hasil.push(0);
+            return hasil;
+        }
+    }
+    hasil.push(e + bias);
+    hasil.push(mant);
+    return hasil;
+}
+
+// --- Baca ------------------------------------------------------
+
+fn u16(v: &Vec<i64>, pos: i64, besar: bool) -> i64 {
+    if besar {
+        return v[pos] * 256 + v[pos + 1];
+    }
+    return v[pos] + v[pos + 1] * 256;
+}
+
+fn u32(v: &Vec<i64>, pos: i64, besar: bool) -> i64 {
+    if besar {
+        return v[pos] * 16777216 + v[pos + 1] * 65536
+            + v[pos + 2] * 256 + v[pos + 3];
+    }
+    return v[pos] + v[pos + 1] * 256 + v[pos + 2] * 65536
+        + v[pos + 3] * 16777216;
+}
+
+fn id_sama(v: &Vec<i64>, pos: i64, id: String) -> bool {
+    let b: bytes::Bytes = bytes::dari_string(&id);
+    let mut i: i64 = 0;
+    while i < 4 {
+        if v[pos + i] != b.ambil(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Satu sampel PCM bertanda dari container byte di pos,
+// digeser kanan bila valid bit < bit container (24-in-32).
+fn sampel_pcm(v: &Vec<i64>, pos: i64, container: i64,
+        bit: i64, besar: bool) -> i64 {
+    if bit == 8 && container == 1 {
+        return v[pos] - 128;
+    }
+    let mut mentah: i64 = 0;
+    let mut i: i64 = 0;
+    while i < container {
+        let byte: i64 = if besar { v[pos + i] }
+            else { v[pos + container - 1 - i] };
+        mentah = mentah * 256 + byte;
+        i = i + 1;
+    }
+    // Perluas tanda dari bit container.
+    let batas: i64 = pow2_i64(container * 8 - 1);
+    if mentah >= batas {
+        mentah = mentah - batas * 2;
+    }
+    let geser: i64 = container * 8 - bit;
+    if geser > 0 {
+        // Geser kanan aritmetik lewat pembagian lantai.
+        let pembagi: i64 = pow2_i64(geser);
+        if mentah >= 0 {
+            mentah = mentah / pembagi;
+        } else {
+            mentah = 0 - ((0 - mentah + pembagi - 1)
+                / pembagi);
+        }
+    }
+    return mentah;
+}
+
+fn sampel_float(v: &Vec<i64>, pos: i64, container: i64,
+        besar: bool) -> f64 {
+    if container == 4 {
+        let bits: i64 = u32(v, pos, besar);
+        let tanda: i64 = bits / 2147483648;
+        let eksponen: i64 = (bits / 8388608) % 256;
+        let mantissa: i64 = bits % 8388608;
+        return float_dari_bit(tanda, eksponen,
+            ke_f64(mantissa), 8, 23);
+    }
+    // 64 bit: ambil tanda/eksponen/mantissa per potong
+    // supaya tidak perlu i64 64-bit penuh tak bertanda.
+    let mut b: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 8 {
+        if besar {
+            b.push(v[pos + i]);
+        } else {
+            b.push(v[pos + 7 - i]);
+        }
+        i = i + 1;
+    }
+    let tanda: i64 = b[0] / 128;
+    let eksponen: i64 = (b[0] % 128) * 16 + b[1] / 16;
+    let mut mantissa: f64 = ke_f64(b[1] % 16);
+    i = 2;
+    while i < 8 {
+        mantissa = mantissa * 256.0 + ke_f64(b[i]);
+        i = i + 1;
+    }
+    return float_dari_bit(tanda, eksponen, mantissa, 11, 52);
+}
+
+// Baca WAV dari byte di memori.
+pub fn baca(data: &bytes::Bytes) -> HasilAudio {
+    let v: Vec<i64> = data.ke_daftar();
+    let n: i64 = jumlah_vec(&v);
+    if n < 12 {
+        return galat_audio("berkas WAV terlalu pendek ("
+            + to_string(n) + " byte, minimal 12)");
+    }
+    let mut besar: bool = false;
+    if id_sama(&v, 0, "RIFX") {
+        besar = true;
+    } else if id_sama(&v, 0, "RF64") {
+        return galat_audio("WAV RF64/ds64 (>4 GiB) belum "
+            + "didukung; ekspor sebagai RIFF biasa");
+    } else if !id_sama(&v, 0, "RIFF") {
+        return galat_audio("bukan berkas WAV: tanda RIFF "
+            + "tidak ditemukan");
+    }
+    if !id_sama(&v, 8, "WAVE") {
+        return galat_audio("bukan berkas WAV: tanda WAVE "
+            + "tidak ditemukan");
+    }
+    // Pindai chunk: catat fmt pertama dan semua rentang data.
+    let mut fmt_pos: i64 = 0 - 1;
+    let mut fmt_ukuran: i64 = 0;
+    let mut data_rentang: Vec<i64> = Vec::new();
+    let mut pos: i64 = 12;
+    while pos + 8 <= n {
+        let ukuran_mentah: i64 = u32(&v, pos + 4, besar);
+        let mut ukuran: i64 = ukuran_mentah;
+        let isi: i64 = pos + 8;
+        if ukuran_mentah == 4294967295 {
+            // Ukuran streaming: sampai ujung berkas.
+            ukuran = n - isi;
+        }
+        if ukuran < 0 || isi + ukuran > n {
+            return galat_audio("chunk WAV di posisi "
+                + to_string(pos) + " terpotong: mengaku "
+                + to_string(ukuran_mentah) + " byte, sisa "
+                + to_string(n - isi));
+        }
+        if id_sama(&v, pos, "fmt ") {
+            if fmt_pos < 0 {
+                fmt_pos = isi;
+                fmt_ukuran = ukuran;
+            }
+        } else if id_sama(&v, pos, "data") {
+            data_rentang.push(isi);
+            data_rentang.push(ukuran);
+        }
+        // Chunk ganjil berpadding satu byte.
+        pos = isi + ukuran + (ukuran % 2);
+    }
+    if fmt_pos < 0 {
+        return galat_audio("WAV tanpa chunk fmt");
+    }
+    if fmt_ukuran < 16 {
+        return galat_audio("chunk fmt WAV terlalu pendek ("
+            + to_string(fmt_ukuran) + " byte, minimal 16)");
+    }
+    if jumlah_vec(&data_rentang) == 0 {
+        return galat_audio("WAV tanpa chunk data");
+    }
+    let mut format: i64 = u16(&v, fmt_pos, besar);
+    let kanal: i64 = u16(&v, fmt_pos + 2, besar);
+    let laju: i64 = u32(&v, fmt_pos + 4, besar);
+    let block_align: i64 = u16(&v, fmt_pos + 12, besar);
+    let mut bit: i64 = u16(&v, fmt_pos + 14, besar);
+    if format == 65534 {
+        // WAVE_FORMAT_EXTENSIBLE.
+        if fmt_ukuran < 40 {
+            return galat_audio("fmt extensible WAV terlalu "
+                + "pendek (" + to_string(fmt_ukuran)
+                + " byte, minimal 40)");
+        }
+        let valid_bit: i64 = u16(&v, fmt_pos + 18, besar);
+        if valid_bit > 0 {
+            bit = valid_bit;
+        }
+        format = u32(&v, fmt_pos + 24, besar);
+        // Sisa GUID baku KSDATAFORMAT_SUBTYPE_*.
+        let ekor: Vec<i64> = [0, 0, 16, 0, 128, 0, 0, 170,
+            0, 56, 155, 113];
+        let mut i: i64 = 0;
+        while i < 12 {
+            if v[fmt_pos + 28 + i] != ekor[i] {
+                return galat_audio("SubFormat GUID WAV "
+                    + "extensible tidak dikenal");
+            }
+            i = i + 1;
+        }
+    }
+    if format != 1 && format != 3 {
+        return galat_audio("format WAV " + to_string(format)
+            + " belum didukung (hanya PCM=1 dan float=3; "
+            + "mu-law/a-law/ADPCM/MP3 ditolak)");
+    }
+    if kanal < 1 || kanal > 64 {
+        return galat_audio("jumlah kanal WAV tidak sah: "
+            + to_string(kanal));
+    }
+    if laju < 1 || laju > 10000000 {
+        return galat_audio("laju sampel WAV tidak sah: "
+            + to_string(laju));
+    }
+    if format == 1 && bit != 8 && bit != 16 && bit != 24
+            && bit != 32 {
+        return galat_audio("bit depth PCM WAV harus "
+            + "8/16/24/32, dapat " + to_string(bit));
+    }
+    if format == 3 && bit != 32 && bit != 64 {
+        return galat_audio("bit depth float WAV harus "
+            + "32/64, dapat " + to_string(bit));
+    }
+    // Byte container per sampel dari block align bila masuk
+    // akal, selain itu dari bit depth.
+    let mut container: i64 = (bit + 7) / 8;
+    if block_align >= kanal && block_align % kanal == 0 {
+        let calon: i64 = block_align / kanal;
+        if calon >= container && calon <= 8 {
+            container = calon;
+        }
+    }
+    let frame_byte: i64 = container * kanal;
+    let mut total_byte: i64 = 0;
+    let mut r: i64 = 0;
+    while r < jumlah_vec(&data_rentang) {
+        total_byte = total_byte + data_rentang[r + 1];
+        r = r + 2;
+    }
+    if total_byte % frame_byte != 0 {
+        return galat_audio("data WAV " + to_string(total_byte)
+            + " byte bukan kelipatan frame "
+            + to_string(frame_byte) + " byte");
+    }
+    let total_sampel: i64 = total_byte / container;
+    if total_sampel > 268435456 {
+        return galat_audio("WAV melebihi batas 268435456 "
+            + "sampel");
+    }
+    let mut audio: Audio = Audio {
+        laju: laju, kanal: kanal, bit: bit, format: format,
+        sampel: Vec::new(), sampel_pecahan: Vec::new()
+    };
+    r = 0;
+    while r < jumlah_vec(&data_rentang) {
+        let mulai: i64 = data_rentang[r];
+        let panjang: i64 = data_rentang[r + 1];
+        let mut p: i64 = mulai;
+        while p < mulai + panjang {
+            if format == 3 {
+                audio.sampel_pecahan.push(
+                    sampel_float(&v, p, container, besar));
+            } else {
+                audio.sampel.push(sampel_pcm(&v, p,
+                    container, bit, besar));
+            }
+            p = p + container;
+        }
+        r = r + 2;
+    }
+    return HasilAudio { audio: audio, galat: "" };
+}
+
+// Baca WAV dari berkas (galat berkas diteruskan apa adanya).
+pub fn baca_berkas(jalur: String) -> HasilAudio {
+    let hasil: bytes::Hasil = bytes::baca_berkas(jalur);
+    if hasil.galat != "" {
+        return galat_audio(hasil.galat.clone());
+    }
+    return baca(&hasil.data);
+}
+
+// --- Tulis ------------------------------------------------------
+
+fn dorong_teks(b: &mut bytes::Bytes, s: String) {
+    b.push_string(&s);
+}
+
+fn dorong_u16le(b: &mut bytes::Bytes, nilai: i64) {
+    b.push(nilai % 256);
+    b.push((nilai / 256) % 256);
+}
+
+fn dorong_u32le(b: &mut bytes::Bytes, nilai: i64) {
+    let mut v: i64 = nilai;
+    let mut i: i64 = 0;
+    while i < 4 {
+        b.push(v % 256);
+        v = v / 256;
+        i = i + 1;
+    }
+}
+
+fn rentang_pcm(bit: i64) -> Vec<i64> {
+    let mut r: Vec<i64> = Vec::new();
+    if bit == 8 {
+        r.push(0 - 128);
+        r.push(127);
+    } else if bit == 16 {
+        r.push(0 - 32768);
+        r.push(32767);
+    } else if bit == 24 {
+        r.push(0 - 8388608);
+        r.push(8388607);
+    } else {
+        r.push(0 - 2147483648);
+        r.push(2147483647);
+    }
+    return r;
+}
+
+// Buat byte WAV kanonis dari Audio. Sampel PCM di luar
+// rentang bit depth, jumlah sampel bukan kelipatan kanal,
+// atau parameter tidak sah adalah galat Indonesia.
+pub fn buat(audio: &Audio) -> bytes::Hasil {
+    if audio.format != 1 && audio.format != 3 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "format WAV harus 1 (PCM) atau 3 "
+                + "(float), dapat " + to_string(audio.format)
+        };
+    }
+    if audio.kanal < 1 || audio.kanal > 64 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "jumlah kanal WAV tidak sah: "
+                + to_string(audio.kanal)
+        };
+    }
+    if audio.laju < 1 || audio.laju > 10000000 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "laju sampel WAV tidak sah: "
+                + to_string(audio.laju)
+        };
+    }
+    if audio.format == 1 && audio.bit != 8 && audio.bit != 16
+            && audio.bit != 24 && audio.bit != 32 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "bit depth PCM WAV harus 8/16/24/32, "
+                + "dapat " + to_string(audio.bit)
+        };
+    }
+    if audio.format == 3 && audio.bit != 32
+            && audio.bit != 64 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "bit depth float WAV harus 32/64, dapat "
+                + to_string(audio.bit)
+        };
+    }
+    let total: i64 = if audio.format == 3 {
+        jumlah_vec_f64(&audio.sampel_pecahan)
+    } else {
+        jumlah_vec(&audio.sampel)
+    };
+    if total % audio.kanal != 0 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "jumlah sampel WAV " + to_string(total)
+                + " bukan kelipatan kanal "
+                + to_string(audio.kanal)
+        };
+    }
+    if total > 268435456 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "WAV melebihi batas 268435456 sampel"
+        };
+    }
+    let container: i64 = audio.bit / 8;
+    let data_byte: i64 = total * container;
+    if data_byte > 4294967250 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "data WAV melebihi batas RIFF 4 GiB"
+        };
+    }
+    let mut isi: bytes::Bytes = bytes::baru();
+    let mut i: i64 = 0;
+    if audio.format == 1 {
+        let rentang: Vec<i64> = rentang_pcm(audio.bit);
+        while i < total {
+            let s: i64 = audio.sampel[i];
+            if s < rentang[0] || s > rentang[1] {
+                return bytes::Hasil {
+                    data: bytes::baru(),
+                    galat: "sampel PCM ke-" + to_string(i)
+                        + " bernilai " + to_string(s)
+                        + " di luar rentang "
+                        + to_string(audio.bit) + " bit ("
+                        + to_string(rentang[0]) + ".."
+                        + to_string(rentang[1]) + ")"
+                };
+            }
+            let mut mentah: i64 = s;
+            if audio.bit == 8 {
+                mentah = s + 128;
+            } else if mentah < 0 {
+                mentah = mentah + pow2_i64(audio.bit);
+            }
+            let mut b: i64 = 0;
+            while b < container {
+                isi.push(mentah % 256);
+                mentah = mentah / 256;
+                b = b + 1;
+            }
+            i = i + 1;
+        }
+    } else {
+        let exp_bit: i64 = if audio.bit == 32 { 8 }
+            else { 11 };
+        let frac_bit: i64 = if audio.bit == 32 { 23 }
+            else { 52 };
+        while i < total {
+            let bagian: Vec<i64> = float_ke_bit(
+                audio.sampel_pecahan[i], exp_bit, frac_bit);
+            // Rakit bit: tanda|eksponen|mantissa, LE.
+            let mut sisa_mantissa: i64 = bagian[2];
+            let mut b: i64 = 0;
+            // Byte rendah murni mantissa dulu.
+            let byte_mantissa_penuh: i64 = frac_bit / 8;
+            while b < byte_mantissa_penuh {
+                isi.push(sisa_mantissa % 256);
+                sisa_mantissa = sisa_mantissa / 256;
+                b = b + 1;
+            }
+            // Byte campuran mantissa+eksponen, lalu sisanya.
+            let bit_sisa: i64 = frac_bit % 8;
+            let mut campuran: i64 = sisa_mantissa
+                + (bagian[1] % pow2_i64(8 - bit_sisa))
+                    * pow2_i64(bit_sisa);
+            isi.push(campuran % 256);
+            campuran = bagian[1] / pow2_i64(8 - bit_sisa)
+                + bagian[0] * pow2_i64(exp_bit - (8 - bit_sisa));
+            isi.push(campuran % 256);
+            i = i + 1;
+        }
+    }
+    let pad: i64 = data_byte % 2;
+    let mut hasil: bytes::Bytes = bytes::baru();
+    dorong_teks(&mut hasil, "RIFF");
+    dorong_u32le(&mut hasil, 36 + data_byte + pad);
+    dorong_teks(&mut hasil, "WAVE");
+    dorong_teks(&mut hasil, "fmt ");
+    dorong_u32le(&mut hasil, 16);
+    dorong_u16le(&mut hasil, audio.format);
+    dorong_u16le(&mut hasil, audio.kanal);
+    dorong_u32le(&mut hasil, audio.laju);
+    dorong_u32le(&mut hasil,
+        audio.laju * audio.kanal * container);
+    dorong_u16le(&mut hasil, audio.kanal * container);
+    dorong_u16le(&mut hasil, audio.bit);
+    dorong_teks(&mut hasil, "data");
+    dorong_u32le(&mut hasil, data_byte);
+    hasil.push_bytes(&isi);
+    if pad == 1 {
+        hasil.push(0);
+    }
+    return bytes::Hasil { data: hasil, galat: "" };
+}
+
+// Buat WAV lalu tulis ke berkas. true hanya bila buat dan
+// tulis sama-sama berhasil; pakai buat() bila pesan galat
+// rinci dibutuhkan.
+pub fn buat_ke_berkas(jalur: String, audio: &Audio) -> bool {
+    let hasil: bytes::Hasil = buat(audio);
+    if hasil.galat != "" {
+        return false;
+    }
+    return hasil.data.tulis_ke_berkas(jalur);
+}

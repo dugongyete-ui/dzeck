@@ -4,6 +4,192 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — integrasi akhir empat batch sesudah 2.2.0
+
+### Diperbaiki
+
+- Bug negasi uner float di selfhost: `-0.25` dan `-x`
+  (x: f64) menghasilkan -16 karena codegen mengeluarkan
+  `neg rax` integer pada bit f64. Kini negasi f32/f64
+  membalik bit tanda
+  (`xor rax, QWORD PTR [rip+.Lfloat_sign]`), sehingga
+  -0.25, -x, -(-x), -0.0 (1.0/-0.0 = -inf), dan f32
+  benar; negasi i64/i128 tidak berubah. Tes regresi
+  ditambah ke `scripts/bahasa-baru-test.sh`
+  (29 -> 31 pemeriksaan: program regresi + assembly
+  wajib xor mask tanda).
+
+### Diverifikasi (integrasi bahasa + media2 + jaringan + situs)
+
+- Semua `scripts/*-test.sh` (36 skrip) +
+  `scripts/lsp-test.py` dijalankan dengan
+  `DZECK_TANPA_CACHE=1`, semua exit 0 tanpa regresi
+  antar batch: async 4/4, backend-produksi 17/17,
+  backend 12/12, backend2 15/15, bahasa-baru 31/31,
+  bootstrap gen1=gen2 identik, cli 35/35, data-biner
+  132/132, ekosistem 23/23, installer 8/8 (offline),
+  jaringan-web 75/75 (mock lokal), keamanan 41/41,
+  keamanan2 15/15, keandalan-registry 25/25,
+  kematangan2 15/15, kematangan3 28/28, kerangka
+  19/19, media 86/86, media2 78/78, oauth-github
+  13/13 (mock lokal), paritas 39/39, produksi2 49/49,
+  proxy-https 5/5, registry 15/15, situs 38/38,
+  stdlib2 102/102, support-all 24/24, support-all2
+  19/19, target-native 14/14, target 20/20, toko
+  22/22, tools-produksi 52/52, tools2 48/48, tui
+  24/24, webapi 109/109 (mock DB lokal), website OK,
+  lsp 50/50 — 1.302 pemeriksaan bernama lulus,
+  ditambah bukti bootstrap dan website. (Putaran
+  berurutan pertama terputus restart layanan VM saat
+  webapi-test; webapi/website/lsp dan skrip yang
+  ringkasannya belum tercatat dijalankan ulang sampai
+  exit 0, jadi tidak ada skrip yang hanya diklaim.)
+- Bibit dibangun ulang karena compiler berubah:
+  bibit lama mengompilasi sumber baru (gen1), gen1
+  mengompilasi sumber yang sama (gen2), binary dan
+  assembly gen1/gen2 identik byte-per-byte
+  (`dzeckc-dzeck` 927.336 byte, `aa9ea92c...` ->
+  `f0a0ff53...`, assembly 4.403.464 byte); rantai gen2
+  membangun ulang `asm-dzeck`/`link-dzeck` identik
+  dengan bibit sebelumnya. `bootstrap/SHA256SUMS`
+  diperbarui, `sha256sum -c` cocok ketiganya.
+- `docs/FASE_100.md` dihitung ulang dari tabel (grep
+  baris status): 68 selesai sebagian, 25 belum, 7
+  butuh perangkat dari 100 (naik dari 66/27/7 di
+  2.2.0 lewat fase 9 makro + 11 operator overload);
+  baris 32/33/40/41/42/96 diperbarui dengan bukti
+  batch jaringan/situs dan sisa jujurnya. Belum
+  push/CI/unggah saat catatan ini ditulis.
+
+## [Belum dirilis] — batch bahasa
+
+- Makro deklaratif sederhana `makro nama(p) { ekspresi }`
+  dipanggil `nama!(arg)`: substitusi token berkurung,
+  higiene nama lokal let/for di badan, makro bersarang,
+  definisi bebas urutan dalam satu berkas, batas ekspansi
+  64, galat E0219 berbahasa Indonesia. Batas: tidak
+  diekspor antar-modul, badan satu ekspresi.
+- Operator overload terbatas lewat metode bernama
+  Indonesia pada impl biasa/trait (tambah/kurang/kali/
+  bagi/sisa/sama/kurang_dari/kurang_sama/lebih_dari/
+  lebih_sama/negasi/ambil/taruh); `!=` dari `sama`,
+  `+=` dsb. lewat desugar, petunjuk metode pada galat
+  E0205 bila metode belum didefinisikan.
+- Atribut item `#[...]`: `cfg` (target/bukan/semua/
+  salah_satu), `turunan(Sama, Debug)` pada struct,
+  `usang("pesan")` (peringatan kompilasi), dan
+  `sebaris`/`uji`/`izinkan` tercatat; atribut asing atau
+  salah tempat ditolak E0220.
+- Unicode: escape string/char dan literal char
+  non-ASCII diperbaiki (sebelumnya escape rusak diam-diam
+  dan char non-ASCII bernilai 0), builtin
+  `char_ke_kode`/`kode_ke_char`, klaster grafem
+  `stdlib::grafem` subset UAX #29.
+- Contoh `examples/bahasa_baru.dzeck`, tes
+  `scripts/bahasa-baru-test.sh` 29/29 saat batch ini
+  (31/31 sesudah tes regresi negasi uner f64 ditambah
+  pada integrasi akhir), panduan di `docs/GRAMMAR.md`
+  bagian batch bahasa, bibit bootstrap dibangun ulang
+  (gen1=gen2 identik byte-per-byte). Belum push/CI saat
+  catatan ini ditulis.
+
+## [Belum dirilis] — batch situs/contoh
+
+- Situs/contoh: `stdlib/komponen.dzeck` template komponen
+  bernama/bersarang + pembantu aksesibilitas ARIA/semantik
+  (tata letak skip-link/landmark, navigasi aria-current,
+  isian berlabel, role search/status/alert) + `periksa_html`
+  heuristik; halaman galat/redirect kerangka kini semantik
+  (main+h1+role=alert). `stdlib/i18n.dzeck` kamus cadangan,
+  negosiasi Accept-Language, jamak, arah, format angka.
+  `stdlib/cari_dok.dzeck` indeks pencarian dokumentasi
+  berperingkat + JSON + saran; `tools/indeks_dok.dzeck`
+  membangkitkan `docs/indeks-cari.json` (27 halaman) yang
+  dimuat pencarian `docs/index.html` (landmark/skip-link/
+  aria-live). Contoh `examples/situs_lengkap/` blog +
+  ecommerce + chat + pencarian docs satu binary (CSRF,
+  i18n id/en, SQLite). Panduan `docs/SITUS.md`, tes
+  `scripts/situs-test.sh` 38/38 (30 cek logika di dalamnya).
+  Compiler tidak berubah; belum push/CI saat catatan ini
+  ditulis.
+
+## [Belum dirilis] — batch jaringan/web
+
+- `stdlib/dns.dzeck` — klien DNS RFC 1035 murni DZECK
+  (UDP, respons TC diulang lewat TCP): `tanya`/
+  `tanya_nama`/`cari_a`/`server_bawaan` (dari
+  `/etc/resolv.conf`), rekaman A/AAAA/NS/CNAME/PTR/MX/
+  TXT/SOA/SRV terformat (tipe lain hex RDATA), pointer
+  kompresi diurai, NXDOMAIN sebagai rcode bukan galat
+  transport. Tanpa DNSSEC/EDNS0/DoH/DoT/cache; nama
+  ASCII/punycode saja, server IPv4.
+- `stdlib/ws_klien.dzeck` — klien WebSocket RFC 6455
+  pasangan server `stdlib::ws`: handshake terverifikasi
+  (101 + `Sec-WebSocket-Accept` dihitung ulang, kunci
+  acak getrandom), frame keluar selalu bermask,
+  `kirim_teks`/`kirim_biner` (NUL utuh)/`ping`,
+  `terima()` merangkai fragmentasi dan membalas ping
+  otomatis, close server jadi pesan `tutup` berkode.
+  `ws://` polos saja (`wss://` ditolak galat jelas),
+  tanpa ekstensi/subprotokol, payload maks 16 MiB.
+- `stdlib/kolam_http.dzeck` — kolam koneksi HTTP/1.1
+  keep-alive per host:port (statistik dibuat/dipakai
+  ulang/dibuang, `dari_kolam` per respons), body
+  Content-Length + chunked + trailer, respons sela 1xx
+  dilewati, koneksi basi dicoba ulang sekali untuk
+  metode idempoten (POST/PATCH galat jelas). `http://`
+  polos saja, tanpa pipelining/redirect/proxy, satu
+  kolam per thread.
+- `stdlib/orm.dzeck` — ORM/query builder lanjut di atas
+  `stdlib::db`: model `buat_tabel`/`sisip` (id
+  terbukti)/`sisip_banyak`/`cari_id`/`perbarui_id`/
+  `hapus_id`, query berantai `pilih`/`dimana`/
+  `dimana_dalam`/`dimana_antara`/`gabung`/`gabung_kiri`/
+  `kelompok`/`saring_agregat`/`urut`/`batas`/`geser`
+  lalu `jalankan`/`pertama`/`hitung`/`ada`/`perbarui`/
+  `hapus` (syarat wajib), nilai bertipe selalu
+  ter-escape, `transaksi` commit/rollback terverifikasi.
+  Batas warisan db: hasil baris teks `kolom|kolom`.
+- Contoh `examples/jaringan_web.dzeck`, panduan
+  `docs/JARINGAN_WEB.md`, tes lawan mock lokal
+  `scripts/mock-jaringan.py` + interop server DZECK
+  `scripts/jaringan-web-test.sh` 75/75. Compiler tidak
+  berubah; belum push/CI saat catatan ini ditulis.
+
+## [Belum dirilis]
+
+### Ditambah (media2 WAV/PDF/JPEG/grafem)
+
+- `stdlib/wav.dzeck` — WAV baca/tulis murni DZECK: PCM
+  8/16/24/32 + IEEE float 32/64, RIFF/RIFX,
+  WAVE_FORMAT_EXTENSIBLE (24-in-32), chunk asing/data
+  sebelum fmt/data ganda/ukuran streaming, `nada()`
+  sinus, sampel luar rentang galat Indonesia. Mu-law/
+  a-law/ADPCM/RF64 ditolak jelas.
+- `stdlib/pdf.dzeck` — penulis PDF 1.4 subset: banyak
+  halaman, teks font standar Type1 WinAnsi (di luar
+  WinAnsi `false`, tidak ditulis diam-diam), warna,
+  garis/persegi/lingkaran, gambar RGB/abu FlateDecode
+  dan JPEG DCTDecode tertanam, metadata judul/penulis
+  UTF-16BE, keluaran deterministik. Tanpa font
+  tertanam, enkripsi, formulir, anotasi.
+- `stdlib/jpeg.dzeck` — decoder JPEG baseline subset
+  (hasil `png::Gambar`): SOF0/SOF1 Huffman 8 bit,
+  abu/YCbCr/RGB/CMYK-YCCK, sampling 4:4:4/4:2:2/4:2:0/
+  4:1:1, restart marker, IDCT float, upsampling
+  nearest; `info()` termasuk progresif. Progresif/
+  lossless/aritmetik/12 bit ditolak jelas; tanpa
+  encoder.
+- `stdlib/grafem.dzeck` — klaster grafem Unicode
+  UAX #29 subset (`daftar/jumlah/pada/iris/balik`,
+  tabel Unicode 15.0 + kurasi): bendera, emoji ZWJ,
+  aksen gabungan, Hangul, konjungsi Indic. Bukan tabel
+  penuh/normalisasi/case folding.
+- Contoh `examples/media2.dzeck`, panduan
+  `docs/MEDIA.md`, tes `scripts/media2-test.sh` 78/78
+  (dua arah lawan Python stdlib, fixture JPEG PIL,
+  pdfinfo/pdftotext/pdfimages). Compiler tidak berubah.
+
 ## [2.2.0] — 2026-12-22
 
 Naik minor dari 2.1.0 karena Batch A-E menambah fitur

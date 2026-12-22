@@ -1,0 +1,862 @@
+// stdlib/pdf.dzeck — penulis PDF 1.4 subset murni DZECK di
+// atas stdlib::bytes/arsip (FlateDecode) + jpeg (gambar
+// DCTDecode) + grafem (code point metadata). Tidak ada
+// libharu/reportlab: objek, xref, dan content stream
+// semuanya kode DZECK di berkas ini.
+//
+//     use stdlib::pdf;
+//     fn main() {
+//         let mut dok: pdf::PembuatPdf = pdf::pembuat();
+//         dok.atur_judul("Laporan DZECK");
+//         dok.atur_penulis("dzeck");
+//         let hal: i64 = dok.halaman_baru(595.0, 842.0);
+//         dok.teks_tebal(hal, 56.0, 780.0, 20.0,
+//             "Halo PDF dari DZECK");
+//         dok.teks(hal, 56.0, 750.0, 12.0,
+//             "Baris pertama.\nBaris kedua.");
+//         dok.persegi_warna(hal, 56.0, 680.0, 200.0, 40.0,
+//             0.2, 0.4, 0.9, true);
+//         dok.tulis_ke_berkas("laporan.pdf");
+//     }
+//
+// Koordinat titik PDF (1/72 inci), asal kiri-bawah, y ke
+// atas — sama seperti PDF mentah. A4 = 595x842, Letter =
+// 612x792. teks() menaruh baseline di y; "\n" membuat
+// baris berikutnya 1.2*ukuran di bawahnya.
+//
+// Yang bisa: banyak halaman ukuran bebas, teks font
+// standar Type1 (Helvetica/Times/Courier + tebal/miring,
+// tanpa font tertanam), warna RGB, garis, persegi,
+// lingkaran (kurva Bezier), gambar RGB mentah
+// (FlateDecode) dan JPEG langsung tanpa decode ulang
+// (DCTDecode, abu/RGB), metadata judul/penulis Unicode
+// penuh (UTF-16BE), content stream terkompresi, xref
+// klasik. Keluaran deterministik: tanpa tanggal/ID acak,
+// masukan sama menghasilkan byte sama.
+//
+// Batas jujur:
+// - Teks halaman hanya WinAnsi (Latin-1 + tanda baca
+//   Windows-1252 seperti € “ ” — •): karakter di luar itu
+//   (emoji, CJK, Arab, aksen gabungan) membuat teks()
+//   mengembalikan false dan tidak menulis apa pun, bukan
+//   diganti diam-diam. Metadata judul/penulis tidak
+//   terbatas ini. Tidak ada font tertanam/subset, tidak
+//   ada shaping RTL/bidi, lebar teks tidak diukur modul
+//   ini (tidak ada metrik font).
+// - Bukan pembaca PDF, tidak ada enkripsi, tanda tangan,
+//   formulir, anotasi/tautan, transparansi, atau gambar
+//   CMYK. Semua di memori sekaligus.
+
+use stdlib::bytes;
+use stdlib::arsip;
+use stdlib::jpeg;
+use stdlib::grafem;
+
+extern "C" {
+    fn llrint(x: f64) -> i64;
+}
+
+pub struct PembuatPdf {
+    pub judul: String,
+    pub penulis: String,
+    lebar: Vec<f64>,
+    tinggi: Vec<f64>,
+    isi: Vec<String>,
+    font_dipakai: Vec<i64>,
+    // Gambar disimpan hex internal (Vec<Bytes> tidak ada).
+    gambar_hex: Vec<String>,
+    gambar_lebar: Vec<i64>,
+    gambar_tinggi: Vec<i64>,
+    gambar_kanal: Vec<i64>,
+    // 1 = JPEG DCTDecode, 0 = RGB mentah FlateDecode.
+    gambar_jpeg: Vec<i64>,
+    gambar_halaman: Vec<i64>
+}
+
+fn jumlah_i64(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn jumlah_f64(v: &Vec<f64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn jumlah_str(v: &Vec<String>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn sah_angka(x: f64) -> bool {
+    // Bukan NaN, tidak raksasa.
+    return x == x && x < 1000000000000.0
+        && x > 0.0 - 1000000000000.0;
+}
+
+fn sah_warna(r: f64, g: f64, b: f64) -> bool {
+    return r >= 0.0 && r <= 1.0 && g >= 0.0 && g <= 1.0
+        && b >= 0.0 && b <= 1.0;
+}
+
+// Angka PDF: bulatkan 2 desimal, tanpa nol ekor.
+// 595.0 -> "595", 0.5 -> "0.5", 12.345 -> "12.35" (llrint).
+fn format_angka(x: f64) -> String {
+    let mut n: i64 = llrint(x * 100.0);
+    let mut tanda: String = "";
+    if n < 0 {
+        tanda = "-";
+        n = 0 - n;
+    }
+    let bulat: i64 = n / 100;
+    let pecahan: i64 = n % 100;
+    if pecahan == 0 {
+        return tanda + to_string(bulat);
+    }
+    if pecahan % 10 == 0 {
+        return tanda + to_string(bulat) + "."
+            + to_string(pecahan / 10);
+    }
+    if pecahan < 10 {
+        return tanda + to_string(bulat) + ".0"
+            + to_string(pecahan);
+    }
+    return tanda + to_string(bulat) + "."
+        + to_string(pecahan);
+}
+
+fn nama_font(idx: i64) -> String {
+    if idx == 0 { return "Helvetica"; }
+    if idx == 1 { return "Helvetica-Bold"; }
+    if idx == 2 { return "Helvetica-Oblique"; }
+    if idx == 3 { return "Helvetica-BoldOblique"; }
+    if idx == 4 { return "Times-Roman"; }
+    if idx == 5 { return "Times-Bold"; }
+    if idx == 6 { return "Times-Italic"; }
+    if idx == 7 { return "Courier"; }
+    return "Courier-Bold";
+}
+
+fn indeks_font(nama: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < 9 {
+        if nama_font(i) == nama {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Byte WinAnsi untuk code point, -1 bila tidak terwakili.
+fn byte_winansi(cp: i64) -> i64 {
+    if cp >= 32 && cp <= 126 {
+        return cp;
+    }
+    if cp >= 160 && cp <= 255 {
+        return cp;
+    }
+    if cp == 0x20AC { return 128; }
+    if cp == 0x201A { return 130; }
+    if cp == 0x0192 { return 131; }
+    if cp == 0x201E { return 132; }
+    if cp == 0x2026 { return 133; }
+    if cp == 0x2020 { return 134; }
+    if cp == 0x2021 { return 135; }
+    if cp == 0x02C6 { return 136; }
+    if cp == 0x2030 { return 137; }
+    if cp == 0x0160 { return 138; }
+    if cp == 0x2039 { return 139; }
+    if cp == 0x0152 { return 140; }
+    if cp == 0x017D { return 142; }
+    if cp == 0x2018 { return 145; }
+    if cp == 0x2019 { return 146; }
+    if cp == 0x201C { return 147; }
+    if cp == 0x201D { return 148; }
+    if cp == 0x2022 { return 149; }
+    if cp == 0x2013 { return 150; }
+    if cp == 0x2014 { return 151; }
+    if cp == 0x02DC { return 152; }
+    if cp == 0x2122 { return 153; }
+    if cp == 0x0161 { return 154; }
+    if cp == 0x203A { return 155; }
+    if cp == 0x0153 { return 156; }
+    if cp == 0x017E { return 158; }
+    if cp == 0x0178 { return 159; }
+    return 0 - 1;
+}
+
+// Satu baris teks -> literal string PDF "(...)" ter-escape,
+// atau "" bila ada karakter di luar WinAnsi. Tab menjadi
+// spasi.
+fn literal_teks(baris: String) -> String {
+    let kode: Vec<i64> = grafem::kode_poin(&baris);
+    let mut hasil: String = "(";
+    let mut i: i64 = 0;
+    while i < jumlah_i64(&kode) {
+        let mut cp: i64 = kode[i];
+        if cp == 9 {
+            cp = 32;
+        }
+        let b: i64 = byte_winansi(cp);
+        if b < 0 {
+            return "";
+        }
+        if b == 40 || b == 41 || b == 92 {
+            hasil.push_str("\\");
+            hasil.push_str(grafem::dari_kode_poin(b));
+        } else if b < 32 || b > 126 {
+            // Oktal tiga digit.
+            hasil.push_str("\\");
+            hasil.push_str(to_string(b / 64));
+            hasil.push_str(to_string((b / 8) % 8));
+            hasil.push_str(to_string(b % 8));
+        } else {
+            hasil.push_str(grafem::dari_kode_poin(b));
+        }
+        i = i + 1;
+    }
+    hasil.push_str(")");
+    return hasil;
+}
+
+// Metadata -> hex UTF-16BE dengan BOM: <FEFF...>.
+fn hex_utf16(s: &String) -> String {
+    let kode: Vec<i64> = grafem::kode_poin(s);
+    let digit: String = "0123456789ABCDEF";
+    let ds: Vec<char> = chars(digit);
+    let mut hasil: String = "<FEFF";
+    let mut i: i64 = 0;
+    while i < jumlah_i64(&kode) {
+        let mut cp: i64 = kode[i];
+        if cp < 0 {
+            cp = 0xFFFD;
+        }
+        if cp > 0xFFFF {
+            let sisa: i64 = cp - 0x10000;
+            let tinggi: i64 = 0xD800 + sisa / 1024;
+            let rendah: i64 = 0xDC00 + sisa % 1024;
+            hasil.push_str(hex4(tinggi, &ds));
+            hasil.push_str(hex4(rendah, &ds));
+        } else {
+            hasil.push_str(hex4(cp, &ds));
+        }
+        i = i + 1;
+    }
+    hasil.push_str(">");
+    return hasil;
+}
+
+fn hex4(nilai: i64, ds: &Vec<char>) -> String {
+    let mut hasil: String = "";
+    hasil.push_str(to_string(ds[(nilai / 4096) % 16]));
+    hasil.push_str(to_string(ds[(nilai / 256) % 16]));
+    hasil.push_str(to_string(ds[(nilai / 16) % 16]));
+    hasil.push_str(to_string(ds[nilai % 16]));
+    return hasil;
+}
+
+// Pembuat PDF kosong.
+pub fn pembuat() -> PembuatPdf {
+    let mut font: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 9 {
+        font.push(0);
+        i = i + 1;
+    }
+    return PembuatPdf {
+        judul: "", penulis: "",
+        lebar: Vec::new(), tinggi: Vec::new(),
+        isi: Vec::new(), font_dipakai: font,
+        gambar_hex: Vec::new(), gambar_lebar: Vec::new(),
+        gambar_tinggi: Vec::new(), gambar_kanal: Vec::new(),
+        gambar_jpeg: Vec::new(), gambar_halaman: Vec::new()
+    };
+}
+
+impl PembuatPdf {
+    pub fn atur_judul(&mut self, judul: String) {
+        self.judul = judul;
+    }
+
+    pub fn atur_penulis(&mut self, penulis: String) {
+        self.penulis = penulis;
+    }
+
+    pub fn jumlah_halaman(&self) -> i64 {
+        return jumlah_f64(&self.lebar);
+    }
+
+    // Halaman baru lebar x tinggi titik; indeks halaman,
+    // atau -1 bila ukuran tidak sah.
+    pub fn halaman_baru(&mut self, lebar: f64, tinggi: f64)
+            -> i64 {
+        if !sah_angka(lebar) || !sah_angka(tinggi)
+                || lebar <= 0.0 || tinggi <= 0.0 {
+            return 0 - 1;
+        }
+        self.lebar.push(lebar);
+        self.tinggi.push(tinggi);
+        self.isi.push("");
+        return self.jumlah_halaman() - 1;
+    }
+
+    fn halaman_sah(&self, hal: i64) -> bool {
+        return hal >= 0 && hal < self.jumlah_halaman();
+    }
+
+    fn tambah_isi(&mut self, hal: i64, op: String) {
+        self.isi[hal] = self.isi[hal].clone() + op;
+    }
+
+    // Teks dengan font bernama + warna. false (tanpa
+    // menulis apa pun) bila halaman/font/ukuran/warna
+    // tidak sah atau teks di luar WinAnsi.
+    pub fn teks_dengan(&mut self, hal: i64, x: f64, y: f64,
+            ukuran: f64, font: String, r: f64, g: f64,
+            b: f64, teks: String) -> bool {
+        let idx_font: i64 = indeks_font(font);
+        if !self.halaman_sah(hal) || idx_font < 0
+                || !sah_angka(x) || !sah_angka(y)
+                || !sah_angka(ukuran) || ukuran <= 0.0
+                || !sah_warna(r, g, b) {
+            return false;
+        }
+        // Pecah baris di \n (buang \r), validasi semua dulu.
+        let kode: Vec<i64> = grafem::kode_poin(&teks);
+        let mut baris_semua: Vec<String> = Vec::new();
+        let mut baris: String = "";
+        let mut i: i64 = 0;
+        while i < jumlah_i64(&kode) {
+            let cp: i64 = kode[i];
+            if cp == 10 {
+                baris_semua.push(baris);
+                baris = "";
+            } else if cp != 13 {
+                if cp < 0 {
+                    return false;
+                }
+                baris.push_str(grafem::dari_kode_poin(cp));
+            }
+            i = i + 1;
+        }
+        baris_semua.push(baris);
+        let mut op: String = "BT /F"
+            + to_string(idx_font + 1) + " "
+            + format_angka(ukuran) + " Tf "
+            + format_angka(r) + " " + format_angka(g) + " "
+            + format_angka(b) + " rg "
+            + format_angka(ukuran * 1.2) + " TL 1 0 0 1 "
+            + format_angka(x) + " " + format_angka(y)
+            + " Tm ";
+        i = 0;
+        while i < jumlah_str(&baris_semua) {
+            let literal: String = literal_teks(
+                baris_semua[i].clone());
+            if literal == "" {
+                return false;
+            }
+            if i > 0 {
+                op.push_str("T* ");
+            }
+            op.push_str(literal);
+            op.push_str(" Tj ");
+            i = i + 1;
+        }
+        op.push_str("ET\n");
+        self.font_dipakai[idx_font] = 1;
+        self.tambah_isi(hal, op);
+        return true;
+    }
+
+    // Teks Helvetica hitam.
+    pub fn teks(&mut self, hal: i64, x: f64, y: f64,
+            ukuran: f64, teks: String) -> bool {
+        return self.teks_dengan(hal, x, y, ukuran,
+            "Helvetica", 0.0, 0.0, 0.0, teks);
+    }
+
+    // Teks Helvetica-Bold hitam.
+    pub fn teks_tebal(&mut self, hal: i64, x: f64, y: f64,
+            ukuran: f64, teks: String) -> bool {
+        return self.teks_dengan(hal, x, y, ukuran,
+            "Helvetica-Bold", 0.0, 0.0, 0.0, teks);
+    }
+
+    // Teks Helvetica berwarna RGB 0..1.
+    pub fn teks_warna(&mut self, hal: i64, x: f64, y: f64,
+            ukuran: f64, r: f64, g: f64, b: f64,
+            teks: String) -> bool {
+        return self.teks_dengan(hal, x, y, ukuran,
+            "Helvetica", r, g, b, teks);
+    }
+
+    // Garis berwarna dengan tebal titik.
+    pub fn garis_warna(&mut self, hal: i64, x1: f64,
+            y1: f64, x2: f64, y2: f64, tebal: f64,
+            r: f64, g: f64, b: f64) -> bool {
+        if !self.halaman_sah(hal) || !sah_angka(x1)
+                || !sah_angka(y1) || !sah_angka(x2)
+                || !sah_angka(y2) || !sah_angka(tebal)
+                || tebal < 0.0 || !sah_warna(r, g, b) {
+            return false;
+        }
+        let op: String = format_angka(tebal) + " w "
+            + format_angka(r) + " " + format_angka(g) + " "
+            + format_angka(b) + " RG " + format_angka(x1)
+            + " " + format_angka(y1) + " m "
+            + format_angka(x2) + " " + format_angka(y2)
+            + " l S\n";
+        self.tambah_isi(hal, op);
+        return true;
+    }
+
+    // Garis hitam.
+    pub fn garis(&mut self, hal: i64, x1: f64, y1: f64,
+            x2: f64, y2: f64, tebal: f64) -> bool {
+        return self.garis_warna(hal, x1, y1, x2, y2, tebal,
+            0.0, 0.0, 0.0);
+    }
+
+    // Persegi berwarna; isi=true diisi, false garis tepi
+    // 1 titik. (x, y) sudut kiri-bawah.
+    pub fn persegi_warna(&mut self, hal: i64, x: f64,
+            y: f64, lebar: f64, tinggi: f64, r: f64,
+            g: f64, b: f64, isi: bool) -> bool {
+        if !self.halaman_sah(hal) || !sah_angka(x)
+                || !sah_angka(y) || !sah_angka(lebar)
+                || !sah_angka(tinggi)
+                || !sah_warna(r, g, b) {
+            return false;
+        }
+        let mut op: String = format_angka(r) + " "
+            + format_angka(g) + " " + format_angka(b);
+        if isi {
+            op.push_str(" rg ");
+        } else {
+            op.push_str(" RG 1 w ");
+        }
+        op.push_str(format_angka(x));
+        op.push_str(" ");
+        op.push_str(format_angka(y));
+        op.push_str(" ");
+        op.push_str(format_angka(lebar));
+        op.push_str(" ");
+        op.push_str(format_angka(tinggi));
+        if isi {
+            op.push_str(" re f\n");
+        } else {
+            op.push_str(" re S\n");
+        }
+        self.tambah_isi(hal, op);
+        return true;
+    }
+
+    // Persegi hitam.
+    pub fn persegi(&mut self, hal: i64, x: f64, y: f64,
+            lebar: f64, tinggi: f64, isi: bool) -> bool {
+        return self.persegi_warna(hal, x, y, lebar, tinggi,
+            0.0, 0.0, 0.0, isi);
+    }
+
+    // Lingkaran berwarna (Bezier kappa).
+    pub fn lingkaran_warna(&mut self, hal: i64, cx: f64,
+            cy: f64, radius: f64, r: f64, g: f64, b: f64,
+            isi: bool) -> bool {
+        if !self.halaman_sah(hal) || !sah_angka(cx)
+                || !sah_angka(cy) || !sah_angka(radius)
+                || radius <= 0.0 || !sah_warna(r, g, b) {
+            return false;
+        }
+        let k: f64 = radius * 0.5522847498307936;
+        let mut op: String = format_angka(r) + " "
+            + format_angka(g) + " " + format_angka(b);
+        if isi {
+            op.push_str(" rg ");
+        } else {
+            op.push_str(" RG 1 w ");
+        }
+        op.push_str(format_angka(cx + radius));
+        op.push_str(" ");
+        op.push_str(format_angka(cy));
+        op.push_str(" m ");
+        op.push_str(kurva(cx + radius, cy + k, cx + k,
+            cy + radius, cx, cy + radius));
+        op.push_str(kurva(cx - k, cy + radius, cx - radius,
+            cy + k, cx - radius, cy));
+        op.push_str(kurva(cx - radius, cy - k, cx - k,
+            cy - radius, cx, cy - radius));
+        op.push_str(kurva(cx + k, cy - radius, cx + radius,
+            cy - k, cx + radius, cy));
+        if isi {
+            op.push_str("h f\n");
+        } else {
+            op.push_str("h S\n");
+        }
+        self.tambah_isi(hal, op);
+        return true;
+    }
+
+    // Lingkaran hitam.
+    pub fn lingkaran(&mut self, hal: i64, cx: f64, cy: f64,
+            radius: f64, isi: bool) -> bool {
+        return self.lingkaran_warna(hal, cx, cy, radius,
+            0.0, 0.0, 0.0, isi);
+    }
+
+    // Gambar RGB mentah lebar_px x tinggi_px (3 byte/piksel,
+    // baris atas dulu) ditampilkan selebar x setinggi titik
+    // dengan sudut kiri-bawah (x, y).
+    pub fn gambar_rgb(&mut self, hal: i64, x: f64, y: f64,
+            lebar_tampil: f64, tinggi_tampil: f64,
+            lebar_px: i64, tinggi_px: i64,
+            piksel: &bytes::Bytes) -> bool {
+        if !self.halaman_sah(hal) || lebar_px <= 0
+                || tinggi_px <= 0
+                || piksel.panjang()
+                    != lebar_px * tinggi_px * 3 {
+            return false;
+        }
+        return self.tambah_gambar(hal, x, y, lebar_tampil,
+            tinggi_tampil, lebar_px, tinggi_px, 3, 0,
+            piksel);
+    }
+
+    // Gambar abu mentah 1 byte/piksel.
+    pub fn gambar_abu(&mut self, hal: i64, x: f64, y: f64,
+            lebar_tampil: f64, tinggi_tampil: f64,
+            lebar_px: i64, tinggi_px: i64,
+            piksel: &bytes::Bytes) -> bool {
+        if !self.halaman_sah(hal) || lebar_px <= 0
+                || tinggi_px <= 0
+                || piksel.panjang() != lebar_px * tinggi_px {
+            return false;
+        }
+        return self.tambah_gambar(hal, x, y, lebar_tampil,
+            tinggi_tampil, lebar_px, tinggi_px, 1, 0,
+            piksel);
+    }
+
+    // Sematkan JPEG apa adanya (DCTDecode, tanpa decode
+    // ulang). Hanya abu/RGB; CMYK dan bukan-JPEG false.
+    pub fn gambar_jpeg(&mut self, hal: i64, x: f64, y: f64,
+            lebar_tampil: f64, tinggi_tampil: f64,
+            data: &bytes::Bytes) -> bool {
+        let inf: jpeg::HasilInfo = jpeg::info(data);
+        if inf.galat != "" || inf.kanal == 4 {
+            return false;
+        }
+        return self.tambah_gambar(hal, x, y, lebar_tampil,
+            tinggi_tampil, inf.lebar, inf.tinggi, inf.kanal,
+            1, data);
+    }
+
+    fn tambah_gambar(&mut self, hal: i64, x: f64, y: f64,
+            lebar_tampil: f64, tinggi_tampil: f64,
+            lebar_px: i64, tinggi_px: i64, kanal: i64,
+            jpegkah: i64, data: &bytes::Bytes) -> bool {
+        if !self.halaman_sah(hal) || !sah_angka(x)
+                || !sah_angka(y) || !sah_angka(lebar_tampil)
+                || !sah_angka(tinggi_tampil)
+                || lebar_tampil <= 0.0
+                || tinggi_tampil <= 0.0 {
+            return false;
+        }
+        let idx: i64 = jumlah_str(&self.gambar_hex);
+        self.gambar_hex.push(data.hex());
+        self.gambar_lebar.push(lebar_px);
+        self.gambar_tinggi.push(tinggi_px);
+        self.gambar_kanal.push(kanal);
+        self.gambar_jpeg.push(jpegkah);
+        self.gambar_halaman.push(hal);
+        let op: String = "q " + format_angka(lebar_tampil)
+            + " 0 0 " + format_angka(tinggi_tampil) + " "
+            + format_angka(x) + " " + format_angka(y)
+            + " cm /Im" + to_string(idx) + " Do Q\n";
+        self.tambah_isi(hal, op);
+        return true;
+    }
+
+    // Rakit byte PDF. Galat bila belum ada halaman.
+    pub fn buat(&self) -> bytes::Hasil {
+        let halaman: i64 = self.jumlah_halaman();
+        if halaman == 0 {
+            return bytes::Hasil {
+                data: bytes::baru(),
+                galat: "PDF belum punya halaman; panggil "
+                    + "halaman_baru() dulu"
+            };
+        }
+        // Nomor objek: 1 katalog, 2 pages, lalu font,
+        // halaman+isi, gambar, info.
+        let mut font_objek: Vec<i64> = Vec::new();
+        let mut berikut: i64 = 3;
+        let mut i: i64 = 0;
+        while i < 9 {
+            if self.font_dipakai[i] == 1 {
+                font_objek.push(berikut);
+                berikut = berikut + 1;
+            } else {
+                font_objek.push(0);
+            }
+            i = i + 1;
+        }
+        let halaman_objek: i64 = berikut;
+        berikut = berikut + halaman * 2;
+        let gambar_objek: i64 = berikut;
+        let jumlah_gambar: i64 = jumlah_str(&self.gambar_hex);
+        berikut = berikut + jumlah_gambar;
+        let info_objek: i64 = berikut;
+        let total_objek: i64 = berikut;
+
+        let mut hasil: bytes::Bytes = bytes::baru();
+        let mut offset: Vec<i64> = Vec::new();
+        i = 0;
+        while i <= total_objek {
+            offset.push(0);
+            i = i + 1;
+        }
+        dorong(&mut hasil, "%PDF-1.4\n%");
+        hasil.push(226);
+        hasil.push(227);
+        hasil.push(207);
+        hasil.push(211);
+        dorong(&mut hasil, "\n");
+
+        // 1 katalog, 2 pages.
+        offset[1] = hasil.panjang();
+        dorong(&mut hasil, "1 0 obj\n<< /Type /Catalog "
+            + "/Pages 2 0 R >>\nendobj\n");
+        offset[2] = hasil.panjang();
+        let mut pages: String = "2 0 obj\n<< /Type /Pages "
+            + "/Kids [";
+        i = 0;
+        while i < halaman {
+            pages.push_str(to_string(halaman_objek + i * 2));
+            pages.push_str(" 0 R ");
+            i = i + 1;
+        }
+        pages.push_str("] /Count ");
+        pages.push_str(to_string(halaman));
+        pages.push_str(" >>\nendobj\n");
+        hasil.push_string(&pages);
+
+        // Font.
+        i = 0;
+        while i < 9 {
+            if font_objek[i] > 0 {
+                offset[font_objek[i]] = hasil.panjang();
+                let obj: String = to_string(font_objek[i])
+                    + " 0 obj\n<< /Type /Font /Subtype "
+                    + "/Type1 /BaseFont /" + nama_font(i)
+                    + " /Encoding /WinAnsiEncoding >>\n"
+                    + "endobj\n";
+                hasil.push_string(&obj);
+            }
+            i = i + 1;
+        }
+
+        // Halaman + content stream.
+        i = 0;
+        while i < halaman {
+            let obj_hal: i64 = halaman_objek + i * 2;
+            let obj_isi: i64 = obj_hal + 1;
+            let mut sumber: String = "<< /Font <<";
+            let mut f: i64 = 0;
+            while f < 9 {
+                if font_objek[f] > 0 {
+                    sumber.push_str(" /F");
+                    sumber.push_str(to_string(f + 1));
+                    sumber.push_str(" ");
+                    sumber.push_str(to_string(font_objek[f]));
+                    sumber.push_str(" 0 R");
+                }
+                f = f + 1;
+            }
+            sumber.push_str(" >>");
+            let mut ada_gambar: bool = false;
+            let mut g: i64 = 0;
+            while g < jumlah_gambar {
+                if self.gambar_halaman[g] == i {
+                    ada_gambar = true;
+                }
+                g = g + 1;
+            }
+            if ada_gambar {
+                sumber.push_str(" /XObject <<");
+                g = 0;
+                while g < jumlah_gambar {
+                    if self.gambar_halaman[g] == i {
+                        sumber.push_str(" /Im");
+                        sumber.push_str(to_string(g));
+                        sumber.push_str(" ");
+                        sumber.push_str(to_string(
+                            gambar_objek + g));
+                        sumber.push_str(" 0 R");
+                    }
+                    g = g + 1;
+                }
+                sumber.push_str(" >>");
+            }
+            sumber.push_str(" >>");
+            offset[obj_hal] = hasil.panjang();
+            let obj: String = to_string(obj_hal)
+                + " 0 obj\n<< /Type /Page /Parent 2 0 R "
+                + "/MediaBox [0 0 "
+                + format_angka(self.lebar[i]) + " "
+                + format_angka(self.tinggi[i])
+                + "] /Resources " + sumber + " /Contents "
+                + to_string(obj_isi) + " 0 R >>\nendobj\n";
+            hasil.push_string(&obj);
+            let mentah: bytes::Bytes = bytes::dari_string(
+                &self.isi[i]);
+            let padat: bytes::Bytes = arsip::zlib_encode(
+                &mentah);
+            offset[obj_isi] = hasil.panjang();
+            let kepala: String = to_string(obj_isi)
+                + " 0 obj\n<< /Length "
+                + to_string(padat.panjang())
+                + " /Filter /FlateDecode >>\nstream\n";
+            hasil.push_string(&kepala);
+            hasil.push_bytes(&padat);
+            dorong(&mut hasil, "\nendstream\nendobj\n");
+            i = i + 1;
+        }
+
+        // Gambar.
+        i = 0;
+        while i < jumlah_gambar {
+            let obj_gambar: i64 = gambar_objek + i;
+            let dari_hex: bytes::Hasil = bytes::dari_hex(
+                &self.gambar_hex[i]);
+            let ruang: String = if self.gambar_kanal[i] == 1 {
+                "DeviceGray"
+            } else {
+                "DeviceRGB"
+            };
+            offset[obj_gambar] = hasil.panjang();
+            if self.gambar_jpeg[i] == 1 {
+                let kepala: String = to_string(obj_gambar)
+                    + " 0 obj\n<< /Type /XObject /Subtype "
+                    + "/Image /Width "
+                    + to_string(self.gambar_lebar[i])
+                    + " /Height "
+                    + to_string(self.gambar_tinggi[i])
+                    + " /ColorSpace /" + ruang
+                    + " /BitsPerComponent 8 /Filter "
+                    + "/DCTDecode /Length "
+                    + to_string(dari_hex.data.panjang())
+                    + " >>\nstream\n";
+                hasil.push_string(&kepala);
+                hasil.push_bytes(&dari_hex.data);
+            } else {
+                let padat: bytes::Bytes = arsip::zlib_encode(
+                    &dari_hex.data);
+                let kepala: String = to_string(obj_gambar)
+                    + " 0 obj\n<< /Type /XObject /Subtype "
+                    + "/Image /Width "
+                    + to_string(self.gambar_lebar[i])
+                    + " /Height "
+                    + to_string(self.gambar_tinggi[i])
+                    + " /ColorSpace /" + ruang
+                    + " /BitsPerComponent 8 /Filter "
+                    + "/FlateDecode /Length "
+                    + to_string(padat.panjang())
+                    + " >>\nstream\n";
+                hasil.push_string(&kepala);
+                hasil.push_bytes(&padat);
+            }
+            dorong(&mut hasil, "\nendstream\nendobj\n");
+            i = i + 1;
+        }
+
+        // Info.
+        offset[info_objek] = hasil.panjang();
+        let mut info: String = to_string(info_objek)
+            + " 0 obj\n<< /Producer (DZECK stdlib::pdf) "
+            + "/Creator (DZECK stdlib::pdf)";
+        if self.judul != "" {
+            info.push_str(" /Title ");
+            info.push_str(hex_utf16(&self.judul));
+        }
+        if self.penulis != "" {
+            info.push_str(" /Author ");
+            info.push_str(hex_utf16(&self.penulis));
+        }
+        info.push_str(" >>\nendobj\n");
+        hasil.push_string(&info);
+
+        // xref + trailer.
+        let xref_pos: i64 = hasil.panjang();
+        let mut xref: String = "xref\n0 "
+            + to_string(total_objek + 1)
+            + "\n0000000000 65535 f \n";
+        i = 1;
+        while i <= total_objek {
+            xref.push_str(pad10(offset[i]));
+            xref.push_str(" 00000 n \n");
+            i = i + 1;
+        }
+        xref.push_str("trailer\n<< /Size ");
+        xref.push_str(to_string(total_objek + 1));
+        xref.push_str(" /Root 1 0 R /Info ");
+        xref.push_str(to_string(info_objek));
+        xref.push_str(" 0 R >>\nstartxref\n");
+        xref.push_str(to_string(xref_pos));
+        xref.push_str("\n%%EOF\n");
+        hasil.push_string(&xref);
+        return bytes::Hasil { data: hasil, galat: "" };
+    }
+
+    // Buat PDF lalu tulis ke berkas.
+    pub fn tulis_ke_berkas(&self, jalur: String) -> bool {
+        let hasil: bytes::Hasil = self.buat();
+        if hasil.galat != "" {
+            return false;
+        }
+        return hasil.data.tulis_ke_berkas(jalur);
+    }
+}
+
+fn kurva(x1: f64, y1: f64, x2: f64, y2: f64, x3: f64,
+        y3: f64) -> String {
+    return format_angka(x1) + " " + format_angka(y1) + " "
+        + format_angka(x2) + " " + format_angka(y2) + " "
+        + format_angka(x3) + " " + format_angka(y3)
+        + " c ";
+}
+
+fn dorong(b: &mut bytes::Bytes, s: String) {
+    b.push_string(&s);
+}
+
+fn pad10(n: i64) -> String {
+    let mut s: String = to_string(n);
+    let mut panjang: i64 = 0;
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        panjang = panjang + 1;
+        i = i + 1;
+    }
+    while panjang < 10 {
+        s = "0" + s;
+        panjang = panjang + 1;
+    }
+    return s;
+}

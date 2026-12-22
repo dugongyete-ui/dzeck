@@ -28,6 +28,15 @@ Tulis program DZECK yang valid mengikuti aturan di bawah ini persis.
 - Fungsi: `fn tambah(a: i64, b: i64) -> i64 { return a + b; }`
   Ekspresi ekor tanpa `;` adalah nilai kembalian blok.
 - Operator majemuk: `+= -= *= /= %=`.
+- Makro: `makro nama(p) { ekspresi }` lalu `nama!(arg)`;
+  substitusi berkurung, higiene lokal let/for, satu berkas.
+- Operator overload: metode impl/trait bernama tambah/kurang/
+  kali/bagi/sisa/sama/kurang_dari/kurang_sama/lebih_dari/
+  lebih_sama/negasi/ambil/taruh mengaktifkan operatornya.
+- Atribut: `#[cfg(target = "linux")]`, `#[turunan(Sama, Debug)]`,
+  `#[usang("pesan")]`, `#[sebaris]`, `#[uji]`, `#[izinkan(nama)]`.
+- Unicode: escape `\u{1F600}`/`\x41`, char non-ASCII,
+  `char_ke_kode(c)`, `kode_ke_char(k)`, grafem `stdlib::grafem`.
 
 ## Kepemilikan (penting)
 - String/Vec/Map/Option/struct/enum adalah heap dan BERPINDAH (move) saat
@@ -122,6 +131,25 @@ use stdlib::xml; xml::parse(&s)/parse_berkas(jalur) -> Dokumen{akar,galat}
 use stdlib::yaml; yaml::parse(&s)/parse_berkas(jalur) -> Dokumen{akar,galat}
   Nilai Kosong/Teks/Bulat/Angka/Bool/Daftar/Peta; yaml::teks/bulat/angka/
   logika/daftar_teks(dok,"a.b.0",bawaan), ambil/ada/jenis, ke_string(&nilai).
+use stdlib::arsip; crc32/adler32/deflate/inflate/zlib_encode/zlib_decode/
+  gzip_encode(data,nama)/gzip_decode/tar_pembuat/zip_pembuat + tar_baca/zip_baca.
+use stdlib::png; png::buat(w,h,kanal,&piksel)->Hasil; baca(&data)/baca_berkas
+  -> HasilGambar{gambar{lebar,tinggi,kanal,piksel},galat} color type 0/2/3/4/6 Adam7.
+use stdlib::wav; wav::baca(&data)/baca_berkas -> HasilAudio{audio{laju,kanal,bit,
+  format(1 PCM/3 float),sampel,sampel_pecahan},galat} PCM8/16/24/32+float32/64
+  extensible/RIFX; buat_pcm/buat_pecahan/nada(laju,kanal,Hz,detik,amp); buat(&audio)/
+  buat_ke_berkas; audio.jumlah_frame()/durasi_detik()/nilai_pecahan(f,k)/puncak().
+use stdlib::pdf; dok=pdf::pembuat(); dok.atur_judul/atur_penulis (UTF-16BE);
+  hal=dok.halaman_baru(595.0,842.0); dok.teks/teks_tebal/teks_warna/teks_dengan
+  (hal,x,y,ukuran,...) WinAnsi saja (luar itu false); garis/persegi/lingkaran(_warna);
+  gambar_rgb/gambar_abu/gambar_jpeg (DCTDecode); dok.buat()->Hasil/tulis_ke_berkas.
+use stdlib::jpeg; jpeg::baca(&data)/baca_berkas -> png::HasilGambar baseline
+  Huffman 8bit abu/YCbCr/RGB/CMYK sampling 444/422/420/411 restart, upsampling
+  nearest; info/info_berkas -> HasilInfo{lebar,tinggi,kanal,bit,progresif,sampling,galat};
+  progresif/lossless/12bit galat jelas; tanpa encoder.
+use stdlib::grafem; grafem::daftar(&s)/jumlah(&s)/pada(&s,i)/iris(&s,mulai,banyak)/
+  balik(&s) klaster UAX#29 subset (bendera/emoji ZWJ/aksen/Indic); kode_poin(&s)/
+  dari_kode_poin(cp)/sah_utf8(&s). Panduan media: docs/MEDIA.md, contoh media2.
 use stdlib::tui; tui::mulai()/selesai() layar alternatif+kursor; layar_baru(w,h)
   -> Layar: kotak(x,y,w,h)/garis_h/v/taruh/taruh_warna(x,y,teks,"1;32")/teks()/
   render() diff/tampilkan()/ubah_ukuran(); ukuran_terminal() ioctl (COLUMNS/LINES
@@ -138,6 +166,9 @@ use stdlib::email; email::konfig_bawaan(host,port)/konfig_dari_env() DZECK_SMTP_
 use stdlib::webhook; webhook::hmac_sha256_hex(kunci,pesan); tanda_tangan(kunci,timestamp_detik,body) -> "t=...,v1=..."; verifikasi(kunci,header,body_mentah,toleransi_detik)/verifikasi_pada(...,sekarang_detik)/verifikasi_hex(kunci,"sha256=hex",body) -> HasilVerifikasi{sah,timestamp,galat}; urai_pembayaran(body) -> Pembayaran{id,kejadian,status,jumlah,mata_uang,referensi,galat}; kunci_idempotensi(&p); tangani_pembayaran(kunci,header,body,toleransi) -> HasilPembayaran{sah,pembayaran,status_http,respons,galat} 200/400/422.
 use stdlib::metrik; metrik::baru() -> Metrik: bantuan(nama,teks)/counter(nama,delta)/counter_label(nama,[kunci],[nilai],delta)/gauge_taruh/gauge_label/gauge_tambah/ambil/ada; teks_prometheus(&m)/respons_metrik(&m) Prometheus 0.0.4; kesehatan_baru() + tambah(periksa_db_sqlite(nama,db)/periksa_berkas/periksa_env/pemeriksaan(nama,sehat,pesan,ms)); json_kesehatan(&k)/respons_kesehatan(&k) 200 sehat 503 tidak.
 use stdlib::migrasi; migrasi::buat(versi,nama,sql,sql_turun); terapkan(db,daftar) -> HasilMigrasi{berhasil,versi_awal,versi_akhir,diterapkan,galat} checksum+transaksi per migrasi; status(db,daftar) -> StatusMigrasi{versi_tercatat,diterapkan,tertunda,galat}; turunkan(db,daftar,target); versi_saat_ini(db); checksum(&m). Isi lama berubah/DB lebih baru ditolak.
+use stdlib::komponen; reg=komponen::baru(); reg.daftar(nama,templat) {{kunci}} escape/{{{kunci}}} mentah/{{slot}}/{{>komponen}} bersarang maks 8; reg.render(nama,["kunci=nilai"],slot); tata_letak(lang,arah,judul,situs,nav,isi,footer) skip-link+landmark; navigasi(label,["Label|/url"],aktif) aria-current; kartu/formulir_cari(role=search)/isian(label+aria-describedby+aria-invalid)/peringatan(role=alert)/status(role=status)/gambar(src,alt); periksa_html(html) Vec<String> masalah aksesibilitas heuristik.
+use stdlib::i18n; kamus=i18n::baru("id"); kamus.tambah(bahasa,kunci,teks)/tambah_dari_teks(bahasa,"kunci=nilai\n"); kamus.t(bahasa,kunci) cadangan persis->dasar->bawaan->kunci; kamus.tf(bahasa,kunci,[arg]) {0}; i18n::negosiasi_bahasa(accept_language,["id","en"],"id"); arah/nama_bahasa/bentuk_jamak(bahasa,n,tunggal,jamak)/format_angka(bahasa,n).
+use stdlib::cari_dok; indeks=cari_dok::baru(); indeks.tambah(judul,url,isi)/tambah_markdown; indeks.cari(kueri,batas) Vec<Hasil{skor,judul,url,cuplikan}> judul>isi+awalan+frasa; indeks.saran(kueri); indeks.indeks_json()/cari_json(kueri,batas). Alat tools/indeks_dok buat|cari; contoh examples/situs_lengkap (blog+toko+chat+cari docs); panduan docs/SITUS.md.
 http_response(status, content_type, body) String;
 sqlite_exec(db_path, sql) String — baris hasil, kolom dipisah |.
 

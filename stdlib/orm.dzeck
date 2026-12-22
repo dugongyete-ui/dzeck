@@ -1,0 +1,1093 @@
+// stdlib/orm.dzeck — ORM/query builder lanjut di atas
+// stdlib::db (SQLite): model bertabel, nilai bertipe,
+// syarat gabungan AND/OR, JOIN, GROUP BY/HAVING, urutan
+// majemuk, LIMIT/OFFSET, sisip massal, update/delete
+// bersyarat, hitung/ada, dan transaksi terverifikasi.
+// Query builder sederhana tetap ada di db::pilih; modul
+// ini untuk kebutuhan di atasnya.
+//
+//     use stdlib::db;
+//     use stdlib::orm;
+//     fn main() {
+//         let basis: db::Db = db::buka("toko.db");
+//         let produk: orm::Model = orm::model(&basis,
+//             "produk", ["id", "nama", "harga", "stok"],
+//             "id");
+//         produk.buat_tabel([
+//             "id INTEGER PRIMARY KEY AUTOINCREMENT",
+//             "nama TEXT NOT NULL",
+//             "harga INTEGER NOT NULL",
+//             "stok INTEGER NOT NULL DEFAULT 0"]);
+//         let tulis: orm::HasilTulis = produk.sisip(
+//             ["nama", "harga", "stok"],
+//             [orm::nilai_teks("Kopi Tubruk"),
+//              orm::nilai_angka(15000),
+//              orm::nilai_angka(10)]);
+//         println(tulis.id);
+//         let hasil: orm::HasilQuery = produk.query()
+//             .dimana("harga", ">=", orm::nilai_angka(10000))
+//             .dimana("stok", ">", orm::nilai_angka(0))
+//             .urut("harga", "DESC")
+//             .batas(10).geser(0)
+//             .jalankan();
+//         let mut i: usize = 0;
+//         while i < hasil.baris.len() {
+//             println(hasil.baris[i].ambil("nama"));
+//             i = i + 1;
+//         }
+//     }
+//
+// Semua nilai selalu dikutip/di-escape menurut tipenya
+// (teks lewat db::kutip), operator dari daftar putih,
+// nama tabel/kolom divalidasi identifier (boleh
+// tabel.kolom). SQL yang dibangun bisa dilihat lewat
+// kueri.sql() sebelum dijalankan.
+//
+// Batas jujur (sebagian warisan db::sqlite_exec):
+// - Hasil baris format "kolom|kolom" per baris: nilai
+//   mengandung "|" atau newline tidak bisa dibedakan
+//   dari pemisah, NULL jadi teks kosong.
+// - Query SELECT yang gagal (mis. tabel tidak ada)
+//   tampak sama dengan hasil kosong; galat HasilQuery
+//   hanya untuk kesalahan builder (nama/operator tidak
+//   sah). Tulis (sisip/perbarui/hapus/transaksi) BISA
+//   dibuktikan: id/terpengaruh dibaca dalam panggilan
+//   sqlite_exec yang sama (last_insert_rowid/changes),
+//   transaksi dibuktikan SELECT penanda sesudah COMMIT.
+// - Syarat AND/OR dirender berurutan mengikuti
+//   presedensi SQL (AND mengikat lebih kuat dari OR);
+//   belum ada grup kurung bersarang.
+// - Satu model satu tabel SQLite; relasi hanya lewat
+//   gabung()/gabung_kiri() eksplisit, tanpa eager
+//   loading/mapping struct otomatis (Baris diakses per
+//   nama kolom), tanpa migrasi (pakai stdlib::migrasi).
+
+use stdlib::db;
+
+// Nilai bertipe untuk syarat/sisip/perbarui.
+pub struct Nilai {
+    pub jenis: String,
+    pub teks: String,
+    pub angka: i64
+}
+
+pub fn nilai_teks(s: String) -> Nilai {
+    return Nilai { jenis: "teks", teks: s, angka: 0 };
+}
+
+pub fn nilai_angka(n: i64) -> Nilai {
+    return Nilai { jenis: "angka", teks: "", angka: n };
+}
+
+// Angka nyata; dirender apa adanya sesudah divalidasi
+// hanya berisi digit/titik/eksponen/tanda.
+pub fn nilai_nyata(n: f64) -> Nilai {
+    return Nilai { jenis: "nyata", teks: to_string(n),
+        angka: 0 };
+}
+
+pub fn nilai_bool(b: bool) -> Nilai {
+    if b {
+        return Nilai { jenis: "angka", teks: "", angka: 1 };
+    }
+    return Nilai { jenis: "angka", teks: "", angka: 0 };
+}
+
+pub fn nilai_null() -> Nilai {
+    return Nilai { jenis: "null", teks: "", angka: 0 };
+}
+
+// Render nilai sebagai literal SQL; "" + galat terisi
+// bila nyata tidak sah.
+fn render_nilai(nilai: &Nilai) -> String {
+    if nilai.jenis.clone() == "teks" {
+        return db::kutip(&nilai.teks);
+    }
+    if nilai.jenis.clone() == "angka" {
+        return to_string(nilai.angka);
+    }
+    if nilai.jenis.clone() == "null" {
+        return "NULL";
+    }
+    if nilai.jenis.clone() == "nyata" {
+        let cs: Vec<char> = chars(nilai.teks.clone());
+        if cs.len() == 0 {
+            return "";
+        }
+        let mut i: usize = 0;
+        while i < cs.len() {
+            let c: char = cs[i];
+            let boleh: bool = (c >= '0' && c <= '9')
+                || c == '.' || c == 'e' || c == 'E'
+                || c == '+' || c == '-';
+            if !boleh {
+                return "";
+            }
+            i = i + 1;
+        }
+        return nilai.teks.clone();
+    }
+    return "";
+}
+
+// Satu baris hasil: nilai sejajar kolom.
+pub struct Baris {
+    pub kolom: Vec<String>,
+    pub nilai: Vec<String>
+}
+
+impl Baris {
+    // Nilai kolom bernama ini, "" bila tidak ada/NULL.
+    pub fn ambil(&self, nama: String) -> String {
+        let mut i: usize = 0;
+        while i < self.kolom.len() {
+            if self.kolom[i].clone() == nama {
+                if i < self.nilai.len() {
+                    return self.nilai[i].clone();
+                }
+                return "";
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    pub fn ambil_angka(&self, nama: String) -> i64 {
+        return parse_i64(trim(self.ambil(nama)))
+            .unwrap_or(0);
+    }
+
+    pub fn ada_kolom(&self, nama: String) -> bool {
+        let mut i: usize = 0;
+        while i < self.kolom.len() {
+            if self.kolom[i].clone() == nama {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+// Hasil SELECT: baris-barisnya; galat hanya kesalahan
+// builder (lihat batas jujur di kepala berkas).
+pub struct HasilQuery {
+    pub baris: Vec<Baris>,
+    pub galat: String
+}
+
+// Hasil tulis: id baris baru (sisip), terpengaruh jumlah
+// baris berubah (perbarui/hapus/sisip_banyak), galat
+// Indonesia bila gagal/tidak sah.
+pub struct HasilTulis {
+    pub id: i64,
+    pub terpengaruh: i64,
+    pub galat: String
+}
+
+fn tulis_gagal(pesan: String) -> HasilTulis {
+    return HasilTulis { id: 0, terpengaruh: 0,
+        galat: pesan };
+}
+
+// --- Validasi identifier -----------------------------------------------
+
+fn identifier_sah(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || c == '_';
+        let digit: bool = c >= '0' && c <= '9';
+        if i == 0 && !huruf {
+            return false;
+        }
+        if !huruf && !digit {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Identifier boleh bertitik satu tingkat: kolom atau
+// tabel.kolom (atau tabel.* bila bintang diizinkan).
+fn nama_sah(nama: &String, boleh_bintang: bool) -> bool {
+    if boleh_bintang && nama.clone() == "*" {
+        return true;
+    }
+    let bagian: Vec<String> = split(nama.clone(), ".");
+    if bagian.len() == 1 {
+        return identifier_sah(&bagian[0]);
+    }
+    if bagian.len() == 2 {
+        if boleh_bintang && bagian[1].clone() == "*" {
+            return identifier_sah(&bagian[0]);
+        }
+        return identifier_sah(&bagian[0])
+            && identifier_sah(&bagian[1]);
+    }
+    return false;
+}
+
+// Kolom pilihan boleh identifier, *, agregat sederhana
+// (COUNT(*), SUM(harga)), dan alias "expr AS nama".
+fn pilihan_sah(pilihan: &String) -> bool {
+    let teks: String = trim(pilihan.clone());
+    let alias: Vec<String> = split(teks.clone(), " AS ");
+    if alias.len() == 2 {
+        return pilihan_sah(&alias[0])
+            && identifier_sah(&alias[1]);
+    }
+    if alias.len() > 2 {
+        return false;
+    }
+    if nama_sah(&teks, true) {
+        return true;
+    }
+    let cs: Vec<char> = chars(teks.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let boleh: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_' || c == '.' || c == '('
+            || c == ')' || c == '*' || c == ' '
+            || c == ',';
+        if !boleh {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Nama kolom hasil dari pilihan: alias bila ada, selain
+// itu bagian sesudah titik terakhir, selain itu apa
+// adanya (mis. "COUNT(*)").
+fn nama_hasil(pilihan: &String) -> String {
+    let teks: String = trim(pilihan.clone());
+    let alias: Vec<String> = split(teks.clone(), " AS ");
+    if alias.len() == 2 {
+        return trim(alias[1].clone());
+    }
+    let bagian: Vec<String> = split(teks.clone(), ".");
+    if bagian.len() == 2
+            && identifier_sah(&bagian[1]) {
+        return bagian[1].clone();
+    }
+    return teks;
+}
+
+fn operator_sah(operator: &String) -> bool {
+    let op: String = upper(trim(operator.clone()));
+    return op == "=" || op == "!=" || op == "<>"
+        || op == "<" || op == "<=" || op == ">"
+        || op == ">=" || op == "LIKE"
+        || op == "NOT LIKE" || op == "IS"
+        || op == "IS NOT";
+}
+
+// --- Model -------------------------------------------------------------
+
+// Model satu tabel: kolom bawaan untuk SELECT, kunci
+// primer untuk cari/perbarui/hapus per id.
+pub struct Model {
+    pub db_path: String,
+    pub tabel: String,
+    pub kolom: Vec<String>,
+    pub kunci: String
+}
+
+pub fn model(basis: &db::Db, tabel: String,
+        kolom: Vec<String>, kunci: String) -> Model {
+    return Model { db_path: basis.path.clone(),
+        tabel: tabel, kolom: kolom, kunci: kunci };
+}
+
+fn basis_dari(path: String) -> db::Db {
+    return db::buka(path);
+}
+
+// Jalankan SQL tulis + SELECT penanda dalam satu
+// panggilan; kembalikan angka penandanya, -1 bila gagal.
+fn tulis_dengan_penanda(path: String, sql: String) -> i64 {
+    let basis: db::Db = basis_dari(path);
+    let hasil: String = db::jalankan(&basis, sql);
+    let bersih: String = trim(hasil);
+    if bersih == "" {
+        return 0 - 1;
+    }
+    let baris: Vec<String> = split(bersih, "\n");
+    return parse_i64(trim(baris[baris.len() - 1].clone()))
+        .unwrap_or(0 - 1);
+}
+
+impl Model {
+    // CREATE TABLE IF NOT EXISTS dari definisi kolom
+    // mentah (dari kode tepercaya, bukan masukan
+    // pengguna; ';' ditolak). "" berarti berhasil
+    // terbukti, selain itu galat.
+    pub fn buat_tabel(&self,
+            definisi: Vec<String>) -> String {
+        if !identifier_sah(&self.tabel) {
+            return "nama tabel '" + self.tabel.clone()
+                + "' tidak sah";
+        }
+        if definisi.len() == 0 {
+            return "definisi kolom tabel kosong";
+        }
+        let mut sql: String = "CREATE TABLE IF NOT EXISTS "
+            + self.tabel.clone() + " (";
+        let mut i: usize = 0;
+        while i < definisi.len() {
+            let satu: String = trim(definisi[i].clone());
+            if satu == "" || satu.contains(";") {
+                return "definisi kolom tidak sah: " + satu;
+            }
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(satu);
+            i = i + 1;
+        }
+        sql.push_str("); SELECT 1;");
+        if tulis_dengan_penanda(self.db_path.clone(),
+                sql) != 1 {
+            return "gagal membuat tabel " + self.tabel.clone();
+        }
+        return "";
+    }
+
+    // Mulai query SELECT kolom model dari tabel ini.
+    pub fn query(&self) -> Kueri {
+        return Kueri {
+            db_path: self.db_path.clone(),
+            tabel: self.tabel.clone(),
+            kolom: self.kolom.clone(),
+            gabungan: Vec::new(),
+            syarat: Vec::new(),
+            penghubung: Vec::new(),
+            kelompok: Vec::new(),
+            saring: Vec::new(),
+            urutan: Vec::new(),
+            batas_n: 0,
+            geser_n: 0,
+            galat: ""
+        };
+    }
+
+    // INSERT satu baris; id hasil last_insert_rowid.
+    pub fn sisip(&self, kolom: Vec<String>,
+            nilai: Vec<Nilai>) -> HasilTulis {
+        let sql: String = sql_sisip(&self.tabel, kolom,
+            nilai);
+        if sql == "" {
+            return tulis_gagal(
+                "sisip tidak sah (nama/jumlah kolom "
+                + "atau nilai)");
+        }
+        let id: i64 = tulis_dengan_penanda(
+            self.db_path.clone(),
+            sql + " SELECT last_insert_rowid();");
+        if id < 0 {
+            return tulis_gagal("sisip ke " + self.tabel.clone()
+                + " gagal (mis. batasan unik/NOT NULL)");
+        }
+        return HasilTulis { id: id, terpengaruh: 1,
+            galat: "" };
+    }
+
+    // INSERT banyak baris sekali jalan (satu pernyataan);
+    // nilai diratakan berurutan per baris: untuk kolom
+    // [a, b] dan dua baris, nilainya [a1, b1, a2, b2].
+    // terpengaruh = jumlah baris masuk.
+    pub fn sisip_banyak(&self, kolom: Vec<String>,
+            nilai_rata: Vec<Nilai>) -> HasilTulis {
+        if nilai_rata.len() == 0 {
+            return tulis_gagal("sisip_banyak tanpa baris");
+        }
+        let sql: String = sql_sisip(&self.tabel, kolom,
+            nilai_rata);
+        if sql == "" {
+            return tulis_gagal(
+                "sisip_banyak tidak sah (nama/jumlah "
+                + "kolom atau nilai)");
+        }
+        let n: i64 = tulis_dengan_penanda(
+            self.db_path.clone(), sql + " SELECT changes();");
+        if n < 0 {
+            return tulis_gagal("sisip_banyak ke "
+                + self.tabel.clone() + " gagal");
+        }
+        return HasilTulis { id: 0, terpengaruh: n,
+            galat: "" };
+    }
+
+    // Baris berkunci id ini (0 atau 1 baris).
+    pub fn cari_id(&self, id: i64) -> HasilQuery {
+        return self.query()
+            .dimana(self.kunci.clone(), "=",
+                nilai_angka(id))
+            .batas(1)
+            .jalankan();
+    }
+
+    pub fn perbarui_id(&self, id: i64,
+            kolom: Vec<String>,
+            nilai: Vec<Nilai>) -> HasilTulis {
+        return self.query()
+            .dimana(self.kunci.clone(), "=",
+                nilai_angka(id))
+            .perbarui(kolom, nilai);
+    }
+
+    pub fn hapus_id(&self, id: i64) -> HasilTulis {
+        return self.query()
+            .dimana(self.kunci.clone(), "=",
+                nilai_angka(id))
+            .hapus();
+    }
+
+    pub fn semua(&self) -> HasilQuery {
+        return self.query().jalankan();
+    }
+
+    pub fn jumlah(&self) -> i64 {
+        return self.query().hitung();
+    }
+}
+
+// SQL INSERT (tanpa penanda) dari nilai rata per baris;
+    // "" bila tidak sah.
+fn sql_sisip(tabel: &String, kolom: Vec<String>,
+        nilai_rata: Vec<Nilai>) -> String {
+    if !identifier_sah(tabel) || kolom.len() == 0
+            || nilai_rata.len() == 0
+            || nilai_rata.len() % kolom.len() != 0 {
+        return "";
+    }
+    let mut sql: String = "INSERT INTO " + tabel.clone()
+        + " (";
+    let mut i: usize = 0;
+    while i < kolom.len() {
+        if !identifier_sah(&kolom[i]) {
+            return "";
+        }
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(kolom[i].clone());
+        i = i + 1;
+    }
+    sql.push_str(") VALUES ");
+    let mut b: usize = 0;
+    while b < nilai_rata.len() {
+        if b > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str("(");
+        let mut j: usize = 0;
+        while j < kolom.len() {
+            if j > 0 {
+                sql.push_str(", ");
+            }
+            let render: String =
+                render_nilai(&nilai_rata[b + j]);
+            if render == "" {
+                return "";
+            }
+            sql.push_str(render);
+            j = j + 1;
+        }
+        sql.push_str(")");
+        b = b + kolom.len();
+    }
+    sql.push_str(";");
+    return sql;
+}
+
+// --- Kueri -------------------------------------------------------------
+
+// Query SELECT/UPDATE/DELETE yang dibangun bertahap;
+// semua metode mengembalikan Kueri baru untuk dirangkai
+// (pola db::Query). Kesalahan builder dicatat di galat
+// dan membuat sql()/jalankan() menolak jalan.
+pub struct Kueri {
+    pub db_path: String,
+    pub tabel: String,
+    pub kolom: Vec<String>,
+    pub gabungan: Vec<String>,
+    pub syarat: Vec<String>,
+    pub penghubung: Vec<String>,
+    pub kelompok: Vec<String>,
+    pub saring: Vec<String>,
+    pub urutan: Vec<String>,
+    pub batas_n: i64,
+    pub geser_n: i64,
+    pub galat: String
+}
+
+impl Kueri {
+    // Ganti kolom pilihan (boleh agregat/alias).
+    fn pilih(self, kolom: Vec<String>) -> Kueri {
+        let mut q: Kueri = self.clone();
+        q.kolom = kolom;
+        return q;
+    }
+
+    fn tambah_syarat(self, penghubung: String,
+            teks: String) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if q.syarat.len() > 0 {
+            q.penghubung.push(penghubung);
+        }
+        q.syarat.push(teks);
+        return q;
+    }
+
+    fn syarat_banding(self, penghubung: String,
+            kolom: String, operator: String,
+            nilai: Nilai) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if q.galat != "" {
+            return q;
+        }
+        if !nama_sah(&kolom, false) {
+            q.galat = "nama kolom syarat '" + kolom
+                + "' tidak sah";
+            return q;
+        }
+        if !operator_sah(&operator) {
+            q.galat = "operator '" + operator
+                + "' tidak didukung";
+            return q;
+        }
+        let render: String = render_nilai(&nilai);
+        if render == "" {
+            q.galat = "nilai syarat tidak sah";
+            return q;
+        }
+        let teks: String = kolom + " "
+            + upper(trim(operator)) + " " + render;
+        return q.tambah_syarat(penghubung, teks);
+    }
+
+    // WHERE kolom operator nilai (AND dengan sebelumnya).
+    // LIKE: % dan _ di nilai adalah wildcard sengaja.
+    fn dimana(self, kolom: String, operator: String,
+            nilai: Nilai) -> Kueri {
+        return self.syarat_banding("AND", kolom, operator,
+            nilai);
+    }
+
+    // Sama dengan dimana tetapi OR dengan sebelumnya.
+    fn atau_dimana(self, kolom: String, operator: String,
+            nilai: Nilai) -> Kueri {
+        return self.syarat_banding("OR", kolom, operator,
+            nilai);
+    }
+
+    // WHERE kolom IN (nilai...); daftar kosong berarti
+    // syarat selalu salah (1 = 0), bukan galat.
+    fn dimana_dalam(self, kolom: String,
+            daftar: Vec<Nilai>) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if q.galat != "" {
+            return q;
+        }
+        if !nama_sah(&kolom, false) {
+            q.galat = "nama kolom syarat '" + kolom
+                + "' tidak sah";
+            return q;
+        }
+        if daftar.len() == 0 {
+            return q.tambah_syarat("AND", "1 = 0");
+        }
+        let mut teks: String = kolom + " IN (";
+        let mut i: usize = 0;
+        while i < daftar.len() {
+            let render: String = render_nilai(&daftar[i]);
+            if render == "" {
+                q.galat = "nilai IN tidak sah";
+                return q;
+            }
+            if i > 0 {
+                teks.push_str(", ");
+            }
+            teks.push_str(render);
+            i = i + 1;
+        }
+        teks.push_str(")");
+        return q.tambah_syarat("AND", teks);
+    }
+
+    fn dimana_null(self, kolom: String) -> Kueri {
+        return self.syarat_banding("AND", kolom, "IS",
+            nilai_null());
+    }
+
+    fn dimana_tidak_null(self, kolom: String) -> Kueri {
+        return self.syarat_banding("AND", kolom, "IS NOT",
+            nilai_null());
+    }
+
+    // WHERE kolom BETWEEN bawah AND atas.
+    fn dimana_antara(self, kolom: String, bawah: Nilai,
+            atas: Nilai) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if q.galat != "" {
+            return q;
+        }
+        if !nama_sah(&kolom, false) {
+            q.galat = "nama kolom syarat '" + kolom
+                + "' tidak sah";
+            return q;
+        }
+        let r_bawah: String = render_nilai(&bawah);
+        let r_atas: String = render_nilai(&atas);
+        if r_bawah == "" || r_atas == "" {
+            q.galat = "nilai BETWEEN tidak sah";
+            return q;
+        }
+        let teks: String = kolom + " BETWEEN " + r_bawah
+            + " AND " + r_atas;
+        return q.tambah_syarat("AND", teks);
+    }
+
+    fn gabung_umum(self, jenis: String, tabel_lain: String,
+            kolom_kiri: String,
+            kolom_kanan: String) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if q.galat != "" {
+            return q;
+        }
+        if !identifier_sah(&tabel_lain)
+                || !nama_sah(&kolom_kiri, false)
+                || !nama_sah(&kolom_kanan, false) {
+            q.galat = "gabungan ke '" + tabel_lain
+                + "' tidak sah";
+            return q;
+        }
+        q.gabungan.push(jenis + " JOIN " + tabel_lain
+            + " ON " + kolom_kiri + " = " + kolom_kanan);
+        return q;
+    }
+
+    // INNER JOIN tabel_lain ON kiri = kanan.
+    fn gabung(self, tabel_lain: String, kolom_kiri: String,
+            kolom_kanan: String) -> Kueri {
+        return self.gabung_umum("INNER", tabel_lain,
+            kolom_kiri, kolom_kanan);
+    }
+
+    // LEFT JOIN tabel_lain ON kiri = kanan.
+    fn gabung_kiri(self, tabel_lain: String,
+            kolom_kiri: String,
+            kolom_kanan: String) -> Kueri {
+        return self.gabung_umum("LEFT", tabel_lain,
+            kolom_kiri, kolom_kanan);
+    }
+
+    // GROUP BY kolom (panggil berulang untuk majemuk).
+    fn kelompok(self, kolom: String) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if q.galat != "" {
+            return q;
+        }
+        if !nama_sah(&kolom, false) {
+            q.galat = "nama kolom GROUP BY '" + kolom
+                + "' tidak sah";
+            return q;
+        }
+        q.kelompok.push(kolom);
+        return q;
+    }
+
+    // HAVING ekspresi operator nilai, mis.
+    // saring_agregat("COUNT(*)", ">", nilai_angka(1)).
+    fn saring_agregat(self, ekspresi: String,
+            operator: String, nilai: Nilai) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if q.galat != "" {
+            return q;
+        }
+        if !pilihan_sah(&ekspresi)
+                || !operator_sah(&operator) {
+            q.galat = "syarat HAVING tidak sah";
+            return q;
+        }
+        let render: String = render_nilai(&nilai);
+        if render == "" {
+            q.galat = "nilai HAVING tidak sah";
+            return q;
+        }
+        q.saring.push(trim(ekspresi) + " "
+            + upper(trim(operator)) + " " + render);
+        return q;
+    }
+
+    // ORDER BY kolom ASC|DESC (panggil berulang untuk
+    // urutan majemuk; arah lain dianggap ASC).
+    fn urut(self, kolom: String, arah: String) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if q.galat != "" {
+            return q;
+        }
+        if !nama_sah(&kolom, false) {
+            q.galat = "nama kolom ORDER BY '" + kolom
+                + "' tidak sah";
+            return q;
+        }
+        let mut a: String = "ASC";
+        if upper(trim(arah)) == "DESC" {
+            a = "DESC";
+        }
+        q.urutan.push(kolom + " " + a);
+        return q;
+    }
+
+    // LIMIT n; n <= 0 berarti tanpa batas.
+    fn batas(self, n: i64) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if n > 0 {
+            q.batas_n = n;
+        } else {
+            q.batas_n = 0;
+        }
+        return q;
+    }
+
+    // OFFSET n (tanpa batas dirender LIMIT -1 OFFSET n).
+    fn geser(self, n: i64) -> Kueri {
+        let mut q: Kueri = self.clone();
+        if n > 0 {
+            q.geser_n = n;
+        } else {
+            q.geser_n = 0;
+        }
+        return q;
+    }
+
+    fn dari_dan_syarat(self) -> String {
+        let mut sql: String = " FROM " + self.tabel.clone();
+        let mut i: usize = 0;
+        while i < self.gabungan.len() {
+            sql.push_str(" ");
+            sql.push_str(self.gabungan[i].clone());
+            i = i + 1;
+        }
+        if self.syarat.len() > 0 {
+            sql.push_str(" WHERE ");
+            sql.push_str(self.syarat[0].clone());
+            let mut j: usize = 1;
+            while j < self.syarat.len() {
+                sql.push_str(" ");
+                sql.push_str(self.penghubung[j - 1].clone());
+                sql.push_str(" ");
+                sql.push_str(self.syarat[j].clone());
+                j = j + 1;
+            }
+        }
+        return sql;
+    }
+
+    // Teks SQL SELECT lengkap; "" bila builder bergalat.
+    fn sql(self) -> String {
+        if self.galat != ""
+                || !identifier_sah(&self.tabel) {
+            return "";
+        }
+        let mut hasil: String = "SELECT ";
+        if self.kolom.len() == 0 {
+            hasil.push_str("*");
+        } else {
+            let mut i: usize = 0;
+            while i < self.kolom.len() {
+                if !pilihan_sah(&self.kolom[i]) {
+                    return "";
+                }
+                if i > 0 {
+                    hasil.push_str(", ");
+                }
+                hasil.push_str(trim(self.kolom[i].clone()));
+                i = i + 1;
+            }
+        }
+        hasil.push_str(self.clone().dari_dan_syarat());
+        if self.kelompok.len() > 0 {
+            hasil.push_str(" GROUP BY ");
+            let mut i: usize = 0;
+            while i < self.kelompok.len() {
+                if i > 0 {
+                    hasil.push_str(", ");
+                }
+                hasil.push_str(self.kelompok[i].clone());
+                i = i + 1;
+            }
+        }
+        if self.saring.len() > 0 {
+            hasil.push_str(" HAVING ");
+            let mut i: usize = 0;
+            while i < self.saring.len() {
+                if i > 0 {
+                    hasil.push_str(" AND ");
+                }
+                hasil.push_str(self.saring[i].clone());
+                i = i + 1;
+            }
+        }
+        if self.urutan.len() > 0 {
+            hasil.push_str(" ORDER BY ");
+            let mut i: usize = 0;
+            while i < self.urutan.len() {
+                if i > 0 {
+                    hasil.push_str(", ");
+                }
+                hasil.push_str(self.urutan[i].clone());
+                i = i + 1;
+            }
+        }
+        if self.batas_n > 0 {
+            hasil.push_str(" LIMIT ");
+            hasil.push_str(to_string(self.batas_n));
+        } else if self.geser_n > 0 {
+            hasil.push_str(" LIMIT -1");
+        }
+        if self.geser_n > 0 {
+            hasil.push_str(" OFFSET ");
+            hasil.push_str(to_string(self.geser_n));
+        }
+        hasil.push_str(";");
+        return hasil;
+    }
+
+    // Eksekusi SELECT; baris terurai per nama kolom
+    // pilihan (alias dihormati).
+    fn jalankan(self) -> HasilQuery {
+        if self.galat != "" {
+            return HasilQuery { baris: Vec::new(),
+                galat: self.galat.clone() };
+        }
+        let teks_sql: String = self.clone().sql();
+        if teks_sql == "" {
+            return HasilQuery { baris: Vec::new(),
+                galat: "query tidak sah (nama tabel/kolom)" };
+        }
+        let basis: db::Db = basis_dari(self.db_path.clone());
+        let mentah: String = db::jalankan(&basis, teks_sql);
+        let mut nama_kolom: Vec<String> = Vec::new();
+        if self.kolom.len() == 0 {
+            nama_kolom.push("*");
+        } else {
+            let mut i: usize = 0;
+            while i < self.kolom.len() {
+                nama_kolom.push(nama_hasil(&self.kolom[i]));
+                i = i + 1;
+            }
+        }
+        let mut daftar: Vec<Baris> = Vec::new();
+        if trim(mentah.clone()) == "" {
+            return HasilQuery { baris: daftar, galat: "" };
+        }
+        let baris_teks: Vec<String> = split(mentah, "\n");
+        let mut i: usize = 0;
+        while i < baris_teks.len() {
+            if i + 1 == baris_teks.len()
+                    && baris_teks[i].clone() == "" {
+                break;
+            }
+            let mut nilai: Vec<String> =
+                split(baris_teks[i].clone(), "|");
+            while nilai.len() < nama_kolom.len() {
+                nilai.push("");
+            }
+            daftar.push(Baris {
+                kolom: nama_kolom.clone(), nilai: nilai });
+            i = i + 1;
+        }
+        return HasilQuery { baris: daftar, galat: "" };
+    }
+
+    // Baris pertama saja (LIMIT 1).
+    fn pertama(self) -> HasilQuery {
+        return self.batas(1).jalankan();
+    }
+
+    // COUNT(*) dengan syarat/gabungan yang sama; dengan
+    // GROUP BY menghitung jumlah grupnya. -1 bila
+    // builder bergalat.
+    fn hitung(self) -> i64 {
+        if self.galat != ""
+                || !identifier_sah(&self.tabel) {
+            return 0 - 1;
+        }
+        let mut sql: String = "";
+        if self.kelompok.len() > 0 {
+            sql = "SELECT COUNT(*) FROM (SELECT 1"
+                + self.clone().dari_dan_syarat()
+                + " GROUP BY ";
+            let mut i: usize = 0;
+            while i < self.kelompok.len() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push_str(self.kelompok[i].clone());
+                i = i + 1;
+            }
+            sql.push_str(");");
+        } else {
+            sql = "SELECT COUNT(*)"
+                + self.clone().dari_dan_syarat() + ";";
+        }
+        let basis: db::Db = basis_dari(self.db_path.clone());
+        return parse_i64(db::nilai_tunggal(&basis, sql))
+            .unwrap_or(0);
+    }
+
+    // Ada baris yang cocok?
+    fn ada(self) -> bool {
+        let hasil: HasilQuery = self.batas(1).jalankan();
+        return hasil.galat == "" && hasil.baris.len() > 0;
+    }
+
+    // UPDATE tabel SET ... WHERE syarat. Syarat wajib ada
+    // (tanpa syarat ditolak, cegah update massal tak
+    // sengaja); gabungan/GROUP BY tidak didukung UPDATE.
+    fn perbarui(self, kolom: Vec<String>,
+            nilai: Vec<Nilai>) -> HasilTulis {
+        if self.galat != "" {
+            return tulis_gagal(self.galat.clone());
+        }
+        if self.syarat.len() == 0 {
+            return tulis_gagal("perbarui tanpa syarat "
+                + "ditolak; tambah dimana(...) dulu");
+        }
+        if self.gabungan.len() > 0 {
+            return tulis_gagal("perbarui dengan JOIN "
+                + "tidak didukung");
+        }
+        if kolom.len() == 0 || kolom.len() != nilai.len() {
+            return tulis_gagal(
+                "jumlah kolom/nilai perbarui tidak cocok");
+        }
+        let mut sql: String = "UPDATE " + self.tabel.clone()
+            + " SET ";
+        let mut i: usize = 0;
+        while i < kolom.len() {
+            if !identifier_sah(&kolom[i]) {
+                return tulis_gagal("nama kolom perbarui '"
+                    + kolom[i].clone() + "' tidak sah");
+            }
+            let render: String = render_nilai(&nilai[i]);
+            if render == "" {
+                return tulis_gagal("nilai perbarui tidak sah");
+            }
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(kolom[i].clone());
+            sql.push_str(" = ");
+            sql.push_str(render);
+            i = i + 1;
+        }
+        sql.push_str(" WHERE ");
+        sql.push_str(self.syarat[0].clone());
+        let mut j: usize = 1;
+        while j < self.syarat.len() {
+            sql.push_str(" ");
+            sql.push_str(self.penghubung[j - 1].clone());
+            sql.push_str(" ");
+            sql.push_str(self.syarat[j].clone());
+            j = j + 1;
+        }
+        sql.push_str("; SELECT changes();");
+        let n: i64 = tulis_dengan_penanda(
+            self.db_path.clone(), sql);
+        if n < 0 {
+            return tulis_gagal("perbarui " + self.tabel.clone()
+                + " gagal");
+        }
+        return HasilTulis { id: 0, terpengaruh: n,
+            galat: "" };
+    }
+
+    // DELETE FROM tabel WHERE syarat (syarat wajib).
+    fn hapus(self) -> HasilTulis {
+        if self.galat != "" {
+            return tulis_gagal(self.galat.clone());
+        }
+        if self.syarat.len() == 0 {
+            return tulis_gagal("hapus tanpa syarat "
+                + "ditolak; tambah dimana(...) dulu");
+        }
+        if self.gabungan.len() > 0 {
+            return tulis_gagal(
+                "hapus dengan JOIN tidak didukung");
+        }
+        let mut sql: String = "DELETE FROM "
+            + self.tabel.clone() + " WHERE ";
+        sql.push_str(self.syarat[0].clone());
+        let mut j: usize = 1;
+        while j < self.syarat.len() {
+            sql.push_str(" ");
+            sql.push_str(self.penghubung[j - 1].clone());
+            sql.push_str(" ");
+            sql.push_str(self.syarat[j].clone());
+            j = j + 1;
+        }
+        sql.push_str("; SELECT changes();");
+        let n: i64 = tulis_dengan_penanda(
+            self.db_path.clone(), sql);
+        if n < 0 {
+            return tulis_gagal("hapus dari "
+                + self.tabel.clone() + " gagal");
+        }
+        return HasilTulis { id: 0, terpengaruh: n,
+            galat: "" };
+    }
+}
+
+// --- Transaksi ---------------------------------------------------------
+
+// Jalankan daftar SQL dalam satu transaksi BEGIN
+// IMMEDIATE ... COMMIT. Keberhasilan dibuktikan SELECT
+// penanda sesudah COMMIT; pernyataan yang gagal di
+// tengah membuat sqlite_exec berhenti dan koneksi yang
+// tertutup membatalkan transaksinya (tidak ada perubahan
+// separuh). Jangan membuka transaksi sendiri di dalam
+// daftar. "" berarti ter-commit, selain itu galat.
+pub fn transaksi(basis: &db::Db,
+        daftar_sql: Vec<String>) -> String {
+    if daftar_sql.len() == 0 {
+        return "transaksi tanpa pernyataan";
+    }
+    let mut sql: String = "BEGIN IMMEDIATE; ";
+    let mut i: usize = 0;
+    while i < daftar_sql.len() {
+        let satu: String = trim(daftar_sql[i].clone());
+        if satu == "" {
+            return "pernyataan transaksi kosong";
+        }
+        sql.push_str(satu.clone());
+        if !satu.contains(";") {
+            sql.push_str(";");
+        }
+        sql.push_str(" ");
+        i = i + 1;
+    }
+    sql.push_str("COMMIT; SELECT 1;");
+    if tulis_dengan_penanda(basis.path.clone(), sql) != 1 {
+        return "transaksi gagal dan dibatalkan "
+            + "(tidak ada perubahan yang ter-commit)";
+    }
+    return "";
+}

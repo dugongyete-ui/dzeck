@@ -13,12 +13,21 @@ pre{background:#171b30;border:1px solid #2a3054;border-radius:12px;padding:18px;
 code{font:14px/1.6 ui-monospace,monospace}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin:28px 0}
 .card{background:#171b30;border:1px solid #2a3054;border-radius:12px;padding:18px}
-.card h3{margin:0 0 8px}.card p{color:#b9c0da;margin:0;line-height:1.5}
+.card h2{margin:0 0 8px;font-size:19px}.card p{color:#b9c0da;margin:0;line-height:1.5}
 a{color:#a99aff}.btn{display:inline-block;background:#6c5cff;color:#fff;text-decoration:none;
  padding:12px 24px;border-radius:10px;font-weight:600;margin-right:10px}
 .btn.alt{background:#232947}
 footer{color:#7d86a8;margin-top:40px;font-size:14px}
+.lewati{position:absolute;left:-9999px}.lewati:focus{position:static}
+:focus-visible{outline:3px solid #8b7cff;outline-offset:2px}
+nav ul{display:flex;gap:14px;list-style:none;padding:0;flex-wrap:wrap}
+.cari label{display:block;margin:18px 0 6px;font-weight:600}
+.cari input{padding:10px;width:min(480px,100%);box-sizing:border-box;border-radius:8px;border:1px solid #2a3054;background:#171b30;color:#e8eaf2}
+.cari button{padding:10px 18px;border-radius:8px;border:0;background:#6c5cff;color:#fff;font-weight:600;cursor:pointer}
+#hasil-cari li{margin:10px 0}#hasil-cari p{color:#b9c0da;margin:4px 0}
 </style></head><body><div class="wrap">
+<a class="lewati" href="#konten">Lewati ke konten utama</a>
+<header>
 <h1>DZECK<span>.</span></h1>
 <p class="tag">Bahasa pemrograman universal menuju 100% murni DZECK, terhubung ke semua bahasa.
 Compiler native, ownership, closure, async, server HTTP, dan database bawaan.</p>
@@ -27,6 +36,23 @@ Compiler native, ownership, closure, async, server HTTP, dan database bawaan.</p
 <a class="btn alt" href="https://github.com/dugongyete-ui/dzeck">GitHub</a>
 <a class="btn alt" href="TUTORIAL.md">Tutorial</a>
 <a class="btn alt" href="llms.txt">Panduan AI</a></p>
+<nav aria-label="Navigasi utama"><ul>
+<li><a href="TUTORIAL.md">Tutorial</a></li>
+<li><a href="TUTORIAL_KERANGKA.md">Kerangka Web</a></li>
+<li><a href="SITUS.md">Komponen, i18n, Pencarian</a></li>
+<li><a href="PRODUKSI.md">Produksi</a></li>
+<li><a href="ROADMAP.md">Roadmap</a></li>
+</ul></nav>
+<form class="cari" role="search" id="form-cari">
+<label for="cari-q">Cari dokumentasi</label>
+<input id="cari-q" type="search" name="q" autocomplete="off" placeholder="mis. template komponen">
+<button type="submit">Cari</button>
+</form>
+<section aria-label="Hasil pencarian dokumentasi">
+<ol id="hasil-cari" aria-live="polite"></ol>
+</section>
+</header>
+<main id="konten" tabindex="-1">
 <p class="tag">Situs ini: <a href="https://dugongyete-ui.github.io/dzeck/">dugongyete-ui.github.io/dzeck</a> ·
 Registry publik dan playground di atas sudah hidup dan terverifikasi pada 2026-12-22;
 paket pertama <code>dugongyete-ui/hitung</code> 0.1.0 sudah terbit dan login GitHub nyata berhasil.
@@ -41,19 +67,89 @@ fn main() {
     http_serve(8080, handler);
 }</code></pre>
 <div class="grid">
-<div class="card"><h3>Native &amp; cepat</h3><p>Backend x86-64, assembler, dan linker ELF milik DZECK sendiri. Rantai kompilasi tanpa cc, satu binary, tanpa runtime tambahan.</p></div>
-<div class="card"><h3>Aman</h3><p>Ownership dan borrowing seperti Rust, diagnostik jelas berbahasa Indonesia.</p></div>
-<div class="card"><h3>Universal</h3><p>FFI C, jembatan Python/JavaScript/JVM/.NET, frontend subset 12 bahasa (Python/JS/C/Go/Rust/Java/PHP/Ruby/TypeScript/Kotlin/Swift/Dart), jembatan Python/JavaScript/Perl terbukti (Java/.NET/Ruby/PHP kode ada, belum terbukti runtime), target WebAssembly, ARM64, Windows, macOS.</p></div>
-<div class="card"><h3>Web bawaan</h3><p>HTTP terstruktur, JSON, HTTPS, WebSocket, SQLite, framework routing berbasis berkas + SSR + hot reload, <a href="https://dzeck-registry-iqw13u.hostkb.com">registry paket online</a>, dan <a href="https://dzeck-playground-z0lq45.hostkb.com">playground browser</a>.</p></div>
-<div class="card"><h3>Vibe coding</h3><p>Berkas llms.txt membuat AI langsung bisa menulis DZECK yang benar.</p></div>
-<div class="card"><h3>Self-hosting paritas inti</h3><p>Compiler, assembler, linker, stdlib, dan tools ditulis dalam DZECK; rantai tanpa cc/Rust mengompilasi semua contoh resmi dan membangun dirinya lagi identik byte-per-byte. Bibit binary awal terlampir di bootstrap/. Frontend/bindgen/target kini tools DZECK subset teruji (Wasm jalan di Node; ARM64/Windows/macOS terakit, belum jalan di CPU/OS asli). Bootstrap Rust sudah dihapus: seluruh kode proyek 100% DZECK + bibit binary bootstrap/ (Rust adalah bootstrap awal Fase 1-11 yang dibuang sesudah paritas terbukti).</p></div>
-<div class="card"><h3>Penyempurnaan batch 1-4 (2.1.0 dirilis 2026-12-22)</h3><p>Registry: backup/restore admin, keep-alive multi-koneksi, retry pkg (25/25). Target native windows-exe/macos-exe/arm64-exe dari kode DZECK (14/14 mock/simulasi, belum OS/CPU asli). Bahasa: i128/u128, rentang terbuka/slice, aritmetika pointer, trait default + &amp;dyn, NLL + lifetime bernama (28/28). Support all: frontend 8 bahasa + jembatan Perl (24/24); katalog 280 entri adalah visi, bukan 280 bahasa jalan. Integrasi batch 5: semua skrip tes berurutan hijau sesudah perbaikan regresi stdlib/web.dzeck.</p></div>
-<div class="card"><h3>Batch A-F menuju 2.2.0 (belum dirilis)</h3><p>Backend produksi concurrent + keep-alive + rate limit + CORS + gzip + TLS dan session SQLite persisten (17/17). CLI: parser argumen, terminal ANSI, TOML, log terstruktur (35/35). Data/biner: bytes tanpa batas NUL, Base64, hash map, XML, YAML subset (132/132; compiler modul bersarang diperbaiki, bibit dzeckc dibangun ulang). GUI/game: TUI layar-penuh + SDL2 dasar, game ular (24/24). Support all: frontend TypeScript/Kotlin/Swift/Dart, total 12 bahasa (19/19). Integrasi Batch F: semua skrip tes + LSP berurutan hijau tanpa regresi. Batas persis: bibit hanya Linux x86-64, target non-Linux subset belum OS/CPU asli, Termux belum terbukti di perangkat, persistensi volume registry publik HostKB saat redeploy belum terbukti (backup berkala + restore pengamannya), artefak dist/ masih 2.1.0.</p></div>
+<div class="card"><h2>Native &amp; cepat</h2><p>Backend x86-64, assembler, dan linker ELF milik DZECK sendiri. Rantai kompilasi tanpa cc, satu binary, tanpa runtime tambahan.</p></div>
+<div class="card"><h2>Aman</h2><p>Ownership dan borrowing seperti Rust, diagnostik jelas berbahasa Indonesia.</p></div>
+<div class="card"><h2>Universal</h2><p>FFI C, jembatan Python/JavaScript/JVM/.NET, frontend subset 12 bahasa (Python/JS/C/Go/Rust/Java/PHP/Ruby/TypeScript/Kotlin/Swift/Dart), jembatan Python/JavaScript/Perl terbukti (Java/.NET/Ruby/PHP kode ada, belum terbukti runtime), target WebAssembly, ARM64, Windows, macOS.</p></div>
+<div class="card"><h2>Web bawaan</h2><p>HTTP terstruktur, JSON, HTTPS, WebSocket, SQLite, framework routing berbasis berkas + SSR + hot reload, <a href="https://dzeck-registry-iqw13u.hostkb.com">registry paket online</a>, dan <a href="https://dzeck-playground-z0lq45.hostkb.com">playground browser</a>.</p></div>
+<div class="card"><h2>Vibe coding</h2><p>Berkas llms.txt membuat AI langsung bisa menulis DZECK yang benar.</p></div>
+<div class="card"><h2>Self-hosting paritas inti</h2><p>Compiler, assembler, linker, stdlib, dan tools ditulis dalam DZECK; rantai tanpa cc/Rust mengompilasi semua contoh resmi dan membangun dirinya lagi identik byte-per-byte. Bibit binary awal terlampir di bootstrap/. Frontend/bindgen/target kini tools DZECK subset teruji (Wasm jalan di Node; ARM64/Windows/macOS terakit, belum jalan di CPU/OS asli). Bootstrap Rust sudah dihapus: seluruh kode proyek 100% DZECK + bibit binary bootstrap/ (Rust adalah bootstrap awal Fase 1-11 yang dibuang sesudah paritas terbukti).</p></div>
+<div class="card"><h2>Penyempurnaan batch 1-4 (2.1.0 dirilis 2026-12-22)</h2><p>Registry: backup/restore admin, keep-alive multi-koneksi, retry pkg (25/25). Target native windows-exe/macos-exe/arm64-exe dari kode DZECK (14/14 mock/simulasi, belum OS/CPU asli). Bahasa: i128/u128, rentang terbuka/slice, aritmetika pointer, trait default + &amp;dyn, NLL + lifetime bernama (28/28). Support all: frontend 8 bahasa + jembatan Perl (24/24); katalog 280 entri adalah visi, bukan 280 bahasa jalan. Integrasi batch 5: semua skrip tes berurutan hijau sesudah perbaikan regresi stdlib/web.dzeck.</p></div>
+<div class="card"><h2>Batch A-F menuju 2.2.0 (belum dirilis)</h2><p>Backend produksi concurrent + keep-alive + rate limit + CORS + gzip + TLS dan session SQLite persisten (17/17). CLI: parser argumen, terminal ANSI, TOML, log terstruktur (35/35). Data/biner: bytes tanpa batas NUL, Base64, hash map, XML, YAML subset (132/132; compiler modul bersarang diperbaiki, bibit dzeckc dibangun ulang). GUI/game: TUI layar-penuh + SDL2 dasar, game ular (24/24). Support all: frontend TypeScript/Kotlin/Swift/Dart, total 12 bahasa (19/19). Integrasi Batch F: semua skrip tes + LSP berurutan hijau tanpa regresi. Batas persis: bibit hanya Linux x86-64, target non-Linux subset belum OS/CPU asli, Termux belum terbukti di perangkat, persistensi volume registry publik HostKB saat redeploy belum terbukti (backup berkala + restore pengamannya), artefak dist/ masih 2.1.0.</p></div>
 </div>
 <pre><code>fn main() {
     let basis: i64 = 100;
     let geser: fn(i64) -> i64 = |x| x + basis;
     println(geser(23)); // 123
 }</code></pre>
+</main>
 <footer>DZECK 2.1.0 dirilis 2026-12-22; Batch A-F menuju 2.2.0 belum dirilis (dist/ masih 2.1.0) · Lisensi MIT · Dibuat oleh dzeck</footer>
-</div></body></html>
+</div><script>
+// Pencarian dokumentasi sisi klien: indeks dibangkitkan dari
+// docs/*.md oleh tools/indeks_dok.dzeck (stdlib::cari_dok)
+// ke indeks-cari.json; peringkat sederhana judul > isi.
+(function () {
+  var indeks = null;
+  function token(s) {
+    return s.toLowerCase().split(/[^a-z0-9_]+/).filter(Boolean);
+  }
+  function cari(q) {
+    var kata = token(q);
+    var hasil = [];
+    indeks.forEach(function (dok) {
+      var judul = dok.judul.toLowerCase();
+      var isi = dok.isi.toLowerCase();
+      var skor = 0;
+      kata.forEach(function (k) {
+        if (judul.indexOf(k) >= 0) skor += 5;
+        var pos = 0, n = 0;
+        while (n < 5 && (pos = isi.indexOf(k, pos)) >= 0) {
+          skor += 1; n += 1; pos += k.length;
+        }
+      });
+      if (skor > 0) {
+        var awal = Math.max(0, isi.indexOf(kata[0]) - 40);
+        hasil.push({skor: skor, dok: dok,
+          cuplikan: dok.isi.slice(awal, awal + 140)});
+      }
+    });
+    hasil.sort(function (a, b) { return b.skor - a.skor; });
+    return hasil.slice(0, 10);
+  }
+  function tampil(q) {
+    var daftar = document.getElementById('hasil-cari');
+    daftar.textContent = '';
+    if (!indeks) {
+      var li = document.createElement('li');
+      li.textContent = 'Indeks pencarian belum termuat.';
+      daftar.append(li);
+      return;
+    }
+    var hasil = cari(q);
+    if (!hasil.length) {
+      var kosong = document.createElement('li');
+      kosong.textContent = 'Tidak ada hasil untuk "' + q + '".';
+      daftar.append(kosong);
+      return;
+    }
+    hasil.forEach(function (h) {
+      var li = document.createElement('li');
+      var a = document.createElement('a');
+      a.href = h.dok.url;
+      a.textContent = h.dok.judul;
+      var p = document.createElement('p');
+      p.textContent = h.cuplikan + '…';
+      li.append(a, p);
+      daftar.append(li);
+    });
+  }
+  fetch('indeks-cari.json').then(function (r) { return r.json(); })
+    .then(function (data) { indeks = data; })
+    .catch(function () { indeks = []; });
+  document.getElementById('form-cari')
+    .addEventListener('submit', function (e) {
+      e.preventDefault();
+      tampil(document.getElementById('cari-q').value);
+    });
+})();
+</script>
+</body></html>

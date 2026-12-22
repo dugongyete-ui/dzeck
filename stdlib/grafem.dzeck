@@ -1,0 +1,768 @@
+// stdlib/grafem.dzeck — klaster grafem Unicode (UAX #29
+// extended grapheme cluster) subset murni DZECK.
+//
+// chars() bawaan memecah per code point, jadi "e" + tanda
+// gabung U+0301 terhitung 2, bendera 🇮🇩 2, keluarga
+// 👨‍👩‍👧 5, dan membalik teks merusaknya. Modul ini
+// memecah per grafem yang dilihat pengguna:
+//
+//     use stdlib::grafem;
+//     fn main() {
+//         let s: String = "halo 🇮🇩!";
+//         println(grafem::jumlah(&s));        // 7
+//         println(grafem::balik(&s));
+//         println(grafem::iris(&s, 5, 1));  // 🇮🇩
+//     }
+//
+// Aturan yang diterapkan (nomor UAX #29): GB3 CR×LF,
+// GB4/GB5 putus sesudah/sebelum Control/CR/LF, GB6-GB8
+// Hangul Jamo/silabel, GB9 ×Extend/ZWJ, GB9a
+// ×SpacingMark, GB9b Prepend×, GB9c konjungsi Indic
+// (konsonan + virama + konsonan, subset skrip utama),
+// GB11 emoji Extended_Pictographic + ZWJ, GB12/GB13
+// pasangan Regional Indicator (bendera). Tabel Extend
+// (kategori Mn+Me) dan SpacingMark (Mc) diturunkan dari
+// Unicode 15.0 (unicodedata Python) saat modul ini
+// ditulis, ditambah pengecualian kurasi (modifier emoji,
+// tag, ZWNJ, pengecualian SpacingMark Myanmar, dll).
+//
+// Batas jujur (subset, bukan UAX #29 penuh):
+// - Extended_Pictographic didekati per blok (1F000-1FAFF,
+//   2600-27BF, 2B00-2BFF, plus daftar simbol): urutan ZWJ
+//   sesudah simbol non-piktografik di blok itu bisa ikut
+//   menyatu padahal Unicode memutusnya.
+// - Prepend dan konsonan/linker Indic adalah daftar kurasi
+//   skrip utama, bukan tabel Indic_Conjunct_Break penuh;
+//   skrip Indic langka bisa terputus di konjungsi.
+// - SpacingMark = Mc minus pengecualian yang dikenal;
+//   beberapa Mc langka bisa salah kelas.
+// - Bukan normalisasi/case folding/lebar tampilan: hanya
+//   segmentasi grafem. Byte UTF-8 tidak sah diperlakukan
+//   sebagai satu grafem per byte dan dipertahankan apa
+//   adanya oleh daftar/iris/balik (sah_utf8() untuk
+//   memeriksanya); kode_poin() menandainya -1.
+
+use stdlib::bytes;
+
+// Kelas grafem internal.
+fn k_lain() -> i64 { return 0; }
+fn k_cr() -> i64 { return 1; }
+fn k_lf() -> i64 { return 2; }
+fn k_kontrol() -> i64 { return 3; }
+fn k_extend() -> i64 { return 4; }
+fn k_zwj() -> i64 { return 5; }
+fn k_ri() -> i64 { return 6; }
+fn k_prepend() -> i64 { return 7; }
+fn k_spacing() -> i64 { return 8; }
+fn k_l() -> i64 { return 9; }
+fn k_v() -> i64 { return 10; }
+fn k_t() -> i64 { return 11; }
+fn k_lv() -> i64 { return 12; }
+fn k_lvt() -> i64 { return 13; }
+
+struct Tabel {
+    extend: Vec<i64>,
+    spacing: Vec<i64>
+}
+
+fn nilai_hex(c: i64) -> i64 {
+    // c adalah byte ASCII.
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return 0 - 1;
+}
+
+// Urai "300-36F,483-489,591" menjadi daftar rata
+// [awal, akhir, awal, akhir, ...] terurut.
+fn urai_tabel(s: String) -> Vec<i64> {
+    let b: bytes::Bytes = bytes::dari_string(&s);
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut nilai: i64 = 0;
+    let mut awal: i64 = 0 - 1;
+    let mut i: i64 = 0;
+    while i <= b.panjang() {
+        let c: i64 = if i < b.panjang() { b.ambil(i) }
+            else { 44 };
+        if c == 45 {
+            // '-'
+            awal = nilai;
+            nilai = 0;
+        } else if c == 44 {
+            // ','
+            if awal >= 0 {
+                hasil.push(awal);
+                hasil.push(nilai);
+            } else {
+                hasil.push(nilai);
+                hasil.push(nilai);
+            }
+            awal = 0 - 1;
+            nilai = 0;
+        } else {
+            nilai = nilai * 16 + nilai_hex(c);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn di_tabel(tabel: &Vec<i64>, cp: i64) -> bool {
+    // Pencarian biner atas pasangan rentang terurut.
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < tabel.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = n / 2 - 1;
+    while lo <= hi {
+        let tengah: i64 = (lo + hi) / 2;
+        if cp < tabel[tengah * 2] {
+            hi = tengah - 1;
+        } else if cp > tabel[tengah * 2 + 1] {
+            lo = tengah + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn tabel_extend() -> String {
+    return "300-36F,483-489,591-5BD,5BF,5C1-5C2,5C4-5C5,5C7,610-61A,64B-65F,670,6D6-"
+        + "6DC,6DF-6E4,6E7-6E8,6EA-6ED,711,730-74A,7A6-7B0,7EB-7F3,7FD,816-819,81B-"
+        + "823,825-827,829-82D,859-85B,898-89F,8CA-8E1,8E3-902,93A,93C,941-948,94D,"
+        + "951-957,962-963,981,9BC,9C1-9C4,9CD,9E2-9E3,9FE,A01-A02,A3C,A41-A42,A47-"
+        + "A48,A4B-A4D,A51,A70-A71,A75,A81-A82,ABC,AC1-AC5,AC7-AC8,ACD,AE2-AE3,AFA-"
+        + "AFF,B01,B3C,B3F,B41-B44,B4D,B55-B56,B62-B63,B82,BC0,BCD,C00,C04,C3C,C3E-"
+        + "C40,C46-C48,C4A-C4D,C55-C56,C62-C63,C81,CBC,CBF,CC6,CCC-CCD,CE2-CE3,D00-"
+        + "D01,D3B-D3C,D41-D44,D4D,D62-D63,D81,DCA,DD2-DD4,DD6,E31,E34-E3A,E47-E4E,"
+        + "EB1,EB4-EBC,EC8-ECE,F18-F19,F35,F37,F39,F71-F7E,F80-F84,F86-F87,F8D-F97,"
+        + "F99-FBC,FC6,102D-1030,1032-1037,1039-103A,103D-103E,1058-1059,105E-1060,"
+        + "1071-1074,1082,1085-1086,108D,109D,135D-135F,1712-1714,1732-1733,1752-17"
+        + "53,1772-1773,17B4-17B5,17B7-17BD,17C6,17C9-17D3,17DD,180B-180D,180F,1885"
+        + "-1886,18A9,1920-1922,1927-1928,1932,1939-193B,1A17-1A18,1A1B,1A56,1A58-1"
+        + "A5E,1A60,1A62,1A65-1A6C,1A73-1A7C,1A7F,1AB0-1ACE,1B00-1B03,1B34,1B36-1B3"
+        + "A,1B3C,1B42,1B6B-1B73,1B80-1B81,1BA2-1BA5,1BA8-1BA9,1BAB-1BAD,1BE6,1BE8-"
+        + "1BE9,1BED,1BEF-1BF1,1C2C-1C33,1C36-1C37,1CD0-1CD2,1CD4-1CE0,1CE2-1CE8,1C"
+        + "ED,1CF4,1CF8-1CF9,1DC0-1DFF,20D0-20F0,2CEF-2CF1,2D7F,2DE0-2DFF,302A-302D"
+        + ",3099-309A,A66F-A672,A674-A67D,A69E-A69F,A6F0-A6F1,A802,A806,A80B,A825-A"
+        + "826,A82C,A8C4-A8C5,A8E0-A8F1,A8FF,A926-A92D,A947-A951,A980-A982,A9B3,A9B"
+        + "6-A9B9,A9BC-A9BD,A9E5,AA29-AA2E,AA31-AA32,AA35-AA36,AA43,AA4C,AA7C,AAB0,"
+        + "AAB2-AAB4,AAB7-AAB8,AABE-AABF,AAC1,AAEC-AAED,AAF6,ABE5,ABE8,ABED,FB1E,FE"
+        + "00-FE0F,FE20-FE2F,101FD,102E0,10376-1037A,10A01-10A03,10A05-10A06,10A0C-"
+        + "10A0F,10A38-10A3A,10A3F,10AE5-10AE6,10D24-10D27,10EAB-10EAC,10EFD-10EFF,"
+        + "10F46-10F50,10F82-10F85,11001,11038-11046,11070,11073-11074,1107F-11081,"
+        + "110B3-110B6,110B9-110BA,110C2,11100-11102,11127-1112B,1112D-11134,11173,"
+        + "11180-11181,111B6-111BE,111C9-111CC,111CF,1122F-11231,11234,11236-11237,"
+        + "1123E,11241,112DF,112E3-112EA,11300-11301,1133B-1133C,11340,11366-1136C,"
+        + "11370-11374,11438-1143F,11442-11444,11446,1145E,114B3-114B8,114BA,114BF-"
+        + "114C0,114C2-114C3,115B2-115B5,115BC-115BD,115BF-115C0,115DC-115DD,11633-"
+        + "1163A,1163D,1163F-11640,116AB,116AD,116B0-116B5,116B7,1171D-1171F,11722-"
+        + "11725,11727-1172B,1182F-11837,11839-1183A,1193B-1193C,1193E,11943,119D4-"
+        + "119D7,119DA-119DB,119E0,11A01-11A0A,11A33-11A38,11A3B-11A3E,11A47,11A51-"
+        + "11A56,11A59-11A5B,11A8A-11A96,11A98-11A99,11C30-11C36,11C38-11C3D,11C3F,"
+        + "11C92-11CA7,11CAA-11CB0,11CB2-11CB3,11CB5-11CB6,11D31-11D36,11D3A,11D3C-"
+        + "11D3D,11D3F-11D45,11D47,11D90-11D91,11D95,11D97,11EF3-11EF4,11F00-11F01,"
+        + "11F36-11F3A,11F40,11F42,13440,13447-13455,16AF0-16AF4,16B30-16B36,16F4F,"
+        + "16F8F-16F92,16FE4,1BC9D-1BC9E,1CF00-1CF2D,1CF30-1CF46,1D167-1D169,1D17B-"
+        + "1D182,1D185-1D18B,1D1AA-1D1AD,1D242-1D244,1DA00-1DA36,1DA3B-1DA6C,1DA75,"
+        + "1DA84,1DA9B-1DA9F,1DAA1-1DAAF,1E000-1E006,1E008-1E018,1E01B-1E021,1E023-"
+        + "1E024,1E026-1E02A,1E08F,1E130-1E136,1E2AE,1E2EC-1E2EF,1E4EC-1E4EF,1E8D0-"
+        + "1E8D6,1E944-1E94A,E0100-E01EF";
+}
+
+fn tabel_spacing() -> String {
+    return "903,93B,93E-940,949-94C,94E-94F,982-983,9BE-9C0,9C7-9C8,9CB-9CC,9D7,A03,"
+        + "A3E-A40,A83,ABE-AC0,AC9,ACB-ACC,B02-B03,B3E,B40,B47-B48,B4B-B4C,B57,BBE-"
+        + "BBF,BC1-BC2,BC6-BC8,BCA-BCC,BD7,C01-C03,C41-C44,C82-C83,CBE,CC0-CC4,CC7-"
+        + "CC8,CCA-CCB,CD5-CD6,CF3,D02-D03,D3E-D40,D46-D48,D4A-D4C,D57,D82-D83,DCF-"
+        + "DD1,DD8-DDF,DF2-DF3,F3E-F3F,F7F,102B-102C,1031,1038,103B-103C,1056-1057,"
+        + "1062-1064,1067-106D,1083-1084,1087-108C,108F,109A-109C,1715,1734,17B6,17"
+        + "BE-17C5,17C7-17C8,1923-1926,1929-192B,1930-1931,1933-1938,1A19-1A1A,1A55"
+        + ",1A57,1A61,1A63-1A64,1A6D-1A72,1B04,1B35,1B3B,1B3D-1B41,1B43-1B44,1B82,1"
+        + "BA1,1BA6-1BA7,1BAA,1BE7,1BEA-1BEC,1BEE,1BF2-1BF3,1C24-1C2B,1C34-1C35,1CE"
+        + "1,1CF7,302E-302F,A823-A824,A827,A880-A881,A8B4-A8C3,A952-A953,A983,A9B4-"
+        + "A9B5,A9BA-A9BB,A9BE-A9C0,AA2F-AA30,AA33-AA34,AA4D,AA7B,AA7D,AAEB,AAEE-AA"
+        + "EF,AAF5,ABE3-ABE4,ABE6-ABE7,ABE9-ABEA,ABEC,11000,11002,11082,110B0-110B2"
+        + ",110B7-110B8,1112C,11145-11146,11182,111B3-111B5,111BF-111C0,111CE,1122C"
+        + "-1122E,11232-11233,11235,112E0-112E2,11302-11303,1133E-1133F,11341-11344"
+        + ",11347-11348,1134B-1134D,11357,11362-11363,11435-11437,11440-11441,11445"
+        + ",114B0-114B2,114B9,114BB-114BE,114C1,115AF-115B1,115B8-115BB,115BE,11630"
+        + "-11632,1163B-1163C,1163E,116AC,116AE-116AF,116B6,11720-11721,11726,1182C"
+        + "-1182E,11838,11930-11935,11937-11938,1193D,11940,11942,119D1-119D3,119DC"
+        + "-119DF,119E4,11A39,11A57-11A58,11A97,11C2F,11C3E,11CA9,11CB1,11CB4,11D8A"
+        + "-11D8E,11D93-11D94,11D96,11EF5-11EF6,11F03,11F34-11F35,11F3E-11F3F,11F41"
+        + ",16F51-16F87,16FF0-16FF1,1D165-1D166,1D16D-1D172";
+}
+
+fn buat_tabel() -> Tabel {
+    return Tabel {
+        extend: urai_tabel(tabel_extend()),
+        spacing: urai_tabel(tabel_spacing())
+    };
+}
+
+fn di_rentang(cp: i64, awal: i64, akhir: i64) -> bool {
+    return cp >= awal && cp <= akhir;
+}
+
+// Extend tambahan di luar Mn+Me.
+fn extend_tambahan(cp: i64) -> bool {
+    if cp == 0x200C || cp == 0x0640 || cp == 0xFF9E
+            || cp == 0xFF9F {
+        return true;
+    }
+    if di_rentang(cp, 0x1F3FB, 0x1F3FF) {
+        return true;
+    }
+    if di_rentang(cp, 0xE0020, 0xE007F) {
+        return true;
+    }
+    // Tanda musik Mc yang kelasnya Extend.
+    if di_rentang(cp, 0x1D165, 0x1D169)
+            || di_rentang(cp, 0x1D16D, 0x1D172)
+            || di_rentang(cp, 0x1D17B, 0x1D182)
+            || di_rentang(cp, 0x1D185, 0x1D18B)
+            || di_rentang(cp, 0x1D1AA, 0x1D1AD) {
+        return true;
+    }
+    return false;
+}
+
+// Mc yang bukan SpacingMark (pengecualian UAX #29 yang
+// dikenal; kebanyakan Myanmar).
+fn bukan_spacing(cp: i64) -> bool {
+    if cp == 0x102B || cp == 0x102C || cp == 0x1038
+            || cp == 0x1085 || cp == 0x1086 || cp == 0x108D
+            || cp == 0x109D {
+        return true;
+    }
+    if di_rentang(cp, 0x1062, 0x1064)
+            || di_rentang(cp, 0x1067, 0x106D)
+            || di_rentang(cp, 0x111D0, 0x111D2)
+            || di_rentang(cp, 0x116B0, 0x116B5)
+            || di_rentang(cp, 0x11720, 0x11721) {
+        return true;
+    }
+    return extend_tambahan(cp);
+}
+
+fn prependkah(cp: i64) -> bool {
+    if di_rentang(cp, 0x0600, 0x0605) || cp == 0x06DD
+            || cp == 0x070F || cp == 0x0890 || cp == 0x0891
+            || cp == 0x08E2 || cp == 0x0D4E || cp == 0x110BD
+            || cp == 0x110CD || cp == 0x11001
+            || cp == 0x111C9 || cp == 0x111CC {
+        return true;
+    }
+    if di_rentang(cp, 0x111C2, 0x111C5)
+            || di_rentang(cp, 0x10A06, 0x10A0B)
+            || cp == 0x10A15
+            || di_rentang(cp, 0x10A38, 0x10A3A)
+            || cp == 0x10A3F
+            || di_rentang(cp, 0x10AE5, 0x10AE6) {
+        return true;
+    }
+    return false;
+}
+
+fn kontrolkah(cp: i64) -> bool {
+    if cp < 0 {
+        return true;
+    }
+    if cp < 0x20 || di_rentang(cp, 0x7F, 0x9F) {
+        return true;
+    }
+    if cp == 0x00AD || cp == 0x061C || cp == 0x180E
+            || cp == 0x200B || cp == 0x200E || cp == 0x200F
+            || cp == 0x2028 || cp == 0x2029 || cp == 0xFEFF {
+        return true;
+    }
+    if di_rentang(cp, 0x202A, 0x202E)
+            || di_rentang(cp, 0x2060, 0x2064)
+            || di_rentang(cp, 0x2066, 0x206F)
+            || di_rentang(cp, 0xFFF0, 0xFFFB)
+            || di_rentang(cp, 0xD800, 0xDFFF) {
+        return true;
+    }
+    return false;
+}
+
+// Extended_Pictographic pendekatan per blok (lihat batas
+// di kepala berkas). Regional Indicator bukan piktografik.
+fn piktografik(cp: i64) -> bool {
+    if di_rentang(cp, 0x1F1E6, 0x1F1FF) {
+        return false;
+    }
+    if di_rentang(cp, 0x1F000, 0x1FAFF)
+            || di_rentang(cp, 0x2600, 0x27BF)
+            || di_rentang(cp, 0x2B00, 0x2BFF) {
+        return true;
+    }
+    if cp == 0x00A9 || cp == 0x00AE || cp == 0x203C
+            || cp == 0x2049 || cp == 0x2122 || cp == 0x2139
+            || cp == 0x2328 || cp == 0x23CF || cp == 0x24C2
+            || cp == 0x25B6 || cp == 0x25C0 || cp == 0x3030
+            || cp == 0x303D || cp == 0x3297 || cp == 0x3299
+            || cp == 0x2934 || cp == 0x2935 {
+        return true;
+    }
+    if di_rentang(cp, 0x2194, 0x2199) || cp == 0x21A9
+            || cp == 0x21AA || di_rentang(cp, 0x231A, 0x231B)
+            || di_rentang(cp, 0x23E9, 0x23F3)
+            || di_rentang(cp, 0x23F8, 0x23FA)
+            || di_rentang(cp, 0x25AA, 0x25AB)
+            || di_rentang(cp, 0x25FB, 0x25FE) {
+        return true;
+    }
+    return false;
+}
+
+// Linker (virama dsb) Indic untuk GB9c, skrip utama.
+fn linkerkah(cp: i64) -> bool {
+    if cp == 0x094D || cp == 0x09CD || cp == 0x0A4D
+            || cp == 0x0ACD || cp == 0x0B4D || cp == 0x0BCD
+            || cp == 0x0C4D || cp == 0x0CCD || cp == 0x0D4D
+            || cp == 0x0DCA || cp == 0x17D1 || cp == 0x17D3
+            || cp == 0x1B45 || cp == 0xA98B || cp == 0x11046
+            || cp == 0x11070 || cp == 0x110B9 || cp == 0x11133
+            || cp == 0x11241 || cp == 0x11722 || cp == 0x11932
+            || cp == 0x11A47 || cp == 0x11C3F
+            || cp == 0x11D44 {
+        return true;
+    }
+    return false;
+}
+
+// Konsonan Indic untuk GB9c, skrip utama (rentang kurasi).
+fn konsonan_indic(cp: i64) -> bool {
+    if di_rentang(cp, 0x0915, 0x0939)
+            || di_rentang(cp, 0x0958, 0x0961)
+            || di_rentang(cp, 0x0978, 0x097F)
+            || di_rentang(cp, 0x0995, 0x09A8)
+            || di_rentang(cp, 0x09AA, 0x09B0)
+            || cp == 0x09B2
+            || di_rentang(cp, 0x09B6, 0x09B9)
+            || di_rentang(cp, 0x0A15, 0x0A28)
+            || di_rentang(cp, 0x0A2A, 0x0A30)
+            || di_rentang(cp, 0x0A95, 0x0AA8)
+            || di_rentang(cp, 0x0AAA, 0x0AB0)
+            || di_rentang(cp, 0x0AB5, 0x0AB9)
+            || di_rentang(cp, 0x0B15, 0x0B28)
+            || di_rentang(cp, 0x0B2A, 0x0B30)
+            || di_rentang(cp, 0x0B35, 0x0B39) {
+        return true;
+    }
+    if cp == 0x0B95 || di_rentang(cp, 0x0B99, 0x0B9A)
+            || cp == 0x0B9C || di_rentang(cp, 0x0B9E, 0x0B9F)
+            || di_rentang(cp, 0x0BA3, 0x0BA4)
+            || di_rentang(cp, 0x0BA8, 0x0BAA)
+            || di_rentang(cp, 0x0BAE, 0x0BB9)
+            || di_rentang(cp, 0x0C15, 0x0C28)
+            || di_rentang(cp, 0x0C2A, 0x0C33)
+            || di_rentang(cp, 0x0C35, 0x0C39)
+            || di_rentang(cp, 0x0C95, 0x0CA8)
+            || di_rentang(cp, 0x0CAA, 0x0CB3)
+            || di_rentang(cp, 0x0CB5, 0x0CB9)
+            || di_rentang(cp, 0x0D15, 0x0D3A)
+            || di_rentang(cp, 0x0D9A, 0x0DC6) {
+        return true;
+    }
+    if di_rentang(cp, 0x1780, 0x17A2)
+            || di_rentang(cp, 0x1000, 0x102A)
+            || di_rentang(cp, 0xA984, 0xA9B2)
+            || di_rentang(cp, 0x1B13, 0x1B33) {
+        return true;
+    }
+    return false;
+}
+
+fn kelas(cp: i64, tabel: &Tabel) -> i64 {
+    if cp == 0x0D {
+        return k_cr();
+    }
+    if cp == 0x0A {
+        return k_lf();
+    }
+    if cp == 0x200D {
+        return k_zwj();
+    }
+    if di_rentang(cp, 0x1F1E6, 0x1F1FF) {
+        return k_ri();
+    }
+    // Hangul.
+    if di_rentang(cp, 0x1100, 0x115F)
+            || di_rentang(cp, 0xA960, 0xA97C) {
+        return k_l();
+    }
+    if di_rentang(cp, 0x1160, 0x11A7)
+            || di_rentang(cp, 0xD7B0, 0xD7C6) {
+        return k_v();
+    }
+    if di_rentang(cp, 0x11A8, 0x11FF)
+            || di_rentang(cp, 0xD7FB, 0xD7FF) {
+        return k_t();
+    }
+    if di_rentang(cp, 0xAC00, 0xD7A3) {
+        if (cp - 0xAC00) % 28 == 0 {
+            return k_lv();
+        }
+        return k_lvt();
+    }
+    if prependkah(cp) {
+        return k_prepend();
+    }
+    if extend_tambahan(cp) || di_tabel(&tabel.extend, cp) {
+        return k_extend();
+    }
+    if di_tabel(&tabel.spacing, cp) && !bukan_spacing(cp) {
+        return k_spacing();
+    }
+    if kontrolkah(cp) {
+        return k_kontrol();
+    }
+    return k_lain();
+}
+
+// --- UTF-8 ------------------------------------------------------
+
+// Hasil dekode: code point (-1 byte tidak sah), offset byte
+// awal, dan panjang byte tiap code point.
+struct Dekode {
+    kode: Vec<i64>,
+    mulai: Vec<i64>,
+    panjang: Vec<i64>
+}
+
+fn dekode(s: &String) -> Dekode {
+    let b: bytes::Bytes = bytes::dari_string(s);
+    let n: i64 = b.panjang();
+    let mut hasil: Dekode = Dekode {
+        kode: Vec::new(), mulai: Vec::new(),
+        panjang: Vec::new()
+    };
+    let mut i: i64 = 0;
+    while i < n {
+        let b0: i64 = b.ambil(i);
+        let mut cp: i64 = 0 - 1;
+        let mut len: i64 = 1;
+        if b0 < 0x80 {
+            cp = b0;
+            len = 1;
+        } else if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n
+                && b.ambil(i + 1) >= 0x80
+                && b.ambil(i + 1) <= 0xBF {
+            cp = (b0 % 32) * 64 + (b.ambil(i + 1) % 64);
+            len = 2;
+        } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n
+                && b.ambil(i + 1) >= 0x80
+                && b.ambil(i + 1) <= 0xBF
+                && b.ambil(i + 2) >= 0x80
+                && b.ambil(i + 2) <= 0xBF {
+            let calon: i64 = (b0 % 16) * 4096
+                + (b.ambil(i + 1) % 64) * 64
+                + (b.ambil(i + 2) % 64);
+            // Tolak overlong; surrogate dibiarkan sebagai
+            // code point kelas Control.
+            if calon >= 0x800 {
+                cp = calon;
+                len = 3;
+            }
+        } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n
+                && b.ambil(i + 1) >= 0x80
+                && b.ambil(i + 1) <= 0xBF
+                && b.ambil(i + 2) >= 0x80
+                && b.ambil(i + 2) <= 0xBF
+                && b.ambil(i + 3) >= 0x80
+                && b.ambil(i + 3) <= 0xBF {
+            let calon: i64 = (b0 % 8) * 262144
+                + (b.ambil(i + 1) % 64) * 4096
+                + (b.ambil(i + 2) % 64) * 64
+                + (b.ambil(i + 3) % 64);
+            if calon >= 0x10000 && calon <= 0x10FFFF {
+                cp = calon;
+                len = 4;
+            }
+        }
+        hasil.kode.push(cp);
+        hasil.mulai.push(i);
+        hasil.panjang.push(len);
+        i = i + len;
+    }
+    return hasil;
+}
+
+fn jumlah_kode(d: &Dekode) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < d.kode.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Batas byte antar grafem, termasuk 0 dan panjang byte.
+fn batas(s: &String) -> Vec<i64> {
+    let tabel: Tabel = buat_tabel();
+    let d: Dekode = dekode(s);
+    let n: i64 = jumlah_kode(&d);
+    let b: bytes::Bytes = bytes::dari_string(s);
+    let mut hasil: Vec<i64> = Vec::new();
+    hasil.push(0);
+    if n == 0 {
+        return hasil;
+    }
+    // Jumlah RI berurutan di ujung klaster berjalan.
+    let mut ri_berurutan: i64 = 0;
+    if kelas(d.kode[0], &tabel) == k_ri() {
+        ri_berurutan = 1;
+    }
+    let mut i: i64 = 1;
+    while i < n {
+        let prev: i64 = d.kode[i - 1];
+        let cur: i64 = d.kode[i];
+        let kp: i64 = kelas(prev, &tabel);
+        let kc: i64 = kelas(cur, &tabel);
+        let mut putus: bool = true;
+        if kp == k_cr() && kc == k_lf() {
+            putus = false; // GB3
+        } else if kp == k_cr() || kp == k_lf()
+                || kp == k_kontrol() {
+            putus = true; // GB4
+        } else if kc == k_cr() || kc == k_lf()
+                || kc == k_kontrol() {
+            putus = true; // GB5
+        } else if kp == k_l() && (kc == k_l() || kc == k_v()
+                || kc == k_lv() || kc == k_lvt()) {
+            putus = false; // GB6
+        } else if (kp == k_lv() || kp == k_v())
+                && (kc == k_v() || kc == k_t()) {
+            putus = false; // GB7
+        } else if (kp == k_lvt() || kp == k_t())
+                && kc == k_t() {
+            putus = false; // GB8
+        } else if kc == k_extend() || kc == k_zwj() {
+            putus = false; // GB9
+        } else if kc == k_spacing() {
+            putus = false; // GB9a
+        } else if kp == k_prepend() {
+            putus = false; // GB9b
+        } else if konsonan_indic(cur) && gb9c(&d, i, &tabel) {
+            putus = false; // GB9c
+        } else if kp == k_zwj() && piktografik(cur)
+                && gb11(&d, i, &tabel) {
+            putus = false; // GB11
+        } else if kp == k_ri() && kc == k_ri()
+                && ri_berurutan % 2 == 1 {
+            putus = false; // GB12/GB13
+        }
+        if putus {
+            hasil.push(d.mulai[i]);
+            if kc == k_ri() {
+                ri_berurutan = 1;
+            } else {
+                ri_berurutan = 0;
+            }
+        } else {
+            if kc == k_ri() {
+                ri_berurutan = ri_berurutan + 1;
+            } else if kc != k_extend() && kc != k_zwj() {
+                ri_berurutan = 0;
+            }
+        }
+        i = i + 1;
+    }
+    hasil.push(b.panjang());
+    return hasil;
+}
+
+// GB9c: sebelum posisi i ada konsonan Indic yang diikuti
+// (Extend|Linker|ZWJ)* dengan sekurang-kurangnya satu
+// Linker, tanpa code point lain di antaranya.
+fn gb9c(d: &Dekode, i: i64, tabel: &Tabel) -> bool {
+    let mut ada_linker: bool = false;
+    let mut j: i64 = i - 1;
+    while j >= 0 {
+        let cp: i64 = d.kode[j];
+        if linkerkah(cp) {
+            ada_linker = true;
+            j = j - 1;
+        } else if kelas(cp, tabel) == k_extend()
+                || kelas(cp, tabel) == k_zwj() {
+            j = j - 1;
+        } else {
+            return ada_linker && konsonan_indic(cp);
+        }
+    }
+    return false;
+}
+
+// GB11: sebelum ZWJ di posisi i-1 ada Extended_Pictographic
+// yang hanya dipisahkan Extend.
+fn gb11(d: &Dekode, i: i64, tabel: &Tabel) -> bool {
+    let mut j: i64 = i - 2;
+    while j >= 0 {
+        let cp: i64 = d.kode[j];
+        if kelas(cp, tabel) == k_extend() {
+            j = j - 1;
+        } else {
+            return piktografik(cp);
+        }
+    }
+    return false;
+}
+
+fn jumlah_batas(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// --- API publik --------------------------------------------------
+
+// Daftar grafem: "e\u{301}🇮🇩" -> ["é", "🇮🇩"].
+pub fn daftar(s: &String) -> Vec<String> {
+    let batas_byte: Vec<i64> = batas(s);
+    let b: bytes::Bytes = bytes::dari_string(s);
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: i64 = 0;
+    while i + 1 < jumlah_batas(&batas_byte) {
+        let potong: bytes::Bytes = b.potong(
+            batas_byte[i], batas_byte[i + 1]);
+        hasil.push(potong.ke_string());
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Jumlah grafem (bukan byte, bukan code point).
+pub fn jumlah(s: &String) -> i64 {
+    let batas_byte: Vec<i64> = batas(s);
+    return jumlah_batas(&batas_byte) - 1;
+}
+
+// Grafem ke-i (0-based); "" bila di luar rentang.
+pub fn pada(s: &String, i: i64) -> String {
+    let semua: Vec<String> = daftar(s);
+    let mut n: i64 = 0;
+    let mut j: usize = 0;
+    while j < semua.len() {
+        n = n + 1;
+        j = j + 1;
+    }
+    if i < 0 || i >= n {
+        return "";
+    }
+    return semua[i].clone();
+}
+
+// Potong mulai grafem ke-mulai sebanyak banyak grafem.
+// mulai dijepit ke rentang; banyak < 0 berarti sampai
+// akhir. iris(&"a🇮🇩b", 1, 1) -> "🇮🇩".
+pub fn iris(s: &String, mulai: i64, banyak: i64) -> String {
+    let batas_byte: Vec<i64> = batas(s);
+    let total: i64 = jumlah_batas(&batas_byte) - 1;
+    let mut dari: i64 = mulai;
+    if dari < 0 {
+        dari = 0;
+    }
+    if dari > total {
+        dari = total;
+    }
+    let mut sampai: i64 = total;
+    if banyak >= 0 && dari + banyak < sampai {
+        sampai = dari + banyak;
+    }
+    let b: bytes::Bytes = bytes::dari_string(s);
+    let hasil: bytes::Bytes = b.potong(
+        batas_byte[dari], batas_byte[sampai]);
+    return hasil.ke_string();
+}
+
+// Balik urutan grafem tanpa merusak klaster:
+// balik(&"a🇮🇩e\u{301}") -> "é🇮🇩a" (e+aksen utuh).
+pub fn balik(s: &String) -> String {
+    let semua: Vec<String> = daftar(s);
+    let mut n: i64 = 0;
+    let mut j: usize = 0;
+    while j < semua.len() {
+        n = n + 1;
+        j = j + 1;
+    }
+    let mut hasil: String = "";
+    let mut i: i64 = n;
+    while i > 0 {
+        i = i - 1;
+        hasil.push_str(semua[i].clone());
+    }
+    return hasil;
+}
+
+// Daftar code point; byte UTF-8 tidak sah menjadi -1
+// (satu entri per byte rusak).
+pub fn kode_poin(s: &String) -> Vec<i64> {
+    let d: Dekode = dekode(s);
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < jumlah_kode(&d) {
+        hasil.push(d.kode[i]);
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// String satu code point; "" untuk nilai tidak sah
+// (negatif, surrogate, > U+10FFFF, atau 0 karena String
+// DZECK berakhir NUL).
+pub fn dari_kode_poin(cp: i64) -> String {
+    if cp <= 0 || cp > 0x10FFFF
+            || di_rentang(cp, 0xD800, 0xDFFF) {
+        return "";
+    }
+    let mut b: bytes::Bytes = bytes::baru();
+    if cp < 0x80 {
+        b.push(cp);
+    } else if cp < 0x800 {
+        b.push(0xC0 + cp / 64);
+        b.push(0x80 + cp % 64);
+    } else if cp < 0x10000 {
+        b.push(0xE0 + cp / 4096);
+        b.push(0x80 + (cp / 64) % 64);
+        b.push(0x80 + cp % 64);
+    } else {
+        b.push(0xF0 + cp / 262144);
+        b.push(0x80 + (cp / 4096) % 64);
+        b.push(0x80 + (cp / 64) % 64);
+        b.push(0x80 + cp % 64);
+    }
+    return b.ke_string();
+}
+
+// true bila semua byte adalah UTF-8 sah (tanpa overlong,
+// tanpa surrogate, <= U+10FFFF).
+pub fn sah_utf8(s: &String) -> bool {
+    let d: Dekode = dekode(s);
+    let mut i: i64 = 0;
+    while i < jumlah_kode(&d) {
+        let cp: i64 = d.kode[i];
+        if cp < 0 || di_rentang(cp, 0xD800, 0xDFFF) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}

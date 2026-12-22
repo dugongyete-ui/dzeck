@@ -1,0 +1,128 @@
+// Batch bahasa: makro sederhana, operator overload
+// terbatas, atribut, dan grafem Unicode.
+//
+// Makro: badan satu ekspresi, parameter disubstitusi
+// berkurung, nama lokal di badan higienis.
+makro ganda(x) { (x) + (x) }
+makro maks(a, b) { if a > b { a } else { b } }
+makro dengan_lokal(x) { { let tmp: i64 = x * 3; tmp + 1 } }
+
+// Atribut turunan: metode sama() dan debug() disintesis,
+// sama() sekaligus mengaktifkan operator == dan !=.
+#[turunan(Sama, Debug)]
+struct Vektor { x: i64, y: i64 }
+
+// Operator overload lewat trait: + memanggil tambah().
+trait Tambah {
+    fn tambah(&self, lain: Vektor) -> Vektor;
+}
+
+impl Tambah for Vektor {
+    fn tambah(&self, lain: Vektor) -> Vektor {
+        return Vektor { x: self.x + lain.x, y: self.y + lain.y };
+    }
+}
+
+impl Vektor {
+    fn kali(&self, n: i64) -> Vektor {
+        return Vektor { x: self.x * n, y: self.y * n };
+    }
+    fn negasi(&self) -> Vektor {
+        return Vektor { x: 0 - self.x, y: 0 - self.y };
+    }
+    fn ambil(&self, i: i64) -> i64 {
+        if i == 0 { return self.x; }
+        return self.y;
+    }
+}
+
+// Indeks baca/tulis lewat ambil()/taruh().
+struct Daftar { isi: Vec<i64> }
+
+impl Daftar {
+    fn ambil(&self, i: i64) -> i64 { return self.isi[i]; }
+    fn taruh(&mut self, i: i64, nilai: i64) {
+        self.isi.set(i, nilai);
+    }
+}
+
+// Perbandingan lewat kurang_dari()/kurang_sama().
+#[turunan(Sama, Debug)]
+struct Suhu { derajat: i64 }
+
+impl Suhu {
+    fn kurang_dari(&self, lain: Suhu) -> bool {
+        return self.derajat < lain.derajat;
+    }
+    fn kurang_sama(&self, lain: Suhu) -> bool {
+        return self.derajat <= lain.derajat;
+    }
+}
+
+#[usang("gunakan fungsi_baru")]
+fn fungsi_lama() -> i64 { return 1; }
+
+#[sebaris]
+fn fungsi_baru() -> i64 { return 2; }
+
+#[uji]
+fn uji_contoh() {
+    assert(ganda!(2) == 4, "ganda");
+}
+
+#[cfg(target = "windows")]
+fn hanya_windows() -> i64 { return 99; }
+
+#[cfg(semua(target = "linux", bukan(target = "windows")))]
+fn hanya_linux() -> i64 { return 7; }
+
+use stdlib::grafem;
+
+fn main() {
+    println(ganda!(21));
+    println(ganda!(1 + 2));
+    println(maks!(3, 9));
+    let tmp: i64 = 100;
+    println(dengan_lokal!(10));
+    println(tmp);
+
+    let a: Vektor = Vektor { x: 1, y: 2 };
+    let b: Vektor = Vektor { x: 10, y: 20 };
+    let c: Vektor = a + b.clone();
+    println(c.debug());
+    println((a * 3).debug());
+    println((-a).debug());
+    println(a == Vektor { x: 1, y: 2 });
+    println(a != b);
+    println(a[0] + a[1]);
+    let mut d: Vektor = Vektor { x: 5, y: 6 };
+    d += Vektor { x: 1, y: 1 };
+    println(d.debug());
+
+    let mut daftar: Daftar = Daftar { isi: [10, 20, 30] };
+    daftar[1] = 99;
+    println(daftar[0] + daftar[1] + daftar[2]);
+
+    let pagi: Suhu = Suhu { derajat: 24 };
+    let siang: Suhu = Suhu { derajat: 31 };
+    println(pagi < siang);
+    println(pagi <= pagi.clone());
+    println(pagi.debug());
+
+    println(fungsi_lama() + fungsi_baru());
+    println(hanya_linux());
+
+    // Unicode: escape, literal char non-ASCII, char_ke_kode.
+    println("A\u{42}C");
+    println("\x41\x42");
+    println(char_ke_kode('é'));
+    println(kode_ke_char(8364));
+    println('\u{1F600}' == '😀');
+
+    // Grafem: e + tanda gabung, bendera, keluarga ZWJ
+    // masing-masing satu klaster.
+    let teks: String = "e\u{301}🇮🇩👨‍👩‍👧!";
+    println(grafem::jumlah(&teks));
+    println(grafem::pada(&teks, 1));
+    println(grafem::balik(&teks));
+}

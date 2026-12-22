@@ -1,0 +1,216 @@
+// Contoh batch jaringan/web DZECK: klien DNS
+// (stdlib::dns), klien WebSocket (stdlib::ws_klien),
+// kolam koneksi HTTP (stdlib::kolam_http), dan ORM
+// query builder lanjut (stdlib::orm di atas stdlib::db).
+//
+// Demo tanpa jaringan (ORM memakai berkas SQLite
+// sementara; argumen pertama boleh path basis datanya):
+//     ./jaringan_web [berkas.db]
+// Klien melawan server sungguhan/mock:
+//     ./jaringan_web dns 127.0.0.1 5353 example.test A
+//     ./jaringan_web ws ws://127.0.0.1:18082/chat
+//     ./jaringan_web http http://127.0.0.1:8080/halo
+
+use stdlib::bytes;
+use stdlib::db;
+use stdlib::dns;
+use stdlib::kolam_http;
+use stdlib::orm;
+use stdlib::ws_klien;
+
+fn demo_dns() {
+    let mut query: bytes::Bytes =
+        dns::buat_query(4660, "example.com", 1);
+    println("dns.query=" + query.hex());
+    query.bebas();
+    // Respons kalengan: A 192.0.2.1 dengan pointer
+    // kompresi ke nama pertanyaan.
+    let hex: String = "123481800001000100000000"
+        + "076578616d706c6503636f6d0000010001"
+        + "c00c000100010000012c0004c0000201";
+    let hasil_hex: bytes::Hasil = bytes::dari_hex(&hex);
+    let mut paket: bytes::Bytes = hasil_hex.data.salin();
+    let hasil: dns::Hasil = dns::urai_respons(&paket);
+    paket.bebas();
+    println("dns.rcode=" + to_string(hasil.rcode));
+    if hasil.jawaban.len() > 0 {
+        println("dns.jawaban=" + hasil.jawaban[0].nama.clone()
+            + " " + hasil.jawaban[0].tipe_nama.clone()
+            + " " + hasil.jawaban[0].data.clone());
+    }
+    println("dns.ptr=" + dns::ptr_nama("192.0.2.1"));
+}
+
+fn demo_ws() {
+    let teks: String = "halo";
+    let mut payload: bytes::Bytes =
+        bytes::dari_string(&teks);
+    let mut frame: bytes::Bytes =
+        ws_klien::buat_frame(1, &payload, [1, 2, 3, 4]);
+    payload.bebas();
+    println("ws.frame=" + frame.hex());
+    let mut urai: ws_klien::FrameUrai =
+        ws_klien::urai_frame(&frame, 0);
+    frame.bebas();
+    println("ws.payload=" + urai.payload.ke_string());
+    urai.payload.bebas();
+}
+
+fn demo_kolam() {
+    let teks: String = "HTTP/1.1 200 OK\r\n"
+        + "Content-Type: text/plain\r\n"
+        + "Transfer-Encoding: chunked\r\n\r\n"
+        + "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+    let mut data: bytes::Bytes = bytes::dari_string(&teks);
+    let mut urai: kolam_http::UraiRespons =
+        kolam_http::urai_respons(&data, 0, "GET");
+    data.bebas();
+    println("kolam.status=" + to_string(urai.respons.status));
+    println("kolam.body=" + urai.respons.body.clone());
+    urai.respons.data.bebas();
+}
+
+fn demo_orm(path: String) {
+    let basis: db::Db = db::buka(path);
+    db::jalankan(&basis,
+        "DROP TABLE IF EXISTS produk;"
+        + " DROP TABLE IF EXISTS kategori;");
+    let kategori: orm::Model = orm::model(&basis,
+        "kategori", ["id", "nama"], "id");
+    kategori.buat_tabel([
+        "id INTEGER PRIMARY KEY AUTOINCREMENT",
+        "nama TEXT NOT NULL"]);
+    let produk: orm::Model = orm::model(&basis, "produk",
+        ["id", "nama", "harga", "stok", "kategori_id"],
+        "id");
+    produk.buat_tabel([
+        "id INTEGER PRIMARY KEY AUTOINCREMENT",
+        "nama TEXT NOT NULL",
+        "harga INTEGER NOT NULL",
+        "stok INTEGER NOT NULL DEFAULT 0",
+        "kategori_id INTEGER"]);
+    kategori.sisip(["nama"],
+        [orm::nilai_teks("Minuman")]);
+    let tulis: orm::HasilTulis = produk.sisip(
+        ["nama", "harga", "stok", "kategori_id"],
+        [orm::nilai_teks("Kopi Tubruk"),
+         orm::nilai_angka(15000), orm::nilai_angka(10),
+         orm::nilai_angka(1)]);
+    println("orm.id=" + to_string(tulis.id));
+    produk.sisip_banyak(
+        ["nama", "harga", "stok", "kategori_id"],
+        [orm::nilai_teks("Teh"), orm::nilai_angka(8000),
+         orm::nilai_angka(5), orm::nilai_angka(1),
+         orm::nilai_teks("Gula"), orm::nilai_angka(12000),
+         orm::nilai_angka(0), orm::nilai_null()]);
+    println("orm.sql=" + produk.query()
+        .dimana("harga", ">=", orm::nilai_angka(10000))
+        .urut("harga", "DESC").batas(10).sql());
+    let hasil: orm::HasilQuery = produk.query()
+        .pilih(["produk.nama AS produk",
+            "kategori.nama AS kategori"])
+        .gabung_kiri("kategori", "produk.kategori_id",
+            "kategori.id")
+        .urut("produk.id", "ASC")
+        .jalankan();
+    println("orm.baris=" + to_string(hasil.baris.len()));
+    if hasil.baris.len() > 0 {
+        println("orm.gabung=" + hasil.baris[0].ambil("produk")
+            + "|" + hasil.baris[0].ambil("kategori"));
+    }
+    println("orm.jumlah=" + to_string(produk.jumlah()));
+}
+
+fn mode_dns(server: String, port: i64, nama: String,
+        tipe_nama: String) {
+    let tipe: i64 = dns::tipe_dari_nama(tipe_nama);
+    let hasil: dns::Hasil =
+        dns::tanya(server, port, nama, tipe, 5);
+    if hasil.galat != "" {
+        println("dns.galat=" + hasil.galat);
+        exit(1);
+    }
+    println("dns.rcode=" + to_string(hasil.rcode));
+    let mut i: usize = 0;
+    while i < hasil.jawaban.len() {
+        println("dns.jawaban=" + hasil.jawaban[i].nama.clone()
+            + " " + to_string(hasil.jawaban[i].ttl)
+            + " " + hasil.jawaban[i].tipe_nama.clone()
+            + " " + hasil.jawaban[i].data.clone());
+        i = i + 1;
+    }
+    i = 0;
+    while i < hasil.otoritas.len() {
+        println("dns.otoritas="
+            + hasil.otoritas[i].nama.clone()
+            + " " + hasil.otoritas[i].tipe_nama.clone()
+            + " " + hasil.otoritas[i].data.clone());
+        i = i + 1;
+    }
+}
+
+fn mode_ws(url: String) {
+    let mut klien: ws_klien::Klien = ws_klien::sambung(url);
+    if klien.galat != "" {
+        println("ws.galat=" + klien.galat);
+        exit(1);
+    }
+    println("ws.kirim=" + klien.kirim_teks("halo"));
+    let mut pesan: ws_klien::Pesan = klien.terima();
+    println("ws.terima=" + pesan.jenis.clone()
+        + ":" + pesan.teks.clone());
+    pesan.data.bebas();
+    println("ws.ping=" + klien.ping("cek"));
+    println("ws.kirim2=" + klien.kirim_teks("lagi"));
+    let mut pesan2: ws_klien::Pesan = klien.terima();
+    println("ws.terima2=" + pesan2.jenis.clone()
+        + ":" + pesan2.teks.clone());
+    pesan2.data.bebas();
+    klien.tutup();
+    println("ws.tutup=selesai");
+}
+
+fn mode_http(url: String) {
+    let mut kolam: kolam_http::Kolam =
+        kolam_http::buat_bawaan();
+    let mut r1: kolam_http::Respons = kolam.get(url.clone());
+    println("http.status=" + to_string(r1.status));
+    println("http.body=" + r1.body.clone());
+    println("http.dari_kolam1=" + to_string(r1.dari_kolam));
+    r1.data.bebas();
+    let mut r2: kolam_http::Respons = kolam.get(url);
+    println("http.status2=" + to_string(r2.status));
+    println("http.body2=" + r2.body.clone());
+    println("http.dari_kolam2=" + to_string(r2.dari_kolam));
+    r2.data.bebas();
+    println("http.dibuat=" + to_string(kolam.dibuat));
+    println("http.dipakai_ulang="
+        + to_string(kolam.dipakai_ulang));
+    kolam.tutup_semua();
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() > 1 && argumen[1].clone() == "dns" {
+        mode_dns(argumen[2].clone(),
+            parse_i64(argumen[3].clone()).unwrap_or(53),
+            argumen[4].clone(), argumen[5].clone());
+        return;
+    }
+    if argumen.len() > 1 && argumen[1].clone() == "ws" {
+        mode_ws(argumen[2].clone());
+        return;
+    }
+    if argumen.len() > 1 && argumen[1].clone() == "http" {
+        mode_http(argumen[2].clone());
+        return;
+    }
+    let mut path_db: String = "/tmp/dzeck-jaringan-web.db";
+    if argumen.len() > 1 {
+        path_db = argumen[1].clone();
+    }
+    demo_dns();
+    demo_ws();
+    demo_kolam();
+    demo_orm(path_db);
+}

@@ -1,0 +1,170 @@
+// tools/indeks_dok.dzeck — bangkitkan indeks pencarian
+// dokumentasi (JSON) dari berkas Markdown, dan cari di
+// dalamnya dari terminal. Murni DZECK di atas
+// stdlib::cari_dok.
+//
+// Pemakaian:
+//   indeks_dok buat <keluaran.json> <berkas.md> [berkas.md...]
+//       Tulis indeks JSON [{"judul","url","isi"}] untuk
+//       pencarian sisi klien situs statis (docs/index.html
+//       memuat docs/indeks-cari.json). Judul diambil dari
+//       baris "# ..." pertama, atau nama berkas bila tidak ada.
+//       Url adalah jalur berkas apa adanya (relatif terhadap
+//       akar situs bila dijalankan dari sana).
+//   indeks_dok cari <kueri> <berkas.md> [berkas.md...]
+//       Cetak hasil berperingkat "skor judul (url)" + cuplikan.
+//
+// Contoh (dari akar repo):
+//   indeks_dok buat docs/indeks-cari.json docs/*.md
+//   indeks_dok cari "template komponen" docs/*.md
+//
+// Batas jujur: daftar berkas diberikan pemanggil (shell glob)
+// karena bahasa belum punya builtin daftar direktori; isi
+// Markdown dibersihkan kasar oleh cari_dok (bukan parser
+// Markdown penuh).
+
+use stdlib::cari_dok;
+
+fn judul_dari(isi: String, jalur: String) -> String {
+    let baris: Vec<String> = split(isi, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if bersih.starts_with("# ") {
+            let cs: Vec<char> = chars(bersih.clone());
+            let mut judul: String = "";
+            let mut j: usize = 2;
+            while j < cs.len() {
+                judul.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            return trim(judul);
+        }
+        i = i + 1;
+    }
+    // Nama berkas tanpa direktori/ekstensi.
+    let bagian: Vec<String> = split(jalur, "/");
+    let mut nama: String = jalur.clone();
+    if bagian.len() > 0 {
+        let mut terakhir: usize = 0;
+        let mut k: usize = 0;
+        while k < bagian.len() {
+            terakhir = k;
+            k = k + 1;
+        }
+        nama = bagian[terakhir].clone();
+    }
+    let cs_nama: Vec<char> = chars(nama.clone());
+    let mut panjang_nama: i64 = 0;
+    let mut hitung_nama: usize = 0;
+    while hitung_nama < cs_nama.len() {
+        panjang_nama = panjang_nama + 1;
+        hitung_nama = hitung_nama + 1;
+    }
+    if panjang_nama > 3
+            && cs_nama[hitung_nama - 3] == '.'
+            && cs_nama[hitung_nama - 2] == 'm'
+            && cs_nama[hitung_nama - 1] == 'd' {
+        let cs: Vec<char> = chars(nama.clone());
+        let mut tanpa: String = "";
+        let mut j: usize = 0;
+        let mut total: i64 = 0;
+        while j < cs.len() {
+            total = total + 1;
+            j = j + 1;
+        }
+        j = 0;
+        let mut n: i64 = 0;
+        while j < cs.len() {
+            if n < total - 3 {
+                tanpa.push_str(to_string(cs[j]));
+            }
+            j = j + 1;
+            n = n + 1;
+        }
+        nama = tanpa;
+    }
+    return nama;
+}
+
+fn bangun_indeks(berkas: Vec<String>, mulai: i64) -> cari_dok::Indeks {
+    let mut indeks: cari_dok::Indeks = cari_dok::baru();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < berkas.len() {
+        if n >= mulai {
+            let jalur: String = berkas[i].clone();
+            let isi: Option<String> = read_file(jalur.clone());
+            if isi.is_some() {
+                let teks: String = isi.unwrap_or("");
+                indeks.tambah_markdown(
+                    judul_dari(teks.clone(), jalur.clone()),
+                    jalur, teks);
+            } else {
+                println("peringatan: tidak bisa membaca "
+                    + jalur);
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return indeks;
+}
+
+fn pakai() {
+    println("pakai:");
+    println("  indeks_dok buat <keluaran.json> "
+        + "<berkas.md> [berkas.md...]");
+    println("  indeks_dok cari <kueri> "
+        + "<berkas.md> [berkas.md...]");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() < 4 {
+        pakai();
+        exit(2);
+    }
+    let perintah: String = argumen[1].clone();
+    if perintah.clone() == "buat" {
+        let keluaran: String = argumen[2].clone();
+        let indeks: cari_dok::Indeks =
+            bangun_indeks(argumen, 3);
+        if indeks.jumlah() == 0 {
+            println("galat: tidak ada berkas yang terbaca");
+            exit(1);
+        }
+        if !write_file(keluaran.clone(), indeks.indeks_json()) {
+            println("galat: tidak bisa menulis " + keluaran);
+            exit(1);
+        }
+        println("OK: indeks " + to_string(indeks.jumlah())
+            + " halaman ditulis ke " + keluaran);
+    } else if perintah.clone() == "cari" {
+        let kueri: String = argumen[2].clone();
+        let indeks: cari_dok::Indeks =
+            bangun_indeks(argumen, 3);
+        let hasil: Vec<cari_dok::Hasil> =
+            indeks.cari(kueri.clone(), 10);
+        if hasil.len() == 0 {
+            println("Tidak ada hasil untuk \"" + kueri.clone() + "\".");
+            let saran: Vec<String> = indeks.saran(kueri);
+            if saran.len() > 0 {
+                println("Maksud Anda: " + join(saran, ", ")
+                    + "?");
+            }
+            exit(1);
+        }
+        let mut i: usize = 0;
+        while i < hasil.len() {
+            println(to_string(hasil[i].skor) + " "
+                + hasil[i].judul.clone() + " ("
+                + hasil[i].url.clone() + ")");
+            println("    " + hasil[i].cuplikan.clone());
+            i = i + 1;
+        }
+    } else {
+        pakai();
+        exit(2);
+    }
+}

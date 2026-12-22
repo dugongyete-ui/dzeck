@@ -1,0 +1,1001 @@
+// stdlib/kolam_http.dzeck — kolam koneksi HTTP/1.1
+// (connection pool) murni DZECK di atas socket TCP libc +
+// stdlib::bytes: koneksi keep-alive dipakai ulang antar
+// permintaan ke host yang sama, bukan buka-tutup socket
+// per permintaan seperti http::http_get sekali jalan.
+//
+//     use stdlib::kolam_http;
+//     fn main() {
+//         let mut kolam: kolam_http::Kolam =
+//             kolam_http::buat_bawaan();
+//         let mut r1: kolam_http::Respons =
+//             kolam.get("http://127.0.0.1:8080/api/halo");
+//         println(r1.status);
+//         println(r1.body);
+//         r1.data.bebas();
+//         let mut r2: kolam_http::Respons =
+//             kolam.get("http://127.0.0.1:8080/api/halo");
+//         println(r2.dari_kolam);  // true: socket sama
+//         r2.data.bebas();
+//         println(kolam.dipakai_ulang);
+//         kolam.tutup_semua();
+//     }
+//
+// Respons diurai lengkap: status, header (nama huruf
+// kecil, ambil lewat r.header("content-type")), body
+// Content-Length maupun chunked (didekode, termasuk
+// trailer), respons sela 1xx dilewati, 204/304/HEAD tanpa
+// body. Koneksi basi (server menutup idle diam-diam)
+// terdeteksi saat permintaan berikutnya gagal sebelum
+// byte respons apa pun: metode idempoten (GET/HEAD/PUT/
+// DELETE/OPTIONS) dicoba sekali lagi di koneksi baru,
+// metode lain (POST/PATCH) mengembalikan galat jelas
+// karena permintaan mungkin sudah terproses.
+//
+// Batas jujur:
+// - http:// polos saja; https:// ditolak galat jelas
+//   (pakai http::https_get sekali jalan; memakai ulang
+//   sesi TLS belum dirangkai).
+// - Satu Kolam tidak aman dipakai serentak dari beberapa
+//   thread: buat Kolam per thread/pekerja atau kunci
+//   sendiri. maks_per_host membatasi koneksi idle yang
+//   disimpan per host:port, bukan konkurensi.
+// - Tanpa pipelining (satu permintaan selesai dulu baru
+//   berikutnya di koneksi yang sama), tanpa redirect
+//   otomatis, tanpa proxy, IPv4 lewat gethostbyname.
+// - body String terpotong di NUL pertama; body utuh ada
+//   di respons.data (Bytes, bebas() sesudah dipakai).
+// - Kepala respons maksimum 64 KiB, body 64 MiB.
+
+use stdlib::bytes;
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn gethostbyname(nama: String) -> *mut i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+}
+
+// Konfigurasi kolam.
+pub struct Konfig {
+    // Koneksi idle maksimum disimpan per host:port.
+    pub maks_per_host: i64,
+    // Batas tunggu per operasi socket; <= 0 berarti 30.
+    pub batas_detik: i64,
+    // Umur maksimum koneksi idle sebelum dibuang;
+    // <= 0 berarti 60 detik.
+    pub maks_umur_detik: i64
+}
+
+pub fn konfig_bawaan() -> Konfig {
+    return Konfig { maks_per_host: 8, batas_detik: 30,
+        maks_umur_detik: 60 };
+}
+
+// Satu respons HTTP terurai. galat terisi berarti
+// permintaan gagal (status 0); dari_kolam true bila
+// socketnya hasil pakai ulang.
+pub struct Respons {
+    pub status: i64,
+    pub header_nama: Vec<String>,
+    pub header_nilai: Vec<String>,
+    pub body: String,
+    pub data: bytes::Bytes,
+    pub dari_kolam: bool,
+    pub galat: String
+}
+
+impl Respons {
+    // Nilai header pertama bernama ini (huruf besar/kecil
+    // bebas), "" bila tidak ada.
+    pub fn header(&self, nama: String) -> String {
+        let cari_nama: String = lower(trim(nama));
+        let mut i: usize = 0;
+        while i < self.header_nama.len() {
+            if self.header_nama[i].clone() == cari_nama {
+                return self.header_nilai[i].clone();
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+}
+
+// Hasil urai_respons(): lengkap false berarti byte belum
+// cukup (kecuali sampai_tutup: body hanya berakhir saat
+// koneksi tutup, jadi kelengkapan diputuskan transport).
+pub struct UraiRespons {
+    pub respons: Respons,
+    pub berikut: i64,
+    pub lengkap: bool,
+    pub sampai_tutup: bool,
+    pub tutup_koneksi: bool,
+    pub galat: String
+}
+
+struct Koneksi {
+    host: String,
+    port: i64,
+    fd: i32,
+    sisa: bytes::Bytes,
+    pos: i64,
+    lahir_ms: i64,
+    terakhir_ms: i64
+}
+
+// Kolam koneksi idle + statistiknya: dibuat (socket baru
+// dibuka), dipakai_ulang (permintaan dilayani socket
+// lama), dibuang (koneksi ditutup karena basi/kedaluwarsa/
+// Connection: close/kelebihan idle).
+pub struct Kolam {
+    pub konfig: Konfig,
+    koneksi: Vec<Koneksi>,
+    pub dibuat: i64,
+    pub dipakai_ulang: i64,
+    pub dibuang: i64
+}
+
+pub fn buat(konfig: Konfig) -> Kolam {
+    let mut k: Konfig = konfig.clone();
+    if k.maks_per_host < 1 {
+        k.maks_per_host = 1;
+    }
+    if k.batas_detik <= 0 {
+        k.batas_detik = 30;
+    }
+    if k.maks_umur_detik <= 0 {
+        k.maks_umur_detik = 60;
+    }
+    return Kolam { konfig: k, koneksi: Vec::new(),
+        dibuat: 0, dipakai_ulang: 0, dibuang: 0 };
+}
+
+pub fn buat_bawaan() -> Kolam {
+    return buat(konfig_bawaan());
+}
+
+fn respons_galat(pesan: String) -> Respons {
+    return Respons { status: 0, header_nama: Vec::new(),
+        header_nilai: Vec::new(), body: "",
+        data: bytes::baru(), dari_kolam: false,
+        galat: pesan };
+}
+
+// --- Util teks ---------------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong_teks(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari_teks(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    if c >= '0' && c <= '9' {
+        let digit: String = "0123456789";
+        let cs: Vec<char> = chars(digit);
+        let mut i: usize = 0;
+        while i < cs.len() {
+            if cs[i] == c {
+                let mut n: i64 = 0;
+                let mut j: usize = 0;
+                while j < i {
+                    n = n + 1;
+                    j = j + 1;
+                }
+                return n;
+            }
+            i = i + 1;
+        }
+    }
+    let kecil: String = lower(to_string(c));
+    let huruf: String = "abcdef";
+    let hs: Vec<char> = chars(huruf);
+    let kcs: Vec<char> = chars(kecil);
+    if kcs.len() == 1 {
+        let mut i: usize = 0;
+        let mut n: i64 = 10;
+        while i < hs.len() {
+            if hs[i] == kcs[0] {
+                return n;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+// --- Mengurai respons --------------------------------------------------
+
+// Posisi akhir kepala (sesudah \r\n\r\n) mulai pos, -1
+// bila belum lengkap.
+fn akhir_kepala(data: &bytes::Bytes, pos: i64) -> i64 {
+    let mut i: i64 = pos;
+    while i + 3 < data.panjang() {
+        if data.ambil(i) == 13 && data.ambil(i + 1) == 10
+                && data.ambil(i + 2) == 13
+                && data.ambil(i + 3) == 10 {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn urai_kosong(pos: i64) -> UraiRespons {
+    return UraiRespons { respons: respons_galat(""),
+        berikut: pos, lengkap: false, sampai_tutup: false,
+        tutup_koneksi: false, galat: "" };
+}
+
+fn urai_gagal(pos: i64, pesan: String) -> UraiRespons {
+    let mut u: UraiRespons = urai_kosong(pos);
+    u.lengkap = true;
+    u.tutup_koneksi = true;
+    u.galat = pesan;
+    return u;
+}
+
+// Urai satu respons HTTP di pos. metode menentukan body
+// HEAD; respons 1xx dikembalikan apa adanya (pemanggil
+// transport melewatinya), 204/304 tanpa body.
+pub fn urai_respons(data: &bytes::Bytes, pos: i64,
+        metode: String) -> UraiRespons {
+    let akhir: i64 = akhir_kepala(data, pos);
+    if akhir < 0 {
+        if data.panjang() - pos > 65536 {
+            return urai_gagal(pos,
+                "kepala respons HTTP melebihi 64 KiB");
+        }
+        return urai_kosong(pos);
+    }
+    let mut kepala_bytes: bytes::Bytes =
+        data.potong(pos, akhir - 4);
+    let kepala: String = kepala_bytes.ke_string();
+    kepala_bytes.bebas();
+    let baris: Vec<String> = split(kepala, "\r\n");
+    if baris.len() == 0 {
+        return urai_gagal(pos, "respons HTTP kosong");
+    }
+    let status_baris: String = baris[0].clone();
+    if !status_baris.starts_with("HTTP/") {
+        return urai_gagal(pos, "baris status HTTP tidak "
+            + "sah: " + status_baris);
+    }
+    let kata: Vec<String> = split(status_baris.clone(), " ");
+    if kata.len() < 2 {
+        return urai_gagal(pos, "baris status HTTP tidak "
+            + "sah: " + status_baris);
+    }
+    let status: i64 = parse_i64(kata[1].clone())
+        .unwrap_or(0 - 1);
+    if status < 100 || status > 999 {
+        return urai_gagal(pos, "kode status HTTP tidak "
+            + "sah: " + status_baris);
+    }
+    let mut nama: Vec<String> = Vec::new();
+    let mut nilai: Vec<String> = Vec::new();
+    let mut i: usize = 1;
+    while i < baris.len() {
+        let satu: String = baris[i].clone();
+        if satu != "" {
+            let titik: i64 = cari_teks(&satu, ":", 0);
+            if titik < 0 {
+                return urai_gagal(pos, "baris header HTTP "
+                    + "tidak sah: " + satu);
+            }
+            nama.push(lower(trim(potong_teks(&satu, 0,
+                titik))));
+            nilai.push(trim(potong_teks(&satu, titik + 1,
+                jumlah_karakter(&satu))));
+        }
+        i = i + 1;
+    }
+    let mut respons: Respons = Respons { status: status,
+        header_nama: nama, header_nilai: nilai, body: "",
+        data: bytes::baru(), dari_kolam: false, galat: "" };
+    // Connection: close, atau HTTP/1.0 tanpa keep-alive.
+    let koneksi: String =
+        lower(respons.header("connection"));
+    let mut tutup: bool = cari_teks(&koneksi, "close", 0)
+        >= 0;
+    if kata[0].clone() == "HTTP/1.0"
+            && cari_teks(&koneksi, "keep-alive", 0) < 0 {
+        tutup = true;
+    }
+    let tanpa_body: bool = upper(metode.clone()) == "HEAD"
+        || status == 204 || status == 304
+        || (status >= 100 && status < 200);
+    if tanpa_body {
+        return UraiRespons { respons: respons,
+            berikut: akhir, lengkap: true,
+            sampai_tutup: false, tutup_koneksi: tutup,
+            galat: "" };
+    }
+    let encoding: String =
+        lower(respons.header("transfer-encoding"));
+    if cari_teks(&encoding, "chunked", 0) >= 0 {
+        return urai_chunked(data, pos, akhir, respons, tutup);
+    }
+    let panjang_teks: String =
+        respons.header("content-length");
+    if panjang_teks != "" {
+        let panjang: i64 = parse_i64(panjang_teks)
+            .unwrap_or(0 - 1);
+        if panjang < 0 || panjang > 67108864 {
+            return urai_gagal(pos,
+                "Content-Length respons tidak sah");
+        }
+        if data.panjang() - akhir < panjang {
+            return urai_kosong(pos);
+        }
+        respons.data = data.potong(akhir, akhir + panjang);
+        respons.body = respons.data.ke_string();
+        return UraiRespons { respons: respons,
+            berikut: akhir + panjang, lengkap: true,
+            sampai_tutup: false, tutup_koneksi: tutup,
+            galat: "" };
+    }
+    // Tanpa panjang: body sampai koneksi tutup.
+    let mut u: UraiRespons = urai_kosong(pos);
+    u.respons = respons;
+    u.sampai_tutup = true;
+    u.tutup_koneksi = true;
+    return u;
+}
+
+fn urai_chunked(data: &bytes::Bytes, pos: i64,
+        mulai: i64, respons_awal: Respons,
+        tutup: bool) -> UraiRespons {
+    let mut respons: Respons = respons_awal.clone();
+    respons.data = bytes::baru();
+    let mut p: i64 = mulai;
+    loop {
+        // Baris ukuran chunk diakhiri CRLF.
+        let mut akhir_baris: i64 = 0 - 1;
+        let mut i: i64 = p;
+        while i + 1 < data.panjang() {
+            if data.ambil(i) == 13
+                    && data.ambil(i + 1) == 10 {
+                akhir_baris = i;
+                break;
+            }
+            i = i + 1;
+        }
+        if akhir_baris < 0 {
+            if data.panjang() - p > 8192 {
+                return urai_gagal(pos,
+                    "baris ukuran chunk HTTP kepanjangan");
+            }
+            respons.data.bebas();
+            return urai_kosong(pos);
+        }
+        let mut baris_bytes: bytes::Bytes =
+            data.potong(p, akhir_baris);
+        let baris: String = trim(baris_bytes.ke_string());
+        baris_bytes.bebas();
+        // Ekstensi chunk sesudah ';' diabaikan.
+        let titik_koma: i64 = cari_teks(&baris, ";", 0);
+        let mut ukuran_teks: String = baris.clone();
+        if titik_koma >= 0 {
+            ukuran_teks = trim(potong_teks(&baris, 0,
+                titik_koma));
+        }
+        let cs: Vec<char> = chars(ukuran_teks.clone());
+        if cs.len() == 0 {
+            respons.data.bebas();
+            return urai_gagal(pos,
+                "ukuran chunk HTTP kosong");
+        }
+        let mut ukuran: i64 = 0;
+        let mut j: usize = 0;
+        while j < cs.len() {
+            let v: i64 = nilai_hex(cs[j]);
+            if v < 0 {
+                respons.data.bebas();
+                return urai_gagal(pos,
+                    "ukuran chunk HTTP bukan hex: "
+                    + ukuran_teks);
+            }
+            ukuran = ukuran * 16 + v;
+            if ukuran > 67108864 {
+                respons.data.bebas();
+                return urai_gagal(pos,
+                    "body chunked HTTP melebihi 64 MiB");
+            }
+            j = j + 1;
+        }
+        p = akhir_baris + 2;
+        if ukuran == 0 {
+            // Trailer sampai baris kosong.
+            loop {
+                let mut akhir_trailer: i64 = 0 - 1;
+                let mut t: i64 = p;
+                while t + 1 < data.panjang() {
+                    if data.ambil(t) == 13
+                            && data.ambil(t + 1) == 10 {
+                        akhir_trailer = t;
+                        break;
+                    }
+                    t = t + 1;
+                }
+                if akhir_trailer < 0 {
+                    respons.data.bebas();
+                    return urai_kosong(pos);
+                }
+                if akhir_trailer == p {
+                    p = p + 2;
+                    break;
+                }
+                p = akhir_trailer + 2;
+            }
+            respons.body = respons.data.ke_string();
+            return UraiRespons { respons: respons,
+                berikut: p, lengkap: true,
+                sampai_tutup: false, tutup_koneksi: tutup,
+                galat: "" };
+        }
+        if data.panjang() - p < ukuran + 2 {
+            respons.data.bebas();
+            return urai_kosong(pos);
+        }
+        if data.ambil(p + ukuran) != 13
+                || data.ambil(p + ukuran + 1) != 10 {
+            respons.data.bebas();
+            return urai_gagal(pos,
+                "chunk HTTP tidak diakhiri CRLF");
+        }
+        let mut potong: bytes::Bytes =
+            data.potong(p, p + ukuran);
+        respons.data.push_bytes(&potong);
+        potong.bebas();
+        if respons.data.panjang() > 67108864 {
+            respons.data.bebas();
+            return urai_gagal(pos,
+                "body chunked HTTP melebihi 64 MiB");
+        }
+        p = p + ukuran + 2;
+    }
+    return urai_kosong(pos);
+}
+
+// --- URL + socket ------------------------------------------------------
+
+struct UrlHttp {
+    host: String,
+    port: i64,
+    path: String,
+    galat: String
+}
+
+fn urai_url(url: String) -> UrlHttp {
+    let bersih: String = trim(url);
+    if bersih.starts_with("https://") {
+        return UrlHttp { host: "", port: 0, path: "",
+            galat: "kolam koneksi hanya http:// polos; "
+                + "https:// pakai http::https_get sekali "
+                + "jalan (sesi TLS belum dipakai ulang)" };
+    }
+    if !bersih.starts_with("http://") {
+        return UrlHttp { host: "", port: 0, path: "",
+            galat: "URL kolam HTTP harus berawalan http://" };
+    }
+    let sisa: String = potong_teks(&bersih, 7,
+        jumlah_karakter(&bersih));
+    let garis: i64 = cari_teks(&sisa, "/", 0);
+    let mut hostport: String = sisa.clone();
+    let mut path: String = "/";
+    if garis >= 0 {
+        hostport = potong_teks(&sisa, 0, garis);
+        path = potong_teks(&sisa, garis,
+            jumlah_karakter(&sisa));
+    }
+    if cari_teks(&hostport, "@", 0) >= 0 {
+        return UrlHttp { host: "", port: 0, path: "",
+            galat: "userinfo di URL HTTP tidak didukung; "
+                + "pakai header Authorization" };
+    }
+    if hostport.starts_with("[") {
+        return UrlHttp { host: "", port: 0, path: "",
+            galat: "host IPv6 literal belum didukung "
+                + "kolam HTTP DZECK" };
+    }
+    let mut host: String = hostport.clone();
+    let mut port: i64 = 80;
+    let titik: i64 = cari_teks(&hostport, ":", 0);
+    if titik >= 0 {
+        host = potong_teks(&hostport, 0, titik);
+        port = parse_i64(potong_teks(&hostport, titik + 1,
+            jumlah_karakter(&hostport))).unwrap_or(0 - 1);
+    }
+    if host == "" || port < 1 || port > 65535 {
+        return UrlHttp { host: "", port: 0, path: "",
+            galat: "host/port URL HTTP tidak sah" };
+    }
+    return UrlHttp { host: host, port: port, path: path,
+        galat: "" };
+}
+
+fn kirim_bytes(fd: i32, data: &bytes::Bytes) -> bool {
+    let mut env_send: Vec<i64> = [dlsym(null, "send"), 0];
+    if env_send[0] == 0 {
+        return false;
+    }
+    let send_fn: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_send[0], null, 0);
+    let total: i64 = data.panjang();
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let n: i64 = send_fn(fd,
+            labs(data.data) + terkirim, total - terkirim, 0);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn sambung_tcp(host: String, port: i64,
+        batas_detik: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memmove(&mut daftar[0], ent[3], 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memmove(&mut alamat_ip[0], daftar[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    let mut tv: Vec<i64> = [batas_detik, 0];
+    setsockopt(fd, 1, 20, &mut tv[0], 16);
+    setsockopt(fd, 1, 21, &mut tv[0], 16);
+    return fd;
+}
+
+fn idempoten(metode: String) -> bool {
+    let m: String = upper(metode);
+    return m == "GET" || m == "HEAD" || m == "PUT"
+        || m == "DELETE" || m == "OPTIONS";
+}
+
+// --- Kolam -------------------------------------------------------------
+
+impl Kolam {
+    // Jumlah koneksi idle yang sedang disimpan.
+    pub fn jumlah_idle(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.koneksi.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // Tutup semua koneksi idle. Kolam tetap bisa dipakai
+    // lagi sesudahnya (koneksi baru dibuat seperlunya).
+    pub fn tutup_semua(&mut self) {
+        let mut i: usize = 0;
+        while i < self.koneksi.len() {
+            close(self.koneksi[i].fd);
+            self.koneksi[i].sisa.bebas();
+            i = i + 1;
+        }
+        self.koneksi = Vec::new();
+    }
+
+    fn buang_kedaluwarsa(&mut self) {
+        let sekarang: i64 = time_ms();
+        let batas_ms: i64 =
+            self.konfig.maks_umur_detik * 1000;
+        let mut simpan: Vec<Koneksi> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.koneksi.len() {
+            let k: Koneksi = self.koneksi[i].clone();
+            if sekarang - k.terakhir_ms > batas_ms
+                    || sekarang - k.lahir_ms
+                        > batas_ms * 10 {
+                close(k.fd);
+                let mut sisa: bytes::Bytes = k.sisa.clone();
+                sisa.bebas();
+                self.dibuang = self.dibuang + 1;
+            } else {
+                simpan.push(k);
+            }
+            i = i + 1;
+        }
+        self.koneksi = simpan;
+    }
+
+    // Ambil koneksi idle host:port dari kolam (dikeluarkan
+    // dari daftar); fd -1 bila tidak ada.
+    fn ambil_idle(&mut self, host: String,
+            port: i64) -> Koneksi {
+        self.buang_kedaluwarsa();
+        let mut i: usize = 0;
+        while i < self.koneksi.len() {
+            if self.koneksi[i].host.clone() == host
+                    && self.koneksi[i].port == port {
+                let k: Koneksi = self.koneksi[i].clone();
+                let mut simpan: Vec<Koneksi> = Vec::new();
+                let mut j: usize = 0;
+                while j < self.koneksi.len() {
+                    if j != i {
+                        simpan.push(
+                            self.koneksi[j].clone());
+                    }
+                    j = j + 1;
+                }
+                self.koneksi = simpan;
+                return k;
+            }
+            i = i + 1;
+        }
+        return Koneksi { host: host, port: port, fd: 0 - 1,
+            sisa: bytes::baru(), pos: 0, lahir_ms: 0,
+            terakhir_ms: 0 };
+    }
+
+    // Kembalikan koneksi sehat ke kolam, atau tutup bila
+    // idle host itu sudah mencapai maks_per_host.
+    fn kembalikan(&mut self, koneksi: Koneksi) {
+        let mut k: Koneksi = koneksi.clone();
+        k.terakhir_ms = time_ms();
+        let mut idle_host: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.koneksi.len() {
+            if self.koneksi[i].host.clone() == k.host.clone()
+                    && self.koneksi[i].port == k.port {
+                idle_host = idle_host + 1;
+            }
+            i = i + 1;
+        }
+        if idle_host >= self.konfig.maks_per_host {
+            close(k.fd);
+            k.sisa.bebas();
+            self.dibuang = self.dibuang + 1;
+            return;
+        }
+        self.koneksi.push(k);
+    }
+
+    // Satu percobaan permintaan di koneksi yang diberikan
+    // (fd harus sah). Mengembalikan respons + koneksi
+    // sesudahnya; respons.galat terisi dan fd sudah
+    // ditutup bila gagal. byte_respons membedakan gagal
+    // sebelum respons (koneksi basi) dari gagal di tengah.
+    fn coba(&mut self, koneksi: Koneksi, metode: String,
+            u: &UrlHttp, permintaan: &bytes::Bytes,
+            dari_kolam: bool) -> HasilCoba {
+        let mut k: Koneksi = koneksi.clone();
+        if !kirim_bytes(k.fd, permintaan) {
+            close(k.fd);
+            k.sisa.bebas();
+            return HasilCoba {
+                respons: respons_galat(
+                    "gagal mengirim permintaan HTTP"),
+                koneksi: k, byte_respons: 0,
+                bisa_pakai_lagi: false };
+        }
+        let awal_pos: i64 = k.pos;
+        loop {
+            let mut urai: UraiRespons =
+                urai_respons(&k.sisa, k.pos, metode.clone());
+            if urai.galat.clone() != "" {
+                let pesan: String = urai.galat.clone();
+                urai.respons.data.bebas();
+                let byte_dapat: i64 =
+                    k.sisa.panjang() - awal_pos;
+                close(k.fd);
+                k.sisa.bebas();
+                return HasilCoba {
+                    respons: respons_galat(pesan),
+                    koneksi: k,
+                    byte_respons: byte_dapat,
+                    bisa_pakai_lagi: false };
+            }
+            if urai.lengkap {
+                // Respons sela 1xx (selain 101): lewati,
+                // respons sungguhan menyusul.
+                if urai.respons.status >= 100
+                        && urai.respons.status < 200
+                        && urai.respons.status != 101 {
+                    urai.respons.data.bebas();
+                    k.pos = urai.berikut;
+                    continue;
+                }
+                k.pos = urai.berikut;
+                let mut respons: Respons = urai.respons.clone();
+                respons.dari_kolam = dari_kolam;
+                let bisa: bool = !urai.tutup_koneksi;
+                if k.pos == k.sisa.panjang() {
+                    k.sisa.bersihkan();
+                    k.pos = 0;
+                }
+                return HasilCoba { respons: respons,
+                    koneksi: k, byte_respons: 1,
+                    bisa_pakai_lagi: bisa };
+            }
+            // Belum lengkap: terima lagi.
+            if k.pos > 0 && k.pos == k.sisa.panjang() {
+                k.sisa.bersihkan();
+                k.pos = 0;
+            }
+            if !k.sisa.cadangkan(k.sisa.len + 65536) {
+                close(k.fd);
+                k.sisa.bebas();
+                urai.respons.data.bebas();
+                return HasilCoba {
+                    respons: respons_galat(
+                        "kehabisan memori kolam HTTP"),
+                    koneksi: k, byte_respons: 1,
+                    bisa_pakai_lagi: false };
+            }
+            let n: i64 = recv(k.fd,
+                llabs(labs(k.sisa.data) + k.sisa.len),
+                65536, 0);
+            if n <= 0 {
+                let byte_dapat: i64 =
+                    k.sisa.panjang() - awal_pos;
+                if urai.sampai_tutup && byte_dapat > 0 {
+                    // Body berakhir karena koneksi tutup:
+                    // itu respons utuhnya.
+                    let akhir: i64 =
+                        akhir_kepala(&k.sisa, k.pos);
+                    let mut respons: Respons = urai.respons.clone();
+                    if akhir >= 0 {
+                        respons.data = k.sisa.potong(
+                            akhir, k.sisa.panjang());
+                        respons.body =
+                            respons.data.ke_string();
+                    }
+                    respons.dari_kolam = dari_kolam;
+                    close(k.fd);
+                    k.sisa.bebas();
+                    return HasilCoba { respons: respons,
+                        koneksi: k, byte_respons: 1,
+                        bisa_pakai_lagi: false };
+                }
+                urai.respons.data.bebas();
+                close(k.fd);
+                k.sisa.bebas();
+                return HasilCoba {
+                    respons: respons_galat(
+                        "koneksi HTTP putus atau timeout "
+                        + "sebelum respons lengkap"),
+                    koneksi: k, byte_respons: byte_dapat,
+                    bisa_pakai_lagi: false };
+            }
+            k.sisa.len = k.sisa.len + n;
+        }
+        return HasilCoba {
+            respons: respons_galat("koneksi HTTP berakhir"),
+            koneksi: k, byte_respons: 0,
+            bisa_pakai_lagi: false };
+    }
+
+    // Permintaan umum lewat kolam. header_tambahan baris
+    // mentah berakhiran \r\n (boleh ""); content_type
+    // boleh "" bila tanpa body.
+    pub fn minta(&mut self, metode: String, url: String,
+            body: String, content_type: String,
+            header_tambahan: String) -> Respons {
+        let u: UrlHttp = urai_url(url);
+        if u.galat.clone() != "" {
+            return respons_galat(u.galat.clone());
+        }
+        if cari_teks(&header_tambahan, "\r\n\r\n", 0) >= 0
+                || cari_teks(&header_tambahan, "\n\n", 0)
+                    >= 0 {
+            return respons_galat("header tambahan tidak "
+                + "boleh memuat baris kosong");
+        }
+        let metode_besar: String = upper(trim(metode));
+        if metode_besar == "" {
+            return respons_galat("metode HTTP kosong");
+        }
+        let mut req: String = metode_besar.clone() + " "
+            + u.path.clone() + " HTTP/1.1\r\n";
+        req.push_str("Host: " + u.host.clone() + ":"
+            + to_string(u.port) + "\r\n");
+        req.push_str("Connection: keep-alive\r\n");
+        if content_type != "" {
+            req.push_str("Content-Type: " + content_type
+                + "\r\n");
+        }
+        if header_tambahan != "" {
+            req.push_str(header_tambahan);
+        }
+        if body != "" || metode_besar == "POST"
+                || metode_besar == "PUT"
+                || metode_besar == "PATCH" {
+            req.push_str("Content-Length: "
+                + to_string(strlen(body.clone()))
+                + "\r\n");
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        let mut permintaan: bytes::Bytes =
+            bytes::dari_string(&req);
+
+        let mut koneksi: Koneksi =
+            self.ambil_idle(u.host.clone(), u.port);
+        let dari_kolam: bool = koneksi.fd >= 0;
+        if !dari_kolam {
+            let fd: i32 = sambung_tcp(u.host.clone(),
+                u.port, self.konfig.batas_detik);
+            if fd < 0 {
+                permintaan.bebas();
+                return respons_galat("tidak bisa "
+                    + "menyambung ke " + u.host.clone()
+                    + ":" + to_string(u.port)
+                    + " (host tidak dikenal, koneksi "
+                    + "ditolak, atau timeout)");
+            }
+            self.dibuat = self.dibuat + 1;
+            koneksi = Koneksi { host: u.host.clone(),
+                port: u.port, fd: fd, sisa: bytes::baru(),
+                pos: 0, lahir_ms: time_ms(),
+                terakhir_ms: time_ms() };
+        }
+        let hasil: HasilCoba = self.coba(koneksi,
+            metode_besar.clone(), &u, &permintaan,
+            dari_kolam);
+        if hasil.respons.galat.clone() == "" {
+            permintaan.bebas();
+            if dari_kolam {
+                self.dipakai_ulang =
+                    self.dipakai_ulang + 1;
+            }
+            if hasil.bisa_pakai_lagi {
+                self.kembalikan(hasil.koneksi.clone());
+            } else {
+                close(hasil.koneksi.fd);
+                let mut sisa: bytes::Bytes =
+                    hasil.koneksi.sisa.clone();
+                sisa.bebas();
+                self.dibuang = self.dibuang + 1;
+            }
+            return hasil.respons.clone();
+        }
+        // Gagal. Koneksi basi dari kolam + belum ada byte
+        // respons + metode idempoten: coba sekali lagi di
+        // koneksi baru.
+        self.dibuang = self.dibuang + 1;
+        if dari_kolam && hasil.byte_respons == 0
+                && idempoten(metode_besar.clone()) {
+            let fd: i32 = sambung_tcp(u.host.clone(),
+                u.port, self.konfig.batas_detik);
+            if fd < 0 {
+                permintaan.bebas();
+                return respons_galat("koneksi kolam basi "
+                    + "dan sambungan baru ke "
+                    + u.host.clone() + ":"
+                    + to_string(u.port) + " gagal");
+            }
+            self.dibuat = self.dibuat + 1;
+            let segar: Koneksi = Koneksi {
+                host: u.host.clone(), port: u.port, fd: fd,
+                sisa: bytes::baru(), pos: 0,
+                lahir_ms: time_ms(),
+                terakhir_ms: time_ms() };
+            let hasil2: HasilCoba = self.coba(segar,
+                metode_besar.clone(), &u, &permintaan,
+                false);
+            permintaan.bebas();
+            if hasil2.respons.galat.clone() == "" {
+                if hasil2.bisa_pakai_lagi {
+                    self.kembalikan(hasil2.koneksi.clone());
+                } else {
+                    close(hasil2.koneksi.fd);
+                    let mut sisa: bytes::Bytes =
+                        hasil2.koneksi.sisa.clone();
+                    sisa.bebas();
+                    self.dibuang = self.dibuang + 1;
+                }
+                return hasil2.respons.clone();
+            }
+            self.dibuang = self.dibuang + 1;
+            return hasil2.respons.clone();
+        }
+        permintaan.bebas();
+        if dari_kolam && hasil.byte_respons == 0 {
+            let mut r: Respons = hasil.respons.clone();
+            r.galat = "koneksi kolam basi dan metode "
+                + metode_besar
+                + " tidak idempoten, jadi tidak dicoba "
+                + "ulang otomatis; ulangi sendiri bila "
+                + "aman";
+            return r;
+        }
+        return hasil.respons.clone();
+    }
+
+    pub fn get(&mut self, url: String) -> Respons {
+        return self.minta("GET", url, "", "", "");
+    }
+
+    pub fn post(&mut self, url: String, body: String,
+            content_type: String) -> Respons {
+        return self.minta("POST", url, body, content_type,
+            "");
+    }
+}
+
+struct HasilCoba {
+    respons: Respons,
+    koneksi: Koneksi,
+    byte_respons: i64,
+    bisa_pakai_lagi: bool
+}

@@ -1,0 +1,635 @@
+// stdlib/komponen.dzeck — template komponen + aksesibilitas
+// situs murni DZECK: registri komponen bernama yang bisa
+// bersarang, pembantu HTML semantik/ARIA, dan pemeriksa
+// aksesibilitas heuristik untuk HTML hasil render.
+//
+//     use stdlib::komponen;
+//
+//     let mut reg: komponen::Registri = komponen::baru();
+//     reg.daftar("kartu",
+//         "<article class=\"kartu\"><h2>{{judul}}</h2>"
+//         + "{{slot}}</article>");
+//     reg.daftar("halaman", "<main>{{>kartu}}</main>");
+//     let html: String = reg.render("halaman",
+//         ["judul=Halo <DZECK>"], "<p>Isi mentah tepercaya.</p>");
+//     // <main><article class="kartu"><h2>Halo &lt;DZECK&gt;</h2>
+//     // <p>Isi mentah tepercaya.</p></article></main>
+//
+// Sintaks templat komponen:
+//   {{kunci}}     prop ter-escape HTML (aman untuk teks pemakai)
+//   {{{kunci}}}   prop mentah (hanya HTML tepercaya)
+//   {{slot}}      isi anak mentah yang diberikan pemanggil
+//   {{>nama}}     komponen lain dari registri yang sama, dengan
+//                 prop + slot yang sama (bersarang maks 8 tingkat;
+//                 lebih dalam / nama tak dikenal -> "")
+// Prop diberikan sebagai Vec<String> "kunci=nilai" (nilai boleh
+// mengandung "="). Kunci tak dikenal -> "".
+//
+// Pembantu semantik menghasilkan landmark + ARIA yang benar
+// sejak awal: tata_letak() (skip link, header, nav berlabel,
+// main#konten, footer), navigasi() (aria-current), kartu()
+// (<article>), formulir_cari() (role=search + label),
+// isian() (label for + aria-describedby/aria-invalid),
+// peringatan() (role=alert), status() (role=status),
+// gambar() (alt wajib eksplisit).
+//
+// periksa_html() memeriksa HTML jadi secara heuristik dan
+// mengembalikan daftar masalah berbahasa Indonesia (kosong =
+// lulus pemeriksaan ini): lang hilang, <title> hilang, jumlah
+// <h1> bukan satu, <main> hilang, <img> tanpa alt, <input>
+// tanpa label/aria-label, tautan/tombol tanpa teks yang bisa
+// dibaca pembaca layar, tabindex positif, <nav> tanpa
+// aria-label. Ini BUKAN pengganti audit WCAG penuh / pembaca
+// layar sungguhan: kontras warna, urutan fokus nyata, dan
+// nama aksesibel hasil gabungan CSS/JS tidak diperiksa.
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+// Indeks karakter pertama pola di s mulai dari posisi dari;
+// -1 bila tidak ketemu.
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+/// Escape teks untuk HTML (& < > " ').
+pub fn escape_html(s: String) -> String {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '&' {
+            hasil.push_str("&amp;");
+        } else if c == '<' {
+            hasil.push_str("&lt;");
+        } else if c == '>' {
+            hasil.push_str("&gt;");
+        } else if c == '"' {
+            hasil.push_str("&quot;");
+        } else if c == '\'' {
+            hasil.push_str("&#39;");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Registri komponen ----------------------------------------------
+
+/// Registri templat komponen bernama.
+pub struct Registri {
+    pub nama: Vec<String>,
+    pub templat: Vec<String>
+}
+
+/// Registri komponen kosong.
+pub fn baru() -> Registri {
+    let nama: Vec<String> = Vec::new();
+    let templat: Vec<String> = Vec::new();
+    return Registri { nama: nama, templat: templat };
+}
+
+fn templat_dari(reg: &Registri, nama: String) -> String {
+    let mut i: usize = 0;
+    while i < reg.nama.len() {
+        if reg.nama[i] == nama.clone() {
+            return reg.templat[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn nilai_prop(prop: &Vec<String>, kunci: String) -> String {
+    let mut i: usize = 0;
+    while i < prop.len() {
+        let sama: i64 = cari(&prop[i], "=", 0);
+        if sama >= 0
+                && trim(potong(&prop[i], 0, sama)) == kunci.clone() {
+            return potong(&prop[i], sama + 1,
+                jumlah_karakter(&prop[i]));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn render_templat(reg: &Registri, templat: String,
+        prop: &Vec<String>, slot: String,
+        kedalaman: i64) -> String {
+    let mut hasil: String = "";
+    let total: i64 = jumlah_karakter(&templat);
+    let mut pos: i64 = 0;
+    while pos < total {
+        let buka: i64 = cari(&templat, "{{", pos);
+        if buka < 0 {
+            hasil.push_str(potong(&templat, pos, total));
+            pos = total;
+        } else {
+            hasil.push_str(potong(&templat, pos, buka));
+            if potong(&templat, buka, buka + 3) == "{{{" {
+                let tutup: i64 = cari(&templat, "}}}", buka + 3);
+                if tutup < 0 {
+                    hasil.push_str(potong(&templat, buka, total));
+                    pos = total;
+                } else {
+                    let kunci: String = trim(potong(&templat,
+                        buka + 3, tutup));
+                    if kunci.clone() == "slot" {
+                        hasil.push_str(slot.clone());
+                    } else {
+                        hasil.push_str(nilai_prop(prop, kunci));
+                    }
+                    pos = tutup + 3;
+                }
+            } else {
+                let tutup: i64 = cari(&templat, "}}", buka + 2);
+                if tutup < 0 {
+                    hasil.push_str(potong(&templat, buka, total));
+                    pos = total;
+                } else {
+                    let isi_tag: String = trim(potong(&templat,
+                        buka + 2, tutup));
+                    if isi_tag.starts_with(">") {
+                        let nama: String = trim(potong(&isi_tag,
+                            1, jumlah_karakter(&isi_tag)));
+                        let dalam: String =
+                            templat_dari(reg, nama);
+                        if dalam.clone() != ""
+                                && kedalaman < 8 {
+                            hasil.push_str(render_templat(reg,
+                                dalam, prop, slot.clone(),
+                                kedalaman + 1));
+                        }
+                    } else if isi_tag.clone() == "slot" {
+                        hasil.push_str(slot.clone());
+                    } else {
+                        hasil.push_str(escape_html(
+                            nilai_prop(prop, isi_tag)));
+                    }
+                    pos = tutup + 2;
+                }
+            }
+        }
+    }
+    return hasil;
+}
+
+impl Registri {
+    /// Daftarkan/ganti templat komponen bernama.
+    pub fn daftar(&mut self, nama: String, templat: String) {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.nama.len() {
+            if self.nama[i] == nama.clone() {
+                self.templat.set(n, templat);
+                return;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        self.nama.push(nama);
+        self.templat.push(templat);
+    }
+
+    /// Apakah komponen bernama ini terdaftar.
+    pub fn punya(&self, nama: String) -> bool {
+        return templat_dari(&self, nama) != "";
+    }
+
+    /// Render komponen dengan prop "kunci=nilai" dan slot
+    /// (isi anak mentah). Nama tak dikenal -> "".
+    pub fn render(&self, nama: String, prop: Vec<String>,
+            slot: String) -> String {
+        let templat: String = templat_dari(&self, nama);
+        if templat.clone() == "" {
+            return "";
+        }
+        return render_templat(&self, templat, &prop, slot, 0);
+    }
+
+    /// Render templat lepas (tanpa nama) yang boleh memakai
+    /// {{>komponen}} dari registri ini.
+    pub fn render_templat(&self, templat: String,
+            prop: Vec<String>, slot: String) -> String {
+        return render_templat(&self, templat, &prop, slot, 0);
+    }
+}
+
+// --- Pembantu semantik / ARIA ---------------------------------------
+
+/// Navigasi utama: <nav aria-label> + daftar tautan; tautan
+/// yang url-nya sama dengan aktif diberi aria-current="page".
+/// Item tautan berbentuk "Label|/url".
+pub fn navigasi(label: String, tautan: Vec<String>,
+        aktif: String) -> String {
+    let mut hasil: String = "<nav aria-label=\""
+        + escape_html(label) + "\"><ul>";
+    let mut i: usize = 0;
+    while i < tautan.len() {
+        let pisah: i64 = cari(&tautan[i], "|", 0);
+        let mut teks: String = tautan[i].clone();
+        let mut url: String = "#";
+        if pisah >= 0 {
+            teks = potong(&tautan[i], 0, pisah);
+            url = potong(&tautan[i], pisah + 1,
+                jumlah_karakter(&tautan[i]));
+        }
+        hasil.push_str("<li><a href=\"" + escape_html(url.clone())
+            + "\"");
+        if url.clone() == aktif.clone() {
+            hasil.push_str(" aria-current=\"page\"");
+        }
+        hasil.push_str(">" + escape_html(teks) + "</a></li>");
+        i = i + 1;
+    }
+    hasil.push_str("</ul></nav>");
+    return hasil;
+}
+
+/// Dokumen HTML lengkap yang aksesibel: lang + dir, skip link
+/// ke #konten, header (judul situs), nav_html (dari navigasi(),
+/// boleh ""), <main id="konten" tabindex="-1">, footer.
+/// isi dan nav_html adalah HTML tepercaya (mentah); judul,
+/// nama_situs, dan teks footer di-escape.
+pub fn tata_letak(bahasa: String, arah: String, judul: String,
+        nama_situs: String, nav_html: String, isi: String,
+        teks_footer: String) -> String {
+    let mut lang: String = trim(bahasa);
+    if lang.clone() == "" {
+        lang = "id";
+    }
+    let mut dir: String = "ltr";
+    if arah.clone() == "rtl" {
+        dir = "rtl";
+    }
+    let mut lewati: String = "Lewati ke konten utama";
+    if lang.starts_with("en") {
+        lewati = "Skip to main content";
+    }
+    let mut hasil: String = "<!DOCTYPE html><html lang=\""
+        + escape_html(lang) + "\" dir=\"" + dir + "\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, "
+        + "initial-scale=1\"><title>" + escape_html(judul)
+        + " — " + escape_html(nama_situs.clone()) + "</title>"
+        + "<style>body{font-family:system-ui,sans-serif;"
+        + "max-width:52em;margin:0 auto;padding:1em;line-height:1.6}"
+        + ".lewati{position:absolute;left:-9999px}.lewati:focus{"
+        + "position:static}nav ul{display:flex;gap:1em;"
+        + "list-style:none;padding:0;flex-wrap:wrap}"
+        + "nav a[aria-current]{font-weight:700}"
+        + ":focus-visible{outline:3px solid #6c5cff;"
+        + "outline-offset:2px}label{display:block;margin:.6em 0}"
+        + "input,textarea,select{padding:.45em;width:100%;"
+        + "box-sizing:border-box}button{padding:.5em 1.2em;"
+        + "cursor:pointer}.kartu{border:1px solid #bbb;"
+        + "border-radius:.5em;padding:1em;margin:1em 0}"
+        + ".galat{color:#b00020}footer{margin-top:3em;"
+        + "border-top:1px solid #ccc;padding-top:1em}</style>"
+        + "</head><body>"
+        + "<a class=\"lewati\" href=\"#konten\">" + lewati + "</a>"
+        + "<header><p class=\"situs\"><strong>"
+        + escape_html(nama_situs) + "</strong></p>"
+        + nav_html + "</header>"
+        + "<main id=\"konten\" tabindex=\"-1\">" + isi + "</main>"
+        + "<footer><p>" + escape_html(teks_footer)
+        + "</p></footer></body></html>";
+    return hasil;
+}
+
+/// Kartu artikel semantik: <article> + judul <h2> (atau tautan
+/// judul bila href tidak kosong) + isi mentah tepercaya.
+pub fn kartu(judul: String, href: String, isi: String) -> String {
+    let mut hasil: String = "<article class=\"kartu\"><h2>";
+    if href.clone() != "" {
+        hasil.push_str("<a href=\"" + escape_html(href) + "\">"
+            + escape_html(judul) + "</a>");
+    } else {
+        hasil.push_str(escape_html(judul));
+    }
+    hasil.push_str("</h2>" + isi + "</article>");
+    return hasil;
+}
+
+/// Formulir pencarian aksesibel: role="search", label eksplisit
+/// untuk input type="search", tombol berteks.
+pub fn formulir_cari(aksi: String, label: String,
+        nama_param: String, nilai: String,
+        teks_tombol: String) -> String {
+    return "<form role=\"search\" method=\"get\" action=\""
+        + escape_html(aksi) + "\"><label for=\"cari-q\">"
+        + escape_html(label) + "</label>"
+        + "<input id=\"cari-q\" type=\"search\" name=\""
+        + escape_html(nama_param) + "\" value=\""
+        + escape_html(nilai) + "\">"
+        + "<button type=\"submit\">" + escape_html(teks_tombol)
+        + "</button></form>";
+}
+
+/// Isian formulir berlabel: <label for> + bantuan/galas yang
+/// terhubung lewat aria-describedby; galat tidak kosong juga
+/// menyalakan aria-invalid="true" dan role="alert" pada pesan.
+pub fn isian(id: String, label: String, tipe: String,
+        nama: String, nilai: String, bantuan: String,
+        galat: String) -> String {
+    let mut hasil: String = "<div class=\"isian\">"
+        + "<label for=\"" + escape_html(id.clone()) + "\">"
+        + escape_html(label) + "</label>";
+    let mut describedby: String = "";
+    if bantuan.clone() != "" {
+        describedby = id.clone() + "-bantuan";
+    }
+    if galat.clone() != "" {
+        if describedby.clone() != "" {
+            describedby.push_str(" ");
+        }
+        describedby.push_str(id.clone() + "-galat");
+    }
+    hasil.push_str("<input id=\"" + escape_html(id.clone())
+        + "\" type=\"" + escape_html(tipe) + "\" name=\""
+        + escape_html(nama) + "\" value=\""
+        + escape_html(nilai) + "\"");
+    if describedby.clone() != "" {
+        hasil.push_str(" aria-describedby=\""
+            + escape_html(describedby) + "\"");
+    }
+    if galat.clone() != "" {
+        hasil.push_str(" aria-invalid=\"true\"");
+    }
+    hasil.push_str(">");
+    if bantuan.clone() != "" {
+        hasil.push_str("<p id=\"" + escape_html(id.clone())
+            + "-bantuan\">" + escape_html(bantuan) + "</p>");
+    }
+    if galat.clone() != "" {
+        hasil.push_str("<p id=\"" + escape_html(id)
+            + "-galat\" class=\"galat\" role=\"alert\">"
+            + escape_html(galat) + "</p>");
+    }
+    hasil.push_str("</div>");
+    return hasil;
+}
+
+/// Pesan galat yang diumumkan pembaca layar (role="alert").
+pub fn peringatan(pesan: String) -> String {
+    return "<p class=\"galat\" role=\"alert\">"
+        + escape_html(pesan) + "</p>";
+}
+
+/// Pesan status sopan (role="status", aria-live="polite"):
+/// untuk konfirmasi dan daerah chat yang diperbarui.
+pub fn status(pesan: String) -> String {
+    return "<p role=\"status\" aria-live=\"polite\">"
+        + escape_html(pesan) + "</p>";
+}
+
+/// Gambar dengan alt eksplisit. alt kosong hanya untuk gambar
+/// dekoratif (pembaca layar melewatinya) — pemanggil wajib
+/// memutuskan, tidak ada alt yang hilang diam-diam.
+pub fn gambar(src: String, alt: String) -> String {
+    return "<img src=\"" + escape_html(src) + "\" alt=\""
+        + escape_html(alt) + "\">";
+}
+
+// --- Pemeriksa aksesibilitas heuristik ------------------------------
+
+fn hitung_kemunculan(teks: &String, pola: String) -> i64 {
+    let mut total: i64 = 0;
+    let mut pos: i64 = 0;
+    while true {
+        let ketemu: i64 = cari(teks, pola.clone(), pos);
+        if ketemu < 0 {
+            return total;
+        }
+        total = total + 1;
+        pos = ketemu + jumlah_karakter(&pola);
+    }
+    return total;
+}
+
+// Isi atribut nama="..." di dalam satu tag; "" bila tidak ada.
+// Pencarian memakai spasi di depan nama supaya data-alt tidak
+// terhitung sebagai alt.
+fn nilai_atribut(tag: &String, nama: String) -> String {
+    let pola: String = " " + nama + "=\"";
+    let awal: i64 = cari(tag, pola.clone(), 0);
+    if awal < 0 {
+        return "";
+    }
+    let mulai: i64 = awal + jumlah_karakter(&pola);
+    let akhir: i64 = cari(tag, "\"", mulai);
+    if akhir < 0 {
+        return "";
+    }
+    return potong(tag, mulai, akhir);
+}
+
+fn ada_atribut(tag: &String, nama: String) -> bool {
+    return cari(tag, " " + nama.clone() + "=", 0) >= 0
+        || cari(tag, " " + nama.clone() + " ", 0) >= 0
+        || cari(tag, " " + nama + ">", 0) >= 0;
+}
+
+// Teks terlihat di antara ">" pertama dan penutup: tag di dalam
+// dibuang kasar (semua di antara < dan > dihapus).
+fn teks_dalam(segmen: &String, penutup: String) -> String {
+    let buka_akhir: i64 = cari(segmen, ">", 0);
+    if buka_akhir < 0 {
+        return "";
+    }
+    let tutup: i64 = cari(segmen, penutup, buka_akhir);
+    let mut dalam: String = "";
+    if tutup < 0 {
+        dalam = potong(segmen, buka_akhir + 1,
+            jumlah_karakter(segmen));
+    } else {
+        dalam = potong(segmen, buka_akhir + 1, tutup);
+    }
+    let cs: Vec<char> = chars(dalam);
+    let mut hasil: String = "";
+    let mut di_tag: bool = false;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '<' {
+            di_tag = true;
+        } else if cs[i] == '>' {
+            di_tag = false;
+        } else if !di_tag {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return trim(hasil);
+}
+
+// Periksa semua tag <nama ...> di html_kecil (sudah huruf
+// kecil) dan kumpulkan masalah lewat penanda jenis.
+fn periksa_tag(html: &String, html_kecil: &String, nama: String,
+        masalah: &mut Vec<String>) {
+    let pola: String = "<" + nama.clone();
+    let mut pos: i64 = 0;
+    while true {
+        let awal: i64 = cari(html_kecil, pola.clone(), pos);
+        if awal < 0 {
+            return;
+        }
+        let akhir_tag: i64 = cari(html_kecil, ">", awal);
+        if akhir_tag < 0 {
+            return;
+        }
+        let tag: String = potong(html_kecil, awal, akhir_tag + 1);
+        // Pastikan ini benar tag nama, bukan <namaXYZ.
+        let sesudah: String = potong(html_kecil,
+            awal + jumlah_karakter(&pola),
+            awal + jumlah_karakter(&pola) + 1);
+        if sesudah.clone() == " " || sesudah.clone() == ">"
+                || sesudah.clone() == "\t"
+                || sesudah.clone() == "\n" {
+            if nama.clone() == "img"
+                    && !ada_atribut(&tag, "alt") {
+                masalah.push("<img> tanpa atribut alt");
+            }
+            if nama.clone() == "input" {
+                let tipe: String = nilai_atribut(&tag, "type");
+                if tipe.clone() != "hidden"
+                        && tipe.clone() != "submit"
+                        && tipe.clone() != "button"
+                        && !ada_atribut(&tag, "aria-label")
+                        && !ada_atribut(&tag, "aria-labelledby") {
+                    let id: String = nilai_atribut(&tag, "id");
+                    if id.clone() == ""
+                            || cari(html_kecil,
+                                "for=\"" + id + "\"", 0) < 0 {
+                        masalah.push("<input> tanpa label "
+                            + "atau aria-label");
+                    }
+                }
+            }
+            if nama.clone() == "nav"
+                    && !ada_atribut(&tag, "aria-label")
+                    && !ada_atribut(&tag, "aria-labelledby") {
+                masalah.push("<nav> tanpa aria-label");
+            }
+            if nama.clone() == "a" || nama.clone() == "button" {
+                let segmen: String = potong(html, awal,
+                    jumlah_karakter(html));
+                let penutup: String = "</" + nama.clone() + ">";
+                if teks_dalam(&segmen, penutup) == ""
+                        && !ada_atribut(&tag, "aria-label")
+                        && !ada_atribut(&tag, "aria-labelledby")
+                        && !ada_atribut(&tag, "title") {
+                    masalah.push("<" + nama.clone()
+                        + "> tanpa teks atau aria-label");
+                }
+            }
+        }
+        pos = akhir_tag + 1;
+    }
+}
+
+/// Periksa aksesibilitas HTML secara heuristik; daftar masalah
+/// berbahasa Indonesia, kosong berarti lulus pemeriksaan ini.
+/// Bukan pengganti audit WCAG/pembaca layar sungguhan.
+pub fn periksa_html(html: String) -> Vec<String> {
+    let mut masalah: Vec<String> = Vec::new();
+    let kecil: String = lower(html.clone());
+    if cari(&kecil, "<html", 0) >= 0 {
+        let awal: i64 = cari(&kecil, "<html", 0);
+        let akhir: i64 = cari(&kecil, ">", awal);
+        let tag: String = potong(&kecil, awal, akhir + 1);
+        if nilai_atribut(&tag, "lang") == "" {
+            masalah.push("<html> tanpa atribut lang");
+        }
+    }
+    let segmen_title: String = potong(&html,
+        cari(&kecil, "<title", 0), jumlah_karakter(&html));
+    if cari(&kecil, "<title>", 0) < 0
+            || teks_dalam(&segmen_title, "</title>") == "" {
+        // Hanya untuk dokumen penuh, bukan fragmen.
+        if cari(&kecil, "<html", 0) >= 0 {
+            masalah.push("dokumen tanpa <title> berteks");
+        }
+    }
+    let h1: i64 = hitung_kemunculan(&kecil, "<h1")
+        - hitung_kemunculan(&kecil, "<h10");
+    if cari(&kecil, "<html", 0) >= 0 && h1 == 0 {
+        masalah.push("dokumen tanpa <h1>");
+    }
+    if h1 > 1 {
+        masalah.push("lebih dari satu <h1> ("
+            + to_string(h1) + ")");
+    }
+    if cari(&kecil, "<html", 0) >= 0
+            && cari(&kecil, "<main", 0) < 0
+            && cari(&kecil, "role=\"main\"", 0) < 0 {
+        masalah.push("dokumen tanpa landmark <main>");
+    }
+    periksa_tag(&html, &kecil, "img", &mut masalah);
+    periksa_tag(&html, &kecil, "input", &mut masalah);
+    periksa_tag(&html, &kecil, "nav", &mut masalah);
+    periksa_tag(&html, &kecil, "a", &mut masalah);
+    periksa_tag(&html, &kecil, "button", &mut masalah);
+    // tabindex positif merusak urutan fokus alami.
+    let mut pos: i64 = 0;
+    while true {
+        let awal: i64 = cari(&kecil, "tabindex=\"", pos);
+        if awal < 0 {
+            break;
+        }
+        let nilai: String = potong(&kecil, awal + 10, awal + 11);
+        if nilai.clone() >= "1" && nilai.clone() <= "9" {
+            masalah.push("tabindex positif merusak urutan fokus");
+            break;
+        }
+        pos = awal + 10;
+    }
+    return masalah;
+}

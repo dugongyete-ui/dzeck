@@ -1,0 +1,1207 @@
+// stdlib/jpeg.dzeck — decoder JPEG baseline subset murni
+// DZECK di atas stdlib::bytes, hasil png::Gambar supaya
+// bisa langsung ditulis ulang sebagai PNG. Tidak ada
+// libjpeg: penanda, tabel Huffman, entropy decoding, dan
+// IDCT semuanya kode DZECK di berkas ini (extern hanya
+// llrint libm).
+//
+//     use stdlib::jpeg;
+//     use stdlib::png;
+//     fn main() {
+//         let hasil: png::HasilGambar =
+//             jpeg::baca_berkas("foto.jpg");
+//         if hasil.galat != "" {
+//             println(hasil.galat);
+//         } else {
+//             png::buat_ke_berkas("foto.png",
+//                 hasil.gambar.lebar, hasil.gambar.tinggi,
+//                 hasil.gambar.kanal,
+//                 &hasil.gambar.piksel);
+//         }
+//         let inf: jpeg::HasilInfo =
+//             jpeg::info_berkas("foto.jpg");
+//         println(to_string(inf.lebar));
+//     }
+//
+// Subset yang didekode:
+// - SOF0 baseline dan SOF1 sequential, Huffman, 8 bit.
+// - 1 komponen abu, 3 komponen YCbCr (JFIF) atau RGB
+//   (id komponen R/G/B atau Adobe APP14 transform 0),
+//   4 komponen CMYK/YCCK Adobe.
+// - Sampling faktor H/V 1..4 per komponen (4:4:4, 4:2:2,
+//   4:2:0, 4:1:1, abu, dsb), scan interleaved maupun
+//   non-interleaved per komponen, restart marker
+//   DRI/RSTn, tabel kuantisasi 8/16 bit, APPn/COM
+//   dilewati. Upsampling chroma nearest-neighbor.
+//
+// Batas jujur:
+// - Progresif (SOF2) DITOLAK dengan galat jelas (info()
+//   tetap bisa membaca ukurannya dan menandai
+//   progresif=true); begitu juga lossless (SOF3),
+//   aritmetik, diferensial, dan presisi 12 bit. Tidak
+//   ada encoder JPEG di modul ini.
+// - Upsampling nearest, bukan fancy upsampling libjpeg:
+//   piksel hasil bisa beda beberapa nilai dari libjpeg/
+//   PIL terutama di tepi warna tajam 4:2:0. IDCT float
+//   separabel, pembulatan llrint.
+// - Semua di memori; lebar*tinggi dibatasi 67108864
+//   piksel. Metadata EXIF tidak dikembalikan (APP1
+//   dilewati), orientasi EXIF tidak diterapkan.
+
+use stdlib::bytes;
+use stdlib::png;
+
+extern "C" {
+    fn llrint(x: f64) -> i64;
+}
+
+// Info rata (tanpa sarang) supaya field tidak tabrakan
+// nama dengan fungsi info().
+pub struct HasilInfo {
+    pub lebar: i64,
+    pub tinggi: i64,
+    pub kanal: i64,
+    pub bit: i64,
+    pub progresif: bool,
+    pub sampling: String,
+    pub galat: String
+}
+
+fn jumlah_vec(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn ke_f64(n: i64) -> f64 {
+    return parse_f64(to_string(n)).unwrap_or(0.0);
+}
+
+fn galat_info(pesan: String) -> HasilInfo {
+    return HasilInfo {
+        lebar: 0, tinggi: 0, kanal: 0, bit: 0,
+        progresif: false, sampling: "", galat: pesan
+    };
+}
+
+fn galat_gambar(pesan: String) -> png::HasilGambar {
+    return png::HasilGambar {
+        gambar: png::Gambar {
+            lebar: 0, tinggi: 0, kanal: 0,
+            piksel: bytes::baru()
+        },
+        galat: pesan
+    };
+}
+
+fn zigzag() -> Vec<i64> {
+    return [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18,
+        11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+        13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43,
+        36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45,
+        38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
+}
+
+// Tabel IDCT 1D: T[x*8+u] = C(u)*cos((2x+1)*u*pi/16),
+// C(0)=1/sqrt(2). Nilai negatif ditulis 0.0 - ... karena
+// unary minus f64 compiler saat ini salah hasil.
+fn tabel_idct() -> Vec<f64> {
+    return [
+        0.707106781186547, 0.980785280403230, 0.923879532511287, 0.831469612302545, 0.707106781186548, 0.555570233019602, 0.382683432365090, 0.195090322016128,
+        0.707106781186547, 0.831469612302545, 0.382683432365090, 0.0 - 0.195090322016128, 0.0 - 0.707106781186547, 0.0 - 0.980785280403230, 0.0 - 0.923879532511287, 0.0 - 0.555570233019602,
+        0.707106781186547, 0.555570233019602, 0.0 - 0.382683432365090, 0.0 - 0.980785280403230, 0.0 - 0.707106781186548, 0.195090322016128, 0.923879532511287, 0.831469612302545,
+        0.707106781186547, 0.195090322016128, 0.0 - 0.923879532511287, 0.0 - 0.555570233019602, 0.707106781186547, 0.831469612302545, 0.0 - 0.382683432365090, 0.0 - 0.980785280403231,
+        0.707106781186547, 0.0 - 0.195090322016128, 0.0 - 0.923879532511287, 0.555570233019602, 0.707106781186548, 0.0 - 0.831469612302545, 0.0 - 0.382683432365091, 0.980785280403230,
+        0.707106781186547, 0.0 - 0.555570233019602, 0.0 - 0.382683432365090, 0.980785280403230, 0.0 - 0.707106781186547, 0.0 - 0.195090322016128, 0.923879532511287, 0.0 - 0.831469612302545,
+        0.707106781186547, 0.0 - 0.831469612302545, 0.382683432365090, 0.195090322016129, 0.0 - 0.707106781186547, 0.980785280403231, 0.0 - 0.923879532511286, 0.555570233019602,
+        0.707106781186547, 0.0 - 0.980785280403230, 0.923879532511287, 0.0 - 0.831469612302545, 0.707106781186547, 0.0 - 0.555570233019602, 0.382683432365090, 0.0 - 0.195090322016129];
+}
+
+// --- Tabel Huffman ----------------------------------------------
+
+struct TabelHuffman {
+    // 8 tabel (kelas 0/1 x id 0..3), 16 panjang kode.
+    ada: Vec<i64>,
+    mincode: Vec<i64>,
+    maxcode: Vec<i64>,
+    valptr: Vec<i64>,
+    simbol: Vec<i64>
+}
+
+fn huffman_kosong() -> TabelHuffman {
+    let mut t: TabelHuffman = TabelHuffman {
+        ada: Vec::new(), mincode: Vec::new(),
+        maxcode: Vec::new(), valptr: Vec::new(),
+        simbol: Vec::new()
+    };
+    let mut i: i64 = 0;
+    while i < 8 {
+        t.ada.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 * 16 {
+        t.mincode.push(0);
+        t.maxcode.push(0 - 1);
+        t.valptr.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 * 256 {
+        t.simbol.push(0);
+        i = i + 1;
+    }
+    return t;
+}
+
+// --- Pembaca bit entropy -----------------------------------------
+
+struct PembacaBit {
+    data: Vec<i64>,
+    pos: i64,
+    buf: i64,
+    cnt: i64,
+    // Penanda yang ditemui (mis. 0xD9), -1 bila belum.
+    penanda: i64
+}
+
+impl PembacaBit {
+    // Satu bit, atau -1 bila data habis / penanda ditemui.
+    pub fn bit(&mut self) -> i64 {
+        if self.cnt == 0 {
+            if self.penanda >= 0 {
+                return 0 - 1;
+            }
+            let n: i64 = jumlah_vec(&self.data);
+            let mut byte: i64 = 0 - 1;
+            while byte < 0 {
+                if self.pos >= n {
+                    return 0 - 1;
+                }
+                let b: i64 = self.data[self.pos];
+                if b != 255 {
+                    byte = b;
+                    self.pos = self.pos + 1;
+                } else if self.pos + 1 >= n {
+                    return 0 - 1;
+                } else {
+                    let berikut: i64 = self.data[self.pos + 1];
+                    if berikut == 0 {
+                        byte = 255;
+                        self.pos = self.pos + 2;
+                    } else if berikut == 255 {
+                        // Padding FF, lewati satu.
+                        self.pos = self.pos + 1;
+                    } else {
+                        self.penanda = berikut;
+                        self.pos = self.pos + 2;
+                        return 0 - 1;
+                    }
+                }
+            }
+            self.buf = byte;
+            self.cnt = 8;
+        }
+        self.cnt = self.cnt - 1;
+        let mut pembagi: i64 = 1;
+        let mut i: i64 = 0;
+        while i < self.cnt {
+            pembagi = pembagi * 2;
+            i = i + 1;
+        }
+        return (self.buf / pembagi) % 2;
+    }
+
+    // n bit sebagai bilangan tak bertanda; -1 bila habis.
+    pub fn bits(&mut self, n: i64) -> i64 {
+        let mut hasil: i64 = 0;
+        let mut i: i64 = 0;
+        while i < n {
+            let b: i64 = self.bit();
+            if b < 0 {
+                return 0 - 1;
+            }
+            hasil = hasil * 2 + b;
+            i = i + 1;
+        }
+        return hasil;
+    }
+
+    // Simbol Huffman berikutnya; -1 bila habis/rusak.
+    pub fn simbol(&mut self, tabel: &TabelHuffman,
+            kelas: i64, id: i64) -> i64 {
+        let dasar: i64 = (kelas * 4 + id) * 16;
+        let mut kode: i64 = self.bit();
+        if kode < 0 {
+            return 0 - 1;
+        }
+        let mut len: i64 = 1;
+        while len <= 16 {
+            let maks: i64 = tabel.maxcode[dasar + len - 1];
+            if maks >= 0 && kode <= maks {
+                let idx: i64 = tabel.valptr[dasar + len - 1]
+                    + kode - tabel.mincode[dasar + len - 1];
+                return tabel.simbol[(kelas * 4 + id) * 256
+                    + idx];
+            }
+            let b: i64 = self.bit();
+            if b < 0 {
+                return 0 - 1;
+            }
+            kode = kode * 2 + b;
+            len = len + 1;
+        }
+        return 0 - 1;
+    }
+
+    // Buang sisa bit byte berjalan (batas restart/scan).
+    pub fn sejajarkan(&mut self) {
+        self.cnt = 0;
+        self.buf = 0;
+    }
+}
+
+// Terima s bit lalu perluas tanda ala JPEG (RECEIVE/EXTEND).
+fn terima_perluas(pembaca: &mut PembacaBit, s: i64) -> i64 {
+    if s == 0 {
+        return 0;
+    }
+    let v: i64 = pembaca.bits(s);
+    if v < 0 {
+        return 0 - 999999;
+    }
+    let mut batas: i64 = 1;
+    let mut i: i64 = 1;
+    while i < s {
+        batas = batas * 2;
+        i = i + 1;
+    }
+    if v < batas {
+        return v - batas * 2 + 1;
+    }
+    return v;
+}
+
+// --- Keadaan decoder ----------------------------------------------
+
+struct Dekoder {
+    lebar: i64,
+    tinggi: i64,
+    kanal: i64,
+    bit: i64,
+    progresif: bool,
+    jenis_sof: i64,
+    comp_id: Vec<i64>,
+    comp_h: Vec<i64>,
+    comp_v: Vec<i64>,
+    comp_tq: Vec<i64>,
+    quant: Vec<i64>,
+    quant_ada: Vec<i64>,
+    huffman: TabelHuffman,
+    restart: i64,
+    // Transform APP14 Adobe; -1 bila tidak ada.
+    adobe: i64,
+    dc_pred: Vec<i64>,
+    sudah_scan: Vec<i64>,
+    // Bidang sampel per komponen (rata, berpadding blok).
+    bidang: Vec<i64>,
+    bidang_offset: Vec<i64>,
+    bidang_stride: Vec<i64>,
+    bidang_lebar: Vec<i64>,
+    bidang_tinggi: Vec<i64>,
+    blok_x: Vec<i64>,
+    blok_y: Vec<i64>
+}
+
+fn dekoder_baru() -> Dekoder {
+    let mut d: Dekoder = Dekoder {
+        lebar: 0, tinggi: 0, kanal: 0, bit: 0,
+        progresif: false, jenis_sof: 0 - 1,
+        comp_id: Vec::new(), comp_h: Vec::new(),
+        comp_v: Vec::new(), comp_tq: Vec::new(),
+        quant: Vec::new(), quant_ada: Vec::new(),
+        huffman: huffman_kosong(), restart: 0,
+        adobe: 0 - 1, dc_pred: Vec::new(),
+        sudah_scan: Vec::new(), bidang: Vec::new(),
+        bidang_offset: Vec::new(), bidang_stride: Vec::new(),
+        bidang_lebar: Vec::new(), bidang_tinggi: Vec::new(),
+        blok_x: Vec::new(), blok_y: Vec::new()
+    };
+    let mut i: i64 = 0;
+    while i < 4 {
+        d.comp_id.push(0);
+        d.comp_h.push(1);
+        d.comp_v.push(1);
+        d.comp_tq.push(0);
+        d.quant_ada.push(0);
+        d.dc_pred.push(0);
+        d.sudah_scan.push(0);
+        d.bidang_offset.push(0);
+        d.bidang_stride.push(0);
+        d.bidang_lebar.push(0);
+        d.bidang_tinggi.push(0);
+        d.blok_x.push(0);
+        d.blok_y.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 * 64 {
+        d.quant.push(1);
+        i = i + 1;
+    }
+    return d;
+}
+
+fn h_maks(d: &Dekoder) -> i64 {
+    let mut m: i64 = 1;
+    let mut i: i64 = 0;
+    while i < d.kanal {
+        if d.comp_h[i] > m {
+            m = d.comp_h[i];
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn v_maks(d: &Dekoder) -> i64 {
+    let mut m: i64 = 1;
+    let mut i: i64 = 0;
+    while i < d.kanal {
+        if d.comp_v[i] > m {
+            m = d.comp_v[i];
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn bagi_atas(a: i64, b: i64) -> i64 {
+    return (a + b - 1) / b;
+}
+
+// Alokasikan bidang sampel sesudah SOF diketahui. Ukuran
+// blok bidang mengikuti grid MCU (mcus_x*h), bukan lebar
+// sampel persis: blok padding di tepi kanan/bawah MCU
+// tetap harus punya tempat.
+fn siapkan_bidang(d: &mut Dekoder) {
+    let hm: i64 = h_maks(d);
+    let vm: i64 = v_maks(d);
+    let mcu_x: i64 = bagi_atas(d.lebar, 8 * hm);
+    let mcu_y: i64 = bagi_atas(d.tinggi, 8 * vm);
+    let mut offset: i64 = 0;
+    let mut c: i64 = 0;
+    while c < d.kanal {
+        let lebar_c: i64 = bagi_atas(d.lebar * d.comp_h[c], hm);
+        let tinggi_c: i64 = bagi_atas(d.tinggi * d.comp_v[c],
+            vm);
+        let bx: i64 = mcu_x * d.comp_h[c];
+        let by: i64 = mcu_y * d.comp_v[c];
+        d.bidang_lebar[c] = lebar_c;
+        d.bidang_tinggi[c] = tinggi_c;
+        d.blok_x[c] = bx;
+        d.blok_y[c] = by;
+        d.bidang_stride[c] = bx * 8;
+        d.bidang_offset[c] = offset;
+        offset = offset + bx * 8 * by * 8;
+        c = c + 1;
+    }
+    let mut i: i64 = 0;
+    while i < offset {
+        d.bidang.push(128);
+        i = i + 1;
+    }
+}
+
+// Dekode satu blok 8x8 komponen c ke bidang di blok
+// (bx, by). "" bila berhasil, pesan galat bila rusak.
+fn dekode_blok(d: &mut Dekoder, pembaca: &mut PembacaBit,
+        c: i64, td: i64, ta: i64, bx: i64, by: i64)
+        -> String {
+    if d.huffman.ada[td] == 0 {
+        return "tabel Huffman DC " + to_string(td)
+            + " tidak ada di berkas JPEG";
+    }
+    if d.huffman.ada[4 + ta] == 0 {
+        return "tabel Huffman AC " + to_string(ta)
+            + " tidak ada di berkas JPEG";
+    }
+    if d.quant_ada[d.comp_tq[c]] == 0 {
+        return "tabel kuantisasi "
+            + to_string(d.comp_tq[c])
+            + " tidak ada di berkas JPEG";
+    }
+    let mut koef: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 64 {
+        koef.push(0);
+        i = i + 1;
+    }
+    let kategori: i64 = pembaca.simbol(&d.huffman, 0, td);
+    if kategori < 0 || kategori > 15 {
+        return "data entropy JPEG rusak/habis di koefisien DC";
+    }
+    let selisih: i64 = terima_perluas(pembaca, kategori);
+    if selisih == 0 - 999999 {
+        return "data entropy JPEG habis di koefisien DC";
+    }
+    d.dc_pred[c] = d.dc_pred[c] + selisih;
+    koef[0] = d.dc_pred[c];
+    let zz: Vec<i64> = zigzag();
+    let mut k: i64 = 1;
+    while k < 64 {
+        let rs: i64 = pembaca.simbol(&d.huffman, 1, ta);
+        if rs < 0 {
+            return "data entropy JPEG rusak/habis di "
+                + "koefisien AC";
+        }
+        let run: i64 = rs / 16;
+        let ukuran: i64 = rs % 16;
+        if ukuran == 0 {
+            if run != 15 {
+                k = 64; // EOB
+            } else {
+                k = k + 16; // ZRL
+            }
+        } else {
+            k = k + run;
+            if k > 63 {
+                return "koefisien AC JPEG melewati blok 8x8";
+            }
+            let nilai: i64 = terima_perluas(pembaca, ukuran);
+            if nilai == 0 - 999999 {
+                return "data entropy JPEG habis di "
+                    + "koefisien AC";
+            }
+            koef[zz[k]] = nilai;
+            k = k + 1;
+        }
+    }
+    // Dekuantisasi + IDCT separabel.
+    let tq: i64 = d.comp_tq[c];
+    let mut f: Vec<f64> = Vec::new();
+    i = 0;
+    while i < 64 {
+        f.push(ke_f64(koef[i] * d.quant[tq * 64 + i]));
+        i = i + 1;
+    }
+    let t: Vec<f64> = tabel_idct();
+    let mut tmp: Vec<f64> = Vec::new();
+    i = 0;
+    while i < 64 {
+        tmp.push(0.0);
+        i = i + 1;
+    }
+    // Baris: tmp[y][x] = 0.5 * sum_u T[x][u] * f[y][u].
+    let mut y: i64 = 0;
+    while y < 8 {
+        let mut x: i64 = 0;
+        while x < 8 {
+            let mut jumlah: f64 = 0.0;
+            let mut u: i64 = 0;
+            while u < 8 {
+                jumlah = jumlah + t[x * 8 + u] * f[y * 8 + u];
+                u = u + 1;
+            }
+            tmp[y * 8 + x] = jumlah * 0.5;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // Kolom + level shift + jepit 0..255 ke bidang.
+    let offset: i64 = d.bidang_offset[c]
+        + by * 8 * d.bidang_stride[c] + bx * 8;
+    let mut x: i64 = 0;
+    while x < 8 {
+        y = 0;
+        while y < 8 {
+            let mut jumlah: f64 = 0.0;
+            let mut u: i64 = 0;
+            while u < 8 {
+                jumlah = jumlah + t[y * 8 + u] * tmp[u * 8 + x];
+                u = u + 1;
+            }
+            let mut nilai: i64 = llrint(jumlah * 0.5) + 128;
+            if nilai < 0 {
+                nilai = 0;
+            }
+            if nilai > 255 {
+                nilai = 255;
+            }
+            d.bidang[offset + y * d.bidang_stride[c] + x]
+                = nilai;
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    return "";
+}
+
+// Baca penanda restart yang diharapkan sesudah MCU ke-n.
+// "" bila cocok.
+fn baca_restart(pembaca: &mut PembacaBit, urutan: i64)
+        -> String {
+    pembaca.sejajarkan();
+    let harap: i64 = 0xD0 + (urutan % 8);
+    if pembaca.penanda >= 0 {
+        let dapat: i64 = pembaca.penanda;
+        pembaca.penanda = 0 - 1;
+        if dapat == harap {
+            return "";
+        }
+        return "penanda restart JPEG tidak urut: dapat 0xFF"
+            + to_string(dapat) + ", harap RST"
+            + to_string(urutan % 8);
+    }
+    let n: i64 = jumlah_vec(&pembaca.data);
+    while pembaca.pos < n {
+        let b: i64 = pembaca.data[pembaca.pos];
+        if b == 255 && pembaca.pos + 1 < n
+                && pembaca.data[pembaca.pos + 1] != 255
+                && pembaca.data[pembaca.pos + 1] != 0 {
+            let dapat: i64 = pembaca.data[pembaca.pos + 1];
+            pembaca.pos = pembaca.pos + 2;
+            if dapat == harap {
+                return "";
+            }
+            return "penanda restart JPEG tidak urut: harap "
+                + "RST" + to_string(urutan % 8);
+        }
+        pembaca.pos = pembaca.pos + 1;
+    }
+    return "data JPEG habis sebelum penanda restart";
+}
+
+// Dekode satu scan (SOS) yang headernya sudah dibaca.
+// scan_comp/td/ta rata per komponen scan. Mengembalikan
+// "" atau galat; pembaca.pos sesudah scan menunjuk byte
+// sesudah penanda berikutnya bila penanda sudah ditemui.
+fn dekode_scan(d: &mut Dekoder, pembaca: &mut PembacaBit,
+        scan_comp: &Vec<i64>, scan_td: &Vec<i64>,
+        scan_ta: &Vec<i64>) -> String {
+    let ns: i64 = jumlah_vec(scan_comp);
+    let mut c: i64 = 0;
+    while c < d.kanal {
+        d.dc_pred[c] = 0;
+        c = c + 1;
+    }
+    let mut mcu_total: i64 = 0;
+    let mut mcu_x: i64 = 0;
+    if ns == 1 {
+        // Scan satu komponen: blok sebanyak grid sampel
+        // komponen itu sendiri, tanpa padding MCU.
+        let comp: i64 = scan_comp[0];
+        mcu_x = bagi_atas(d.bidang_lebar[comp], 8);
+        mcu_total = mcu_x * bagi_atas(d.bidang_tinggi[comp], 8);
+    } else {
+        mcu_x = bagi_atas(d.lebar, 8 * h_maks(d));
+        mcu_total = mcu_x * bagi_atas(d.tinggi, 8 * v_maks(d));
+    }
+    let mut restart_ke: i64 = 0;
+    let mut mcu: i64 = 0;
+    while mcu < mcu_total {
+        if d.restart > 0 && mcu > 0 && mcu % d.restart == 0 {
+            let galat: String = baca_restart(pembaca,
+                restart_ke);
+            if galat != "" {
+                return galat;
+            }
+            restart_ke = restart_ke + 1;
+            c = 0;
+            while c < d.kanal {
+                d.dc_pred[c] = 0;
+                c = c + 1;
+            }
+        }
+        let mx: i64 = mcu % mcu_x;
+        let my: i64 = mcu / mcu_x;
+        let mut s: i64 = 0;
+        while s < ns {
+            let comp: i64 = scan_comp[s];
+            if ns == 1 {
+                let galat: String = dekode_blok(d, pembaca,
+                    comp, scan_td[s], scan_ta[s], mx, my);
+                if galat != "" {
+                    return galat;
+                }
+            } else {
+                let mut dy: i64 = 0;
+                while dy < d.comp_v[comp] {
+                    let mut dx: i64 = 0;
+                    while dx < d.comp_h[comp] {
+                        let galat: String = dekode_blok(d,
+                            pembaca, comp, scan_td[s],
+                            scan_ta[s],
+                            mx * d.comp_h[comp] + dx,
+                            my * d.comp_v[comp] + dy);
+                        if galat != "" {
+                            return galat;
+                        }
+                        dx = dx + 1;
+                    }
+                    dy = dy + 1;
+                }
+            }
+            s = s + 1;
+        }
+        mcu = mcu + 1;
+    }
+    pembaca.sejajarkan();
+    s_tandai(d, scan_comp);
+    return "";
+}
+
+fn s_tandai(d: &mut Dekoder, scan_comp: &Vec<i64>) {
+    let mut s: i64 = 0;
+    while s < jumlah_vec(scan_comp) {
+        d.sudah_scan[scan_comp[s]] = 1;
+        s = s + 1;
+    }
+}
+
+fn sampel_bidang(d: &Dekoder, c: i64, x: i64, y: i64) -> i64 {
+    let mut sx: i64 = x * d.bidang_lebar[c] / d.lebar;
+    let mut sy: i64 = y * d.bidang_tinggi[c] / d.tinggi;
+    if sx >= d.bidang_lebar[c] {
+        sx = d.bidang_lebar[c] - 1;
+    }
+    if sy >= d.bidang_tinggi[c] {
+        sy = d.bidang_tinggi[c] - 1;
+    }
+    return d.bidang[d.bidang_offset[c]
+        + sy * d.bidang_stride[c] + sx];
+}
+
+fn jepit255(v: f64) -> i64 {
+    let mut n: i64 = llrint(v);
+    if n < 0 {
+        n = 0;
+    }
+    if n > 255 {
+        n = 255;
+    }
+    return n;
+}
+
+// Bidang komponen -> gambar abu/RGB.
+fn ke_gambar(d: &Dekoder) -> png::HasilGambar {
+    let kanal_out: i64 = if d.kanal == 1 { 1 } else { 3 };
+    let mut piksel: bytes::Bytes = bytes::baru();
+    let rgb_langsung: bool = d.kanal == 3
+        && (d.adobe == 0
+            || (d.comp_id[0] == 82 && d.comp_id[1] == 71
+                && d.comp_id[2] == 66));
+    let mut y: i64 = 0;
+    while y < d.tinggi {
+        let mut x: i64 = 0;
+        while x < d.lebar {
+            if d.kanal == 1 {
+                piksel.push(sampel_bidang(d, 0, x, y));
+            } else if rgb_langsung {
+                piksel.push(sampel_bidang(d, 0, x, y));
+                piksel.push(sampel_bidang(d, 1, x, y));
+                piksel.push(sampel_bidang(d, 2, x, y));
+            } else if d.kanal == 3 || d.adobe == 2 {
+                // YCbCr (atau YCCK bila kanal 4 + Adobe 2).
+                let yy: f64 = ke_f64(sampel_bidang(d, 0, x, y));
+                let cb: f64 = ke_f64(sampel_bidang(d, 1, x, y))
+                    - 128.0;
+                let cr: f64 = ke_f64(sampel_bidang(d, 2, x, y))
+                    - 128.0;
+                let mut r: f64 = yy + 1.402 * cr;
+                let mut g: f64 = yy + 0.344136 * (0.0 - cb)
+                    + 0.714136 * (0.0 - cr);
+                let mut b: f64 = yy + 1.772 * cb;
+                if d.kanal == 4 {
+                    // K Adobe terbalik: 255 = tanpa tinta.
+                    let k: f64 = ke_f64(
+                        sampel_bidang(d, 3, x, y)) / 255.0;
+                    r = r * k;
+                    g = g * k;
+                    b = b * k;
+                }
+                piksel.push(jepit255(r));
+                piksel.push(jepit255(g));
+                piksel.push(jepit255(b));
+            } else {
+                // CMYK: sampel Adobe terbalik.
+                let mut c0: i64 = sampel_bidang(d, 0, x, y);
+                let mut c1: i64 = sampel_bidang(d, 1, x, y);
+                let mut c2: i64 = sampel_bidang(d, 2, x, y);
+                let mut c3: i64 = sampel_bidang(d, 3, x, y);
+                if d.adobe >= 0 {
+                    c0 = 255 - c0;
+                    c1 = 255 - c1;
+                    c2 = 255 - c2;
+                    c3 = 255 - c3;
+                }
+                // R = 255*(1-C)*(1-K) dst.
+                let r: i64 = (255 - c0) * (255 - c3) / 255;
+                let g: i64 = (255 - c1) * (255 - c3) / 255;
+                let b: i64 = (255 - c2) * (255 - c3) / 255;
+                piksel.push(r);
+                piksel.push(g);
+                piksel.push(b);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return png::HasilGambar {
+        gambar: png::Gambar {
+            lebar: d.lebar, tinggi: d.tinggi,
+            kanal: kanal_out, piksel: piksel
+        },
+        galat: ""
+    };
+}
+
+// --- Parsing penanda ----------------------------------------------
+
+fn u16be(v: &Vec<i64>, pos: i64) -> i64 {
+    return v[pos] * 256 + v[pos + 1];
+}
+
+fn sof_kah(penanda: i64) -> bool {
+    return penanda == 0xC0 || penanda == 0xC1
+        || penanda == 0xC2 || penanda == 0xC3
+        || penanda == 0xC5 || penanda == 0xC6
+        || penanda == 0xC7 || penanda == 0xC9
+        || penanda == 0xCA || penanda == 0xCB
+        || penanda == 0xCD || penanda == 0xCE
+        || penanda == 0xCF;
+}
+
+// Baca header SOF di pos (isi segmen). "" atau galat.
+fn baca_sof(d: &mut Dekoder, v: &Vec<i64>, pos: i64,
+        panjang: i64, penanda: i64) -> String {
+    if panjang < 6 {
+        return "segmen SOF JPEG terlalu pendek";
+    }
+    d.jenis_sof = penanda;
+    d.progresif = penanda == 0xC2 || penanda == 0xCA;
+    d.bit = v[pos];
+    d.tinggi = u16be(v, pos + 1);
+    d.lebar = u16be(v, pos + 3);
+    d.kanal = v[pos + 5];
+    if d.lebar <= 0 || d.tinggi <= 0 {
+        return "ukuran JPEG tidak sah: "
+            + to_string(d.lebar) + "x" + to_string(d.tinggi)
+            + " (tinggi 0/DNL belum didukung)";
+    }
+    if d.lebar > 67108864 / d.tinggi {
+        return "gambar JPEG melebihi batas 67108864 piksel";
+    }
+    if d.kanal < 1 || d.kanal > 4 || d.kanal == 2 {
+        return "jumlah komponen JPEG harus 1, 3, atau 4, "
+            + "dapat " + to_string(d.kanal);
+    }
+    if panjang < 6 + d.kanal * 3 {
+        return "segmen SOF JPEG terpotong di komponen";
+    }
+    let mut total_blok: i64 = 0;
+    let mut c: i64 = 0;
+    while c < d.kanal {
+        let p: i64 = pos + 6 + c * 3;
+        d.comp_id[c] = v[p];
+        d.comp_h[c] = v[p + 1] / 16;
+        d.comp_v[c] = v[p + 1] % 16;
+        d.comp_tq[c] = v[p + 2];
+        if d.comp_h[c] < 1 || d.comp_h[c] > 4
+                || d.comp_v[c] < 1 || d.comp_v[c] > 4 {
+            return "faktor sampling JPEG komponen "
+                + to_string(c) + " tidak sah: "
+                + to_string(d.comp_h[c]) + "x"
+                + to_string(d.comp_v[c]);
+        }
+        if d.comp_tq[c] > 3 {
+            return "id tabel kuantisasi JPEG tidak sah: "
+                + to_string(d.comp_tq[c]);
+        }
+        total_blok = total_blok
+            + d.comp_h[c] * d.comp_v[c];
+        c = c + 1;
+    }
+    if total_blok > 10 {
+        return "blok per MCU JPEG melebihi 10 (sampling "
+            + "terlalu rapat)";
+    }
+    return "";
+}
+
+fn sampling_teks(d: &Dekoder) -> String {
+    let mut hasil: String = "";
+    let mut c: i64 = 0;
+    while c < d.kanal {
+        if c > 0 {
+            hasil.push_str(",");
+        }
+        hasil.push_str(to_string(d.comp_h[c]));
+        hasil.push_str("x");
+        hasil.push_str(to_string(d.comp_v[c]));
+        c = c + 1;
+    }
+    return hasil;
+}
+
+// Info ukuran JPEG tanpa dekode piksel. JPEG progresif
+// tetap terbaca di sini (progresif=true).
+pub fn info(data: &bytes::Bytes) -> HasilInfo {
+    let v: Vec<i64> = data.ke_daftar();
+    let n: i64 = jumlah_vec(&v);
+    if n < 4 || v[0] != 255 || v[1] != 0xD8 {
+        return galat_info("bukan berkas JPEG: tanda SOI "
+            + "(FF D8) tidak ditemukan");
+    }
+    let mut d: Dekoder = dekoder_baru();
+    let mut pos: i64 = 2;
+    while pos + 4 <= n {
+        if v[pos] != 255 {
+            return galat_info("penanda JPEG rusak di posisi "
+                + to_string(pos));
+        }
+        let mut penanda: i64 = v[pos + 1];
+        let mut lompat: i64 = 2;
+        while penanda == 255 && pos + lompat < n {
+            penanda = v[pos + lompat];
+            lompat = lompat + 1;
+        }
+        if penanda == 0xD9 {
+            break;
+        }
+        if penanda == 0x01
+                || (penanda >= 0xD0 && penanda <= 0xD8) {
+            pos = pos + lompat;
+            continue;
+        }
+        if pos + lompat + 2 > n {
+            return galat_info("segmen JPEG terpotong");
+        }
+        let panjang: i64 = u16be(&v, pos + lompat);
+        if panjang < 2 || pos + lompat + panjang > n {
+            return galat_info("segmen JPEG terpotong di "
+                + "posisi " + to_string(pos));
+        }
+        if sof_kah(penanda) {
+            let galat: String = baca_sof(&mut d, &v,
+                pos + lompat + 2, panjang - 2, penanda);
+            if galat != "" {
+                return galat_info(galat);
+            }
+            return HasilInfo {
+                lebar: d.lebar, tinggi: d.tinggi,
+                kanal: d.kanal, bit: d.bit,
+                progresif: d.progresif,
+                sampling: sampling_teks(&d),
+                galat: ""
+            };
+        }
+        if penanda == 0xDA {
+            return galat_info("JPEG tanpa SOF sebelum scan");
+        }
+        pos = pos + lompat + panjang;
+    }
+    return galat_info("SOF JPEG tidak ditemukan");
+}
+
+// Info dari berkas.
+pub fn info_berkas(jalur: String) -> HasilInfo {
+    let hasil: bytes::Hasil = bytes::baca_berkas(jalur);
+    if hasil.galat != "" {
+        return galat_info(hasil.galat.clone());
+    }
+    return info(&hasil.data);
+}
+
+// Dekode JPEG baseline menjadi gambar abu/RGB 8 bit.
+pub fn baca(data: &bytes::Bytes) -> png::HasilGambar {
+    let v: Vec<i64> = data.ke_daftar();
+    let n: i64 = jumlah_vec(&v);
+    if n < 4 || v[0] != 255 || v[1] != 0xD8 {
+        return galat_gambar("bukan berkas JPEG: tanda SOI "
+            + "(FF D8) tidak ditemukan");
+    }
+    let mut d: Dekoder = dekoder_baru();
+    let mut pos: i64 = 2;
+    let mut ada_sof: bool = false;
+    while pos + 2 <= n {
+        if v[pos] != 255 {
+            return galat_gambar("penanda JPEG rusak di "
+                + "posisi " + to_string(pos));
+        }
+        let mut penanda: i64 = v[pos + 1];
+        let mut lompat: i64 = 2;
+        while penanda == 255 && pos + lompat < n {
+            penanda = v[pos + lompat];
+            lompat = lompat + 1;
+        }
+        if penanda == 0xD9 {
+            break;
+        }
+        if penanda == 0x01
+                || (penanda >= 0xD0 && penanda <= 0xD8) {
+            pos = pos + lompat;
+            continue;
+        }
+        if pos + lompat + 2 > n {
+            return galat_gambar("segmen JPEG terpotong");
+        }
+        let panjang: i64 = u16be(&v, pos + lompat);
+        if panjang < 2 || pos + lompat + panjang > n {
+            return galat_gambar("segmen JPEG terpotong di "
+                + "posisi " + to_string(pos));
+        }
+        let isi: i64 = pos + lompat + 2;
+        let isi_panjang: i64 = panjang - 2;
+        if penanda == 0xDB {
+            // DQT, boleh beberapa tabel.
+            let mut p: i64 = isi;
+            while p < isi + isi_panjang {
+                let pq: i64 = v[p] / 16;
+                let tq: i64 = v[p] % 16;
+                if tq > 3 || pq > 1 {
+                    return galat_gambar("tabel kuantisasi "
+                        + "JPEG tidak sah (Pq="
+                        + to_string(pq) + ", Tq="
+                        + to_string(tq) + ")");
+                }
+                let zz: Vec<i64> = zigzag();
+                let mut i: i64 = 0;
+                while i < 64 {
+                    let nilai: i64 = if pq == 0 {
+                        v[p + 1 + i]
+                    } else {
+                        u16be(&v, p + 1 + i * 2)
+                    };
+                    if nilai <= 0 {
+                        return galat_gambar("nilai "
+                            + "kuantisasi JPEG harus positif");
+                    }
+                    d.quant[tq * 64 + zz[i]] = nilai;
+                    i = i + 1;
+                }
+                d.quant_ada[tq] = 1;
+                p = p + 1 + 64 * (pq + 1);
+            }
+            if p != isi + isi_panjang {
+                return galat_gambar("segmen DQT JPEG "
+                    + "panjangnya tidak pas");
+            }
+        } else if penanda == 0xC4 {
+            // DHT, boleh beberapa tabel.
+            let mut p: i64 = isi;
+            while p < isi + isi_panjang {
+                if p + 17 > isi + isi_panjang {
+                    return galat_gambar("segmen DHT JPEG "
+                        + "terpotong");
+                }
+                let kelas: i64 = v[p] / 16;
+                let id: i64 = v[p] % 16;
+                if kelas > 1 || id > 3 {
+                    return galat_gambar("tabel Huffman JPEG "
+                        + "tidak sah (kelas="
+                        + to_string(kelas) + ", id="
+                        + to_string(id) + ")");
+                }
+                let tabel_idx: i64 = kelas * 4 + id;
+                let mut total: i64 = 0;
+                let mut len: i64 = 1;
+                while len <= 16 {
+                    total = total + v[p + len];
+                    len = len + 1;
+                }
+                if total > 256
+                        || p + 17 + total > isi + isi_panjang {
+                    return galat_gambar("tabel Huffman JPEG "
+                        + "jumlah simbolnya tidak sah");
+                }
+                let mut kode: i64 = 0;
+                let mut k: i64 = 0;
+                len = 1;
+                while len <= 16 {
+                    let hitung: i64 = v[p + len];
+                    let dasar: i64 = tabel_idx * 16 + len - 1;
+                    if hitung > 0 {
+                        let mut batas: i64 = 1;
+                        let mut e: i64 = 0;
+                        while e < len {
+                            batas = batas * 2;
+                            e = e + 1;
+                        }
+                        if kode + hitung > batas {
+                            return galat_gambar("kode Huffman "
+                                + "JPEG melebihi panjang "
+                                + to_string(len));
+                        }
+                        d.huffman.valptr[dasar] = k;
+                        d.huffman.mincode[dasar] = kode;
+                        d.huffman.maxcode[dasar]
+                            = kode + hitung - 1;
+                        k = k + hitung;
+                        kode = (kode + hitung) * 2;
+                    } else {
+                        d.huffman.maxcode[dasar] = 0 - 1;
+                        kode = kode * 2;
+                    }
+                    len = len + 1;
+                }
+                let mut i: i64 = 0;
+                while i < total {
+                    d.huffman.simbol[tabel_idx * 256 + i]
+                        = v[p + 17 + i];
+                    i = i + 1;
+                }
+                d.huffman.ada[tabel_idx] = 1;
+                p = p + 17 + total;
+            }
+            if p != isi + isi_panjang {
+                return galat_gambar("segmen DHT JPEG "
+                    + "panjangnya tidak pas");
+            }
+        } else if penanda == 0xDD {
+            if isi_panjang < 2 {
+                return galat_gambar("segmen DRI JPEG "
+                    + "terlalu pendek");
+            }
+            d.restart = u16be(&v, isi);
+        } else if penanda == 0xEE {
+            // APP14 Adobe: "Adobe" + versi/flags + transform.
+            if isi_panjang >= 12 && v[isi] == 65
+                    && v[isi + 1] == 100 && v[isi + 2] == 111
+                    && v[isi + 3] == 98 && v[isi + 4] == 101 {
+                d.adobe = v[isi + 11];
+            }
+        } else if sof_kah(penanda) {
+            if ada_sof {
+                return galat_gambar("JPEG dengan dua SOF "
+                    + "belum didukung");
+            }
+            let galat: String = baca_sof(&mut d, &v, isi,
+                isi_panjang, penanda);
+            if galat != "" {
+                return galat_gambar(galat);
+            }
+            if penanda == 0xC2 {
+                return galat_gambar("JPEG progresif (SOF2) "
+                    + "belum didukung decoder subset ini; "
+                    + "info() tetap bisa membaca ukurannya, "
+                    + "ekspor ulang sebagai baseline");
+            }
+            if penanda != 0xC0 && penanda != 0xC1 {
+                return galat_gambar("jenis JPEG SOF 0x"
+                    + to_string(penanda) + " belum didukung "
+                    + "(hanya baseline/sequential Huffman)");
+            }
+            if d.bit != 8 {
+                return galat_gambar("presisi JPEG harus 8 "
+                    + "bit, dapat " + to_string(d.bit));
+            }
+            ada_sof = true;
+            siapkan_bidang(&mut d);
+        } else if penanda == 0xDA {
+            if !ada_sof {
+                return galat_gambar("JPEG tanpa SOF sebelum "
+                    + "scan");
+            }
+            if isi_panjang < 1 {
+                return galat_gambar("header scan JPEG "
+                    + "terlalu pendek");
+            }
+            let ns: i64 = v[isi];
+            if ns < 1 || ns > 4
+                    || isi_panjang < 1 + ns * 2 + 3 {
+                return galat_gambar("header scan JPEG "
+                    + "tidak sah (komponen="
+                    + to_string(ns) + ")");
+            }
+            let mut scan_comp: Vec<i64> = Vec::new();
+            let mut scan_td: Vec<i64> = Vec::new();
+            let mut scan_ta: Vec<i64> = Vec::new();
+            let mut s: i64 = 0;
+            while s < ns {
+                let cs: i64 = v[isi + 1 + s * 2];
+                let tt: i64 = v[isi + 2 + s * 2];
+                let mut comp: i64 = 0 - 1;
+                let mut c: i64 = 0;
+                while c < d.kanal {
+                    if d.comp_id[c] == cs {
+                        comp = c;
+                    }
+                    c = c + 1;
+                }
+                if comp < 0 {
+                    return galat_gambar("scan JPEG menyebut "
+                        + "komponen tak dikenal "
+                        + to_string(cs));
+                }
+                if tt / 16 > 3 || tt % 16 > 3 {
+                    return galat_gambar("id tabel Huffman "
+                        + "scan JPEG tidak sah");
+                }
+                scan_comp.push(comp);
+                scan_td.push(tt / 16);
+                scan_ta.push(tt % 16);
+                s = s + 1;
+            }
+            let mut pembaca: PembacaBit = PembacaBit {
+                data: v.clone(),
+                pos: isi + 1 + ns * 2 + 3,
+                buf: 0, cnt: 0, penanda: 0 - 1
+            };
+            let galat: String = dekode_scan(&mut d,
+                &mut pembaca, &scan_comp, &scan_td,
+                &scan_ta);
+            if galat != "" {
+                return galat_gambar(galat);
+            }
+            // Semua komponen sudah ter-scan?
+            let mut lengkap: bool = true;
+            let mut c: i64 = 0;
+            while c < d.kanal {
+                if d.sudah_scan[c] == 0 {
+                    lengkap = false;
+                }
+                c = c + 1;
+            }
+            if lengkap {
+                return ke_gambar(&d);
+            }
+            // Scan non-interleaved berikutnya: lanjut dari
+            // penanda yang ditemui pembaca bit.
+            if pembaca.penanda >= 0 {
+                // Mundur ke FF penanda itu.
+                pos = pembaca.pos - 2;
+            } else {
+                pos = pembaca.pos;
+                // Cari FF penanda berikutnya.
+                while pos + 1 < n
+                        && !(v[pos] == 255
+                            && v[pos + 1] != 0
+                            && v[pos + 1] != 255) {
+                    pos = pos + 1;
+                }
+            }
+            continue;
+        }
+        // APPn/COM/DNL/lainnya: lewati segmen.
+        pos = pos + lompat + panjang;
+    }
+    if !ada_sof {
+        return galat_gambar("SOF JPEG tidak ditemukan");
+    }
+    return galat_gambar("scan JPEG tidak lengkap: ada "
+        + "komponen yang belum terdekode");
+}
+
+// Dekode JPEG dari berkas.
+pub fn baca_berkas(jalur: String) -> png::HasilGambar {
+    let hasil: bytes::Hasil = bytes::baca_berkas(jalur);
+    if hasil.galat != "" {
+        return galat_gambar(hasil.galat.clone());
+    }
+    return baca(&hasil.data);
+}

@@ -22,18 +22,21 @@ ada tesnya, CI hijau, dokumentasi diperbarui bersamaan,
 pesan galat Bahasa Indonesia, batas yang belum terbukti
 dilaporkan apa adanya.
 
-Hitungan status sesudah integrasi empat batch paralel
-2026-12-22 (FASE_100+installer+toko, keamanan,
-produksi2, tools) dan lima batch sesudahnya
-(keamanan2 CSRF/header/JWT/SHA cepat 15/15, stdlib2
-regex/waktu/desimal/iterator/hasil 102/102, webapi
-GraphQL/OpenAPI/klien DB 109/109, tools2 lint/cakupan/
-profil/cache 48/48, media arsip/PNG 86/86), dihitung
-ulang dari tabel di bawah dengan grep baris
-`| <no> | ... | <status> |` pada integrasi 2.2.0:
-66 selesai sebagian, 27 belum,
+Hitungan status sesudah integrasi akhir empat batch
+paralel 2026-12-22 sesudah 2.2.0 (bahasa makro/overload/
+atribut 31/31 termasuk regresi negasi uner f64, media2
+WAV/PDF/JPEG/grafem 78/78, jaringan DNS/WS-klien/kolam
+HTTP/ORM 75/75, situs komponen/i18n/cari/blog-ecommerce-
+chat 38/38), dihitung ulang dari tabel di bawah dengan
+grep baris `| <no> | ... | <status> |`:
+68 selesai sebagian, 25 belum,
 7 butuh perangkat (total 100). Belum ada fase yang
-selesai penuh.
+selesai penuh. Kenaikan dari 66/27/7 pada integrasi
+2.2.0 berasal dari batch bahasa (fase 9 makro dan 11
+operator overload: belum -> selesai sebagian); batch
+media2/jaringan/situs memperdalam fase yang sudah
+selesai sebagian (35/25, 32/33/40/42, 41/96) tanpa
+mengubah statusnya.
 
 Ringkasan kelompok: Bahasa 1–12 · Compiler 13–24 ·
 Stdlib 25–36 · Web 37–48 · CLI 49–56 · GUI 57–63 ·
@@ -49,12 +52,12 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 3 | `&dyn Trait` penuh: metode `&mut self`, `Self` pada dyn, trait object bersarang | Tes dyn semua bentuk penerima | selesai sebagian |
 | 4 | NLL penuh: loop, blok luar, pinjaman tersimpan; lifetime elision lebih luas | Tes positif/negatif borrow checker per pola | selesai sebagian |
 | 5 | `const` antar-modul dapat diimpor + `const fn` | Tes modul const + evaluasi compile-time | selesai sebagian |
-| 6 | Escape string `\u{...}`/`\x..` menjadi byte benar + raw string | Tes byte keluaran persis | selesai sebagian |
+| 6 | Escape string `\u{...}`/`\x..` menjadi byte benar + raw string | Escape string/char di-decode lexer menjadi karakter asli + validasi rentang/surrogate/ASCII (`scripts/bahasa-baru-test.sh` 31/31); sebelumnya rusak diam-diam karena literal penanda escape di sumber compiler sendiri ter-decode generasi sebelumnya menjadi NUL; sisa: raw string subset yang sudah ada belum diuji byte-per-byte menyeluruh | selesai sebagian |
 | 7 | Pattern matching lengkap: guard, or-pattern, destructure struct/enum bersarang, exhaustiveness | Tes match + galat non-exhaustive berspan | selesai sebagian |
 | 8 | Generik penuh: bounds majemuk, impl generik, associated type, generik const | Tes generik majemuk + paritas self-host | selesai sebagian |
-| 9 | Makro deklaratif higienis | Tes ekspansi makro + diagnostik span asal | belum |
+| 9 | Makro deklaratif higienis | `makro nama(p) { ekspresi }` + `nama!(arg)`: substitusi token berkurung, higiene nama lokal let/for, makro bersarang, batas ekspansi 64, galat E0219 Indonesia (`scripts/bahasa-baru-test.sh` 31/31, `examples/bahasa_baru.dzeck`); sisa: tidak diekspor antar-modul, badan satu ekspresi saja (bukan item/pernyataan), binding pola/closure di badan tidak diganti nama, diagnostik belum menunjuk span asal makro | selesai sebagian |
 | 10 | Async penuh: trait Future, `select`, timeout, cancellation | Tes async deterministik tanpa sleep rapuh | selesai sebagian |
-| 11 | Operator overloading lewat trait (Add/Sub/Index/dll.) | Tes operator tipe buatan pengguna | belum |
+| 11 | Operator overloading lewat trait (Add/Sub/Index/dll.) | Metode bernama Indonesia pada impl biasa/trait: tambah/kurang/kali/bagi/sisa/sama/kurang_dari/kurang_sama/lebih_dari/lebih_sama/negasi/ambil/taruh, desugar panggilan metode, petunjuk metode pada galat E0205 (`scripts/bahasa-baru-test.sh` 31/31); sisa: `&&`/`||` tidak dapat di-overload, tidak ada trait operator bawaan bernama baku (Tambah dsb. didefinisikan pengguna), penerima generik bergantung tebakan tipe codegen | selesai sebagian |
 | 12 | Spesifikasi bahasa 1.0 yang dibekukan + suite uji kesesuaian | Suite spesifikasi jalan di CI, perubahan sintaks wajib edisi baru | belum |
 
 ## Compiler (13–24)
@@ -78,17 +81,17 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 
 | No | Fase konkret | Bukti selesai | Status |
 |----|--------------|---------------|--------|
-| 25 | String Unicode penuh: grapheme, normalisasi, case folding | Tes Unicode per skrip | selesai sebagian |
+| 25 | String Unicode penuh: grapheme, normalisasi, case folding | `stdlib/grafem.dzeck` klaster grafem subset UAX #29 (GB3-GB13: combining, ZWJ emoji, bendera RI, keycap, Hangul, konjungsi Indic) + builtin `char_ke_kode`/`kode_ke_char` + literal char non-ASCII benar, teruji `scripts/bahasa-baru-test.sh` 31/31; sisa: tabel bukan data Unicode resmi lengkap, normalisasi dan case folding belum ada | selesai sebagian |
 | 26 | Koleksi generik penuh: HashMap, HashSet, BTreeMap, antrean prioritas | Tes koleksi + kompleksitas kasar; `stdlib/iterator.dzeck` iterator malas + adapter (petakan/saring/ambil_n/lewati/enumerasi/rantai/gabung, `scripts/stdlib2-test.sh` 102/102) dan `stdlib/desimal.dzeck` desimal presisi eksak (0.1+0.2=0.3, format Indonesia) + `stdlib/hasil.dzeck` Hasil/Option tidak punya nomor fase sendiri; sisa koleksi: BTreeMap/antrean prioritas penuh, iterator atas semua koleksi | selesai sebagian |
 | 27 | Tanggal/waktu: zona waktu, format/parse, aritmetika kalender | `stdlib/waktu.dzeck`: Gregorian civil-from-days, kabisat 1900/2000/2100, epoch negatif, ISO 8601 parse/format, pola format/parse nama hari/bulan Indonesia, tambah hari/bulan/tahun jepit akhir bulan, minggu ISO, durasi; zona UTC/WIB/WITA/WIT + Asia tetap + DST aturan modern EU/AS/Sydney terverifikasi lawan zoneinfo 2025, `scripts/stdlib2-test.sh` 102/102; sisa: bukan tzdata penuh (zona bernama terbatas + `zona_tetap`), aturan DST historis, waktu lokal ambigu DST, detik kabisat ditolak, presisi milidetik | selesai sebagian |
 | 28 | Regex mesin sendiri (tanpa pustaka luar) | `stdlib/regex.dzeck`: parser DZECK -> bytecode -> VM backtracking DZECK (bukan PCRE/RE2/libc): kelas, `\d\w\s` ASCII, grup bernama/backreference, alternasi, serakah/malas, `{n,m}`, bendera i/m/s sebaris+berlingkup, cari/semua/ganti/pisah; pola katastrofik `(a+)+$` dihentikan batas langkah 200000 bergalat Indonesia, `scripts/stdlib2-test.sh` 102/102; sisa: tanpa lookahead/lookbehind/posesif/atomik (galat jelas), `\w`/kasus hanya ASCII, rentang kelas non-ASCII tidak dijamin, pengulangan dikembangkan maks 1000 | selesai sebagian |
 | 29 | Kripto: SHA-2/3, HMAC, KDF kata sandi, API acak aman | HMAC-SHA256 + PBKDF2 vektor RFC 4231/8018, token acak getrandom (`keamanan-test.sh` 41/41); SHA-256 cepat stdlib (inkremental/midstate HMAC/tabel byte, PBKDF2 4096 terukur ~2,8 dtk -> ~0,45 dtk) + JWT HS256 `stdlib/jwt.dzeck` vektor RFC 7515 A.1 (`keamanan2-test.sh` 15/15, unit 24/24); sisa: SHA-3, iterasi PBKDF2 bawaan naik 4096 -> 16384 (~1,8 dtk/login) tetapi masih jauh di bawah rekomendasi OWASP 600.000 karena SHA-256 DZECK tanpa operator bitwise/native | selesai sebagian |
 | 30 | Berkas/direktori: walk, metadata, symlink, watch perubahan | Tes filesystem di direktori sementara | selesai sebagian |
 | 31 | Proses: spawn dengan pipe, env, sinyal, status keluar terstruktur | Tes proses anak nyata | selesai sebagian |
-| 32 | Jaringan TCP/UDP mentah + DNS + IPv6 | Tes loopback TCP/UDP/IPv6 | selesai sebagian |
-| 33 | Basis data: transaksi, prepared statement, pool, klien Postgres/MySQL | SQLite transaksi/prepared statement teruji batch sebelumnya; klien protokol murni DZECK `stdlib/postgres.dzeck` (frontend/backend v3, auth trust/cleartext/MD5/SCRAM-SHA-256, simple + extended `$1..$n`), `stdlib/mysql.dzeck` (native/caching_sha2 jalur cepat/auth switch, `kueri_param` sisi klien), dan `stdlib/redis.dzeck` (RESP2, pipeline, biner ber-NUL) teruji `scripts/webapi-test.sh` 109/109 — tetapi **lawan mock server protokol lokal** `scripts/mock-webapi.py`, **belum server PostgreSQL/MySQL/Redis asli** (tidak ada servernya di VM); sisa: bukti server asli, TLS klien DB, pool koneksi, prepared statement server MySQL, tipe hasil kaya (bukan teks rata) | selesai sebagian |
+| 32 | Jaringan TCP/UDP mentah + DNS + IPv6 | Klien DNS murni DZECK `stdlib/dns.dzeck` (RFC 1035 UDP, TC diulang TCP; A/AAAA/NS/CNAME/PTR/MX/TXT/SOA/SRV terformat, tipe lain hex RDATA; lawan mock lokal `scripts/mock-jaringan.py`) + kolam koneksi HTTP/1.1 keep-alive `stdlib/kolam_http.dzeck` (pakai ulang socket per host:port, chunked/1xx, koneksi basi dicoba ulang metode idempoten), teruji `scripts/jaringan-web-test.sh` 75/75, panduan `docs/JARINGAN_WEB.md`; sisa: DNSSEC/EDNS0/DoH/DoT/cache, nama ASCII/punycode saja, server DNS IPv4, kolam http:// polos saja (https belum dipakai ulang), IPv6 mentah menyeluruh belum terbukti | selesai sebagian |
+| 33 | Basis data: transaksi, prepared statement, pool, klien Postgres/MySQL | SQLite transaksi/prepared statement teruji batch sebelumnya; klien protokol murni DZECK `stdlib/postgres.dzeck` (frontend/backend v3, auth trust/cleartext/MD5/SCRAM-SHA-256, simple + extended `$1..$n`), `stdlib/mysql.dzeck` (native/caching_sha2 jalur cepat/auth switch, `kueri_param` sisi klien), dan `stdlib/redis.dzeck` (RESP2, pipeline, biner ber-NUL) teruji `scripts/webapi-test.sh` 109/109 — tetapi **lawan mock server protokol lokal** `scripts/mock-webapi.py`, **belum server PostgreSQL/MySQL/Redis asli** (tidak ada servernya di VM); sisa: bukti server asli, TLS klien DB, pool koneksi DB (kolam HTTP keep-alive `stdlib/kolam_http.dzeck` sudah ada, lihat fase 32), prepared statement server MySQL, tipe hasil kaya (bukan teks rata) | selesai sebagian |
 | 34 | Serialisasi penuh: JSON derive/skema, TOML/YAML/XML tanpa subset | Tes round-trip dokumen sulit; terkait API: `stdlib/graphql.dzeck` GraphQL subset query/mutation resolver peta (variabel/alias/fragmen/@skip/@include, tanpa SDL/introspeksi/subscription) + `stdlib/openapi.dzeck` generator OpenAPI 3.0.3 JSON dari daftar rute (tanpa YAML, rute didaftarkan manual) teruji `scripts/webapi-test.sh` 109/109, panduan `docs/WEB_API.md`; keduanya tidak punya nomor fase sendiri; sisa: JSON derive/skema, TOML/YAML/XML tanpa subset | selesai sebagian |
-| 35 | Kompresi zip/gzip/tar murni DZECK | `stdlib/arsip.dzeck` CRC32/Adler/DEFLATE (inflate stored/fixed/dynamic, encoder fixed-Huffman LZ77)/zlib/gzip multi-member/tar ustar+pax+GNU-longname/zip store+deflate+data-descriptor + `stdlib/png.dzeck` encoder 8 bit & decoder color type 0/2/3/4/6, depth 1/2/4/8/16, tRNS, Adam7; tes dua arah lawan Python `scripts/media-test.sh` 86/86 + `examples/media.dzeck`; sisa: streaming, dynamic-Huffman saat menulis, Zip64/enkripsi/metode zip lain, tar link/device/sparse, PNG tulis palet/interlace/16 bit | selesai sebagian |
+| 35 | Kompresi zip/gzip/tar murni DZECK | `stdlib/arsip.dzeck` CRC32/Adler/DEFLATE (inflate stored/fixed/dynamic, encoder fixed-Huffman LZ77)/zlib/gzip multi-member/tar ustar+pax+GNU-longname/zip store+deflate+data-descriptor + `stdlib/png.dzeck` encoder 8 bit & decoder color type 0/2/3/4/6, depth 1/2/4/8/16, tRNS, Adam7; tes dua arah lawan Python `scripts/media-test.sh` 86/86 + `examples/media.dzeck`; sisa: streaming, dynamic-Huffman saat menulis, Zip64/enkripsi/metode zip lain, tar link/device/sparse, PNG tulis palet/interlace/16 bit; media2: `stdlib/wav.dzeck` WAV PCM/float baca-tulis, `stdlib/pdf.dzeck` penulis PDF 1.4 subset, `stdlib/jpeg.dzeck` decoder JPEG baseline subset (progresif ditolak), contoh `examples/media2.dzeck`, panduan `docs/MEDIA.md`, tes `scripts/media2-test.sh` 78/78 | selesai sebagian |
 | 36 | Framework uji bawaan: test runner, mock, coverage | `stdlib/uji.dzeck` (Penguji) + `tools/uji.dzeck` runner berkas/direktori teruji 52/52 + `tools/cakupan.dzeck` cakupan baris pernyataan instrumentasi (persen + baris belum tercakup + ambang `--gagal-di-bawah`) teruji `scripts/tools2-test.sh`; sisa: mock, cakupan cabang/kondisi, subcommand `dzeck test` terpadu | selesai sebagian |
 
 ## Web (37–48)
@@ -98,9 +101,9 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 37 | Contoh proyek nyata toko: produk SQLite, keranjang session persisten, checkout form → pesanan + stok | `scripts/toko-test.sh` curl + cookie jar (22/22 saat fase ini dikerjakan); sisa: akun, pembayaran, admin | selesai sebagian |
 | 38 | Auth lengkap: hash kata sandi, login/logout, reset, verifikasi email | `stdlib/auth.dzeck` PBKDF2 + `stdlib/peran.dzeck` RBAC + `examples/login_aman.dzeck` daftar/masuk/ganti-sandi/keluar/admin peran teruji 41/41; sisa: reset kata sandi via email, verifikasi email | selesai sebagian |
 | 39 | Token CSRF + header keamanan bawaan kerangka | `app.pakai_csrf()` double-submit (cookie HttpOnly SameSite=Lax otomatis, field `_csrf`/header `X-CSRF-Token`, kecuali awalan API) + `app.pakai_header_keamanan()` (nosniff, anti-framing, CSP ketat, referrer, permissions, COOP/CORP; HSTS opt-in HTTPS) di `stdlib/kerangka.dzeck`; POST tanpa/salah token 403, token sah 200, header di 200/403/404 teruji `keamanan2-test.sh` 15/15 + `examples/keamanan_web.dzeck`; sisa: token terikat session server, pemeriksaan Origin, CSP nonce untuk skrip inline | selesai sebagian |
-| 40 | ORM/query builder relasi + migrasi dengan rollback | `stdlib/migrasi.dzeck` checksum + transaksi + rollback ke target teruji `produksi2-test.sh` 49/49; sisa: ORM/query builder relasi | selesai sebagian |
-| 41 | Template: pewarisan layout, komponen, auto-escape menyeluruh | Tes render + XSS ter-escape | selesai sebagian |
-| 42 | WebSocket pub/sub, room, reconnect klien | Tes banyak klien serentak | selesai sebagian |
+| 40 | ORM/query builder relasi + migrasi dengan rollback | `stdlib/migrasi.dzeck` checksum + transaksi + rollback ke target teruji `produksi2-test.sh` 49/49; `stdlib/orm.dzeck` ORM/query builder di atas `stdlib::db` (model buat_tabel/sisip id terbukti/sisip_banyak/cari_id/perbarui_id/hapus_id, query berantai pilih/dimana/IN/BETWEEN/JOIN/GROUP BY/HAVING/urut/batas, nilai bertipe selalu ter-escape, perbarui/hapus bersyarat wajib, transaksi commit/rollback terverifikasi) teruji `scripts/jaringan-web-test.sh` 75/75, panduan `docs/JARINGAN_WEB.md`; sisa: eager loading/mapping struct otomatis, grup kurung AND/OR bersarang, hasil baris format teks `kolom\|kolom` warisan db (nilai ber-pipa/newline tidak terbedakan, NULL jadi teks kosong) | selesai sebagian |
+| 41 | Template: pewarisan layout, komponen, auto-escape menyeluruh | `stdlib/komponen.dzeck` template komponen bernama/bersarang (prop `{{kunci}}` ter-escape, `{{{kunci}}}` mentah tepercaya, slot, `{{>komponen}}` maks 8 tingkat) + pembantu aksesibilitas ARIA/semantik (skip-link/landmark, aria-current, isian berlabel, role search/status/alert) + `periksa_html` heuristik, teruji `scripts/situs-test.sh` 38/38, panduan `docs/SITUS.md`; sisa: pewarisan layout gaya extends/block belum ada (komposisi lewat komponen/slot), auto-escape konteks atribut/URL/JS belum menyeluruh | selesai sebagian |
+| 42 | WebSocket pub/sub, room, reconnect klien | Server WS + klien WS murni DZECK `stdlib/ws_klien.dzeck` (RFC 6455: handshake 101 + Sec-WebSocket-Accept dihitung ulang, frame keluar bermask getrandom, fragmentasi dirangkai, ping dibalas pong otomatis, biner ber-NUL utuh, close berkode) teruji lawan mock + interop server DZECK `scripts/jaringan-web-test.sh` 75/75, panduan `docs/JARINGAN_WEB.md`; sisa: pub/sub/room bawaan, reconnect otomatis klien, `wss://` ditolak jelas (TLS belum dirangkai), ekstensi/subprotokol | selesai sebagian |
 | 43 | Unggah berkas biner utuh (tanpa potong NUL) + streaming | Tes unggah biner hash sama | selesai sebagian |
 | 44 | Server HTTP/2 (dan penilaian HTTP/3) | Klien HTTP/2 nyata lawan server DZECK | belum |
 | 45 | SSR streaming + hidrasi + routing sisi klien | Contoh SPA terhidrasi di browser | selesai sebagian |
@@ -189,7 +192,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 |----|--------------|---------------|--------|
 | 94 | Buku DZECK lengkap pemula → produksi (Bahasa Indonesia) | Buku terbit, contohnya teruji CI | selesai sebagian |
 | 95 | Referensi stdlib otomatis lengkap terbit di situs | Setiap fungsi publik terdokumentasi | selesai sebagian |
-| 96 | Contoh proyek nyata per domain (toko, API, CLI, game) teruji CI | Tiap contoh punya tes curl/jalan di CI | selesai sebagian |
+| 96 | Contoh proyek nyata per domain (toko, API, CLI, game) teruji CI | Tiap contoh punya tes curl/jalan di CI; tambahan batch situs: `examples/situs_lengkap/` blog + ecommerce + chat + pencarian dokumentasi satu binary (CSRF, i18n id/en `stdlib/i18n.dzeck`, indeks cari `stdlib/cari_dok.dzeck` + `tools/indeks_dok.dzeck` -> `docs/indeks-cari.json` 27 halaman dimuat `docs/index.html`), teruji `scripts/situs-test.sh` 38/38; sisa: contoh domain lain dan bukti CI untuk contoh terbaru (belum push saat catatan ini ditulis) | selesai sebagian |
 | 97 | Terjemahan dokumentasi Inggris + glosarium istilah | Docs Inggris setara Indonesia | belum |
 
 ## Komunitas (98–100)
@@ -240,6 +243,14 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
   (kompresi/arsip murni DZECK + PNG encoder/decoder
   `stdlib/png.dzeck`); *selesai sebagian*, teruji dua
   arah lawan Python `scripts/media-test.sh` 86/86.
+- Batch media2 (2026-12-22) mengerjakan **35** lanjutan
+  (WAV PCM/float baca/tulis `stdlib/wav.dzeck`, penulis
+  PDF subset `stdlib/pdf.dzeck`, decoder JPEG baseline
+  subset `stdlib/jpeg.dzeck` — progresif ditolak jelas)
+  dan **25** sebagian (klaster grafem UAX #29 subset
+  `stdlib/grafem.dzeck`); *selesai sebagian*, teruji
+  `scripts/media2-test.sh` 78/78 lawan Python +
+  pdfinfo/pdftotext/pdfimages, panduan `docs/MEDIA.md`.
 - Batch webapi (2026-12-22) mengerjakan **33** (klien
   PostgreSQL/MySQL/Redis protokol murni — lawan mock
   lokal, belum server asli, lihat barisnya) plus
@@ -247,6 +258,47 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
   tidak punya nomor fase sendiri (dicatat di baris
   **34**, panduan `docs/WEB_API.md`); *selesai
   sebagian*, teruji `scripts/webapi-test.sh` 109/109.
+- Batch bahasa (2026-12-22, sesudah 2.2.0) mengerjakan
+  **9** (makro sederhana), **11** (operator overload
+  terbatas), **6** (escape Unicode/hex diperbaiki), dan
+  **25** (grafem + kode_char), plus atribut item
+  cfg/turunan/usang/sebaris/uji/izinkan yang tidak punya
+  nomor fase sendiri; semuanya *selesai sebagian* dengan
+  sisa persis seperti tertulis di barisnya, teruji
+  `scripts/bahasa-baru-test.sh` 31/31 dan bibit bootstrap
+  dibangun ulang gen1=gen2 identik. Hitungan sesudah batch
+  ini: 68 selesai sebagian, 25 belum, 7 butuh perangkat.
+- Batch jaringan/web (2026-12-22, sesudah 2.2.0)
+  mengerjakan **32** (klien DNS `stdlib/dns.dzeck` +
+  kolam HTTP keep-alive `stdlib/kolam_http.dzeck`),
+  **40** (ORM/query builder `stdlib/orm.dzeck`), dan
+  **42** sebagian (klien WebSocket
+  `stdlib/ws_klien.dzeck`; pub/sub/room/reconnect
+  belum); semuanya *selesai sebagian* dengan sisa persis
+  seperti tertulis di barisnya, teruji lawan mock lokal
+  `scripts/jaringan-web-test.sh` 75/75, panduan
+  `docs/JARINGAN_WEB.md`. Compiler tidak berubah di
+  batch ini.
+- Batch situs/contoh (2026-12-22, sesudah 2.2.0)
+  mengerjakan **41** (komponen + aksesibilitas
+  `stdlib/komponen.dzeck`) dan **96** (contoh
+  `examples/situs_lengkap/` blog+ecommerce+chat+cari
+  docs), plus `stdlib/i18n.dzeck` dan
+  `stdlib/cari_dok.dzeck` yang tidak punya nomor fase
+  sendiri; *selesai sebagian*, teruji
+  `scripts/situs-test.sh` 38/38, panduan `docs/SITUS.md`.
+  Compiler tidak berubah di batch ini.
+- Integrasi akhir empat batch di atas (2026-12-22):
+  bug negasi uner f64 (`-0.25`/`-x` menjadi -16 karena
+  `neg rax` integer pada bit float) diperbaiki di
+  selfhost menjadi flip bit tanda
+  `xor rax, QWORD PTR [rip+.Lfloat_sign]`, tes regresi
+  ditambah ke `scripts/bahasa-baru-test.sh` (29 -> 31
+  pemeriksaan), bibit `bootstrap/dzeckc-dzeck` dibangun
+  ulang gen1=gen2 identik byte-per-byte dan
+  `SHA256SUMS` diperbarui; hitungan dihitung ulang dari
+  tabel: 68 selesai sebagian, 25 belum, 7 butuh
+  perangkat. Belum push/CI saat catatan ini ditulis.
 - Fase berstatus *butuh perangkat* tidak boleh dinaikkan
   statusnya hanya dengan mock/simulasi; buktinya harus dari
   OS/perangkat/akun asli.

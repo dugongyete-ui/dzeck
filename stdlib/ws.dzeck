@@ -26,12 +26,23 @@ extern "C" {
     fn bind(fd: i32, addr: *mut i64, len: i32) -> i32;
     fn listen(fd: i32, antre: i32) -> i32;
     fn accept(fd: i32, addr: *mut i64, len: *mut i64) -> i32;
-    fn send(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    // send() lewat dlsym seperti stdlib::redis/ws_klien:
+    // deklarasi extern send(*mut i64) bentrok tanda tangan
+    // dengan send(String) stdlib::http/email sehingga modul
+    // ini tidak bisa diimpor bersama mereka (E0205).
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
     fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
     fn close(fd: i32) -> i32;
     fn strlen(s: String) -> i64;
     fn strndup(s: *mut i64, n: i64) -> String;
-    fn strncpy(dst: *mut i64, src: String, n: i64) -> *mut i64;
+    // Tipe kembalian sama persis dengan stdlib::http agar
+    // bisa diimpor bersama; nilai kembali tidak dipakai.
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn labs(p: *mut i64) -> i64;
 }
 
 // --- Byte <-> teks ----------------------------------------------------
@@ -383,6 +394,12 @@ fn baca_tepat(fd: i32, n: i64) -> Vec<i64> {
 }
 
 fn kirim_byte(fd: i32, byte: Vec<i64>) -> bool {
+    let mut env_send: Vec<i64> = [dlsym(null, "send"), 0];
+    if env_send[0] == 0 {
+        return false;
+    }
+    let send_fn: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_send[0], null, 0);
     let total: i64 = panjang(&byte);
     let mut terkirim: i64 = 0;
     while terkirim < total {
@@ -393,7 +410,8 @@ fn kirim_byte(fd: i32, byte: Vec<i64>) -> bool {
             i = i + 1;
         }
         let mut buf: Vec<i64> = kata_dari_byte(sisa);
-        let n: i64 = send(fd, &mut buf[0], total - terkirim, 0);
+        let n: i64 = send_fn(fd, labs(&mut buf[0]),
+            total - terkirim, 0);
         if n <= 0 {
             return false;
         }

@@ -1,0 +1,488 @@
+// stdlib/i18n.dzeck — internasionalisasi situs murni DZECK:
+// kamus terjemahan dengan rantai cadangan, negosiasi
+// Accept-Language, bentuk jamak, arah teks, dan format angka.
+//
+//     use stdlib::i18n;
+//
+//     let mut kamus: i18n::Kamus = i18n::baru("id");
+//     kamus.tambah("id", "salam", "Halo, {0}!");
+//     kamus.tambah("en", "salam", "Hello, {0}!");
+//     let bahasa: String = i18n::negosiasi_bahasa(
+//         "en-US,en;q=0.9,id;q=0.8", ["id", "en"], "id");
+//     println(kamus.tf(bahasa, "salam", ["DZECK"]));
+//     // Hello, DZECK!
+//
+// Rantai cadangan t(): bahasa persis ("en-US") -> bahasa dasar
+// ("en") -> bahasa bawaan kamus -> kunci itu sendiri (supaya
+// teks yang belum diterjemahkan terlihat, bukan kosong).
+// Berkas locale bisa dimuat dari teks "kunci=nilai" per baris
+// (baris # komentar; \n di nilai menjadi baris baru) lewat
+// tambah_dari_teks(), mis. isi read_file("locale/id.txt").
+//
+// Batas jujur: bentuk jamak hanya kategori one/other (cukup
+// untuk id/en dan banyak bahasa Eropa; bahasa dengan kategori
+// few/many seperti Rusia/Arab belum), format angka hanya
+// pengelompokan ribuan id/en, dan tanggal/kalender ada di
+// stdlib::waktu. Tidak ada pemuatan berkas otomatis: pemanggil
+// yang membaca berkas locale.
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+/// Kode bahasa dasar: "en-US" -> "en", "id" -> "id".
+/// Huruf kecil, "_" diperlakukan seperti "-".
+pub fn bahasa_dasar(kode: String) -> String {
+    let bersih: String = lower(trim(kode));
+    let mut akhir: i64 = jumlah_karakter(&bersih);
+    let strip: i64 = cari(&bersih, "-", 0);
+    if strip >= 0 && strip < akhir {
+        akhir = strip;
+    }
+    let garis: i64 = cari(&bersih, "_", 0);
+    if garis >= 0 && garis < akhir {
+        akhir = garis;
+    }
+    return potong(&bersih, 0, akhir);
+}
+
+/// Kamus terjemahan: entri (bahasa, kunci) -> teks.
+pub struct Kamus {
+    pub bawaan: String,
+    pub bahasa: Vec<String>,
+    pub kunci: Vec<String>,
+    pub teks: Vec<String>
+}
+
+/// Kamus kosong dengan bahasa bawaan (cadangan terakhir).
+pub fn baru(bawaan: String) -> Kamus {
+    let bahasa: Vec<String> = Vec::new();
+    let kunci: Vec<String> = Vec::new();
+    let teks: Vec<String> = Vec::new();
+    return Kamus {
+        bawaan: bahasa_dasar(bawaan),
+        bahasa: bahasa,
+        kunci: kunci,
+        teks: teks
+    };
+}
+
+fn cari_teks(kamus: &Kamus, bahasa: String,
+        kunci: String) -> String {
+    let mut i: usize = 0;
+    while i < kamus.kunci.len() {
+        if kamus.bahasa[i] == bahasa.clone()
+                && kamus.kunci[i] == kunci.clone() {
+            return kamus.teks[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+impl Kamus {
+    /// Tambah/ganti satu terjemahan. Bahasa disimpan huruf
+    /// kecil apa adanya ("en-us" tetap wilayahnya; pencarian
+    /// mencoba persis dulu baru bahasa dasar).
+    pub fn tambah(&mut self, bahasa: String, kunci: String,
+            teks: String) {
+        let kode: String = lower(trim(bahasa));
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.kunci.len() {
+            if self.bahasa[i] == kode.clone()
+                    && self.kunci[i] == kunci.clone() {
+                self.teks.set(n, teks);
+                return;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        self.bahasa.push(kode);
+        self.kunci.push(kunci);
+        self.teks.push(teks);
+    }
+
+    /// Muat banyak terjemahan dari teks "kunci=nilai" per
+    /// baris (# komentar, baris kosong dilewati, \n di nilai
+    /// menjadi baris baru). Mengembalikan jumlah entri dimuat.
+    pub fn tambah_dari_teks(&mut self, bahasa: String,
+            isi: String) -> i64 {
+        let mut dimuat: i64 = 0;
+        let baris: Vec<String> = split(isi, "\n");
+        let mut i: usize = 0;
+        while i < baris.len() {
+            let bersih: String = trim(baris[i].clone());
+            if bersih.clone() != ""
+                    && !bersih.starts_with("#") {
+                let sama: i64 = cari(&bersih, "=", 0);
+                if sama > 0 {
+                    let kunci: String = trim(potong(&bersih,
+                        0, sama));
+                    let mut nilai: String = potong(&bersih,
+                        sama + 1, jumlah_karakter(&bersih));
+                    // \n harfiah -> baris baru.
+                    let mut hasil: String = "";
+                    let mut pos: i64 = 0;
+                    while true {
+                        let ketemu: i64 = cari(&nilai, "\\n",
+                            pos);
+                        if ketemu < 0 {
+                            hasil.push_str(potong(&nilai, pos,
+                                jumlah_karakter(&nilai)));
+                            break;
+                        }
+                        hasil.push_str(potong(&nilai, pos,
+                            ketemu));
+                        hasil.push_str("\n");
+                        pos = ketemu + 2;
+                    }
+                    nilai = hasil;
+                    self.tambah(bahasa.clone(), kunci, nilai);
+                    dimuat = dimuat + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return dimuat;
+    }
+
+    /// Terjemahkan kunci: bahasa persis -> bahasa dasar ->
+    /// bahasa bawaan -> kunci itu sendiri.
+    pub fn t(&self, bahasa: String, kunci: String) -> String {
+        let persis: String = lower(trim(bahasa.clone()));
+        let hasil: String = cari_teks(&self, persis.clone(),
+            kunci.clone());
+        if hasil.clone() != "" {
+            return hasil;
+        }
+        let dasar: String = bahasa_dasar(bahasa);
+        if dasar.clone() != persis.clone() {
+            let hasil_dasar: String = cari_teks(&self,
+                dasar, kunci.clone());
+            if hasil_dasar.clone() != "" {
+                return hasil_dasar;
+            }
+        }
+        let hasil_bawaan: String = cari_teks(&self,
+            self.bawaan.clone(), kunci.clone());
+        if hasil_bawaan.clone() != "" {
+            return hasil_bawaan;
+        }
+        return kunci;
+    }
+
+    /// Seperti t(), lalu {0}, {1}, ... diganti argumen.
+    /// Penanda tanpa argumen dibiarkan apa adanya.
+    pub fn tf(&self, bahasa: String, kunci: String,
+            argumen: Vec<String>) -> String {
+        let templat: String = self.t(bahasa, kunci);
+        let mut hasil: String = "";
+        let total: i64 = jumlah_karakter(&templat);
+        let mut pos: i64 = 0;
+        while pos < total {
+            let buka: i64 = cari(&templat, "{", pos);
+            if buka < 0 {
+                hasil.push_str(potong(&templat, pos, total));
+                pos = total;
+            } else {
+                let tutup: i64 = cari(&templat, "}", buka);
+                if tutup < 0 || tutup - buka > 4 {
+                    hasil.push_str(potong(&templat, pos,
+                        buka + 1));
+                    pos = buka + 1;
+                } else {
+                    let nomor: String = potong(&templat,
+                        buka + 1, tutup);
+                    let indeks: i64 = parse_i64(nomor)
+                        .unwrap_or(0 - 1);
+                    hasil.push_str(potong(&templat, pos, buka));
+                    if indeks >= 0 {
+                        let mut i: usize = 0;
+                        let mut n: i64 = 0;
+                        let mut ketemu: bool = false;
+                        while i < argumen.len() {
+                            if n == indeks {
+                                hasil.push_str(
+                                    argumen[i].clone());
+                                ketemu = true;
+                            }
+                            i = i + 1;
+                            n = n + 1;
+                        }
+                        if !ketemu {
+                            hasil.push_str(potong(&templat,
+                                buka, tutup + 1));
+                        }
+                    } else {
+                        hasil.push_str(potong(&templat, buka,
+                            tutup + 1));
+                    }
+                    pos = tutup + 1;
+                }
+            }
+        }
+        return hasil;
+    }
+
+    /// Daftar bahasa yang punya minimal satu entri.
+    pub fn daftar_bahasa(&self) -> Vec<String> {
+        let mut hasil: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.bahasa.len() {
+            let mut ada: bool = false;
+            let mut j: usize = 0;
+            while j < hasil.len() {
+                if hasil[j] == self.bahasa[i].clone() {
+                    ada = true;
+                }
+                j = j + 1;
+            }
+            if !ada {
+                hasil.push(self.bahasa[i].clone());
+            }
+            i = i + 1;
+        }
+        return hasil;
+    }
+}
+
+/// Pilih bahasa terbaik dari header Accept-Language terhadap
+/// daftar tersedia (kode dasar, mis. ["id", "en"]): nilai q
+/// tertinggi menang, "*" memilih bawaan, wilayah dicocokkan
+/// ke bahasa dasarnya ("en-US" -> "en"). Header kosong/tidak
+/// ada yang cocok -> bawaan.
+pub fn negosiasi_bahasa(header: String, tersedia: Vec<String>,
+        bawaan: String) -> String {
+    let mut kode: Vec<String> = Vec::new();
+    let mut bobot: Vec<f64> = Vec::new();
+    let bagian: Vec<String> = split(header, ",");
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let entri: String = trim(bagian[i].clone());
+        if entri.clone() != "" {
+            let titik_koma: i64 = cari(&entri, ";", 0);
+            let mut nama: String = entri.clone();
+            let mut q: f64 = 1.0;
+            if titik_koma >= 0 {
+                nama = trim(potong(&entri, 0, titik_koma));
+                let sisa: String = potong(&entri,
+                    titik_koma + 1, jumlah_karakter(&entri));
+                let sama: i64 = cari(&sisa, "=", 0);
+                if sama >= 0 {
+                    q = parse_f64(trim(potong(&sisa, sama + 1,
+                        jumlah_karakter(&sisa)))).unwrap_or(0.0);
+                }
+            }
+            if q > 0.0 {
+                kode.push(lower(nama));
+                bobot.push(q);
+            }
+        }
+        i = i + 1;
+    }
+    // Urutkan menurun menurut q (gelembung; daftar pendek),
+    // urutan header dipertahankan untuk q yang sama.
+    let mut a: usize = 0;
+    while a < kode.len() {
+        let mut b: usize = 0;
+        while b + 1 < kode.len() {
+            if bobot[b] < bobot[b + 1] {
+                let kode_sementara: String = kode[b].clone();
+                let bobot_sementara: f64 = bobot[b];
+                let mut bi: i64 = 0;
+                let mut hitung: usize = 0;
+                while hitung < b {
+                    bi = bi + 1;
+                    hitung = hitung + 1;
+                }
+                kode.set(bi, kode[b + 1].clone());
+                bobot.set(bi, bobot[b + 1]);
+                kode.set(bi + 1, kode_sementara);
+                bobot.set(bi + 1, bobot_sementara);
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    i = 0;
+    while i < kode.len() {
+        if kode[i].clone() == "*" {
+            return bahasa_dasar(bawaan);
+        }
+        let dasar: String = bahasa_dasar(kode[i].clone());
+        let mut j: usize = 0;
+        while j < tersedia.len() {
+            if bahasa_dasar(tersedia[j].clone()) == dasar.clone() {
+                return dasar;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return bahasa_dasar(bawaan);
+}
+
+/// Arah teks: "rtl" untuk Arab/Ibrani/Persia/Urdu, selain itu
+/// "ltr" (untuk atribut dir= pada <html>).
+pub fn arah(bahasa: String) -> String {
+    let dasar: String = bahasa_dasar(bahasa);
+    if dasar.clone() == "ar" || dasar.clone() == "he"
+            || dasar.clone() == "fa" || dasar.clone() == "ur" {
+        return "rtl";
+    }
+    return "ltr";
+}
+
+/// Nama bahasa dalam bahasanya sendiri untuk pemilih bahasa;
+/// kode tak dikenal dikembalikan apa adanya.
+pub fn nama_bahasa(kode: String) -> String {
+    let dasar: String = bahasa_dasar(kode.clone());
+    if dasar.clone() == "id" { return "Bahasa Indonesia"; }
+    if dasar.clone() == "en" { return "English"; }
+    if dasar.clone() == "ms" { return "Bahasa Melayu"; }
+    if dasar.clone() == "ar" { return "العربية"; }
+    if dasar.clone() == "zh" { return "中文"; }
+    if dasar.clone() == "ja" { return "日本語"; }
+    if dasar.clone() == "ko" { return "한국어"; }
+    if dasar.clone() == "de" { return "Deutsch"; }
+    if dasar.clone() == "fr" { return "Français"; }
+    if dasar.clone() == "es" { return "Español"; }
+    if dasar.clone() == "pt" { return "Português"; }
+    if dasar.clone() == "nl" { return "Nederlands"; }
+    return kode;
+}
+
+/// Kategori jamak CLDR sederhana: "one" / "other".
+/// Indonesia/Melayu/China/Jepang/Korea selalu "other"
+/// (satu bentuk untuk semua jumlah); Inggris dsb. "one"
+/// hanya untuk tepat 1.
+pub fn kategori_jamak(bahasa: String, jumlah: i64) -> String {
+    let dasar: String = bahasa_dasar(bahasa);
+    if dasar.clone() == "id" || dasar.clone() == "ms"
+            || dasar.clone() == "zh" || dasar.clone() == "ja"
+            || dasar.clone() == "ko" || dasar.clone() == "vi"
+            || dasar.clone() == "th" {
+        return "other";
+    }
+    if jumlah == 1 {
+        return "one";
+    }
+    return "other";
+}
+
+/// Pilih bentuk tunggal/jamak menurut kategori_jamak, lalu
+/// {0} diganti jumlahnya: bentuk_jamak("en", 2, "{0} item",
+/// "{0} items") -> "2 items"; bahasa id selalu bentuk jamak.
+pub fn bentuk_jamak(bahasa: String, jumlah: i64,
+        tunggal: String, jamak: String) -> String {
+    let mut templat: String = jamak;
+    if kategori_jamak(bahasa, jumlah) == "one" {
+        templat = tunggal;
+    }
+    let mut hasil: String = "";
+    let mut pos: i64 = 0;
+    while true {
+        let ketemu: i64 = cari(&templat, "{0}", pos);
+        if ketemu < 0 {
+            hasil.push_str(potong(&templat, pos,
+                jumlah_karakter(&templat)));
+            return hasil;
+        }
+        hasil.push_str(potong(&templat, pos, ketemu));
+        hasil.push_str(to_string(jumlah));
+        pos = ketemu + 3;
+    }
+    return hasil;
+}
+
+/// Format bilangan bulat dengan pemisah ribuan setempat:
+/// id/ms/de/nl memakai "." (1.234.567), selain itu ","
+/// (1,234,567).
+pub fn format_angka(bahasa: String, nilai: i64) -> String {
+    let dasar: String = bahasa_dasar(bahasa);
+    let mut pemisah: String = ",";
+    if dasar.clone() == "id" || dasar.clone() == "ms"
+            || dasar.clone() == "de" || dasar.clone() == "nl"
+            || dasar.clone() == "es" || dasar.clone() == "it" {
+        pemisah = ".";
+    }
+    let mut sisa: i64 = nilai;
+    if sisa < 0 {
+        sisa = 0 - sisa;
+    }
+    let mut grup: Vec<String> = Vec::new();
+    if sisa == 0 {
+        grup.push("0");
+    }
+    while sisa > 0 {
+        let mut bagian: String = to_string(sisa % 1000);
+        sisa = sisa / 1000;
+        if sisa > 0 {
+            while jumlah_karakter(&bagian) < 3 {
+                bagian = "0" + bagian;
+            }
+        }
+        grup.push(bagian);
+    }
+    let mut hasil: String = "";
+    if nilai < 0 {
+        hasil.push_str("-");
+    }
+    let mut i: usize = grup.len();
+    while i > 0 {
+        i = i - 1;
+        if i + 1 < grup.len() {
+            hasil.push_str(pemisah.clone());
+        }
+        hasil.push_str(grup[i].clone());
+    }
+    return hasil;
+}

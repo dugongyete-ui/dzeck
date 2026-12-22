@@ -553,3 +553,68 @@ Bukti: `scripts/support-all-test.sh` 24/24, contoh
 - `docs/KATALOG_KOMPATIBILITAS.md` diperbarui berstatus jujur
   per bahasa/kategori: 280 entri adalah katalog visi, bukan
   280 bahasa jalan.
+
+## Batch bahasa: makro, overload, atribut, Unicode
+
+Bukti: `scripts/bahasa-baru-test.sh` 31/31, contoh
+`examples/bahasa_baru.dzeck`.
+
+- **Makro deklaratif sederhana**:
+  `makro nama(p1, p2) { ekspresi }` di tingkat atas berkas
+  yang sama (boleh sesudah pemakaian), dipanggil
+  `nama!(argumen)` di posisi ekspresi/pernyataan. Parameter
+  adalah ekspresi yang disubstitusi sebagai token berkurung
+  (presedensi argumen tidak bocor, argumen dievaluasi di
+  tempat parameter dipakai di badan). Nama lokal yang
+  diperkenalkan badan lewat `let`/`for` diganti nama unik
+  per ekspansi (higiene lokal); nama bebas lain diselesaikan
+  di tempat pemanggilan. Batas jujur: makro tidak diekspor
+  antar-modul, badan satu ekspresi (tidak menghasilkan item
+  atau pernyataan `let`), parameter tidak boleh dibayangi
+  `let`/`for` di badan, binding pola match/parameter closure
+  di badan tidak diganti namanya, ekspansi maksimum 64
+  tingkat. Galat makro berkode E0219 berbahasa Indonesia.
+- **Operator overload terbatas**: tipe buatan pengguna
+  (struct/enum) memakai operator bila impl-nya (biasa atau
+  trait) mendefinisikan metode bernama Indonesia:
+  `+ tambah`, `- kurang`, `* kali`, `/ bagi`, `% sisa`,
+  `== sama` (`!=` adalah negasinya), `< kurang_dari`,
+  `<= kurang_sama`, `> lebih_dari`, `>= lebih_sama`,
+  `-x negasi`, `x[i] ambil`, `x[i] = v taruh`. Desugar
+  persis panggilan metode itu, termasuk kepemilikan
+  argumen (argumen by-value berpindah; tulis
+  `fn tambah(&self, lain: &Vektor)` dan `a + &b` bila tidak
+  ingin memindahkan). Metode perbandingan wajib
+  mengembalikan `bool`. `+=` dan kawan-kawannya bekerja
+  lewat desugar operator dasarnya. Bila metode belum ada,
+  galat E0205 menyebut metode yang harus didefinisikan.
+  `&&`/`||` tidak dapat di-overload.
+- **Atribut item** `#[...]` sebelum item tingkat atas.
+  Yang dikenal: `cfg` (item hanya dikompilasi bila syarat
+  terpenuhi: `cfg(target = "linux")`, `cfg(linux)`,
+  `cfg(bukan(...))`, `cfg(semua(...))`,
+  `cfg(salah_satu(...))`; nilai dikenal linux/x86_64/unix/
+  debug benar, windows/macos/wasm/arm64/aarch64/rilis
+  salah), `turunan(Sama, Debug)` pada struct non-generik
+  (mensintesis metode `sama()`/`debug()`; `sama()` juga
+  mengaktifkan `==`/`!=`; Debug mendukung field
+  numerik/bool/char/String), `usang("pesan")` pada fn
+  (peringatan kompilasi saat dipanggil), serta
+  `sebaris`/`uji`/`izinkan(nama)` yang dicatat compiler
+  (`uji` wajib fn tanpa parameter tanpa kembalian) tetapi
+  belum mengubah codegen/runner. Atribut lain, atribut pada
+  item yang salah, dan atribut pada metode impl/trait
+  ditolak E0220 beserta daftar yang dikenal.
+- **Unicode**: escape string `\u{...}` (1-6 digit heks,
+  maksimum U+10FFFF, bukan surrogate) dan `\xHH` (ASCII
+  saja) kini di-decode lexer menjadi karakter aslinya —
+  sebelumnya rusak diam-diam (yang tersisa hanya digitnya)
+  karena literal penanda escape di sumber compiler sendiri
+  ter-decode generasi sebelumnya menjadi byte NUL. Literal
+  char non-ASCII (`'é'`, `'😀'`) bernilai codepoint
+  sungguhan, bukan 0. Builtin baru `char_ke_kode(c) -> i64`
+  dan `kode_ke_char(k) -> char` (di luar rentang sah:
+  panic exit 101 berbahasa Indonesia). Klaster grafem ada
+  di `stdlib::grafem` (`daftar`/`jumlah`/`pada`/`iris`/
+  `balik`, subset UAX #29; batasnya di kepala modul itu).
+  Normalisasi dan case folding Unicode belum ada.

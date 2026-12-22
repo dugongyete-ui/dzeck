@@ -1,0 +1,126 @@
+// Contoh media DZECK batch 2: wav + pdf + jpeg + grafem.
+//
+//   ./media2              (menulis media2.wav + media2.pdf
+//                          di direktori kerja)
+//   ./media2 foto.jpg     (sekalian dekode JPEG baseline
+//                          menjadi foto-dari-jpeg.png)
+//
+// Semuanya murni DZECK: stdlib/wav.dzeck (PCM/float),
+// stdlib/pdf.dzeck (penulis PDF, gambar RGB tertanam),
+// stdlib/jpeg.dzeck (decoder baseline subset; progresif
+// ditolak jelas), stdlib/grafem.dzeck (klaster grafem
+// UAX #29 subset). Berkas hasilnya bisa dibuka alat lain
+// (pemutar audio, pembaca PDF), dan wav::baca membaca
+// WAV alat lain termasuk float dan extensible.
+
+use stdlib::bytes;
+use stdlib::grafem;
+use stdlib::jpeg;
+use stdlib::pdf;
+use stdlib::png;
+use stdlib::wav;
+
+fn bool_teks(b: bool) -> String {
+    if b {
+        return "true";
+    }
+    return "false";
+}
+
+fn main() {
+    // --- WAV: nada sinus stereo dibuat + dibaca lagi -------
+    let nada: wav::Audio = wav::nada(44100, 2, 440.0, 1.0,
+        0.5);
+    println("wav.frame=" + to_string(nada.jumlah_frame()));
+    println("wav.durasi=" + to_string(nada.durasi_detik()));
+    println("wav.puncak=" + to_string(nada.puncak()));
+    println("wav.tulis=" + bool_teks(
+        wav::buat_ke_berkas("media2.wav", &nada)));
+    let baca_wav: wav::HasilAudio =
+        wav::baca_berkas("media2.wav");
+    println("wav.baca=" + to_string(baca_wav.audio.laju)
+        + "Hz kanal=" + to_string(baca_wav.audio.kanal)
+        + " bit=" + to_string(baca_wav.audio.bit));
+    println("wav.sampel100="
+        + to_string(baca_wav.audio.nilai(100, 0)));
+
+    // --- Grafem: emoji/bendera/aksen tidak rusak ----------
+    let teks: String = "Halo 🇮🇩! é 👨‍👩‍👧";
+    println("grafem.jumlah=" + to_string(grafem::jumlah(&teks)));
+    println("grafem.balik=" + grafem::balik(&teks));
+    println("grafem.iris=" + grafem::iris(&teks, 5, 1));
+
+    // --- PDF: teks + bentuk + gambar RGB ------------------
+    let mut piksel: bytes::Bytes = bytes::baru();
+    let mut y: i64 = 0;
+    while y < 48 {
+        let mut x: i64 = 0;
+        while x < 64 {
+            piksel.push(x * 4);
+            piksel.push(y * 5);
+            piksel.push((x + y) * 2);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let mut dok: pdf::PembuatPdf = pdf::pembuat();
+    dok.atur_judul("Media DZECK 🇮🇩");
+    dok.atur_penulis("dzeck");
+    let hal: i64 = dok.halaman_baru(595.0, 842.0);
+    dok.teks_tebal(hal, 56.0, 780.0, 20.0,
+        "Media DZECK: WAV, PDF, JPEG, Grafem");
+    dok.teks(hal, 56.0, 748.0, 12.0,
+        "Dokumen ini ditulis stdlib::pdf murni DZECK.\n"
+        + "Teks halaman WinAnsi: café, €5, “kutip” bisa.");
+    dok.persegi_warna(hal, 56.0, 690.0, 160.0, 36.0,
+        0.2, 0.4, 0.9, true);
+    dok.lingkaran_warna(hal, 280.0, 708.0, 24.0,
+        0.9, 0.3, 0.2, true);
+    dok.garis(hal, 56.0, 670.0, 539.0, 670.0, 1.0);
+    dok.gambar_rgb(hal, 56.0, 470.0, 256.0, 192.0,
+        64, 48, &piksel);
+    dok.teks(hal, 56.0, 440.0, 11.0,
+        "Gradien RGB 64x48 tertanam (FlateDecode).");
+    let hasil_pdf: bytes::Hasil = dok.buat();
+    println("pdf.galat=[" + hasil_pdf.galat.clone() + "]");
+    println("pdf.panjang="
+        + to_string(hasil_pdf.data.panjang()));
+    println("pdf.tulis=" + bool_teks(
+        hasil_pdf.data.tulis_ke_berkas("media2.pdf")));
+
+    // --- JPEG: hanya bila jalur diberikan ------------------
+    let argumen: Vec<String> = args();
+    let mut jumlah_arg: i64 = 0;
+    let mut i: usize = 0;
+    while i < argumen.len() {
+        jumlah_arg = jumlah_arg + 1;
+        i = i + 1;
+    }
+    if jumlah_arg > 1 {
+        let jalur: String = argumen[1].clone();
+        let inf: jpeg::HasilInfo = jpeg::info_berkas(
+            jalur.clone());
+        if inf.galat != "" {
+            println("jpeg.galat=" + inf.galat.clone());
+        } else {
+            println("jpeg.info=" + to_string(inf.lebar)
+                + "x" + to_string(inf.tinggi) + " kanal="
+                + to_string(inf.kanal) + " sampling="
+                + inf.sampling.clone());
+            let gambar: png::HasilGambar =
+                jpeg::baca_berkas(jalur);
+            if gambar.galat != "" {
+                println("jpeg.galat="
+                    + gambar.galat.clone());
+            } else {
+                println("jpeg.png=" + bool_teks(
+                    png::buat_ke_berkas(
+                        "foto-dari-jpeg.png",
+                        gambar.gambar.lebar,
+                        gambar.gambar.tinggi,
+                        gambar.gambar.kanal,
+                        &gambar.gambar.piksel)));
+            }
+        }
+    }
+}

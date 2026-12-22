@@ -1,0 +1,937 @@
+// stdlib/ws_klien.dzeck — klien WebSocket (RFC 6455)
+// murni DZECK di atas socket TCP libc + stdlib::bytes,
+// pasangan server stdlib::ws. Handshake diverifikasi
+// sungguhan (status 101 + Sec-WebSocket-Accept dihitung
+// ulang dari kunci acak getrandom), frame keluar selalu
+// bermask seperti wajibnya klien, frame masuk boleh
+// terfragmentasi dan ping server dibalas pong otomatis
+// di dalam terima().
+//
+//     use stdlib::ws_klien;
+//     fn main() {
+//         let mut klien: ws_klien::Klien =
+//             ws_klien::sambung("ws://127.0.0.1:18082/chat");
+//         if klien.galat != "" {
+//             println("gagal: " + klien.galat);
+//             return;
+//         }
+//         println(klien.kirim_teks("halo"));
+//         let pesan: ws_klien::Pesan = klien.terima();
+//         println(pesan.jenis + ": " + pesan.teks);
+//         pesan.data.bebas();
+//         klien.tutup();
+//     }
+//
+// terima() mengembalikan satu pesan utuh: fragmentasi
+// (FIN=0 + opcode 0) dirangkai, ping/pong ditangani di
+// dalam, close server dikembalikan sebagai jenis "tutup"
+// dengan kode_tutup terisi (dan sudah dibalas close).
+// Pesan biner utuh ada di pesan.data (Bytes, bebas()
+// sesudah dipakai); pesan.teks adalah versi String-nya.
+//
+// Batas jujur:
+// - ws:// polos saja; wss:// ditolak dengan galat jelas
+//   (TLS klien ada di http::https_* tetapi belum
+//   dirangkai ke WebSocket), IPv4 lewat gethostbyname.
+// - Tanpa ekstensi (permessage-deflate dsb.) dan tanpa
+//   subprotokol khusus; header tambahan mentah bisa
+//   disisipkan lewat sambung_dengan() mis. Authorization.
+// - Payload pesan maksimum 16 MiB; frame server bermask,
+//   RSV terisi, atau frame kontrol terfragmentasi/
+//   > 125 byte ditolak sebagai galat protokol.
+// - teks terpotong di byte NUL pertama (String DZECK);
+//   data biner utuh selalu tersedia di pesan.data.
+// - Satu Klien satu koneksi, tidak aman serentak dari
+//   beberapa thread; batas tunggu per operasi socket.
+
+use stdlib::bytes;
+use stdlib::ws;
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn gethostbyname(nama: String) -> *mut i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+    fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
+}
+
+// Satu pesan utuh dari terima(). jenis: "teks", "biner",
+// atau "tutup"; galat terisi berarti terima gagal
+// (putus/timeout/protokol) dan jenis kosong.
+pub struct Pesan {
+    pub jenis: String,
+    pub teks: String,
+    pub data: bytes::Bytes,
+    pub kode_tutup: i64,
+    pub galat: String
+}
+
+// Koneksi klien. galat terisi sejak sambung() gagal;
+// periksa sebelum memakai. sisa/pos adalah buffer frame
+// masuk yang belum dikonsumsi.
+pub struct Klien {
+    pub fd: i32,
+    pub sisa: bytes::Bytes,
+    pub pos: i64,
+    pub tertutup: bool,
+    pub galat: String
+}
+
+// Hasil urai_frame(): satu frame mentah. lengkap false
+// berarti byte belum cukup (bukan galat).
+pub struct FrameUrai {
+    pub fin: bool,
+    pub opcode: i64,
+    pub payload: bytes::Bytes,
+    pub berikut: i64,
+    pub lengkap: bool,
+    pub galat: String
+}
+
+fn pesan_galat(pesan: String) -> Pesan {
+    return Pesan { jenis: "", teks: "",
+        data: bytes::baru(), kode_tutup: 0, galat: pesan };
+}
+
+// --- Util teks ---------------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong_teks(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari_teks(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// --- Base64 byte (kunci handshake + verifikasi accept) -----------------
+
+fn base64_dari_bytes(data: &bytes::Bytes) -> String {
+    let abjad: String =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let acs: Vec<char> = chars(abjad);
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < data.panjang() {
+        let b0: i64 = data.ambil(i);
+        let mut b1: i64 = 0;
+        let mut b2: i64 = 0;
+        let mut ada1: bool = false;
+        let mut ada2: bool = false;
+        if i + 1 < data.panjang() {
+            b1 = data.ambil(i + 1);
+            ada1 = true;
+        }
+        if i + 2 < data.panjang() {
+            b2 = data.ambil(i + 2);
+            ada2 = true;
+        }
+        hasil.push_str(to_string(acs[b0 / 4]));
+        hasil.push_str(to_string(acs[(b0 % 4) * 16 + b1 / 16]));
+        if ada1 {
+            hasil.push_str(to_string(acs[(b1 % 16) * 4 + b2 / 64]));
+        } else {
+            hasil.push_str("=");
+        }
+        if ada2 {
+            hasil.push_str(to_string(acs[b2 % 64]));
+        } else {
+            hasil.push_str("=");
+        }
+        i = i + 3;
+    }
+    return hasil;
+}
+
+// Sec-WebSocket-Accept yang diharapkan untuk kunci ini:
+// base64(SHA1(kunci + GUID)) RFC 6455 1.3. SHA1 dari
+// stdlib::ws (hex), di-decode kembali ke byte di sini.
+fn accept_diharapkan(kunci: String) -> String {
+    let hex: String = ws::sha1_hex(kunci
+        + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let hasil: bytes::Hasil = bytes::dari_hex(&hex);
+    if hasil.galat.clone() != "" {
+        return "";
+    }
+    let mut digest: bytes::Bytes = hasil.data.salin();
+    let teks: String = base64_dari_bytes(&digest);
+    digest.bebas();
+    return teks;
+}
+
+// n byte acak getrandom; kosong bila gagal (tidak ada
+// cadangan acak lemah untuk kunci/mask).
+fn acak_bytes(n: i64) -> bytes::Bytes {
+    let mut b: bytes::Bytes = bytes::baru();
+    if !b.cadangkan(n) {
+        return b;
+    }
+    let dapat: i64 = getrandom(b.data, n, 0);
+    if dapat != n {
+        b.bebas();
+        return bytes::baru();
+    }
+    b.len = n;
+    return b;
+}
+
+// --- Frame -------------------------------------------------------------
+
+// Bangun frame klien bermask (mask 4 byte persis; nilai
+// di luar 0..255 diambil modulo 256). Opcode: 0 lanjutan,
+// 1 teks, 2 biner, 8 close, 9 ping, 10 pong. Bytes
+// kosong bila opcode/mask tidak sah. Diekspos supaya
+// bentuk kabelnya bisa dites tanpa jaringan.
+pub fn buat_frame(opcode: i64, payload: &bytes::Bytes,
+        mask: Vec<i64>) -> bytes::Bytes {
+    let mut hasil: bytes::Bytes = bytes::baru();
+    if opcode < 0 || opcode > 15 || mask.len() != 4 {
+        return hasil;
+    }
+    let mut kunci: Vec<i64> = Vec::new();
+    let mut m: usize = 0;
+    while m < mask.len() {
+        let mut v: i64 = mask[m] % 256;
+        if v < 0 {
+            v = v + 256;
+        }
+        kunci.push(v);
+        m = m + 1;
+    }
+    hasil.push(128 + opcode);
+    let ukuran: i64 = payload.panjang();
+    if ukuran < 126 {
+        hasil.push(128 + ukuran);
+    } else if ukuran < 65536 {
+        hasil.push(128 + 126);
+        hasil.push(ukuran / 256);
+        hasil.push(ukuran % 256);
+    } else {
+        hasil.push(128 + 127);
+        let mut sisa: i64 = ukuran;
+        let mut ekor: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+        let mut e: i64 = 7;
+        while e >= 0 {
+            ekor.set(e, sisa % 256);
+            sisa = sisa / 256;
+            e = e - 1;
+        }
+        let mut j: usize = 0;
+        while j < ekor.len() {
+            hasil.push(ekor[j]);
+            j = j + 1;
+        }
+    }
+    let mut k: usize = 0;
+    while k < kunci.len() {
+        hasil.push(kunci[k]);
+        k = k + 1;
+    }
+    let mut i: i64 = 0;
+    while i < ukuran {
+        hasil.push(xor_byte(payload.ambil(i),
+            kunci[i % 4]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn xor_byte(a: i64, b: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 8 {
+        if x % 2 != y % 2 {
+            hasil = hasil + pangkat;
+        }
+        x = x / 2;
+        y = y / 2;
+        pangkat = pangkat * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Urai satu frame di pos (bermask atau tidak; payload
+// dikembalikan sudah terbuka). lengkap false bila byte
+// belum cukup; galat untuk RSV terisi, payload > 16 MiB,
+// atau panjang 64-bit berbit tinggi.
+pub fn urai_frame(data: &bytes::Bytes,
+        pos: i64) -> FrameUrai {
+    let mut kosong: FrameUrai = FrameUrai { fin: false,
+        opcode: 0, payload: bytes::baru(), berikut: pos,
+        lengkap: false, galat: "" };
+    if pos < 0 || data.panjang() - pos < 2 {
+        return kosong;
+    }
+    let b0: i64 = data.ambil(pos);
+    let b1: i64 = data.ambil(pos + 1);
+    if b0 % 128 / 16 != 0 {
+        kosong.galat = "frame WebSocket ber-RSV terisi "
+            + "(ekstensi tidak didukung)";
+        kosong.lengkap = true;
+        return kosong;
+    }
+    let fin: bool = b0 >= 128;
+    let opcode: i64 = b0 % 16;
+    let bermask: bool = b1 >= 128;
+    let mut ukuran: i64 = b1 % 128;
+    let mut p: i64 = pos + 2;
+    if ukuran == 126 {
+        if data.panjang() - p < 2 {
+            return kosong;
+        }
+        ukuran = data.ambil(p) * 256 + data.ambil(p + 1);
+        p = p + 2;
+    } else if ukuran == 127 {
+        if data.panjang() - p < 8 {
+            return kosong;
+        }
+        if data.ambil(p) != 0 || data.ambil(p + 1) != 0
+                || data.ambil(p + 2) != 0
+                || data.ambil(p + 3) != 0 {
+            kosong.galat = "payload WebSocket terlalu besar";
+            kosong.lengkap = true;
+            return kosong;
+        }
+        ukuran = data.ambil(p + 4) * 16777216
+            + data.ambil(p + 5) * 65536
+            + data.ambil(p + 6) * 256 + data.ambil(p + 7);
+        p = p + 8;
+    }
+    if ukuran > 16777216 {
+        kosong.galat = "payload WebSocket melebihi 16 MiB";
+        kosong.lengkap = true;
+        return kosong;
+    }
+    let mut mask: Vec<i64> = [0, 0, 0, 0];
+    if bermask {
+        if data.panjang() - p < 4 {
+            return kosong;
+        }
+        mask.set(0, data.ambil(p));
+        mask.set(1, data.ambil(p + 1));
+        mask.set(2, data.ambil(p + 2));
+        mask.set(3, data.ambil(p + 3));
+        p = p + 4;
+    }
+    if data.panjang() - p < ukuran {
+        return kosong;
+    }
+    let mut payload: bytes::Bytes = bytes::baru();
+    let mut i: i64 = 0;
+    while i < ukuran {
+        let mut v: i64 = data.ambil(p + i);
+        if bermask {
+            v = xor_byte(v, mask[i % 4]);
+        }
+        payload.push(v);
+        i = i + 1;
+    }
+    return FrameUrai { fin: fin, opcode: opcode,
+        payload: payload, berikut: p + ukuran,
+        lengkap: true, galat: "" };
+}
+
+// --- Socket ------------------------------------------------------------
+
+fn kirim_bytes(fd: i32, data: &bytes::Bytes) -> bool {
+    let mut env_send: Vec<i64> = [dlsym(null, "send"), 0];
+    if env_send[0] == 0 {
+        return false;
+    }
+    let send_fn: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_send[0], null, 0);
+    let total: i64 = data.panjang();
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let n: i64 = send_fn(fd,
+            labs(data.data) + terkirim, total - terkirim, 0);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn sambung_tcp(host: String, port: i64,
+        batas_detik: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memmove(&mut daftar[0], ent[3], 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memmove(&mut alamat_ip[0], daftar[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    let mut batas: i64 = batas_detik;
+    if batas <= 0 {
+        batas = 30;
+    }
+    let mut tv: Vec<i64> = [batas, 0];
+    setsockopt(fd, 1, 20, &mut tv[0], 16);
+    setsockopt(fd, 1, 21, &mut tv[0], 16);
+    return fd;
+}
+
+// Terima lagi ke akhir buffer sisa; false bila putus/
+// timeout.
+fn terima_lagi(klien: &mut Klien) -> bool {
+    if klien.pos > 0
+            && klien.pos == klien.sisa.panjang() {
+        klien.sisa.bersihkan();
+        klien.pos = 0;
+    }
+    if !klien.sisa.cadangkan(klien.sisa.len + 65536) {
+        return false;
+    }
+    let n: i64 = recv(klien.fd,
+        llabs(labs(klien.sisa.data) + klien.sisa.len),
+        65536, 0);
+    if n <= 0 {
+        return false;
+    }
+    klien.sisa.len = klien.sisa.len + n;
+    return true;
+}
+
+// --- Handshake ---------------------------------------------------------
+
+struct UrlWs {
+    host: String,
+    port: i64,
+    path: String,
+    galat: String
+}
+
+fn urai_url(url: String) -> UrlWs {
+    let bersih: String = trim(url);
+    if bersih.starts_with("wss://") {
+        return UrlWs { host: "", port: 0, path: "",
+            galat: "wss:// belum didukung klien WebSocket "
+                + "DZECK (TLS belum dirangkai); pakai ws://" };
+    }
+    if !bersih.starts_with("ws://") {
+        return UrlWs { host: "", port: 0, path: "",
+            galat: "URL WebSocket harus berawalan ws://" };
+    }
+    let sisa: String = potong_teks(&bersih, 5,
+        jumlah_karakter(&bersih));
+    let garis: i64 = cari_teks(&sisa, "/", 0);
+    let mut hostport: String = sisa.clone();
+    let mut path: String = "/";
+    if garis >= 0 {
+        hostport = potong_teks(&sisa, 0, garis);
+        path = potong_teks(&sisa, garis,
+            jumlah_karakter(&sisa));
+    }
+    if cari_teks(&hostport, "@", 0) >= 0 {
+        return UrlWs { host: "", port: 0, path: "",
+            galat: "userinfo di URL WebSocket tidak "
+                + "didukung; pakai header Authorization" };
+    }
+    if hostport.starts_with("[") {
+        return UrlWs { host: "", port: 0, path: "",
+            galat: "host IPv6 literal belum didukung "
+                + "klien WebSocket DZECK" };
+    }
+    let mut host: String = hostport.clone();
+    let mut port: i64 = 80;
+    let titik: i64 = cari_teks(&hostport, ":", 0);
+    if titik >= 0 {
+        host = potong_teks(&hostport, 0, titik);
+        port = parse_i64(potong_teks(&hostport, titik + 1,
+            jumlah_karakter(&hostport))).unwrap_or(0 - 1);
+    }
+    if host == "" || port < 1 || port > 65535 {
+        return UrlWs { host: "", port: 0, path: "",
+            galat: "host/port URL WebSocket tidak sah" };
+    }
+    let pagar: i64 = cari_teks(&path, "#", 0);
+    if pagar >= 0 {
+        path = potong_teks(&path, 0, pagar);
+        if path == "" {
+            path = "/";
+        }
+    }
+    return UrlWs { host: host, port: port, path: path,
+        galat: "" };
+}
+
+fn klien_gagal(pesan: String) -> Klien {
+    return Klien { fd: 0 - 1, sisa: bytes::baru(), pos: 0,
+        tertutup: true, galat: pesan };
+}
+
+// Sambung + handshake ws://. header_tambahan adalah baris
+// header mentah berakhiran \r\n per baris (mis.
+// "Authorization: Bearer x\r\n"), boleh "". batas_detik
+// per operasi socket (<= 0 berarti 30). Kegagalan apa pun
+// mengembalikan Klien bergalat Indonesia, fd tertutup.
+pub fn sambung_dengan(url: String, header_tambahan: String,
+        batas_detik: i64) -> Klien {
+    let u: UrlWs = urai_url(url);
+    if u.galat.clone() != "" {
+        return klien_gagal(u.galat.clone());
+    }
+    if cari_teks(&header_tambahan, "\r\n\r\n", 0) >= 0
+            || cari_teks(&header_tambahan, "\n\n", 0) >= 0 {
+        return klien_gagal(
+            "header tambahan tidak boleh memuat baris kosong");
+    }
+    let fd: i32 = sambung_tcp(u.host.clone(), u.port,
+        batas_detik);
+    if fd < 0 {
+        return klien_gagal("tidak bisa menyambung ke "
+            + u.host.clone() + ":" + to_string(u.port)
+            + " (host tidak dikenal, koneksi ditolak, "
+            + "atau timeout)");
+    }
+    let mut klien: Klien = Klien { fd: fd,
+        sisa: bytes::baru(), pos: 0, tertutup: false,
+        galat: "" };
+    let mut mentah: bytes::Bytes = acak_bytes(16);
+    if mentah.panjang() != 16 {
+        close(fd);
+        mentah.bebas();
+        return klien_gagal(
+            "getrandom gagal membuat kunci handshake");
+    }
+    let kunci: String = base64_dari_bytes(&mentah);
+    mentah.bebas();
+    let mut req: String = "GET " + u.path.clone()
+        + " HTTP/1.1\r\n";
+    req.push_str("Host: " + u.host.clone() + ":"
+        + to_string(u.port) + "\r\n");
+    req.push_str("Upgrade: websocket\r\n");
+    req.push_str("Connection: Upgrade\r\n");
+    req.push_str("Sec-WebSocket-Key: " + kunci.clone()
+        + "\r\n");
+    req.push_str("Sec-WebSocket-Version: 13\r\n");
+    if header_tambahan != "" {
+        req.push_str(header_tambahan);
+    }
+    req.push_str("\r\n");
+    let mut req_bytes: bytes::Bytes =
+        bytes::dari_string(&req);
+    let terkirim: bool = kirim_bytes(fd, &req_bytes);
+    req_bytes.bebas();
+    if !terkirim {
+        close(fd);
+        return klien_gagal("gagal mengirim handshake "
+            + "WebSocket");
+    }
+    // Baca kepala respons sampai baris kosong; byte frame
+    // sesudahnya tetap di sisa untuk terima().
+    let mut akhir_kepala: i64 = 0 - 1;
+    while akhir_kepala < 0 {
+        if klien.sisa.panjang() > 16384 {
+            close(fd);
+            klien.sisa.bebas();
+            return klien_gagal(
+                "kepala handshake WebSocket kepanjangan");
+        }
+        let mut i: i64 = 0;
+        while i + 3 < klien.sisa.panjang() {
+            if klien.sisa.ambil(i) == 13
+                    && klien.sisa.ambil(i + 1) == 10
+                    && klien.sisa.ambil(i + 2) == 13
+                    && klien.sisa.ambil(i + 3) == 10 {
+                akhir_kepala = i + 4;
+                break;
+            }
+            i = i + 1;
+        }
+        if akhir_kepala < 0 && !terima_lagi(&mut klien) {
+            close(fd);
+            klien.sisa.bebas();
+            return klien_gagal("server menutup koneksi "
+                + "sebelum handshake WebSocket selesai");
+        }
+    }
+    let mut kepala_bytes: bytes::Bytes =
+        klien.sisa.potong(0, akhir_kepala);
+    let kepala: String = kepala_bytes.ke_string();
+    kepala_bytes.bebas();
+    klien.pos = akhir_kepala;
+    let baris: Vec<String> = split(kepala, "\r\n");
+    let status: String = if baris.len() > 0 {
+        baris[0].clone()
+    } else {
+        ""
+    };
+    if cari_teks(&status, " 101", 0) < 0 {
+        close(fd);
+        klien.sisa.bebas();
+        return klien_gagal("handshake WebSocket ditolak "
+            + "server: " + status);
+    }
+    let mut accept: String = "";
+    let mut i: usize = 1;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        let kecil: String = lower(bersih.clone());
+        if kecil.starts_with("sec-websocket-accept:") {
+            accept = trim(potong_teks(&bersih, 21,
+                jumlah_karakter(&bersih)));
+        }
+        i = i + 1;
+    }
+    if accept == "" {
+        close(fd);
+        klien.sisa.bebas();
+        return klien_gagal("respons 101 tanpa "
+            + "Sec-WebSocket-Accept");
+    }
+    if accept != accept_diharapkan(kunci) {
+        close(fd);
+        klien.sisa.bebas();
+        return klien_gagal("Sec-WebSocket-Accept tidak "
+            + "cocok dengan kunci handshake");
+    }
+    return klien;
+}
+
+// Sambung ws:// tanpa header tambahan, batas 30 detik.
+pub fn sambung(url: String) -> Klien {
+    return sambung_dengan(url, "", 30);
+}
+
+// --- Operasi klien -----------------------------------------------------
+
+impl Klien {
+    pub fn tersambung(&self) -> bool {
+        return self.fd >= 0 && !self.tertutup
+            && self.galat.clone() == "";
+    }
+
+    fn kirim_frame(&mut self, opcode: i64,
+            payload: &bytes::Bytes) -> String {
+        if self.fd < 0 || self.tertutup {
+            return "koneksi WebSocket sudah tertutup";
+        }
+        let mut mentah: bytes::Bytes = acak_bytes(4);
+        if mentah.panjang() != 4 {
+            mentah.bebas();
+            return "getrandom gagal membuat mask frame";
+        }
+        let mask: Vec<i64> = mentah.ke_daftar();
+        mentah.bebas();
+        let mut frame: bytes::Bytes =
+            buat_frame(opcode, payload, mask);
+        if frame.panjang() == 0 {
+            frame.bebas();
+            return "frame WebSocket tidak sah";
+        }
+        let ok: bool = kirim_bytes(self.fd, &frame);
+        frame.bebas();
+        if !ok {
+            self.tertutup = true;
+            return "gagal mengirim frame WebSocket "
+                + "(koneksi putus/timeout)";
+        }
+        return "";
+    }
+
+    // Kirim pesan teks; "" berarti terkirim, selain itu
+    // pesan galat Indonesia.
+    pub fn kirim_teks(&mut self, teks: String) -> String {
+        let mut payload: bytes::Bytes =
+            bytes::dari_string(&teks);
+        let galat: String = self.kirim_frame(1, &payload);
+        payload.bebas();
+        return galat;
+    }
+
+    // Kirim pesan biner utuh (byte 0x00 ikut).
+    pub fn kirim_biner(&mut self,
+            data: &bytes::Bytes) -> String {
+        return self.kirim_frame(2, data);
+    }
+
+    // Kirim ping (payload teks <= 125 byte); pong balasan
+    // server ditelan terima() berikutnya.
+    pub fn ping(&mut self, teks: String) -> String {
+        let mut payload: bytes::Bytes =
+            bytes::dari_string(&teks);
+        if payload.panjang() > 125 {
+            payload.bebas();
+            return "payload ping melebihi 125 byte";
+        }
+        let galat: String = self.kirim_frame(9, &payload);
+        payload.bebas();
+        return galat;
+    }
+
+    // Terima satu pesan utuh (lihat kepala berkas).
+    pub fn terima(&mut self) -> Pesan {
+        if self.fd < 0 {
+            return pesan_galat(
+                "koneksi WebSocket sudah tertutup");
+        }
+        let mut rakitan: bytes::Bytes = bytes::baru();
+        let mut jenis_rakitan: String = "";
+        loop {
+            let mut frame: FrameUrai =
+                urai_frame(&self.sisa, self.pos);
+            while !frame.lengkap {
+                frame.payload.bebas();
+                if !terima_lagi(&mut self) {
+                    rakitan.bebas();
+                    self.tertutup = true;
+                    return pesan_galat("koneksi WebSocket "
+                        + "putus atau timeout saat "
+                        + "menunggu pesan");
+                }
+                frame = urai_frame(&self.sisa, self.pos);
+            }
+            if frame.galat.clone() != "" {
+                let pesan: String = frame.galat.clone();
+                frame.payload.bebas();
+                rakitan.bebas();
+                self.tertutup = true;
+                return pesan_galat(pesan);
+            }
+            self.pos = frame.berikut;
+            if self.pos == self.sisa.panjang() {
+                self.sisa.bersihkan();
+                self.pos = 0;
+            }
+            let opcode: i64 = frame.opcode;
+            if opcode >= 8 {
+                // Frame kontrol: tidak boleh terfragmentasi
+                // dan payload <= 125 byte (RFC 6455 5.5).
+                if !frame.fin
+                        || frame.payload.panjang() > 125 {
+                    frame.payload.bebas();
+                    rakitan.bebas();
+                    self.tertutup = true;
+                    return pesan_galat("frame kontrol "
+                        + "WebSocket tidak sah");
+                }
+                if opcode == 9 {
+                    let galat: String = self.kirim_frame(
+                        10, &frame.payload);
+                    frame.payload.bebas();
+                    if galat != "" {
+                        rakitan.bebas();
+                        return pesan_galat(galat);
+                    }
+                    continue;
+                }
+                if opcode == 10 {
+                    frame.payload.bebas();
+                    continue;
+                }
+                if opcode == 8 {
+                    let mut kode: i64 = 1005;
+                    if frame.payload.panjang() >= 2 {
+                        kode = frame.payload.ambil(0) * 256
+                            + frame.payload.ambil(1);
+                    }
+                    // Balas close dengan payload sama, lalu
+                    // tandai tertutup; fd ditutup tutup().
+                    if !self.tertutup {
+                        self.kirim_frame(8,
+                            &frame.payload);
+                    }
+                    self.tertutup = true;
+                    rakitan.bebas();
+                    return Pesan { jenis: "tutup",
+                        teks: frame.payload.ke_string(),
+                        data: frame.payload.salin(),
+                        kode_tutup: kode, galat: "" };
+                }
+                frame.payload.bebas();
+                rakitan.bebas();
+                self.tertutup = true;
+                return pesan_galat("opcode kontrol "
+                    + "WebSocket " + to_string(opcode)
+                    + " tidak dikenal");
+            }
+            if opcode == 1 || opcode == 2 {
+                if jenis_rakitan != "" {
+                    frame.payload.bebas();
+                    rakitan.bebas();
+                    self.tertutup = true;
+                    return pesan_galat("pesan WebSocket "
+                        + "baru mulai sebelum fragmentasi "
+                        + "sebelumnya selesai");
+                }
+                jenis_rakitan = if opcode == 1 {
+                    "teks"
+                } else {
+                    "biner"
+                };
+                rakitan.push_bytes(&frame.payload);
+                frame.payload.bebas();
+                if rakitan.panjang() > 16777216 {
+                    rakitan.bebas();
+                    self.tertutup = true;
+                    return pesan_galat("pesan WebSocket "
+                        + "melebihi 16 MiB");
+                }
+                if frame.fin {
+                    let teks: String = rakitan.ke_string();
+                    return Pesan { jenis: jenis_rakitan,
+                        teks: teks, data: rakitan,
+                        kode_tutup: 0, galat: "" };
+                }
+                continue;
+            }
+            if opcode == 0 {
+                if jenis_rakitan == "" {
+                    frame.payload.bebas();
+                    rakitan.bebas();
+                    self.tertutup = true;
+                    return pesan_galat("frame lanjutan "
+                        + "WebSocket tanpa pesan awal");
+                }
+                rakitan.push_bytes(&frame.payload);
+                frame.payload.bebas();
+                if rakitan.panjang() > 16777216 {
+                    rakitan.bebas();
+                    self.tertutup = true;
+                    return pesan_galat("pesan WebSocket "
+                        + "melebihi 16 MiB");
+                }
+                if frame.fin {
+                    let teks: String = rakitan.ke_string();
+                    return Pesan { jenis: jenis_rakitan,
+                        teks: teks, data: rakitan,
+                        kode_tutup: 0, galat: "" };
+                }
+                continue;
+            }
+            frame.payload.bebas();
+            rakitan.bebas();
+            self.tertutup = true;
+            return pesan_galat("opcode WebSocket "
+                + to_string(opcode) + " tidak dikenal");
+        }
+    }
+
+    // Tutup bersih: kirim close berkode+alasan, tunggu
+    // balasan close server (pesan lain yang datang lebih
+    // dulu dibuang), lalu tutup socket. Aman dipanggil
+    // berulang/sesudah terima() mendapat "tutup".
+    pub fn tutup_dengan(&mut self, kode: i64,
+            alasan: String) {
+        if self.fd < 0 {
+            return;
+        }
+        if !self.tertutup {
+            let mut payload: bytes::Bytes = bytes::baru();
+            let mut k: i64 = kode;
+            if k < 1000 || k > 4999 {
+                k = 1000;
+            }
+            payload.push(k / 256);
+            payload.push(k % 256);
+            let mut alasan_bytes: bytes::Bytes =
+                bytes::dari_string(&alasan);
+            let mut i: i64 = 0;
+            while i < alasan_bytes.panjang()
+                    && payload.panjang() < 125 {
+                payload.push(alasan_bytes.ambil(i));
+                i = i + 1;
+            }
+            alasan_bytes.bebas();
+            self.kirim_frame(8, &payload);
+            payload.bebas();
+            // Tunggu echo close; terima() membalasnya dan
+            // menandai tertutup. Galat/timeout diabaikan:
+            // socket tetap ditutup di bawah.
+            let mut putaran: i64 = 0;
+            while !self.tertutup && putaran < 16 {
+                let mut pesan: Pesan = self.terima();
+                pesan.data.bebas();
+                if pesan.galat.clone() != "" {
+                    break;
+                }
+                putaran = putaran + 1;
+            }
+        }
+        close(self.fd);
+        self.fd = 0 - 1;
+        self.tertutup = true;
+        self.sisa.bebas();
+        self.pos = 0;
+    }
+
+    // Tutup bersih kode 1000 tanpa alasan.
+    pub fn tutup(&mut self) {
+        self.tutup_dengan(1000, "");
+    }
+}

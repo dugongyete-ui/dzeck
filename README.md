@@ -47,7 +47,7 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > assembler, linker, standard library lapisan atas, dan tools
 > kini ditulis dalam DZECK sendiri dan rantai kompilasinya
 > berjalan **tanpa `cc` dan tanpa Rust**:
-> `selfhost/dzeckc.dzeck` (13.217 baris; enum/match, impl, Map,
+> `selfhost/dzeckc.dzeck` (14.611 baris; enum/match, impl, Map,
 > generik, modul, FFI, closure, async, HTTP, SQLite, cek
 > semantik/type checker, ownership/borrowing, drop otomatis),
 > `tools/asm.dzeck` (assembler x86-64), `tools/link.dzeck`
@@ -183,8 +183,19 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > belum terbit di GitHub Releases, lihat batas);
 > `examples/toko/` toko SQLite + keranjang session +
 > checkout (`scripts/toko-test.sh` 22/22);
+> Situs/contoh: `stdlib/komponen.dzeck` template komponen
+> bersarang + aksesibilitas ARIA/semantik + `periksa_html`,
+> `stdlib/i18n.dzeck` kamus/negosiasi Accept-Language/jamak,
+> `stdlib/cari_dok.dzeck` indeks pencarian dokumentasi +
+> `tools/indeks_dok.dzeck` (`docs/indeks-cari.json` 27
+> halaman dimuat pencarian `docs/index.html`), contoh
+> `examples/situs_lengkap/` blog+ecommerce+chat+cari docs
+> satu binary, panduan [docs/SITUS.md](docs/SITUS.md)
+> (`scripts/situs-test.sh` 38/38). Compiler tidak berubah.
 > [docs/FASE_100.md](docs/FASE_100.md) 100 fase sisa
-> (66 selesai sebagian, 27 belum, 7 butuh perangkat).
+> (68 selesai sebagian, 25 belum, 7 butuh perangkat;
+> dihitung ulang pada integrasi akhir empat batch
+> sesudah 2.2.0, lihat di bawah).
 > Keamanan2: CSRF double-submit + header keamanan
 > bawaan kerangka (`app.pakai_csrf()`/
 > `app.pakai_header_keamanan()`), SHA-256 cepat,
@@ -217,6 +228,46 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > arah lawan Python (`scripts/media-test.sh` 86/86).
 > Compiler tidak berubah di lima batch terakhir, jadi
 > bibit tidak dibangun ulang.
+> Media2 (sesudah 2.2.0, belum dirilis): `stdlib/
+> wav.dzeck` WAV PCM 8/16/24/32 + float 32/64 baca/tulis
+> (extensible/RIFX; mu-law/RF64 ditolak jelas),
+> `stdlib/pdf.dzeck` penulis PDF 1.4 (teks WinAnsi font
+> standar, bentuk, gambar RGB/JPEG tertanam, metadata
+> UTF-16BE), `stdlib/jpeg.dzeck` decoder JPEG baseline
+> (abu/YCbCr/RGB/CMYK, sampling 4:4:4-4:1:1, restart;
+> progresif ditolak jelas, upsampling nearest),
+> `stdlib/grafem.dzeck` klaster grafem UAX #29 subset
+> (bendera, emoji ZWJ, aksen, konjungsi Indic). Contoh
+> `examples/media2.dzeck`, panduan
+> [docs/MEDIA.md](docs/MEDIA.md), tes dua arah lawan
+> Python + pdfinfo/pdftotext (`scripts/media2-test.sh`
+> 78/78). Compiler tidak berubah di batch media2.
+> Bahasa (sesudah 2.2.0, belum dirilis): makro deklaratif
+> sederhana `makro nama(p) { ekspresi }`/`nama!(arg)`
+> (higiene lokal, bersarang, batas 64, E0219), operator
+> overload terbatas lewat metode bernama Indonesia
+> (tambah/kurang/.../negasi/ambil/taruh), atribut item
+> `#[cfg/turunan/usang/sebaris/uji/izinkan]` (E0220),
+> escape Unicode/hex dan char non-ASCII diperbaiki,
+> builtin `char_ke_kode`/`kode_ke_char`. Contoh
+> `examples/bahasa_baru.dzeck`, panduan
+> [docs/GRAMMAR.md](docs/GRAMMAR.md)
+> (`scripts/bahasa-baru-test.sh` 31/31 termasuk regresi
+> negasi uner f64 di integrasi akhir).
+> Jaringan/web (sesudah 2.2.0, belum dirilis):
+> `stdlib/dns.dzeck` klien DNS RFC 1035 UDP/TC->TCP
+> (A/AAAA/MX/TXT/CNAME/dll., tanpa DNSSEC/DoH),
+> `stdlib/ws_klien.dzeck` klien WebSocket RFC 6455
+> (handshake terverifikasi, fragmentasi, ping otomatis;
+> `wss://` ditolak jelas), `stdlib/kolam_http.dzeck`
+> kolam HTTP/1.1 keep-alive (chunked, koneksi basi
+> dicoba ulang metode idempoten; http polos saja),
+> `stdlib/orm.dzeck` ORM/query builder di atas db
+> (JOIN/GROUP BY/HAVING, nilai ter-escape, transaksi
+> terverifikasi). Contoh `examples/jaringan_web.dzeck`,
+> panduan [docs/JARINGAN_WEB.md](docs/JARINGAN_WEB.md),
+> tes lawan mock lokal (`scripts/jaringan-web-test.sh`
+> 75/75). Compiler tidak berubah di batch jaringan.
 >
 > **Integrasi 2.2.0:** semua `scripts/*-test.sh`
 > (32 skrip) + `scripts/lsp-test.py` berurutan satu
@@ -246,6 +297,30 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > (tarball sumber, deb amd64 fungsional, deb Termux
 > struktur-saja, zip Windows + tarball macOS
 > struktur-saja, `dist/SHA256SUMS`); belum diunggah.
+>
+> **Integrasi akhir empat batch sesudah 2.2.0**
+> (bahasa makro/overload/atribut, media2
+> WAV/PDF/JPEG/grafem, jaringan DNS/WS-klien/kolam
+> HTTP/ORM, situs komponen/i18n/cari/blog-ecommerce-
+> chat; belum dirilis): bug negasi uner f64 diperbaiki
+> di selfhost (`-0.25`/`-x` dulu -16 karena `neg rax`
+> integer pada bit float, kini flip bit tanda
+> `xor rax, QWORD PTR [rip+.Lfloat_sign]`; regresi di
+> `scripts/bahasa-baru-test.sh` 31/31). Semua
+> `scripts/*-test.sh` (36 skrip) + `scripts/lsp-test.py`
+> dengan `DZECK_TANPA_CACHE=1` exit 0: bahasa-baru
+> 31/31, jaringan-web 75/75 (mock lokal), media2
+> 78/78, situs 38/38, dan 32 skrip lama tetap hijau
+> (paritas 39/39, webapi 109/109 mock DB lokal, lsp
+> 50/50, dst. — daftar lengkap di CHANGELOG), total
+> 1.302 pemeriksaan bernama + bukti bootstrap/website.
+> Bibit `bootstrap/dzeckc-dzeck` dibangun ulang
+> gen1=gen2 identik byte-per-byte (927.336 byte,
+> `f0a0ff53...`, assembly 4.403.464 byte;
+> asm/link identik, `SHA256SUMS` cocok).
+> [docs/FASE_100.md](docs/FASE_100.md) dihitung ulang:
+> 68 selesai sebagian, 25 belum, 7 butuh perangkat.
+> Belum push/CI/unggah.
 
 ### Penyempurnaan batch 1-4 (2.1.0, dirilis 2026-12-22)
 
@@ -306,8 +381,7 @@ tanpa array-tabel/string multi-baris/tabel inline/
 tanggal/inf-nan; String tetap berakhir NUL (data ber-NUL
 lewat `stdlib::bytes`); server gzip/TLS bergantung
 libz/libssl sistem, panggilan nilai fn 8 argumen masih
-rusak, escape `\u{1b}`/`\x1b` literal String belum jadi
-byte ESC, const antar-modul belum bisa diimpor; TUI
+rusak, const antar-modul belum bisa diimpor; TUI
 karakter lebar ganda/gabungan bisa bergeser, SDL dasar
 saja (belum tekstur/font/audio/GPU, butuh libSDL2,
 terbukti headless dummy); target non-Linux subset dan
@@ -449,6 +523,7 @@ error[E0102]: diduga ';' untuk menutup 'let', ditemukan 'let'
 
 - [Roadmap murni + universal](docs/ROADMAP.md)
 - [100 fase sisa](docs/FASE_100.md)
+- [Situs: komponen, i18n, aksesibilitas, pencarian](docs/SITUS.md)
 - [Web API: GraphQL/OpenAPI/Redis/PostgreSQL/MySQL](docs/WEB_API.md)
 - [Produksi: antrean/cache/email/webhook/metrik/migrasi](docs/PRODUKSI.md)
 - [Contoh toko nyata](examples/toko/README.md)

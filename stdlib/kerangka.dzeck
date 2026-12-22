@@ -521,11 +521,14 @@ pub fn alih(lokasi: String) -> String {
         tujuan = "/";
     }
     let body: String = "<!DOCTYPE html><html lang=\"id\"><head>"
-        + "<meta charset=\"utf-8\"><title>Mengalihkan</title>"
-        + "</head><body><p>Mengalihkan ke <a href=\""
+        + "<meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>Mengalihkan</title>"
+        + "</head><body><main id=\"konten\"><h1>Mengalihkan</h1>"
+        + "<p>Mengalihkan ke <a href=\""
         + escape_html(tujuan.clone()) + "\">"
         + escape_html(tujuan.clone())
-        + "</a>.</p></body></html>";
+        + "</a>.</p></main></body></html>";
     let header: Vec<String> = ["Location: " + tujuan];
     return respon_manual(302, "text/html; charset=utf-8", body,
         header);
@@ -540,19 +543,21 @@ pub fn galat500(pesan: String) -> String {
     return html(500, "<!DOCTYPE html><html lang=\"id\"><head>"
         + "<meta charset=\"utf-8\">"
         + "<title>500 — Kesalahan Server</title></head><body>"
-        + "<h1>500 — Kesalahan Server</h1><p>"
+        + "<main id=\"konten\"><h1>500 — Kesalahan Server</h1>"
+        + "<p role=\"alert\">"
         + escape_html(isi)
-        + "</p><p>Silakan coba lagi nanti.</p></body></html>");
+        + "</p><p>Silakan coba lagi nanti.</p></main>"
+        + "</body></html>");
 }
 
 fn galat404(path: String) -> String {
     return html(404, "<!DOCTYPE html><html lang=\"id\"><head>"
         + "<meta charset=\"utf-8\">"
         + "<title>404 — Halaman Tidak Ditemukan</title></head><body>"
-        + "<h1>404 — Halaman Tidak Ditemukan</h1>"
+        + "<main id=\"konten\"><h1>404 — Halaman Tidak Ditemukan</h1>"
         + "<p>Halaman <code>" + escape_html(path)
         + "</code> tidak ditemukan di server ini.</p>"
-        + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+        + "<p><a href=\"/\">Kembali ke beranda</a></p></main>"
         + "</body></html>");
 }
 
@@ -570,12 +575,12 @@ fn galat405(method: String, path: String,
     let body: String = "<!DOCTYPE html><html lang=\"id\"><head>"
         + "<meta charset=\"utf-8\">"
         + "<title>405 — Metode Tidak Diizinkan</title></head><body>"
-        + "<h1>405 — Metode Tidak Diizinkan</h1>"
+        + "<main id=\"konten\"><h1>405 — Metode Tidak Diizinkan</h1>"
         + "<p>Metode <code>" + escape_html(method)
         + "</code> tidak diizinkan untuk halaman <code>"
         + escape_html(path) + "</code>.</p>"
         + "<p>Metode yang diizinkan: <code>"
-        + escape_html(daftar.clone()) + "</code>.</p>"
+        + escape_html(daftar.clone()) + "</code>.</p></main>"
         + "</body></html>";
     let header: Vec<String> = ["Allow: " + daftar];
     return respon_manual(405, "text/html; charset=utf-8", body,
@@ -911,9 +916,11 @@ fn galat403_csrf(ctx: &Konteks) -> String {
     return html(403, "<!DOCTYPE html><html lang=\"id\"><head>"
         + "<meta charset=\"utf-8\">"
         + "<title>403 — Token CSRF Tidak Sah</title></head>"
-        + "<body><h1>403 — Token CSRF Tidak Sah</h1><p>"
+        + "<body><main id=\"konten\">"
+        + "<h1>403 — Token CSRF Tidak Sah</h1>"
+        + "<p role=\"alert\">"
         + escape_html(pesan)
-        + "</p></body></html>");
+        + "</p></main></body></html>");
 }
 
 /// Middleware CSRF untuk app.pakai(...): "" (lanjut)
