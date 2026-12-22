@@ -30,6 +30,17 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   panduan `docs/DEPLOY.md`. Jujur: hosting publik belum
   live; target Linux x86-64 glibc; tanpa isolasi container.
 - Installer memasang `bin/tunnel` + `bin/deploy`.
+- Image deploy `deploy/tunnel/Dockerfile` +
+  `deploy/deploy/Dockerfile` (pola registry: konteks akar
+  repo, rantai DZECK murni, baca `PORT`, healthcheck
+  `/status`, token wajib sebagai Secret). Platform deploy
+  cocok proxy HTTP HostKB (aplikasi di `/a/<app-id>/`);
+  tunnel butuh TCP langsung ke port koordinasi, proxy
+  HTTP saja tidak cukup. Panduan `docs/TUNNEL.md` +
+  `docs/DEPLOY.md`. Docker tidak tersedia di mesin
+  pengembangan: tahap build disimulasikan lokal persis
+  (rantai dari subset berkas Dockerfile) dan kedua server
+  dijalankan + di-curl `/status` 200.
 
 ## [Belum dirilis] — dev experience + streaming port-sama
 

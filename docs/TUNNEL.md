@@ -27,11 +27,38 @@ DZECK_TUNNEL_TOKEN=<token-panjang-acak> \
 #      PORT=<port platform>      (bila --port tidak diberi)
 ```
 
+Image Docker siap: `deploy/tunnel/Dockerfile` (konteks
+build akar repo, pola sama dengan registry):
+
+```sh
+docker build --platform=linux/amd64 \
+    -f deploy/tunnel/Dockerfile -t dzeck-tunnel .
+docker run --rm -e PORT=18097 -p 18097:18097 \
+    -e DZECK_TUNNEL_TOKEN=<token-panjang-acak> dzeck-tunnel
+```
+
+Di HostKB: layanan Docker, root akar repo, Dockerfile
+path `deploy/tunnel/Dockerfile`, HTTP port + env `PORT`
+sama (mis. 18097), `DZECK_TUNNEL_TOKEN` sebagai Secret.
+Tanpa token server menolak start. Tanpa volume (state di
+memori). Healthcheck `GET /status`.
+
+> **Peringatan HostKB/proxy HTTP:** satu port koordinasi
+> melayani request publik HTTP **dan** koneksi
+> kontrol/data klien yang berupa TCP polos
+> (`DZECK-TUNNEL/1 ...`), bukan HTTP. Proxy HTTP/HTTPS
+> HostKB akan menolak koneksi kontrol itu, jadi di HostKB
+> yang jalan hanya `GET /` + `/status`; tunnel
+> ujung-ke-ujung butuh akses TCP langsung ke port
+> koordinasi (host ber-IP publik/port TCP terbuka) sampai
+> protokol klien dibungkus WebSocket/TLS. Untuk preview
+> publik lewat HostKB hari ini pakai platform deploy
+> (`docs/DEPLOY.md`), bukan tunnel.
+
 Untuk URL publik sungguhan operator perlu:
 
-1. Host server ini di mesin ber-IP publik (pola
-   `deploy/` Docker/HostKB bisa dipakai: binary Linux
-   x86-64 glibc, baca `PORT`).
+1. Host server ini di mesin ber-IP publik dengan port
+   TCP koordinasi terbuka langsung ke klien.
 2. DNS wildcard `*.tunnel.contoh.dev` -> host itu.
 3. Proxy TLS di depan (sertifikat wildcard) yang
    meneruskan HTTP ke port koordinasi, lalu set

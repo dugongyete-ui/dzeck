@@ -36,14 +36,47 @@ DZECK_DEPLOY_REGISTRY=https://registry.contoh.dev \
 #      PORT=<port platform>
 ```
 
-Untuk URL publik sungguhan operator perlu host ber-IP
-publik + DNS wildcard `*.apps.contoh.dev` + proxy TLS
-di depan port platform (pola `deploy/` Docker/HostKB).
+Image Docker siap: `deploy/deploy/Dockerfile` (konteks
+build akar repo, pola sama dengan registry):
+
+```sh
+docker build --platform=linux/amd64 \
+    -f deploy/deploy/Dockerfile -t dzeck-deploy .
+docker run --rm -e PORT=18096 -p 18096:18096 \
+    -e DZECK_DEPLOY_TOKEN=<token-operator> \
+    -v dzeck-deploy-data:/data dzeck-deploy
+```
+
+Di HostKB: layanan Docker, root akar repo, Dockerfile
+path `deploy/deploy/Dockerfile`, HTTP port + env `PORT`
+sama (mis. 18096), `DZECK_DEPLOY_TOKEN` (atau
+`DZECK_DEPLOY_REGISTRY=https://<registry>`) sebagai
+Secret, `DZECK_DEPLOY_SKEMA=https`. Tanpa autentikasi
+platform menolak start. Healthcheck `GET /status`.
+Semua lalu lintas lewat satu port HTTP itu — API,
+`/status`, dan aplikasi diproksi dari port internal —
+jadi cocok dengan proxy HTTP/HTTPS HostKB. Dari proyek
+lokal:
+
+```sh
+DZECK_DEPLOY_SERVER=https://<host-layanan> \
+DZECK_DEPLOY_TOKEN=<token> dzeck deploy --produksi
+# aplikasi: https://<host-layanan>/a/<app-id>/
+```
+
+Untuk URL subdomain `<nama>-<hash>.<domain>` operator
+perlu host ber-IP publik + DNS wildcard
+`*.apps.contoh.dev` + proxy TLS di depan port platform.
 Tanpa DNS wildcard, routing cadangan path
-`/a/<app-id>/...` tetap jalan. Aplikasi yang sudah
-terdeploy dihidupkan lagi dari folder data saat platform
-restart (produksi + pratinjau), jadi pasang volume
-persisten ke folder data.
+`/a/<app-id>/...` tetap jalan (terbukti lokal: deploy
+contoh chat lalu `GET /a/<app-id>/` 200). URL subdomain
+yang tercetak klien hanya benar bila domain+wildcard
+diatur; di HostKB pakai URL path `/a/...`. Aplikasi yang
+sudah terdeploy dihidupkan lagi dari folder data saat
+platform restart (produksi + pratinjau), jadi pasang
+volume persisten ke `/data` — tanpa itu semua aplikasi
+hilang setiap redeploy (volume HostKB belum terbukti
+persisten; registry pernah kehilangan DB saat redeploy).
 
 ## Deploy dari proyek
 

@@ -10,6 +10,8 @@ platform dan bind `0.0.0.0`. Image wajib Linux x86-64 glibc
 |---|---|---|---|
 | Registry | `deploy/registry/Dockerfile` | persisten ke `/data` | — (`PORT` dari platform) |
 | Playground | `deploy/playground/Dockerfile` | tidak perlu | — (`PORT` dari platform) |
+| Tunnel | `deploy/tunnel/Dockerfile` | tidak perlu | Secret `DZECK_TUNNEL_TOKEN` |
+| Deploy | `deploy/deploy/Dockerfile` | persisten ke `/data` | Secret `DZECK_DEPLOY_TOKEN` (atau `DZECK_DEPLOY_REGISTRY`) |
 
 ## 1. Hubungkan GitHub
 
@@ -72,3 +74,39 @@ Sama seperti registry, bedanya:
   sudah dibuktikan lokal: registry `PORT=18099` menjawab
   `GET /` 200 di `0.0.0.0`, playground `PORT=18098`
   `/healthz` ok dan `6*7=42`.
+
+## 6. Layanan tunnel + deploy (HostKB/Docker)
+
+Setting sama seperti registry/playground di HostKB:
+repository `dugongyete-ui/dzeck` branch `main`, root
+directory akar repo, tier Small Free, HTTP port = env
+`PORT` yang sama.
+
+- **dzeck-deploy** (tujuan: preview/hosting publik website
+  DZECK seperti Vercel): Dockerfile path
+  `deploy/deploy/Dockerfile`, HTTP port + `PORT=18096`,
+  Secret `DZECK_DEPLOY_TOKEN=<token panjang acak>`,
+  `DZECK_DEPLOY_SKEMA=https`. Cek `GET /status` →
+  `{"ok":true,"layanan":"deploy-dzeck",...}`, lalu dari
+  proyek lokal `DZECK_DEPLOY_SERVER=https://<host>`
+  `DZECK_DEPLOY_TOKEN=<token> dzeck deploy --produksi`;
+  aplikasi dibuka di `https://<host>/a/<app-id>/`.
+  Volume ke `/data` bila platform menyediakan; tanpa
+  volume persisten aplikasi hilang saat redeploy.
+- **dzeck-tunnel**: Dockerfile path
+  `deploy/tunnel/Dockerfile`, HTTP port + `PORT=18097`,
+  Secret `DZECK_TUNNEL_TOKEN=<token panjang acak>`. Cek
+  `GET /status` → `{"ok":true,"layanan":"tunnel-dzeck",...}`.
+  **Batas jujur:** klien tunnel butuh TCP polos langsung
+  ke port koordinasi; proxy HTTP/HTTPS HostKB menolaknya,
+  jadi tunnel ujung-ke-ujung belum bisa lewat HostKB —
+  layanan ini baru membuktikan server hidup. Untuk
+  preview publik pakai dzeck-deploy di atas.
+
+Kedua image belum terverifikasi Docker sungguhan (Docker
+tidak tersedia di mesin pengembangan); tahap build
+disimulasikan lokal persis dari subset berkas Dockerfile
+(rantai DZECK dari bibit), kedua server dijalankan dengan
+`PORT` + token dan `GET /status` menjawab 200, tanpa token
+keduanya menolak start exit 1, dan deploy contoh chat ke
+platform lokal lalu `GET /a/<app-id>/` menjawab 200.
