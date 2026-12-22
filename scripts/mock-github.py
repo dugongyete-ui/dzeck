@@ -28,7 +28,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
 
-CLIENT_ID = "client-uji-dzeck"
+CLIENT_ID = ("client-uji-dzeck", "Ov23li2bhMIXkNUsZrxY")
 DEVICE_CODE = "device-code-uji"
 USER_CODE = "WDJB-MJHT"
 TOKEN_BAIK = "gho_token_uji_1234567890"
@@ -85,7 +85,7 @@ class Penangan(BaseHTTPRequestHandler):
             self.headers.get("Content-Type", "")))
         form = self.baca_form()
         if self.path == "/login/device/code":
-            if form.get("client_id") != CLIENT_ID:
+            if form.get("client_id") not in CLIENT_ID:
                 self.kirim_json(400, {"error": "invalid_client",
                                       "error_description": "client_id salah"})
                 return
@@ -102,7 +102,7 @@ class Penangan(BaseHTTPRequestHandler):
             })
             return
         if self.path == "/login/oauth/access_token":
-            if (form.get("client_id") != CLIENT_ID
+            if (form.get("client_id") not in CLIENT_ID
                     or form.get("device_code") != DEVICE_CODE
                     or form.get("grant_type")
                     != "urn:ietf:params:oauth:grant-type:device_code"):

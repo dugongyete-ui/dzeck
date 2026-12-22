@@ -104,16 +104,14 @@ while [ $i -lt 40 ]; do
 done
 catat "registry hidup di $URL (API GitHub -> mock)" $ok
 
-# --- 3. Tanpa client id harus gagal jelas -----------------------------
+# --- 3. Tanpa env: Client ID resmi tertanam dipakai -------------------
 if HOME="$TMP/home" DZECK_GITHUB_OAUTH_BASE="$MOCK" \
-        "$PKG" login-github "$URL" >"$TMP/tanpa-client.log" 2>&1; then
-    catat "login-github tanpa DZECK_GITHUB_CLIENT_ID -> gagal" 1
-    cat "$TMP/tanpa-client.log"
-elif grep -q 'DZECK_GITHUB_CLIENT_ID belum diisi' \
-        "$TMP/tanpa-client.log"; then
-    catat "login-github tanpa DZECK_GITHUB_CLIENT_ID -> gagal jelas" 0
+        timeout 60 "$PKG" login-github "$URL" \
+        >"$TMP/tanpa-client.log" 2>&1 && \
+        grep -q 'user_code\|kode' "$TMP/tanpa-client.log"; then
+    catat "login-github tanpa env memakai Client ID resmi tertanam" 0
 else
-    catat "login-github tanpa DZECK_GITHUB_CLIENT_ID -> gagal jelas" 1
+    catat "login-github tanpa env memakai Client ID resmi tertanam" 1
     cat "$TMP/tanpa-client.log"
 fi
 
