@@ -1,0 +1,353 @@
+// stdlib/global.dzeck — state global aman-thread (subset):
+// peta String -> i64 dengan mutex pthread sendiri, murni DZECK
+// di atas FFI (pola sama seperti stdlib::saluran). DZECK belum
+// punya global mut, jadi state bersama antar-thread (mis.
+// handler server::layani yang berjalan serentak, atau thread
+// pekerja) disimpan di blok heap dan dipegang lewat handle i64:
+//
+//     use stdlib::global;
+//     fn pekerja(g: i64) -> i64 {
+//         let mut i: i64 = 0;
+//         while i < 1000 {
+//             global::tambah(g, "permintaan", 1);
+//             i = i + 1;
+//         }
+//         return 1;
+//     }
+//     fn main() {
+//         let g: i64 = global::buat();
+//         let t1: i64 = thread_spawn(pekerja, g);
+//         let t2: i64 = thread_spawn(pekerja, g);
+//         thread_join(t1);
+//         thread_join(t2);
+//         println(global::ambil(g, "permintaan")); // 2000 persis
+//         global::bebas(g);
+//     }
+//
+// Semua operasi mengunci mutex yang sama selama membaca/
+// mengubah peta, jadi tambah() atomik: tidak ada increment
+// yang hilang walau banyak thread menambah kunci yang sama.
+// Handle i64 cocok diteruskan sebagai argumen tunggal
+// thread_spawn dan disimpan di blok konfigurasi server.
+//
+// API: buat/bebas, atur (set), ambil (0 bila tidak ada),
+// ambil_opt (Option, membedakan "tidak ada" dari nilai 0),
+// ada, tambah (atomik, mengembalikan nilai baru; kunci baru
+// mulai dari 0), hapus, jumlah_kunci, kosongkan.
+//
+// Batas jujur:
+// - Nilai hanya i64, kunci String berakhir NUL (byte sesudah
+//   NUL pertama tidak ikut). Bukan peta generik: tidak ada
+//   String/struct/Vec sebagai nilai, tidak ada iterasi kunci,
+//   tidak ada urutan (pencarian linear O(n) per operasi —
+//   cukup untuk counter/flag/konfigurasi kecil, bukan cache
+//   besar; untuk itu pakai stdlib::peta di satu thread atau
+//   database).
+// - Satu mutex untuk seluruh peta: operasi panjang tidak ada
+//   di sini, tetapi kontensi tetap mungkin pada beban ekstrem.
+// - bebas() hanya sesudah semua thread pemakai selesai
+//   (join). Memakai handle sesudah bebas / bebas dua kali =
+//   perilaku tak terdefinisi. Handle 0 (buat gagal alokasi)
+//   aman: atur/tambah false/0, ambil 0, ada false.
+// - Ukuran pthread_mutex_t 40 byte adalah ukuran glibc
+//   x86-64; terbukti di Linux x86-64 glibc, sama seperti
+//   saluran/server.
+
+extern "C" {
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    fn strlen(s: String) -> i64;
+    fn strdup(s: *mut i64) -> String;
+    // strncpy menyalin byte kunci ke buffer milik peta; tipe
+    // kembali sengaja fn seperti antrean/session, hasilnya
+    // tidak dipakai.
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    // Cast *mut i64 <-> i64 tanpa operator cast (pola saluran).
+    fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64) -> i64;
+    fn wmemmove(dst: i64, src: i64, n: i64) -> *mut i64;
+    fn pthread_mutex_init(m: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_mutex_lock(m: *mut i64) -> i32;
+    fn pthread_mutex_unlock(m: *mut i64) -> i32;
+    fn pthread_mutex_destroy(m: *mut i64) -> i32;
+}
+
+// Tata letak header (byte): 0 mutex (40), 48 kapasitas entri,
+// 56 jumlah entri, 64 alamat array entri. Header 80 byte.
+// Entri 16 byte: 0 alamat salinan kunci (buffer heap sendiri),
+// 8 nilai i64. Array entri terpisah supaya tumbuh tidak
+// memindahkan mutex yang sedang terkunci.
+
+fn global_ptr(alamat: i64) -> *mut i64 {
+    return wmemmove(alamat, 0, 0);
+}
+
+fn global_alamat(p: *mut i64) -> i64 {
+    return wmemcpy(p, null, 0);
+}
+
+fn global_baca(g: i64, offset: i64) -> i64 {
+    let p: *mut i64 = global_ptr(g + offset);
+    return *p;
+}
+
+fn global_tulis(g: i64, offset: i64, nilai: i64) {
+    let p: *mut i64 = global_ptr(g + offset);
+    *p = nilai;
+}
+
+fn global_kunci(g: i64) {
+    pthread_mutex_lock(global_ptr(g));
+}
+
+fn global_buka(g: i64) {
+    pthread_mutex_unlock(global_ptr(g));
+}
+
+// Indeks entri kunci, -1 bila tidak ada. Wajib mutex terkunci.
+fn global_cari(g: i64, kunci: String) -> i64 {
+    let entri: i64 = global_baca(g, 64);
+    let jumlah: i64 = global_baca(g, 56);
+    let mut i: i64 = 0;
+    while i < jumlah {
+        let alamat_kunci: i64 = global_baca(entri, i * 16);
+        if strdup(global_ptr(alamat_kunci)) == kunci.clone() {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Salin kunci ke buffer heap baru (NUL dari calloc). 0 = gagal.
+fn global_salin_kunci(kunci: String) -> i64 {
+    let panjang: i64 = strlen(kunci.clone());
+    let buf: *mut i64 = calloc(panjang + 1, 1);
+    if buf == null {
+        return 0;
+    }
+    strncpy(buf, kunci, panjang);
+    return global_alamat(buf);
+}
+
+// Pastikan ruang untuk satu entri lagi. Mutex terkunci.
+fn global_tumbuh(g: i64) -> bool {
+    let jumlah: i64 = global_baca(g, 56);
+    let kapasitas: i64 = global_baca(g, 48);
+    if jumlah < kapasitas {
+        return true;
+    }
+    let mut baru_kap: i64 = kapasitas * 2;
+    if baru_kap < 16 {
+        baru_kap = 16;
+    }
+    let baru: *mut i64 = calloc(baru_kap, 16);
+    if baru == null {
+        return false;
+    }
+    let baru_alamat: i64 = global_alamat(baru);
+    let lama: i64 = global_baca(g, 64);
+    let mut i: i64 = 0;
+    while i < jumlah {
+        global_tulis(baru_alamat, i * 16,
+            global_baca(lama, i * 16));
+        global_tulis(baru_alamat, i * 16 + 8,
+            global_baca(lama, i * 16 + 8));
+        i = i + 1;
+    }
+    if lama != 0 {
+        free(global_ptr(lama));
+    }
+    global_tulis(g, 64, baru_alamat);
+    global_tulis(g, 48, baru_kap);
+    return true;
+}
+
+// Sisipkan/perbarui tanpa mengunci (pemanggil sudah mengunci).
+// Mengembalikan nilai akhir, atau 0 + *ok=false bila alokasi
+// gagal (peta tidak berubah).
+fn global_atur_dalam(g: i64, kunci: String, nilai: i64,
+        tambah_delta: bool, delta: i64) -> i64 {
+    let idx: i64 = global_cari(g, kunci.clone());
+    let entri: i64 = global_baca(g, 64);
+    if idx >= 0 {
+        let mut akhir: i64 = nilai;
+        if tambah_delta {
+            akhir = global_baca(entri, idx * 16 + 8) + delta;
+        }
+        global_tulis(entri, idx * 16 + 8, akhir);
+        return akhir;
+    }
+    if !global_tumbuh(g) {
+        return 0;
+    }
+    let salinan: i64 = global_salin_kunci(kunci);
+    if salinan == 0 {
+        return 0;
+    }
+    let jumlah: i64 = global_baca(g, 56);
+    let entri_baru: i64 = global_baca(g, 64);
+    global_tulis(entri_baru, jumlah * 16, salinan);
+    let mut akhir: i64 = nilai;
+    if tambah_delta {
+        akhir = delta;
+    }
+    global_tulis(entri_baru, jumlah * 16 + 8, akhir);
+    global_tulis(g, 56, jumlah + 1);
+    return akhir;
+}
+
+// Buat state global baru. Handle i64, 0 bila alokasi gagal.
+pub fn buat() -> i64 {
+    let header: *mut i64 = calloc(10, 8);
+    if header == null {
+        return 0;
+    }
+    if pthread_mutex_init(header, null) != 0 {
+        free(header);
+        return 0;
+    }
+    return global_alamat(header);
+}
+
+// Atur kunci = nilai (buat bila belum ada). false bila handle
+// tidak sah atau alokasi gagal.
+pub fn atur(g: i64, kunci: String, nilai: i64) -> bool {
+    if g == 0 {
+        return false;
+    }
+    global_kunci(g);
+    let sebelum: i64 = global_baca(g, 56);
+    global_atur_dalam(g, kunci.clone(), nilai, false, 0);
+    // Sukses bila kunci kini ada (baru tersisip atau lama).
+    let ok: bool = global_cari(g, kunci) >= 0
+        || global_baca(g, 56) > sebelum;
+    global_buka(g);
+    return ok;
+}
+
+// Tambah delta ke kunci secara atomik (kunci baru mulai 0),
+// kembalikan nilai baru. Inilah counter aman-thread: N thread
+// x M tambah(g, "x", 1) selalu menghasilkan tepat N*M.
+pub fn tambah(g: i64, kunci: String, delta: i64) -> i64 {
+    if g == 0 {
+        return 0;
+    }
+    global_kunci(g);
+    let akhir: i64 = global_atur_dalam(g, kunci, 0, true, delta);
+    global_buka(g);
+    return akhir;
+}
+
+// Nilai kunci; 0 bila tidak ada / handle tidak sah. Pakai
+// ambil_opt bila 0 tersimpan harus dibedakan dari tidak ada.
+pub fn ambil(g: i64, kunci: String) -> i64 {
+    if g == 0 {
+        return 0;
+    }
+    global_kunci(g);
+    let idx: i64 = global_cari(g, kunci);
+    let mut nilai: i64 = 0;
+    if idx >= 0 {
+        nilai = global_baca(global_baca(g, 64), idx * 16 + 8);
+    }
+    global_buka(g);
+    return nilai;
+}
+
+// Seperti ambil, None bila kunci tidak ada.
+pub fn ambil_opt(g: i64, kunci: String) -> Option<i64> {
+    if g == 0 {
+        return Option::None;
+    }
+    global_kunci(g);
+    let idx: i64 = global_cari(g, kunci);
+    let mut hasil: Option<i64> = Option::None;
+    if idx >= 0 {
+        hasil = Option::Some(
+            global_baca(global_baca(g, 64), idx * 16 + 8));
+    }
+    global_buka(g);
+    return hasil;
+}
+
+// true bila kunci ada.
+pub fn ada(g: i64, kunci: String) -> bool {
+    if g == 0 {
+        return false;
+    }
+    global_kunci(g);
+    let ketemu: bool = global_cari(g, kunci) >= 0;
+    global_buka(g);
+    return ketemu;
+}
+
+// Hapus kunci. true bila tadinya ada.
+pub fn hapus(g: i64, kunci: String) -> bool {
+    if g == 0 {
+        return false;
+    }
+    global_kunci(g);
+    let idx: i64 = global_cari(g, kunci);
+    let mut ok: bool = false;
+    if idx >= 0 {
+        let entri: i64 = global_baca(g, 64);
+        let jumlah: i64 = global_baca(g, 56);
+        free(global_ptr(global_baca(entri, idx * 16)));
+        // Geser entri sesudahnya menutup lubang.
+        let mut i: i64 = idx;
+        while i + 1 < jumlah {
+            global_tulis(entri, i * 16,
+                global_baca(entri, (i + 1) * 16));
+            global_tulis(entri, i * 16 + 8,
+                global_baca(entri, (i + 1) * 16 + 8));
+            i = i + 1;
+        }
+        global_tulis(g, 56, jumlah - 1);
+        ok = true;
+    }
+    global_buka(g);
+    return ok;
+}
+
+// Jumlah kunci saat ini.
+pub fn jumlah_kunci(g: i64) -> i64 {
+    if g == 0 {
+        return 0;
+    }
+    global_kunci(g);
+    let n: i64 = global_baca(g, 56);
+    global_buka(g);
+    return n;
+}
+
+// Hapus semua kunci (handle tetap bisa dipakai).
+pub fn kosongkan(g: i64) {
+    if g == 0 {
+        return;
+    }
+    global_kunci(g);
+    let entri: i64 = global_baca(g, 64);
+    let jumlah: i64 = global_baca(g, 56);
+    let mut i: i64 = 0;
+    while i < jumlah {
+        free(global_ptr(global_baca(entri, i * 16)));
+        i = i + 1;
+    }
+    global_tulis(g, 56, 0);
+    global_buka(g);
+}
+
+// Bebaskan state. Hanya sesudah semua thread pemakai join.
+pub fn bebas(g: i64) {
+    if g == 0 {
+        return;
+    }
+    kosongkan(g);
+    let entri: i64 = global_baca(g, 64);
+    if entri != 0 {
+        free(global_ptr(entri));
+    }
+    pthread_mutex_destroy(global_ptr(g));
+    free(global_ptr(g));
+}

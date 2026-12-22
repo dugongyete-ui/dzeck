@@ -1,8 +1,10 @@
 #!/bin/sh
 # Tes template siap pakai DZECK (templates/): website, blog,
-# toko dibangun rantai DZECK tanpa cc lalu dibuktikan jalan
-# lokal lewat curl (halaman, API JSON, form+CSRF, keranjang
-# cookie); game-ular, game-2d, dan gui-audio dibuktikan
+# toko, booking dibangun rantai DZECK tanpa cc lalu
+# dibuktikan jalan lokal lewat curl (halaman, API JSON,
+# form+CSRF, keranjang cookie; booking: reservasi SQLite,
+# slot bentrok 409, cek/batal, API admin Bearer, health/
+# metrics); game-ular, game-2d, dan gui-audio dibuktikan
 # lewat --uji dan
 # --demo (game-2d headless SDL_VIDEODRIVER=dummy; bila
 # libSDL2 tidak ada, jalur logika-saja yang dicatat jujur).
@@ -10,7 +12,7 @@
 # bisa dibangun dengan rantai yang diarahkan ke repo ini,
 # dan README tiap template + docs/MULAI.md ada.
 #
-# Port bisa dioverride: TEMPLATE_PORT (dasar, +0/+1/+2).
+# Port bisa dioverride: TEMPLATE_PORT (dasar, +0..+4).
 # Keluar non-nol bila ada satu pun yang gagal.
 set -u
 
@@ -72,7 +74,7 @@ token_csrf() {
 }
 
 # --- 0. Berkas template + panduan ada --------------------------------
-for t in website blog toko game-ular game-2d gui-audio; do
+for t in website blog toko booking game-ular game-2d gui-audio; do
     if [ -f "templates/$t/main.dzeck" ] \
         && [ -f "templates/$t/README.md" ] \
         && grep -q "rantai-dzeck.sh" "templates/$t/README.md"; then
@@ -83,14 +85,18 @@ for t in website blog toko game-ular game-2d gui-audio; do
 done
 if [ -f templates/README.md ] && [ -f docs/MULAI.md ] \
     && grep -q "templates/website" docs/MULAI.md \
-    && grep -q "game-ular" docs/MULAI.md; then
-    catat "berkas: templates/README.md + docs/MULAI.md" 0
+    && grep -q "game-ular" docs/MULAI.md \
+    && grep -q "booking" templates/README.md \
+    && [ -f docs/PANDUAN_PRODUKSI.md ] \
+    && grep -q "BOOKING_ADMIN_TOKEN" docs/PANDUAN_PRODUKSI.md \
+    && grep -q "healthz" docs/PANDUAN_PRODUKSI.md; then
+    catat "berkas: templates/README + MULAI + PANDUAN_PRODUKSI" 0
 else
-    catat "berkas: templates/README.md + docs/MULAI.md" 1
+    catat "berkas: templates/README + MULAI + PANDUAN_PRODUKSI" 1
 fi
 
 # --- 1. Semua template terbangun rantai DZECK -------------------------
-for t in website blog toko game-ular game-2d gui-audio; do
+for t in website blog toko booking game-ular game-2d gui-audio; do
     if bangun "templates/$t/main.dzeck" "$TMP/$t" \
             >"$TMP/$t.build.log" 2>&1; then
         catat "bangun: templates/$t" 0
@@ -201,6 +207,110 @@ else
     catat "toko: server mulai" 1
     henti_server
 fi
+
+# --- 4b. Booking: reservasi SQLite + bentrok + admin + health --------
+PORT=$((PORT_DASAR + 4))
+DASAR="http://127.0.0.1:$PORT"
+JAR="$TMP/booking.jar"
+BOOKING_DB="$TMP/booking.db"
+BOOKING_ADMIN_TOKEN="token-uji-template"
+export BOOKING_DB BOOKING_ADMIN_TOKEN
+if mulai_server "$TMP/booking" "$PORT"; then
+    curl -sf "$DASAR/" -c "$JAR" >"$TMP/booking-beranda.html"
+    grep -q "Potong Rambut" "$TMP/booking-beranda.html" \
+        && grep -q "Rp75.000" "$TMP/booking-beranda.html" \
+        && grep -q 'name="_csrf"' "$TMP/booking-beranda.html"
+    catat "booking: GET / layanan + harga + form CSRF" $?
+    TOKEN="$(token_csrf "$DASAR/" "$JAR")"
+    curl -sf -b "$JAR" -c "$JAR" -o /dev/null \
+        -D "$TMP/booking-302.txt" \
+        --data-urlencode "_csrf=$TOKEN" \
+        -d "layanan_id=1&nama=Budi+Santoso&telepon=081234567890&tanggal=2027-01-10&jam=09:00" \
+        "$DASAR/booking"
+    grep -qi "^HTTP/1.1 302" "$TMP/booking-302.txt" \
+        && grep -qi "^Location: /sukses?kode=BK-" \
+            "$TMP/booking-302.txt"
+    catat "booking: POST /booking alih 302 ke /sukses?kode=BK-" $?
+    KODE="$(sed -n 's/^[Ll]ocation: \/sukses?kode=//p' \
+        "$TMP/booking-302.txt" | tr -d '\r' | head -n 1)"
+    curl -sf "$DASAR/sukses?kode=$KODE" \
+        | grep -q "Reservasi Tercatat"
+    catat "booking: GET /sukses bukti reservasi" $?
+    KODE_HTTP="$(curl -s -o /dev/null -w '%{http_code}' \
+        -b "$JAR" -c "$JAR" \
+        --data-urlencode "_csrf=$TOKEN" \
+        -d "layanan_id=1&nama=Ani&telepon=081234567891&tanggal=2027-01-10&jam=09:00" \
+        "$DASAR/booking")"
+    [ "$KODE_HTTP" = "409" ]
+    catat "booking: slot sama ditolak 409" $?
+    KODE_HTTP="$(curl -s -o /dev/null -w '%{http_code}' \
+        -d "layanan_id=1&nama=X&telepon=081234567890&tanggal=2027-01-10&jam=10:00" \
+        "$DASAR/booking")"
+    [ "$KODE_HTTP" = "403" ]
+    catat "booking: POST /booking tanpa token CSRF 403" $?
+    curl -sf "$DASAR/api/layanan" >"$TMP/booking-api.json"
+    grep -q '"nama":"Potong Rambut","harga":75000' \
+        "$TMP/booking-api.json"
+    catat "booking: GET /api/layanan JSON" $?
+    curl -sf "$DASAR/api/reservasi?kode=$KODE" \
+        >"$TMP/booking-reservasi.json"
+    grep -q '"status":"menunggu"' "$TMP/booking-reservasi.json" \
+        && grep -q '"nama":"Budi Santoso"' \
+            "$TMP/booking-reservasi.json"
+    catat "booking: GET /api/reservasi status menunggu" $?
+    KODE_HTTP="$(curl -s -o /dev/null -w '%{http_code}' \
+        "$DASAR/api/admin/reservasi")"
+    [ "$KODE_HTTP" = "401" ]
+    catat "booking: API admin tanpa Bearer 401" $?
+    curl -sf -H "Authorization: Bearer token-uji-template" \
+        -d "id=1&status=dikonfirmasi" \
+        "$DASAR/api/admin/status" >"$TMP/booking-status.json"
+    grep -q '"status":"dikonfirmasi"' \
+        "$TMP/booking-status.json"
+    catat "booking: admin ubah status dikonfirmasi" $?
+    curl -sf "$DASAR/healthz" | grep -q '"status":"sehat"'
+    catat "booking: GET /healthz sehat" $?
+    curl -sf "$DASAR/metrics" \
+        | grep -q "^booking_reservasi_total 1$"
+    catat "booking: GET /metrics reservasi_total 1" $?
+    curl -sf -b "$JAR" -c "$JAR" "$DASAR/cek?kode=$KODE" \
+        >"$TMP/booking-cek.html"
+    grep -q "dikonfirmasi" "$TMP/booking-cek.html"
+    catat "booking: GET /cek menampilkan status" $?
+    TOKEN="$(token_csrf "$DASAR/cek?kode=$KODE" "$JAR")"
+    KODE_HTTP="$(curl -s -o /dev/null -w '%{http_code}' \
+        -b "$JAR" -c "$JAR" \
+        --data-urlencode "_csrf=$TOKEN" \
+        -d "kode=$KODE&telepon=089999999999" "$DASAR/batal")"
+    [ "$KODE_HTTP" = "403" ]
+    catat "booking: batal telepon salah 403" $?
+    curl -sf -b "$JAR" -c "$JAR" -o /dev/null \
+        --data-urlencode "_csrf=$TOKEN" \
+        -d "kode=$KODE&telepon=081234567890" "$DASAR/batal"
+    curl -sf "$DASAR/api/reservasi?kode=$KODE" \
+        | grep -q '"status":"batal"'
+    catat "booking: batal telepon cocok, status batal" $?
+    KODE_HTTP="$(curl -s -o /dev/null -w '%{http_code}' \
+        -H "Authorization: Bearer token-uji-template" \
+        -d "id=1&status=selesai" "$DASAR/api/admin/status")"
+    [ "$KODE_HTTP" = "409" ]
+    catat "booking: status akhir batal tidak bisa diubah 409" $?
+    henti_server
+    # Restart: reservasi persisten di SQLite yang sama.
+    if mulai_server "$TMP/booking" "$PORT"; then
+        curl -sf "$DASAR/api/reservasi?kode=$KODE" \
+            | grep -q '"status":"batal"'
+        catat "booking: sesudah restart reservasi tetap ada" $?
+        henti_server
+    else
+        catat "booking: sesudah restart reservasi tetap ada" 1
+        henti_server
+    fi
+else
+    catat "booking: server mulai" 1
+    henti_server
+fi
+unset BOOKING_DB BOOKING_ADMIN_TOKEN
 
 # --- 5. Game ular: --uji + --demo --------------------------------------
 "$TMP/game-ular" --uji >"$TMP/ular-uji.txt" 2>&1

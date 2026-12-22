@@ -20,6 +20,14 @@
 //   kerangka dev    <dir_situs> <port>
 //       bangun, jalankan server, pantau app/** + main.dzeck;
 //       berubah -> bangun ulang, bunuh server lama, jalankan baru.
+//       Mencetak "Preview: http://localhost:<port>" yang jelas
+//       dan menyalakan hot reload browser: server anak diberi
+//       env DZECK_DEV=1 + DZECK_DEV_VERSI=<nomor bangun>, rute
+//       hasil buat menyisipkan skrip EventSource
+//       /__dzeck_reload ke halaman HTML (kerangka::dev_sisip /
+//       dev_respons_reload), dan sesudah bangun ulang versi
+//       berubah sehingga browser me-reload dirinya. Tanpa env
+//       itu (bangun/produksi) tidak ada sisipan/endpoint.
 //
 // Konvensi halaman: berkas app/**.dzeck mendefinisikan
 //   pub fn tangani(ctx: kerangka::Konteks) -> String
@@ -469,6 +477,13 @@ fn buat(dir_mentah: String) -> bool {
         + "// tangani membuat compiler me-rename metode app.tangani\n"
         + "// menjadi rute__tangani (E0201, terverifikasi).\n"
         + "pub fn tangani_request(request: String) -> String {\n"
+        + "    // Dev preview: endpoint SSE /__dzeck_reload hanya\n"
+        + "    // aktif bila env DZECK_DEV=1 (kerangka dev).\n"
+        + "    let reload: String =\n"
+        + "        kerangka::dev_respons_reload(request.clone());\n"
+        + "    if reload != \"\" {\n"
+        + "        return reload;\n"
+        + "    }\n"
         + "    let mut app: kerangka::Aplikasi = kerangka::baru();\n"
         // app.pakai(kerangka::middleware_log) tidak bisa: fungsi
         // modul sebagai nilai belum didukung compiler (E0208).
@@ -495,7 +510,8 @@ fn buat(dir_mentah: String) -> bool {
         }
         n = n + 1;
     }
-    keluar.push_str("    return app.tangani(request);\n}\n");
+    keluar.push_str("    // dev_sisip: skrip hot-reload hanya di mode dev.\n"
+        + "    return kerangka::dev_sisip(app.tangani(request));\n}\n");
     if !write_file(dir.clone() + "/rute.dzeck", keluar) {
         cetak("error: gagal menulis " + dir.clone() + "/rute.dzeck");
         return false;
@@ -577,8 +593,13 @@ fn tanda_tangan(dir: &String) -> String {
 }
 
 fn jalankan_server(binary: &String, port: &String, log: &String,
-        dir: &String) -> i64 {
-    let pid_teks: String = trim(run_command("PORT=" + kutip_shell(port.clone())
+        dir: &String, versi: i64) -> i64 {
+    // DZECK_DEV=1 + versi bangun: menyalakan sisipan skrip
+    // EventSource dan endpoint /__dzeck_reload di rute situs;
+    // versi naik tiap hot reload supaya browser tahu berubah.
+    let pid_teks: String = trim(run_command("DZECK_DEV=1 "
+        + "DZECK_DEV_VERSI=" + kutip_shell(to_string(versi))
+        + " PORT=" + kutip_shell(port.clone())
         + " " + kutip_shell(binary.clone()) + " " + kutip_shell(port.clone())
         + " >" + kutip_shell(log.clone()) + " 2>&1 </dev/null & echo $!"));
     let pid: i64 = parse_i64(pid_teks.clone()).unwrap_or(0);
@@ -626,9 +647,11 @@ fn dev(dir_mentah: String, port: String) {
         cetak("[dev] bangun awal gagal; perbaiki lalu jalankan lagi");
         exit(1);
     }
-    let mut pid: i64 = jalankan_server(&binary, &port, &log, &dir);
+    let mut pid: i64 = jalankan_server(&binary, &port, &log, &dir,
+        nomor);
     sleep_ms(300);
     if server_hidup(pid) {
+        cetak("Preview: http://localhost:" + port.clone());
         cetak("[dev] server jalan di http://127.0.0.1:" + port.clone()
             + " (pid " + to_string(pid) + "); pantau app/** + "
             + "main.dzeck, Ctrl-C untuk berhenti");
@@ -649,11 +672,14 @@ fn dev(dir_mentah: String, port: String) {
             if bangun(dir.clone(), binary_baru.clone()) {
                 bunuh_server(pid);
                 binary = binary_baru;
-                pid = jalankan_server(&binary, &port, &log, &dir);
+                pid = jalankan_server(&binary, &port, &log, &dir,
+                    nomor);
                 sleep_ms(300);
                 if server_hidup(pid) {
                     cetak("[dev] hot reload selesai; server baru pid "
                         + to_string(pid) + " di http://127.0.0.1:"
+                        + port.clone());
+                    cetak("Preview: http://localhost:"
                         + port.clone());
                 } else {
                     cetak("[dev] server baru gagal start; log: "
@@ -670,7 +696,7 @@ fn bantuan() {
     cetak("pakai:");
     cetak("  kerangka buat   <dir_situs>");
     cetak("  kerangka bangun <dir_situs> <binary>");
-    cetak("  kerangka dev    <dir_situs> <port>");
+    cetak("  kerangka dev    <dir_situs> <port>  (preview + hot reload browser)");
 }
 
 fn main() {

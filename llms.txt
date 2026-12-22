@@ -77,8 +77,8 @@ python_eval_arg/js_eval_arg(kode,arg) variabel arg; python_eval_json/
 js_eval_json/perl_eval_json; ruby_eval/php_eval (+_arg/_json, belum
 terbukti runtime: tidak ada interpreter ruby/php di VM pengembangan);
 runtime_eval(bahasa,kode); runtime_daftar();
-tools/frontend.dzeck python|js|c|go|rust|java|php|ruby|ts|kotlin|swift|dart
-in out.dzeck (subset 12 bahasa; alias typescript=ts).
+tools/frontend.dzeck python|js|c|go|rust|java|php|ruby|ts|kotlin|swift|dart|lua|csharp
+in out.dzeck (subset 14 bahasa; alias typescript=ts, cs/c#=csharp).
 thread_spawn(fn,arg) i64; thread_join(h); mutex_lock/unlock; sleep_ms; time_ms;
 assert(kondisi,pesan); panic(pesan);
 http_serve(port, handler) — handler fn(String)->String menerima request mentah;

@@ -1,0 +1,113 @@
+// Contoh dzeck-jalankan: closure, float, Map, generik.
+// Sintaksnya subset DZECK penuh; di interpreter Termux
+// float adalah fixed-point 6 digit desimal dan generik
+// berjalan dengan erasure tipe (tanpa cek bound).
+
+fn kuadrat(x: i64) -> i64 { return x * x; }
+
+fn terapkan(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x);
+}
+
+fn buat_penambah(n: i64) -> fn(i64) -> i64 {
+    return |x| x + n;
+}
+
+struct Kotak<T> { isi: T }
+impl<T> Kotak<T> {
+    fn ambil(self) -> T { return self.isi.clone(); }
+}
+
+enum Pilihan<T> { Ada(T), Kosong }
+
+fn identitas<T>(x: T) -> T { return x; }
+
+trait Sapa {
+    fn sapa(&self) -> i64;
+    fn tambah(&self, n: i64) -> i64;
+}
+struct Orang { umur: i64 }
+impl Sapa for Orang {
+    fn sapa(&self) -> i64 { return self.umur; }
+    fn tambah(&self, n: i64) -> i64 { return self.umur + n; }
+}
+struct Robot { baterai: i64 }
+impl Sapa for Robot {
+    fn sapa(&self) -> i64 { return self.baterai * 2; }
+    fn tambah(&self, n: i64) -> i64 { return self.baterai + n; }
+}
+fn tampil<T: Sapa>(x: T) -> i64 {
+    return x.sapa() + x.tambah(1);
+}
+
+fn main() {
+    // Closure: nilai, tangkapan, callback, kembalian.
+    let tambah: fn(i64) -> i64 = |x| x + 1;
+    println(tambah(41));
+    let basis: i64 = 100;
+    let geser: fn(i64) -> i64 = |x: i64| -> i64 {
+        return x + basis;
+    };
+    println(geser(23));
+    let kali: fn(i64, i64) -> i64 = |a, b| a * b + basis;
+    println(kali(6, 7));
+    println(terapkan(|x| x * x, 9));
+    println(terapkan(kuadrat, 7));
+    let tambah5: fn(i64) -> i64 = buat_penambah(5);
+    println(tambah5(37));
+    println(buat_penambah(1000)(23));
+    let f: fn(i64) -> i64 = kuadrat;
+    println(f(9));
+
+    // Float subset.
+    let d: f64 = 3.14 + 1.5e2 + 2.5f64;
+    println(d);
+    println(7.5 / 2.5);
+    println(2.5 * 4.0);
+    println(5.5 % 2.0);
+    println(9.75 - 0.25);
+    println(sqrt_f64(144.0));
+    println(pow_f64(2.0, 10.0));
+    println(parse_f64("2.5").unwrap_or(0.0));
+    if parse_f64("bukan-angka").is_none() {
+        println("parse gagal");
+    }
+    println("pi kira-kira " + to_string(3.14));
+    let mut bobot: Vec<f64> = [1.5, 2.5, 3.0];
+    bobot.push(0.5);
+    let mut total_bobot: f64 = 0.0;
+    for b in bobot { total_bobot += b; }
+    println(total_bobot);
+
+    // Map subset.
+    let mut skor: Map<String, i64> = Map::new();
+    skor.insert("Ani", 90);
+    skor.insert("Budi", 60);
+    skor.insert("Ani", 95);
+    println(skor.get("Ani").unwrap_or(0));
+    println(skor.len());
+    if skor.contains_key("Budi") { println("ada Budi"); }
+    skor.remove("Budi");
+    println(skor.len());
+    println(skor.get("Budi").unwrap_or(-1));
+    if skor.is_empty() {
+        println("kosong");
+    } else {
+        println("tidak kosong");
+    }
+
+    // Generik subset (erasure di interpreter).
+    println(identitas(42));
+    println(identitas("DZECK"));
+    let hadiah: Kotak<String> = Kotak { isi: "Trofi" };
+    println(hadiah.ambil());
+    let angka_kotak: Kotak<i64> = Kotak { isi: 123 };
+    println(angka_kotak.isi);
+    let pilihan: Pilihan<i64> = Pilihan::Ada(7);
+    println(match pilihan {
+        Pilihan::Ada(n) => n + 1,
+        Pilihan::Kosong => 0,
+    });
+    println(tampil(Orang { umur: 41 }));
+    println(tampil(Robot { baterai: 10 }));
+}

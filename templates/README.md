@@ -9,12 +9,15 @@ dan dibuktikan jalan oleh `scripts/template-test.sh`.
 | [`website/`](website/) | halaman + API JSON + form (CSRF) | `./website 8080` lalu buka http://127.0.0.1:8080/ |
 | [`blog/`](blog/) | daftar artikel + detail `/artikel/[slug]` + API | `./blog 8080` |
 | [`toko/`](toko/) | produk + keranjang cookie + total + API | `./toko 8080` |
+| [`booking/`](booking/) | SaaS mini reservasi: layanan + booking SQLite + kode/status/batal + API admin + health/metrics | `BOOKING_ADMIN_TOKEN=... ./booking 8080` |
 | [`game-ular/`](game-ular/) | game ular terminal (TUI) | `./game-ular` (`--demo`/`--uji` tanpa terminal) |
 | [`game-2d/`](game-2d/) | paddle + bola + skor di jendela SDL2 | `./game-2d` (`--demo` headless, `--uji` tanpa SDL) |
 | [`gui-audio/`](gui-audio/) | jendela SDL2 + teks HUD + bunyi sintesis | `./gui-audio` (`--demo` headless, `--uji` tanpa SDL) |
 
 Panduan orang awam dari nol (install, website pertama, game
-pertama): [`docs/MULAI.md`](../docs/MULAI.md).
+pertama): [`docs/MULAI.md`](../docs/MULAI.md). Membawa
+template ke produksi (HTTPS, rahasia, backup, pantau):
+[`docs/PANDUAN_PRODUKSI.md`](../docs/PANDUAN_PRODUKSI.md).
 
 Cara bangun yang sama untuk semua template, dari akar repo:
 

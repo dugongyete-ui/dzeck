@@ -1,0 +1,357 @@
+// ChatGPT sederhana 100% DZECK: UI chat gelap + API JSON,
+// jawaban dibuat lokal oleh aturan DZECK di berkas ini.
+// BUKAN model AI: tidak memanggil OpenAI/internet, tidak
+// butuh API key. Nama "chatgpt" hanya meniru bentuk UI-nya.
+//
+// Bangun & jalankan (rantai DZECK tanpa cc):
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   sh scripts/rantai-dzeck.sh examples/chatgpt.dzeck chatgpt
+//   ./chatgpt [port]        (bawaan 18082, atau env PORT)
+//   buka http://127.0.0.1:18082/
+//
+//   GET  /            -> UI chat (HTML/CSS/JS inline)
+//   GET  /api/health  -> {"status":"ok","model":"dzeck-lokal"}
+//   POST /api/chat    -> {"jawaban":"...","model":"dzeck-lokal",
+//                         "riwayat":<jumlah pesan sebelumnya>}
+//        body: {"pesan":"halo",
+//               "riwayat":[{"peran":"pengguna","teks":"hai"},
+//                          {"peran":"asisten","teks":"Halo!"}]}
+//        "riwayat" opsional; dikirim UI dari memori browser,
+//        server tidak menyimpan apa pun (stateless).
+//   rute lain -> 404 JSON; metode salah di /api/chat -> 405.
+//
+// Yang bisa dijawab lokal: sapaan, "fib 10" (Fibonacci
+// 0-90), "jam berapa"/tanggal (WIB, stdlib::waktu),
+// "tadi saya bilang apa" (dari riwayat request), bantuan,
+// identitas, terima kasih; sisanya fallback jujur.
+//
+// Catatan: halaman HTML dirakit dari beberapa fungsi kecil
+// dengan konkatenasi "+", bukan puluhan push_str berurutan
+// dalam satu fungsi.
+
+use stdlib::http;
+use stdlib::json;
+use stdlib::waktu;
+
+// --- Halaman UI (dipecah kecil-kecil) -------------------------
+
+fn halaman_kepala() -> String {
+    return "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>Chat DZECK</title><style>"
+        + "*{box-sizing:border-box}"
+        + "body{margin:0;background:#212121;color:#ececec;"
+        + "font-family:system-ui,-apple-system,'Segoe UI',sans-serif}"
+        + "header{padding:14px 20px;border-bottom:1px solid #333;"
+        + "display:flex;justify-content:space-between;align-items:center}"
+        + "header b{font-size:17px}header span{color:#9b9b9b;font-size:13px}";
+}
+
+fn halaman_gaya() -> String {
+    return "main{max-width:760px;margin:0 auto;padding:20px 16px 130px}"
+        + "#kotak{display:flex;flex-direction:column;gap:14px}"
+        + ".pesan{max-width:85%;padding:10px 14px;border-radius:18px;"
+        + "line-height:1.5;white-space:pre-wrap;word-wrap:break-word}"
+        + ".pengguna{align-self:flex-end;background:#2f2f2f}"
+        + ".asisten{align-self:flex-start;background:#262626;"
+        + "border:1px solid #333}"
+        + ".chip{background:none;border:1px solid #424242;color:#ececec;"
+        + "border-radius:999px;padding:7px 13px;cursor:pointer;font-size:14px}"
+        + ".chip:hover{background:#2f2f2f}"
+        + "#contoh{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}";
+}
+
+fn halaman_gaya2() -> String {
+    return "footer{position:fixed;left:0;right:0;bottom:0;"
+        + "background:#212121;padding:12px 16px 18px}"
+        + "form{max-width:760px;margin:0 auto;display:flex;gap:10px;"
+        + "background:#2f2f2f;border:1px solid #424242;border-radius:26px;"
+        + "padding:8px 8px 8px 18px}"
+        + "input{flex:1;background:none;border:none;outline:none;"
+        + "color:#ececec;font-size:16px}"
+        + "button#kirim{background:#ececec;color:#212121;border:none;"
+        + "border-radius:999px;padding:9px 18px;font-weight:600;cursor:pointer}"
+        + "button#kirim:disabled{opacity:.45;cursor:default}"
+        + ".catatan{max-width:760px;margin:8px auto 0;text-align:center;"
+        + "color:#9b9b9b;font-size:12px}"
+        + "</style></head><body>";
+}
+
+fn halaman_badan() -> String {
+    return "<header><b>Chat DZECK</b>"
+        + "<span>model: dzeck-lokal (aturan, bukan AI)</span></header>"
+        + "<main><div id=\"kotak\">"
+        + "<div class=\"pesan asisten\">Halo! Saya asisten lokal "
+        + "100% DZECK. Coba tanya: fib 10, jam berapa sekarang, "
+        + "atau kamu bisa apa?</div></div>"
+        + "<div id=\"contoh\">"
+        + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">Halo!</button>"
+        + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">fib 10</button>"
+        + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">Jam berapa sekarang?</button>"
+        + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">Kamu bisa apa?</button>"
+        + "</div></main>";
+}
+
+fn halaman_form() -> String {
+    return "<footer><form onsubmit=\"return kirimForm()\">"
+        + "<input id=\"masukan\" placeholder=\"Ketik pesan...\" "
+        + "autocomplete=\"off\" autofocus>"
+        + "<button id=\"kirim\" type=\"submit\">Kirim</button></form>"
+        + "<p class=\"catatan\">Jawaban dibuat lokal oleh aturan DZECK "
+        + "di server ini, bukan model AI/OpenAI, tanpa internet/API key. "
+        + "Riwayat hanya di memori browser dan dikirim tiap request.</p>"
+        + "</footer>";
+}
+
+fn halaman_skrip() -> String {
+    return "<script>"
+        + "var riwayat=[];"
+        + "var kotak=document.getElementById('kotak');"
+        + "var masukan=document.getElementById('masukan');"
+        + "var tombol=document.getElementById('kirim');"
+        + "function tambah(peran,teks){"
+        + "var d=document.createElement('div');"
+        + "d.className='pesan '+peran;d.textContent=teks;"
+        + "kotak.appendChild(d);"
+        + "window.scrollTo(0,document.body.scrollHeight);}"
+        + "function contoh(teks){kirim(teks);}"
+        + "function kirimForm(){kirim(masukan.value.trim());return false;}";
+}
+
+fn halaman_skrip2() -> String {
+    return "function kirim(teks){"
+        + "if(!teks){return;}"
+        + "tambah('pengguna',teks);masukan.value='';tombol.disabled=true;"
+        + "fetch('/api/chat',{method:'POST',"
+        + "headers:{'Content-Type':'application/json'},"
+        + "body:JSON.stringify({pesan:teks,riwayat:riwayat})})"
+        + ".then(function(r){return r.json();})"
+        + ".then(function(d){"
+        + "var j=d.jawaban||d.error||'Tidak ada jawaban.';"
+        + "tambah('asisten',j);"
+        + "riwayat.push({peran:'pengguna',teks:teks});"
+        + "riwayat.push({peran:'asisten',teks:j});})"
+        + ".catch(function(){"
+        + "tambah('asisten','Gagal menghubungi server DZECK.');})"
+        + ".then(function(){tombol.disabled=false;masukan.focus();});}"
+        + "</script></body></html>";
+}
+
+fn halaman() -> String {
+    return halaman_kepala() + halaman_gaya() + halaman_gaya2()
+        + halaman_badan() + halaman_form()
+        + halaman_skrip() + halaman_skrip2();
+}
+
+// --- Otak lokal (aturan sederhana) ----------------------------
+
+// Bilangan bulat pertama di teks; -1 bila tidak ada.
+fn angka_pertama(teks: String) -> i64 {
+    let cs: Vec<char> = chars(teks);
+    let mut nilai: i64 = 0;
+    let mut ada: bool = false;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c >= '0' && c <= '9' {
+            let digit: String = "0123456789";
+            let ds: Vec<char> = chars(digit);
+            let mut d: i64 = 0;
+            let mut j: usize = 0;
+            while j < ds.len() {
+                if ds[j] == c {
+                    nilai = nilai * 10 + d;
+                }
+                j = j + 1;
+                d = d + 1;
+            }
+            ada = true;
+        } else if ada {
+            return nilai;
+        }
+        i = i + 1;
+    }
+    if ada {
+        return nilai;
+    }
+    return 0 - 1;
+}
+
+fn fibonacci(n: i64) -> i64 {
+    let mut a: i64 = 0;
+    let mut b: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        let c: i64 = a + b;
+        a = b;
+        b = c;
+        i = i + 1;
+    }
+    return a;
+}
+
+fn jawaban_fib(pesan: String) -> String {
+    let mut n: i64 = angka_pertama(pesan);
+    if n < 0 {
+        n = 10;
+    }
+    if n > 90 {
+        return "Fibonacci saya batasi sampai fib(90) supaya "
+            + "hasilnya muat di i64. Coba misalnya: fib 90.";
+    }
+    return "fib(" + to_string(n) + ") = "
+        + to_string(fibonacci(n)) + ".";
+}
+
+fn jawaban_jam() -> String {
+    let w: waktu::TanggalWaktu = waktu::sekarang_di(waktu::wib());
+    return "Sekarang " + w.format("dddd, D MMMM YYYY HH:mm:ss")
+        + " WIB.";
+}
+
+fn jawaban_bantuan() -> String {
+    return "Saya asisten lokal sederhana. Yang bisa saya jawab:\n"
+        + "- sapaan, misalnya: halo\n"
+        + "- Fibonacci, misalnya: fib 10\n"
+        + "- jam/tanggal sekarang (WIB)\n"
+        + "- tadi saya bilang apa (dari riwayat percakapan ini)\n"
+        + "- siapa kamu\n"
+        + "Di luar itu saya akan jujur bilang belum paham.";
+}
+
+// pesan asli, jumlah riwayat, teks pengguna terakhir di riwayat.
+fn jawaban_lokal(pesan: String, jumlah_riwayat: i64,
+        terakhir: String) -> String {
+    let t: String = lower(trim(pesan.clone()));
+    if t.contains("tadi") || t.contains("sebelumnya")
+            || t.contains("riwayat") {
+        if terakhir == "" {
+            return "Belum ada pesan sebelumnya di percakapan ini.";
+        }
+        return "Pesan terakhirmu sebelum ini: \"" + terakhir
+            + "\" (total " + to_string(jumlah_riwayat)
+            + " pesan di riwayat).";
+    }
+    if t.contains("fib") {
+        return jawaban_fib(t.clone());
+    }
+    if t.contains("jam berapa") || t.contains("pukul")
+            || t.contains("tanggal") || t.contains("hari apa")
+            || t.contains("waktu sekarang") {
+        return jawaban_jam();
+    }
+    if t.contains("siapa kamu") || t.contains("nama kamu")
+            || t.contains("chatgpt") || t.contains("openai") {
+        return "Saya Chat DZECK: server + UI + jawaban aturan, "
+            + "100% kode DZECK (examples/chatgpt.dzeck). Saya "
+            + "bukan ChatGPT/model AI dan tidak terhubung ke "
+            + "internet atau API key apa pun.";
+    }
+    if t.contains("terima kasih") || t.contains("makasih") {
+        return "Sama-sama! Ada lagi yang bisa saya bantu?";
+    }
+    if t.contains("bantuan") || t.contains("help")
+            || t.contains("bisa apa") || t.contains("apa saja") {
+        return jawaban_bantuan();
+    }
+    if t.contains("halo") || t.contains("hello")
+            || t.contains("assalamualaikum")
+            || t.contains("selamat pagi")
+            || t.contains("selamat siang")
+            || t.contains("selamat sore")
+            || t.contains("selamat malam")
+            || t == "hai" || t.starts_with("hai ")
+            || t == "hei" || t.starts_with("hei ") {
+        return "Halo! Senang bertemu. Coba tanya \"fib 10\", "
+            + "\"jam berapa sekarang\", atau \"kamu bisa apa\".";
+    }
+    return "Maaf, saya belum paham \"" + trim(pesan)
+        + "\". Saya hanya asisten aturan lokal; coba \"halo\", "
+        + "\"fib 10\", \"jam berapa sekarang\", atau \"bantuan\".";
+}
+
+// --- API -------------------------------------------------------
+
+fn json_galat(status: i64, pesan: String) -> String {
+    let mut objek: json::Json = json::objek_kosong();
+    objek = json::tambah_field(objek, "error",
+        json::dari_teks(pesan));
+    return http::respon_json(status, json::stringify(objek));
+}
+
+fn api_chat(body: String) -> String {
+    if !json::valid(&body) {
+        return json_galat(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&body);
+    let mut pesan: String = json::sebagai_teks(
+        json::field(&data, "pesan"));
+    if pesan == "" {
+        pesan = json::sebagai_teks(json::field(&data, "message"));
+    }
+    if trim(pesan.clone()) == "" {
+        return json_galat(400, "pesan wajib diisi");
+    }
+    // Riwayat dari request: hitung + cari teks pengguna terakhir.
+    let riwayat: json::Json = json::field(&data, "riwayat");
+    let jumlah: i64 = json::panjang(&riwayat);
+    let mut terakhir: String = "";
+    let mut i: i64 = 0;
+    while i < jumlah {
+        let item: json::Json = json::indeks(&riwayat, i);
+        let peran: String = json::sebagai_teks(
+            json::field(&item, "peran"));
+        if peran == "pengguna" || peran == "user" {
+            let teks: String = json::sebagai_teks(
+                json::field(&item, "teks"));
+            if teks != "" {
+                terakhir = teks;
+            }
+        }
+        i = i + 1;
+    }
+    let jawaban: String = jawaban_lokal(pesan, jumlah, terakhir);
+    let mut objek: json::Json = json::objek_kosong();
+    objek = json::tambah_field(objek, "jawaban",
+        json::dari_teks(jawaban));
+    objek = json::tambah_field(objek, "model",
+        json::dari_teks("dzeck-lokal"));
+    objek = json::tambah_field(objek, "riwayat",
+        json::dari_bulat(jumlah));
+    return http::respon_json(200, json::stringify(objek));
+}
+
+fn handler(request: String) -> String {
+    let req: http::Permintaan = http::parse(&request);
+    if req.method == "GET" && req.path == "/" {
+        return http::respon_html(200, halaman());
+    }
+    if req.method == "GET" && req.path == "/api/health" {
+        return http::respon_json(200,
+            "{\"status\":\"ok\",\"model\":\"dzeck-lokal\"}");
+    }
+    if req.path == "/api/chat" {
+        if req.method != "POST" {
+            return json_galat(405, "pakai POST untuk /api/chat");
+        }
+        return api_chat(req.body.clone());
+    }
+    return json_galat(404, "rute tidak ditemukan");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18082;
+    let env_port: String = env_var("PORT").unwrap_or("");
+    if env_port != "" {
+        port = parse_i64(env_port).unwrap_or(18082);
+    }
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(18082);
+    }
+    println("Chat DZECK di http://127.0.0.1:" + to_string(port));
+    http_serve(port, handler);
+}

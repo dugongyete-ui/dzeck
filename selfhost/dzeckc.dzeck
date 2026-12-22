@@ -22,6 +22,17 @@
 // (cfg/turunan/usang/sebaris/izinkan/uji), builtin
 // char_ke_kode/kode_ke_char, literal char non-ASCII, dan
 // escape string yang sebelumnya rusak diam-diam.
+// Batch compiler2 (opt-in, default mati): --opt/-O melipat
+// konstanta integer/bool, memangkas cabang konstan dan
+// short-circuit konstan sesudah cek semantik, plus peephole
+// push/pop rax dan jmp ke label berikutnya; --sanitize
+// menambah cek batas Vec/String dengan indeks+panjang,
+// cek dereferensi null, cek pembagi nol, deteksi
+// double-free kotak heap, dan
+// laporan leak alokasi dzeck_rt_alloc saat program berakhir,
+// semua laporan berbahasa Indonesia (exit 102 untuk
+// pelanggaran batas/null/double-free). Tanpa flag, keluaran
+// assembly sama seperti sebelumnya.
 // Ia dikompilasi pertama kali oleh dzeckc bootstrap (Rust), lalu
 // mengompilasi dirinya sendiri (stage2) sebagai bukti self-hosting.
 
@@ -123,7 +134,10 @@ struct Gen {
     epilog: String,
     hint: String,
     // Atribut item tercatat: "target|jenis|argumen".
-    atributs: Vec<String>
+    atributs: Vec<String>,
+    // Batch compiler2: 1 bila --opt / --sanitize aktif.
+    opt: i32,
+    sanitize: i32
 }
 
 fn node(kind: i32, name: String) -> Node {
@@ -2889,14 +2903,62 @@ fn subst_clone(n: &Node, param: &String, ganti: &String) -> Node {
 
 
 fn count_slots(n: &Node) -> i32 {
+    // Frame gen_fn harus menampung SEMUA alokasi g.slot: slot
+    // tidak pernah dipakai ulang selama satu fungsi, jadi
+    // hitungan per node di bawah adalah maksimum alokasi node
+    // itu sendiri (anak dihitung rekursif), hasil audit semua
+    // `g.slot = g.slot + ...` di codegen:
+    //   let/param 2 (nilai + flag heap), match 2, forrange 3,
+    //   foriter 4 (3 + flag iterable), slice 6, concat String
+    //   (binary "+") 2, push_str 3, unwrap_or 2, insert Map
+    //   heap 4, dispatch dyn 1, env panggilan closure 1, pola
+    //   binding 1, pola variant 1 per payload, dan
+    //   finish_call_args kids-6 slot bila total argumen > 6
+    //   (argumen stack). Metode/panggilan sintetik dari
+    //   unary/index/assign/binary (negasi/ambil/taruh/
+    //   overload) paling banyak dispatch dyn 1 slot.
+    // Slack +32 di gen_fn hanya cadangan; kekurangan per node
+    // tidak boleh ditutup slack karena habis pada fungsi besar
+    // (mis. 40 push_str double-free, 100 segfault).
     let mut total: i32 = 0;
     if n.kind == k_let() || n.kind == k_param() { total = total + 2; }
     if n.kind == k_match() { total = total + 3; }
-    if n.kind == k_pattern() { total = total + 1; }
+    if n.kind == k_pattern() {
+        if n.name == "variant" {
+            total = total + to_i32(n.kids.len());
+        } else {
+            total = total + 1;
+        }
+    }
     if n.kind == k_forrange() || n.kind == k_foriter() { total = total + 5; }
-    if n.kind == k_binary() || n.kind == k_method()
-        || n.kind == k_call() || n.kind == k_pathcall() {
+    if n.kind == k_slice() { total = total + 6; }
+    if n.kind == k_binary() { total = total + 2; }
+    if n.kind == k_unary() || n.kind == k_index()
+        || n.kind == k_assign() {
+        total = total + 1;
+    }
+    if n.kind == k_method() {
+        if n.name == "push_str" {
+            total = total + 3;
+        } else if n.name == "unwrap_or" {
+            total = total + 2;
+        } else if n.name == "insert" {
+            total = total + 4;
+            if n.kids.len() > 6 {
+                total = total + to_i32(n.kids.len()) - 6;
+            }
+        } else {
+            total = total + 1;
+            if n.kids.len() > 6 {
+                total = total + to_i32(n.kids.len()) - 6;
+            }
+        }
+    }
+    if n.kind == k_call() || n.kind == k_pathcall() {
         total = total + 2;
+        if n.kids.len() > 6 {
+            total = total + to_i32(n.kids.len()) - 6;
+        }
     }
     let mut i: usize = 0;
     while i < n.kids.len() {
@@ -7576,7 +7638,7 @@ fn emit_drop_helper(g: &mut Gen, ty: &String) {
         emit(g, "    mov rdi, QWORD PTR [rbx]");
         emit(g, "    call free@PLT");
         emit(g, "    mov rdi, rbx");
-        emit(g, "    call free@PLT");
+        emit_free_kotak(g);
     } else if ty.starts_with("Map<") {
         let kty: String = map_key_ty(ty);
         let vty: String = map_val_ty(ty);
@@ -7612,7 +7674,7 @@ fn emit_drop_helper(g: &mut Gen, ty: &String) {
         emit(g, "    mov rdi, QWORD PTR [rbx]");
         emit(g, "    call free@PLT");
         emit(g, "    mov rdi, rbx");
-        emit(g, "    call free@PLT");
+        emit_free_kotak(g);
     } else if ty.starts_with("Option<") {
         let ety: String = inner_part(ty, 0);
         if is_heap_ty(g, &ety) {
@@ -7625,7 +7687,7 @@ fn emit_drop_helper(g: &mut Gen, ty: &String) {
             emit(g, skip + ":");
         }
         emit(g, "    mov rdi, rbx");
-        emit(g, "    call free@PLT");
+        emit_free_kotak(g);
     } else {
         let b: String = ty_base(ty);
         let si: i32 = find_struct(g, &b);
@@ -7677,7 +7739,7 @@ fn emit_drop_helper(g: &mut Gen, ty: &String) {
             }
         }
         emit(g, "    mov rdi, rbx");
-        emit(g, "    call free@PLT");
+        emit_free_kotak(g);
     }
     helper_epilogue(g, done);
 }
@@ -7895,7 +7957,231 @@ fn emit_helpers(g: &mut Gen) {
     }
 }
 
-fn gen_program(prog: &Node) -> String {
+// ---------- Batch compiler2: optimasi subset (--opt) ----------
+// Dijalankan sesudah cek semantik+ownership, jadi program yang
+// ditolak tetap ditolak; hanya bentuk yang terbukti setara
+// yang dilipat:
+// - aritmetika/perbandingan dua literal integer biasa (tanpa
+//   akhiran tipe, bukan i128/u128/null) dengan penjaga luapan
+//   konservatif (|operand| <= 1e9 untuk +,-,*; bagi/sisa nol
+//   TIDAK dilipat agar panic runtime tetap terjadi);
+// - &&/|| dengan operand kiri literal bool (semantik
+//   short-circuit dipertahankan persis);
+// - if ber-else dengan kondisi literal bool -> cabang terpilih;
+// - while false -> 0 (badan memang tidak pernah berjalan);
+// - unary - dan ! pada literal.
+// Identitas seperti x+0/x*1 sengaja TIDAK dipakai: tipe x tidak
+// diketahui di pass ini (String+0 adalah konkatenasi, overload
+// pengguna punya efek samping).
+
+fn opt_int_biasa(n: &Node) -> bool {
+    if n.kind != k_int() { return false; }
+    if n.extra.starts_with("*") { return false; }
+    if lit_suffix(&n.extra) != "" { return false; }
+    if lit_kelas(&n.extra) != 0 { return false; }
+    return true;
+}
+
+fn opt_buat_int(nilai: i64) -> Node {
+    let mut n: Node = node(k_int(), "");
+    n.num = nilai;
+    n.extra = to_string(nilai);
+    return n;
+}
+
+fn opt_buat_bool(nilai: bool) -> Node {
+    if nilai {
+        let mut n: Node = node(k_bool(), "true");
+        n.num = 1;
+        return n;
+    }
+    return node(k_bool(), "false");
+}
+
+fn opt_kecil(x: i64) -> bool {
+    return x >= 0 - 1000000000 && x <= 1000000000;
+}
+
+// Lipat satu node yang anak-anaknya sudah dilipat. Mengembalikan
+// true bila node diganti bentuk yang lebih sederhana.
+fn opt_lipat(n: &mut Node) -> bool {
+    if n.kind == k_unary() && n.kids.len() == 1 {
+        if n.name == "-" && opt_int_biasa(&n.kids[0])
+            && opt_kecil(n.kids[0].num) {
+            let nilai: i64 = 0 - n.kids[0].num;
+            *n = opt_buat_int(nilai);
+            return true;
+        }
+        if n.name == "!" && n.kids[0].kind == k_bool() {
+            let nilai: bool = n.kids[0].num == 0;
+            *n = opt_buat_bool(nilai);
+            return true;
+        }
+        return false;
+    }
+    if n.kind == k_if() && n.kids.len() == 3
+        && n.kids[0].kind == k_bool() {
+        let cabang: Node = if n.kids[0].num != 0 {
+            clone_node(&n.kids[1])
+        } else {
+            clone_node(&n.kids[2])
+        };
+        *n = cabang;
+        return true;
+    }
+    if n.kind == k_while() && n.kids.len() == 2
+        && n.kids[0].kind == k_bool() && n.kids[0].num == 0 {
+        *n = opt_buat_int(0);
+        return true;
+    }
+    if n.kind != k_binary() || n.kids.len() != 2 {
+        return false;
+    }
+    // Short-circuit konstan di kiri.
+    if (n.name == "&&" || n.name == "||")
+        && n.kids[0].kind == k_bool() {
+        let kiri: bool = n.kids[0].num != 0;
+        if n.name == "&&" && !kiri {
+            *n = opt_buat_bool(false);
+            return true;
+        }
+        if n.name == "||" && kiri {
+            *n = opt_buat_bool(true);
+            return true;
+        }
+        let kanan: Node = clone_node(&n.kids[1]);
+        *n = kanan;
+        return true;
+    }
+    if n.kids[0].kind == k_bool() && n.kids[1].kind == k_bool() {
+        let a: bool = n.kids[0].num != 0;
+        let b: bool = n.kids[1].num != 0;
+        if n.name == "==" { *n = opt_buat_bool(a == b); return true; }
+        if n.name == "!=" { *n = opt_buat_bool(a != b); return true; }
+        if n.name == "&&" { *n = opt_buat_bool(a && b); return true; }
+        if n.name == "||" { *n = opt_buat_bool(a || b); return true; }
+        return false;
+    }
+    if !opt_int_biasa(&n.kids[0]) || !opt_int_biasa(&n.kids[1]) {
+        return false;
+    }
+    let a: i64 = n.kids[0].num;
+    let b: i64 = n.kids[1].num;
+    if n.name == "+" && opt_kecil(a) && opt_kecil(b) {
+        *n = opt_buat_int(a + b);
+        return true;
+    }
+    if n.name == "-" && opt_kecil(a) && opt_kecil(b) {
+        *n = opt_buat_int(a - b);
+        return true;
+    }
+    if n.name == "*" && opt_kecil(a) && opt_kecil(b) {
+        *n = opt_buat_int(a * b);
+        return true;
+    }
+    if n.name == "/" && b != 0 && !(a < 0 - 1000000000 && b == 0 - 1) {
+        *n = opt_buat_int(a / b);
+        return true;
+    }
+    if n.name == "%" && b != 0 && !(a < 0 - 1000000000 && b == 0 - 1) {
+        *n = opt_buat_int(a % b);
+        return true;
+    }
+    if n.name == "==" { *n = opt_buat_bool(a == b); return true; }
+    if n.name == "!=" { *n = opt_buat_bool(a != b); return true; }
+    if n.name == "<" { *n = opt_buat_bool(a < b); return true; }
+    if n.name == ">" { *n = opt_buat_bool(a > b); return true; }
+    if n.name == "<=" { *n = opt_buat_bool(a <= b); return true; }
+    if n.name == ">=" { *n = opt_buat_bool(a >= b); return true; }
+    return false;
+}
+
+fn optimasi_node(n: &mut Node) {
+    let mut i: usize = 0;
+    while i < n.kids.len() {
+        let mut kid: Node = clone_node(&n.kids[i]);
+        optimasi_node(&mut kid);
+        n.kids[i] = kid;
+        i = i + 1;
+    }
+    // Lipat berulang: hasil lipatan bisa membuka lipatan baru
+    // (mis. if true { 2+3 } else { 0 } -> blok berisi 5).
+    let mut lagi: bool = true;
+    while lagi {
+        lagi = opt_lipat(n);
+        if lagi {
+            let mut j: usize = 0;
+            while j < n.kids.len() {
+                let mut kid: Node = clone_node(&n.kids[j]);
+                optimasi_node(&mut kid);
+                n.kids[j] = kid;
+                j = j + 1;
+            }
+        }
+    }
+}
+
+// Peephole assembly hasil codegen (hanya --opt): buang pasangan
+// push rax/pop rax yang bersebelahan dan jmp ke label tepat
+// sesudahnya. Keduanya tidak mengubah register/stack/flags.
+fn peephole_opt(baris: Vec<String>) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if i + 1 < baris.len()
+            && baris[i] == "    push rax"
+            && baris[i + 1] == "    pop rax" {
+            i = i + 2;
+        } else if i + 1 < baris.len()
+            && baris[i].starts_with("    jmp ")
+            && baris[i + 1].len() > 0
+            && baris[i + 1][baris[i + 1].len() - 1] == ':' {
+            let mut target: String = "";
+            let mut k: usize = 8;
+            while k < baris[i].len() {
+                target.push_str(to_string(baris[i][k]));
+                k = k + 1;
+            }
+            if baris[i + 1] == target + ":" {
+                i = i + 1;
+            } else {
+                hasil.push(baris[i].clone());
+                i = i + 1;
+            }
+        } else {
+            hasil.push(baris[i].clone());
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+// ---------- Batch compiler2: sanitizer subset (--sanitize) ----------
+// Titik cek yang disisipkan codegen bila g.sanitize == 1:
+// indeks Vec/String (batas + null basis, laporan memuat indeks
+// dan panjang), indeks pointer dan dereferensi */field (null),
+// penugasan indeks Vec dan dereferensi. Kotak heap hasil
+// dzeck_rt_alloc dicatat; pembebasan kotak lewat drop helper
+// memakai dzeck_san_free (deteksi double-free), dan laporan
+// leak dicetak __cxa_atexit. String/buffer data malloc tidak dicatat
+// (subset jujur: hanya alokasi dzeck_rt_alloc).
+
+fn emit_san_cek_null_rax(g: &mut Gen) {
+    if g.sanitize == 1 {
+        ins(g, "mov rdi, rax");
+        emit_call(g, "dzeck_san_cek_null");
+    }
+}
+
+fn emit_free_kotak(g: &mut Gen) {
+    if g.sanitize == 1 {
+        emit(g, "    call dzeck_san_free");
+    } else {
+        emit(g, "    call free@PLT");
+    }
+}
+
+fn gen_program(prog: &Node, opt: i32, sanitize: i32) -> String {
     let mut g: Gen = Gen {
         out: Vec::new(), structs: Vec::new(), enums: Vec::new(),
         methods: Vec::new(), traits: Vec::new(), trait_impls: Vec::new(),
@@ -7905,7 +8191,7 @@ fn gen_program(prog: &Node) -> String {
         loops: Vec::new(), loop_break_marks: Vec::new(),
         loop_cont_marks: Vec::new(), helpers: Vec::new(),
         slot: 0, label: 0, depth: 0, owned: 0, call_bytes: 0, ret: "unit", epilog: "", hint: "",
-        atributs: Vec::new()
+        atributs: Vec::new(), opt: opt, sanitize: sanitize
     };
     let mut i: usize = 0;
     while i < prog.kids.len() {
@@ -8062,20 +8348,24 @@ fn gen_program(prog: &Node) -> String {
     // Cek semantik + ownership sebelum codegen: program yang
     // ditolak tidak menghasilkan assembly.
     sem_check_program(&g, prog);
+    // Optimasi bekerja pada salinan AST sesudah cek semantik,
+    // jadi penolakan program tidak berubah oleh --opt.
+    let mut prog_gen: Node = clone_node(prog);
+    if g.opt == 1 { optimasi_node(&mut prog_gen); }
     emit(&mut g, ".intel_syntax noprefix");
     emit(&mut g, ".text");
     i = 0;
-    while i < prog.kids.len() {
-        if prog.kids[i].kind == k_fn() && !is_generic_name(&prog.kids[i].name) {
-            gen_fn(&mut g, &prog.kids[i]);
+    while i < prog_gen.kids.len() {
+        if prog_gen.kids[i].kind == k_fn() && !is_generic_name(&prog_gen.kids[i].name) {
+            gen_fn(&mut g, &prog_gen.kids[i]);
             gen_instances(&mut g);
         }
-        if prog.kids[i].kind == k_impl() {
+        if prog_gen.kids[i].kind == k_impl() {
             let mut j: usize = 0;
-            while j < prog.kids[i].kids.len() {
-                if impl_tparams_of(&prog.kids[i]) == ""
-                    && !is_generic_name(&prog.kids[i].kids[j].name) {
-                    gen_fn(&mut g, &prog.kids[i].kids[j]);
+            while j < prog_gen.kids[i].kids.len() {
+                if impl_tparams_of(&prog_gen.kids[i]) == ""
+                    && !is_generic_name(&prog_gen.kids[i].kids[j].name) {
+                    gen_fn(&mut g, &prog_gen.kids[i].kids[j]);
                     gen_instances(&mut g);
                 }
                 j = j + 1;
@@ -8089,6 +8379,15 @@ fn gen_program(prog: &Node) -> String {
     emit(&mut g, "dzeck_argv: .quad 0");
     emit(&mut g, "dzeck_rt_mutex: .zero 40");
     emit(&mut g, "dzeck_sqlite_buf: .quad 0");
+    if g.sanitize == 1 {
+        // Registri leak sanitizer: 16384 entri pointer+status
+        // (0 kosong, 1 hidup, 2 sudah dibebaskan).
+        emit(&mut g, "dzeck_san_tabel_ptr: .zero 131072");
+        emit(&mut g, "dzeck_san_tabel_status: .zero 131072");
+        emit(&mut g, "dzeck_san_total: .quad 0");
+        emit(&mut g, "dzeck_san_bebas: .quad 0");
+        emit(&mut g, "dzeck_san_aktif: .quad 0");
+    }
     emit(&mut g, ".section .rodata");
     i = 0;
     while i < g.strs.len() {
@@ -8103,7 +8402,14 @@ fn gen_program(prog: &Node) -> String {
         emit(&mut g, "    .double " + g.floats[i].clone());
         i = i + 1;
     }
-    emit(&mut g, runtime_asm());
+    emit(&mut g, runtime_asm(g.sanitize));
+    if g.sanitize == 1 {
+        emit(&mut g, sanitize_asm());
+    }
+    if g.opt == 1 {
+        let hasil: Vec<String> = peephole_opt(g.out.clone());
+        g.out = hasil;
+    }
     return join(g.out.clone(), "\n") + "\n";
 }
 
@@ -8135,6 +8441,9 @@ fn gen_fn(g: &mut Gen, n: &Node) {
     let mut frame: i32 = (count_slots(n) + 32) * 8;
     if frame % 16 != 0 { frame = frame + 8; }
     ins(g, "sub rsp, " + to_string(frame));
+    if n.name == "main" && g.sanitize == 1 {
+        emit_call(g, "dzeck_san_mulai");
+    }
     if n.name == "main" {
         ins(g, "mov QWORD PTR [rip+dzeck_argc], rdi");
         ins(g, "mov QWORD PTR [rip+dzeck_argv], rsi");
@@ -8756,6 +9065,7 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
             if vi >= 0 && is_ref(&g.vars[to_usize(vi)].ty) {
                 let v: Var = clone_var(&g.vars[to_usize(vi)]);
                 ins(g, "mov rax, QWORD PTR [rbp-" + slot_off(v.slot) + "]");
+                emit_san_cek_null_rax(g);
                 ins(g, "mov rax, QWORD PTR [rax]");
                 let ty_lama: String = v.ty.clone();
                 let bty: String = base_ty(&ty_lama);
@@ -8785,6 +9095,7 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
             return "bool";
         }
         if n.name == "*" {
+            emit_san_cek_null_rax(g);
             ins(g, "mov rax, QWORD PTR [rax]");
             let bty: String = base_ty(&ty);
             if owned_ctx == 1 {
@@ -8811,6 +9122,7 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
         let bty: String = gen_expr(g, &n.kids[0]);
         g.hint = hint_f;
         let fi: i32 = field_index(g, &bty, &n.name);
+        emit_san_cek_null_rax(g);
         ins(g, "mov rax, QWORD PTR [rax+" + to_string(fi * 8) + "]");
         let fty: String = field_ty(g, &bty, &n.name);
         if owned_ctx == 1 {
@@ -8840,6 +9152,9 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
         ins(g, "mov rsi, rax");
         ins(g, "pop rdi");
         if bty.starts_with("*") {
+            if g.sanitize == 1 {
+                emit_call(g, "dzeck_san_cek_null");
+            }
             let ukuran: i32 = ptr_elem_size(&bty);
             ins(g, "imul rsi, rsi, " + to_string(ukuran));
             ins(g, "mov rax, QWORD PTR [rdi+rsi]");
@@ -8850,8 +9165,14 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
             return ety;
         }
         if bty == "String" {
+            if g.sanitize == 1 {
+                emit_call(g, "dzeck_san_cek_batas_str");
+            }
             emit_call(g, "dzeck_rt_str_char_at");
             return "char";
+        }
+        if g.sanitize == 1 {
+            emit_call(g, "dzeck_san_cek_batas_vec");
         }
         emit_call(g, "dzeck_rt_vec_get");
         let ety: String = elem_ty(&bty);
@@ -9644,15 +9965,21 @@ fn gen_binary(g: &mut Gen, n: &Node) -> String {
     if n.name == "+" { ins(g, "add rax, rcx"); return lty; }
     if n.name == "-" { ins(g, "sub rax, rcx"); return lty; }
     if n.name == "*" { ins(g, "imul rax, rcx"); return lty; }
-    if n.name == "/" {
+    if n.name == "/" || n.name == "%" {
+        if g.sanitize == 1 {
+            // Tanpa cek ini idiv nol adalah SIGFPE mentah;
+            // sanitizer mengubahnya jadi panic Indonesia.
+            let lok: String = new_label(g, "sanbagi");
+            ins(g, "test rcx, rcx");
+            ins(g, "jne " + lok.clone());
+            emit_call(g, "dzeck_rt_div0_panic");
+            emit(g, lok + ":");
+        }
         ins(g, "cqo");
         ins(g, "idiv rcx");
-        return lty;
-    }
-    if n.name == "%" {
-        ins(g, "cqo");
-        ins(g, "idiv rcx");
-        ins(g, "mov rax, rdx");
+        if n.name == "%" {
+            ins(g, "mov rax, rdx");
+        }
         return lty;
     }
     if (n.name == "==" || n.name == "!=") && lty == "String" {
@@ -9750,6 +10077,7 @@ fn gen_assign(g: &mut Gen, n: &Node) -> String {
         g.hint = "";
         ins(g, "mov rcx, rax");
         ins(g, "pop rax");
+        emit_san_cek_null_rax(g);
         let fi: i32 = field_index(g, &bty, &target.name);
         if is_heap_ty(g, &fty) {
             ins(g, "push rcx");
@@ -9823,6 +10151,9 @@ fn gen_assign(g: &mut Gen, n: &Node) -> String {
             ins(g, "pop rsi");
             ins(g, "pop rdi");
         }
+        if g.sanitize == 1 {
+            emit_call(g, "dzeck_san_cek_batas_vec");
+        }
         ins(g, "push rdx");
         emit_call(g, "dzeck_rt_vec_set");
         ins(g, "pop rax");
@@ -9849,6 +10180,7 @@ fn gen_assign(g: &mut Gen, n: &Node) -> String {
         g.hint = "";
         ins(g, "mov rcx, rax");
         ins(g, "pop rax");
+        emit_san_cek_null_rax(g);
         if is_heap_ty(g, &inner) {
             ins(g, "push rcx");
             ins(g, "push rax");
@@ -10911,20 +11243,50 @@ fn char_len(s: &String) -> usize {
 
 fn main() {
     let a: Vec<String> = args();
-    if a.len() < 2 {
-        println("pakai: dzeckc-dzeck <masukan.dzeck> [keluaran.s]");
+    // Flag batch compiler2 boleh di mana saja sesudah nama
+    // program: --opt/-O/--optimasi dan --sanitize/--sanitasi.
+    // Dua argumen posisional pertama tetap masukan dan keluaran,
+    // sama seperti sebelumnya.
+    let mut opt: i32 = 0;
+    let mut sanitize: i32 = 0;
+    let mut path: String = "";
+    let mut keluar: String = "out.s";
+    let mut posisional: i32 = 0;
+    let mut i: usize = 1;
+    while i < a.len() {
+        let arg: String = a[i].clone();
+        if arg == "--opt" || arg == "-O" || arg == "--optimasi" {
+            opt = 1;
+        } else if arg == "--sanitize" || arg == "--sanitasi" {
+            sanitize = 1;
+        } else if arg.starts_with("-") && arg != "-" {
+            println("error: flag tidak dikenal: " + arg);
+            println("pakai: dzeckc-dzeck <masukan.dzeck> [keluaran.s] [--opt] [--sanitize]");
+            exit(2);
+        } else if posisional == 0 {
+            path = arg.clone();
+            posisional = 1;
+        } else if posisional == 1 {
+            keluar = arg.clone();
+            posisional = 2;
+        } else {
+            println("error: argumen berlebih: " + arg);
+            println("pakai: dzeckc-dzeck <masukan.dzeck> [keluaran.s] [--opt] [--sanitize]");
+            exit(2);
+        }
+        i = i + 1;
+    }
+    if posisional == 0 {
+        println("pakai: dzeckc-dzeck <masukan.dzeck> [keluaran.s] [--opt] [--sanitize]");
         exit(2);
     }
-    let path: String = a[1].clone();
-    let isi_opt: Option<String> = read_file(path);
+    let isi_opt: Option<String> = read_file(path.clone());
     if isi_opt.is_none() {
         println("error: tidak dapat membaca berkas masukan");
         exit(1);
     }
     let prog: Node = load_program(path.clone());
-    let asm: String = gen_program(&prog);
-    let mut keluar: String = "out.s";
-    if a.len() > 2 { keluar = a[2].clone(); }
+    let asm: String = gen_program(&prog, opt, sanitize);
     if write_file(keluar.clone(), asm) {
         println("OK: assembly '" + keluar + "' dihasilkan");
     } else {
@@ -10933,7 +11295,7 @@ fn main() {
     }
 }
 
-fn runtime_asm() -> String {
+fn runtime_asm(sanitize: i32) -> String {
     let mut s: Vec<String> = Vec::new();
     s.push("\n");
     s.push(".section .rodata\n");
@@ -11181,6 +11543,12 @@ fn runtime_asm() -> String {
     s.push("    call calloc@PLT\n");
     s.push("    test rax, rax\n");
     s.push("    je dzeck_rt_oom\n");
+    if sanitize == 1 {
+        // Catat kotak heap untuk laporan leak sanitizer;
+        // dzeck_san_catat mengembalikan pointer di rax.
+        s.push("    mov rdi, rax\n");
+        s.push("    call dzeck_san_catat\n");
+    }
     s.push("    leave\n");
     s.push("    ret\n");
     s.push("# Vec layout: [data, len, cap]\n");
@@ -14601,6 +14969,277 @@ fn runtime_asm() -> String {
     s.push("    call fputs@PLT\n");
     s.push("    mov rdi, rbx\n");
     s.push("    call free@PLT\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    return join(s, "");
+}
+
+// Runtime sanitizer subset, hanya ditempel bila --sanitize.
+// Registri di .bss (dzeck_san_tabel_ptr/status, 16384 entri):
+// status 0 kosong, 1 hidup, 2 sudah dibebaskan. Alokasi di
+// luar kapasitas tetap berjalan, hanya tidak tercatat.
+// Pelanggaran batas/null/double-free mencetak laporan
+// Indonesia ke stderr lalu exit 102; laporan leak dicetak
+// lewat __cxa_atexit dan tidak mengubah kode keluar program.
+fn sanitize_asm() -> String {
+    let mut s: Vec<String> = Vec::new();
+    s.push("\n");
+    s.push(".section .rodata\n");
+    s.push(".Lsan_msg_batas: .asciz \"sanitizer DZECK: indeks %lld di luar batas (panjang %lld)\\n\"\n");
+    s.push(".Lsan_msg_null: .asciz \"sanitizer DZECK: dereferensi pointer null\\n\"\n");
+    s.push(".Lsan_msg_ganda: .asciz \"sanitizer DZECK: pembebasan ganda (double-free) terdeteksi\\n\"\n");
+    s.push(".Lsan_msg_leak: .asciz \"sanitizer DZECK: laporan leak: %lld alokasi heap belum dibebaskan dari %lld alokasi tercatat (%lld dibebaskan)\\n\"\n");
+    s.push(".Lsan_msg_bersih: .asciz \"sanitizer DZECK: tidak ada leak (%lld alokasi tercatat, %lld dibebaskan)\\n\"\n");
+    s.push(".text\n");
+    // dzeck_san_mulai: daftarkan laporan leak sekali saja;
+    // rdi/rsi (argc/argv main) dipertahankan.
+    s.push("dzeck_san_mulai:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov r12, rsi\n");
+    s.push("    cmp QWORD PTR [rip+dzeck_san_aktif], 0\n");
+    s.push("    jne .Lsan_mulai_selesai\n");
+    s.push("    mov QWORD PTR [rip+dzeck_san_aktif], 1\n");
+    s.push("    lea rdi, [rip+dzeck_san_laporan]\n");
+    s.push("    xor esi, esi\n");
+    s.push("    lea rdx, [rip+dzeck_san_aktif]\n");
+    s.push("    call __cxa_atexit@PLT\n");
+    s.push(".Lsan_mulai_selesai:\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    mov rsi, r12\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    // dzeck_san_catat(rdi=pointer) -> rax=pointer.
+    s.push("dzeck_san_catat:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov rax, QWORD PTR [rip+dzeck_san_total]\n");
+    s.push("    add rax, 1\n");
+    s.push("    mov QWORD PTR [rip+dzeck_san_total], rax\n");
+    s.push("    call dzeck_san_mulai\n");
+    s.push("    xor ecx, ecx\n");
+    s.push(".Lsan_catat_loop:\n");
+    s.push("    cmp rcx, 16384\n");
+    s.push("    jae .Lsan_catat_selesai\n");
+    s.push("    lea rax, [rip+dzeck_san_tabel_ptr]\n");
+    s.push("    mov rdx, QWORD PTR [rax+rcx*8]\n");
+    s.push("    cmp rdx, rbx\n");
+    s.push("    je .Lsan_catat_ada\n");
+    s.push("    test rdx, rdx\n");
+    s.push("    je .Lsan_catat_baru\n");
+    s.push("    add rcx, 1\n");
+    s.push("    jmp .Lsan_catat_loop\n");
+    s.push(".Lsan_catat_ada:\n");
+    s.push("    lea rax, [rip+dzeck_san_tabel_status]\n");
+    s.push("    mov QWORD PTR [rax+rcx*8], 1\n");
+    s.push("    jmp .Lsan_catat_selesai\n");
+    s.push(".Lsan_catat_baru:\n");
+    s.push("    lea rax, [rip+dzeck_san_tabel_ptr]\n");
+    s.push("    mov QWORD PTR [rax+rcx*8], rbx\n");
+    s.push("    lea rax, [rip+dzeck_san_tabel_status]\n");
+    s.push("    mov QWORD PTR [rax+rcx*8], 1\n");
+    s.push(".Lsan_catat_selesai:\n");
+    s.push("    mov rax, rbx\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    // dzeck_san_free(rdi=kotak heap): tandai bebas lalu free;
+    // pointer tak tercatat diteruskan ke free biasa, pointer
+    // tercatat yang sudah bebas adalah double-free.
+    s.push("dzeck_san_free:\n");
+    s.push("    test rdi, rdi\n");
+    s.push("    je .Lsan_free_ret\n");
+    s.push("    xor ecx, ecx\n");
+    s.push(".Lsan_free_loop:\n");
+    s.push("    cmp rcx, 16384\n");
+    s.push("    jae .Lsan_free_biasa\n");
+    s.push("    lea rax, [rip+dzeck_san_tabel_ptr]\n");
+    s.push("    cmp QWORD PTR [rax+rcx*8], rdi\n");
+    s.push("    je .Lsan_free_ada\n");
+    s.push("    add rcx, 1\n");
+    s.push("    jmp .Lsan_free_loop\n");
+    s.push(".Lsan_free_ada:\n");
+    s.push("    lea rax, [rip+dzeck_san_tabel_status]\n");
+    s.push("    cmp QWORD PTR [rax+rcx*8], 1\n");
+    s.push("    jne .Lsan_free_ganda\n");
+    s.push("    mov QWORD PTR [rax+rcx*8], 2\n");
+    s.push("    mov rax, QWORD PTR [rip+dzeck_san_bebas]\n");
+    s.push("    add rax, 1\n");
+    s.push("    mov QWORD PTR [rip+dzeck_san_bebas], rax\n");
+    s.push(".Lsan_free_biasa:\n");
+    s.push("    jmp free@PLT\n");
+    s.push(".Lsan_free_ret:\n");
+    s.push("    ret\n");
+    s.push(".Lsan_free_ganda:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    mov rax, QWORD PTR [rip+stderr@GOTPCREL]\n");
+    s.push("    mov rdi, QWORD PTR [rax]\n");
+    s.push("    lea rsi, [rip+.Lsan_msg_ganda]\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call fprintf@PLT\n");
+    s.push("    mov edi, 102\n");
+    s.push("    call exit@PLT\n");
+    // dzeck_san_cek_null(rdi) -> rax=rdi; rsi/rcx/rdx utuh.
+    s.push("dzeck_san_cek_null:\n");
+    s.push("    test rdi, rdi\n");
+    s.push("    jne .Lsan_null_ok\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    mov rax, QWORD PTR [rip+stderr@GOTPCREL]\n");
+    s.push("    mov rdi, QWORD PTR [rax]\n");
+    s.push("    lea rsi, [rip+.Lsan_msg_null]\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call fprintf@PLT\n");
+    s.push("    mov edi, 102\n");
+    s.push("    call exit@PLT\n");
+    s.push(".Lsan_null_ok:\n");
+    s.push("    mov rax, rdi\n");
+    s.push("    ret\n");
+    // dzeck_san_cek_batas_vec(rdi=vec, rsi=indeks): rdi/rsi/rdx
+    // dipertahankan bila lolos.
+    s.push("dzeck_san_cek_batas_vec:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov r12, rsi\n");
+    s.push("    mov r13, rdx\n");
+    s.push("    test rbx, rbx\n");
+    s.push("    je .Lsan_vec_null\n");
+    s.push("    cmp r12, 0\n");
+    s.push("    jl .Lsan_vec_batas\n");
+    s.push("    cmp r12, QWORD PTR [rbx+8]\n");
+    s.push("    jae .Lsan_vec_batas\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    mov rsi, r12\n");
+    s.push("    mov rdx, r13\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push(".Lsan_vec_null:\n");
+    s.push("    mov rax, QWORD PTR [rip+stderr@GOTPCREL]\n");
+    s.push("    mov rdi, QWORD PTR [rax]\n");
+    s.push("    lea rsi, [rip+.Lsan_msg_null]\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call fprintf@PLT\n");
+    s.push("    mov edi, 102\n");
+    s.push("    call exit@PLT\n");
+    s.push(".Lsan_vec_batas:\n");
+    s.push("    mov rax, QWORD PTR [rip+stderr@GOTPCREL]\n");
+    s.push("    mov rdi, QWORD PTR [rax]\n");
+    s.push("    lea rsi, [rip+.Lsan_msg_batas]\n");
+    s.push("    mov rdx, r12\n");
+    s.push("    mov rcx, QWORD PTR [rbx+8]\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call fprintf@PLT\n");
+    s.push("    mov edi, 102\n");
+    s.push("    call exit@PLT\n");
+    // dzeck_san_cek_batas_str(rdi=string, rsi=indeks char).
+    s.push("dzeck_san_cek_batas_str:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    push r14\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov r12, rsi\n");
+    s.push("    mov r13, rdx\n");
+    s.push("    test rbx, rbx\n");
+    s.push("    je .Lsan_str_null\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    call dzeck_rt_str_len_chars\n");
+    s.push("    mov r14, rax\n");
+    s.push("    cmp r12, 0\n");
+    s.push("    jl .Lsan_str_batas\n");
+    s.push("    cmp r12, r14\n");
+    s.push("    jae .Lsan_str_batas\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    mov rsi, r12\n");
+    s.push("    mov rdx, r13\n");
+    s.push("    pop r14\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push(".Lsan_str_null:\n");
+    s.push("    mov rax, QWORD PTR [rip+stderr@GOTPCREL]\n");
+    s.push("    mov rdi, QWORD PTR [rax]\n");
+    s.push("    lea rsi, [rip+.Lsan_msg_null]\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call fprintf@PLT\n");
+    s.push("    mov edi, 102\n");
+    s.push("    call exit@PLT\n");
+    s.push(".Lsan_str_batas:\n");
+    s.push("    mov rax, QWORD PTR [rip+stderr@GOTPCREL]\n");
+    s.push("    mov rdi, QWORD PTR [rax]\n");
+    s.push("    lea rsi, [rip+.Lsan_msg_batas]\n");
+    s.push("    mov rdx, r12\n");
+    s.push("    mov rcx, r14\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call fprintf@PLT\n");
+    s.push("    mov edi, 102\n");
+    s.push("    call exit@PLT\n");
+    // dzeck_san_laporan: handler __cxa_atexit laporan leak.
+    s.push("dzeck_san_laporan:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    xor ebx, ebx\n");
+    s.push("    xor ecx, ecx\n");
+    s.push(".Lsan_laporan_loop:\n");
+    s.push("    cmp rcx, 16384\n");
+    s.push("    jae .Lsan_laporan_cetak\n");
+    s.push("    lea rax, [rip+dzeck_san_tabel_status]\n");
+    s.push("    cmp QWORD PTR [rax+rcx*8], 1\n");
+    s.push("    jne .Lsan_laporan_lanjut\n");
+    s.push("    add rbx, 1\n");
+    s.push(".Lsan_laporan_lanjut:\n");
+    s.push("    add rcx, 1\n");
+    s.push("    jmp .Lsan_laporan_loop\n");
+    s.push(".Lsan_laporan_cetak:\n");
+    s.push("    mov rax, QWORD PTR [rip+stderr@GOTPCREL]\n");
+    s.push("    mov rdi, QWORD PTR [rax]\n");
+    s.push("    test rbx, rbx\n");
+    s.push("    jne .Lsan_laporan_leak\n");
+    s.push("    lea rsi, [rip+.Lsan_msg_bersih]\n");
+    s.push("    mov rdx, QWORD PTR [rip+dzeck_san_total]\n");
+    s.push("    mov rcx, QWORD PTR [rip+dzeck_san_bebas]\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call fprintf@PLT\n");
+    s.push("    jmp .Lsan_laporan_selesai\n");
+    s.push(".Lsan_laporan_leak:\n");
+    s.push("    lea rsi, [rip+.Lsan_msg_leak]\n");
+    s.push("    mov rdx, rbx\n");
+    s.push("    mov rcx, QWORD PTR [rip+dzeck_san_total]\n");
+    s.push("    mov r8, QWORD PTR [rip+dzeck_san_bebas]\n");
+    s.push("    xor eax, eax\n");
+    s.push("    call fprintf@PLT\n");
+    s.push(".Lsan_laporan_selesai:\n");
     s.push("    add rsp, 8\n");
     s.push("    pop r13\n");
     s.push("    pop r12\n");

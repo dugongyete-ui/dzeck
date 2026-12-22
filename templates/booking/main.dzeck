@@ -1,0 +1,696 @@
+// Template BOOKING DZECK — SaaS mini reservasi layanan
+// (salon/klinik/konsultasi/kursus): daftar layanan, form
+// booking, kode reservasi, cek status, pembatalan, API
+// JSON, API admin ber-token, /healthz, dan /metrics.
+// Reservasi persisten di SQLite (migrasi berversi
+// stdlib::migrasi); slot yang sama tidak bisa dibooking
+// dua kali (indeks unik parsial + cek aplikasi).
+//
+// Rute:
+//   GET  /                       layanan + form booking
+//   POST /booking                buat reservasi (CSRF)
+//   GET  /sukses?kode=BK-...     bukti reservasi
+//   GET  /cek?kode=BK-...        status + form batal
+//   POST /batal                  batalkan (kode+telepon, CSRF)
+//   GET  /api/layanan            daftar layanan JSON
+//   GET  /api/reservasi?kode=    satu reservasi JSON
+//   GET  /api/admin/reservasi    daftar reservasi (Bearer)
+//   POST /api/admin/status       ubah status (Bearer)
+//   GET  /healthz                kesehatan JSON (200/503)
+//   GET  /metrics                metrik Prometheus
+//
+// Lingkungan:
+//   PORT                 port (argumen pertama menang)
+//   BOOKING_DB           berkas SQLite (booking.db)
+//   BOOKING_ADMIN_TOKEN  token API admin; kosong = admin mati
+// HTTPS/rate-limit: taruh di belakang reverse proxy TLS
+// (lihat docs/PANDUAN_PRODUKSI.md). Template ini sengaja
+// http_serve serial: handler SQLite belum aman concurrent
+// (uji beban paralel POST booking membuat proses crash;
+// GET paralel aman) — jangan ganti ke stdlib::server
+// sebelum uji beban Anda sendiri lolos.
+//
+// Bangun & jalankan (dari akar repo DZECK, lihat README.md):
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   DZECK_STDLIB=$PWD/stdlib \
+//       sh scripts/rantai-dzeck.sh templates/booking/main.dzeck booking
+//   BOOKING_ADMIN_TOKEN=ganti-token-kuat ./booking 8080
+//
+// Yang diubah: daftar layanan di fungsi layanan().
+
+use stdlib::db;
+use stdlib::kerangka;
+use stdlib::metrik;
+use stdlib::migrasi;
+
+struct Layanan {
+    id: i64,
+    nama: String,
+    harga: i64,
+    durasi_menit: i64,
+    deskripsi: String
+}
+
+// === LAYANAN ANDA DI SINI =====================================
+// id harus unik dan stabil (reservasi lama menyimpannya).
+// harga rupiah penuh: 75000 tampil Rp75.000.
+fn layanan() -> Vec<Layanan> {
+    return [
+        Layanan { id: 1, nama: "Potong Rambut", harga: 75000,
+            durasi_menit: 45,
+            deskripsi: "Potong + cuci + styling." },
+        Layanan { id: 2, nama: "Konsultasi", harga: 150000,
+            durasi_menit: 60,
+            deskripsi: "Sesi konsultasi satu jam." },
+        Layanan { id: 3, nama: "Perawatan Wajah", harga: 200000,
+            durasi_menit: 90,
+            deskripsi: "Facial lengkap 90 menit." }
+    ];
+}
+// ==============================================================
+
+fn cari_layanan(id: i64) -> Layanan {
+    let daftar: Vec<Layanan> = layanan();
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if daftar[i].id == id {
+            return Layanan {
+                id: daftar[i].id,
+                nama: daftar[i].nama.clone(),
+                harga: daftar[i].harga,
+                durasi_menit: daftar[i].durasi_menit,
+                deskripsi: daftar[i].deskripsi.clone()
+            };
+        }
+        i = i + 1;
+    }
+    return Layanan { id: 0, nama: "".clone(), harga: 0,
+        durasi_menit: 0, deskripsi: "".clone() };
+}
+
+fn db_path() -> String {
+    return env_var("BOOKING_DB").unwrap_or("booking.db");
+}
+
+fn daftar_migrasi() -> Vec<migrasi::Migrasi> {
+    return [
+        migrasi::buat(1, "buat_reservasi",
+            "CREATE TABLE IF NOT EXISTS reservasi ("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            + "kode TEXT NOT NULL UNIQUE, "
+            + "layanan_id INTEGER NOT NULL, "
+            + "nama TEXT NOT NULL, telepon TEXT NOT NULL, "
+            + "tanggal TEXT NOT NULL, jam TEXT NOT NULL, "
+            + "status TEXT NOT NULL DEFAULT 'menunggu', "
+            + "dibuat_ms INTEGER NOT NULL);",
+            "DROP TABLE reservasi;"),
+        migrasi::buat(2, "slot_unik_aktif",
+            "CREATE UNIQUE INDEX IF NOT EXISTS "
+            + "reservasi_slot_aktif ON reservasi "
+            + "(layanan_id, tanggal, jam) "
+            + "WHERE status != 'batal'; "
+            + "CREATE INDEX IF NOT EXISTS reservasi_kode "
+            + "ON reservasi (kode);",
+            "DROP INDEX reservasi_slot_aktif;")
+    ];
+}
+
+fn basis() -> db::Db {
+    return db::buka(db_path());
+}
+
+// 75000 -> "Rp75.000"
+fn rupiah(nilai: i64) -> String {
+    let angka: String = to_string(nilai);
+    let cs: Vec<char> = chars(angka.clone());
+    let mut hasil: String = "Rp";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let sisa: i64 = ulen_i64(cs.len()) - ulen_i64(i);
+        if i > 0 && sisa % 3 == 0 {
+            hasil.push_str(".");
+        }
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn ulen_i64(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+fn halaman(judul: String, isi: String) -> String {
+    let body: String = "<!doctype html><html lang=\"id\">"
+        + "<head><meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>" + kerangka::escape_html(judul) + "</title>"
+        + "<style>body{font-family:sans-serif;max-width:42rem;"
+        + "margin:2rem auto;padding:0 1rem;line-height:1.5}"
+        + "nav a{margin-right:1rem}label{display:block;margin:.5rem 0}"
+        + ".harga{font-weight:bold}</style></head><body>"
+        + "<nav><a href=\"/\">Booking</a>"
+        + "<a href=\"/cek\">Cek Reservasi</a></nav>"
+        + "<main>" + isi + "</main>"
+        + "<footer><p>Dibuat dengan DZECK.</p></footer>"
+        + "</body></html>";
+    return kerangka::html(200, body);
+}
+
+fn galat_html(status: i64, pesan: String) -> String {
+    return kerangka::html(status,
+        "<h1>" + to_string(status) + "</h1><p>"
+        + kerangka::escape_html(pesan)
+        + "</p><p><a href=\"/\">Kembali</a></p>");
+}
+
+fn galat_json(status: i64, pesan: String) -> String {
+    return kerangka::json(status, "{\"galat\":\""
+        + json_escape(pesan) + "\"}");
+}
+
+// --- Validasi masukan -------------------------------------------
+
+fn teks_bersih(s: &String) -> bool {
+    // '|' dan newline adalah pemisah hasil sqlite_exec.
+    return !s.contains("|") && !s.contains("\n")
+        && !s.contains("\r");
+}
+
+fn angka_semua(s: &String, mulai: i64, akhir: i64) -> bool {
+    let cs: Vec<char> = chars(s.clone());
+    if ulen_i64(cs.len()) < akhir {
+        return false;
+    }
+    let mut i: i64 = mulai;
+    while i < akhir {
+        if cs[i] < '0' || cs[i] > '9' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn potong_teks(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: i64 = mulai;
+    while i < akhir && i < ulen_i64(cs.len()) {
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Tanggal YYYY-MM-DD, bulan 1-12, hari 1-31. (Hari per
+// bulan dan tanggal lampau tidak dicek: batas template.)
+fn tanggal_sah(t: &String) -> bool {
+    let cs: Vec<char> = chars(t.clone());
+    if cs.len() != 10 || cs[4] != '-' || cs[7] != '-' {
+        return false;
+    }
+    if !angka_semua(t, 0, 4) || !angka_semua(t, 5, 7)
+            || !angka_semua(t, 8, 10) {
+        return false;
+    }
+    let bulan: i64 = parse_i64(potong_teks(t, 5, 7))
+        .unwrap_or(0);
+    let hari: i64 = parse_i64(potong_teks(t, 8, 10))
+        .unwrap_or(0);
+    return bulan >= 1 && bulan <= 12 && hari >= 1 && hari <= 31;
+}
+
+// Jam mulai layanan: 09:00-16:30 tiap 30 menit.
+fn jam_sah(j: &String) -> bool {
+    let cs: Vec<char> = chars(j.clone());
+    if cs.len() != 5 || cs[2] != ':' {
+        return false;
+    }
+    if !angka_semua(j, 0, 2) || !angka_semua(j, 3, 5) {
+        return false;
+    }
+    let jam: i64 = parse_i64(potong_teks(j, 0, 2)).unwrap_or(0);
+    let menit: i64 = parse_i64(potong_teks(j, 3, 5))
+        .unwrap_or(0 - 1);
+    if menit != 0 && menit != 30 {
+        return false;
+    }
+    return jam >= 9 && jam <= 16;
+}
+
+fn telepon_sah(t: &String) -> bool {
+    let cs: Vec<char> = chars(t.clone());
+    if cs.len() < 9 || cs.len() > 16 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let boleh: bool = (c >= '0' && c <= '9') || c == '+'
+            || c == '-' || c == ' ';
+        if !boleh {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn kode_baru() -> String {
+    let mentah: String = kerangka::csrf_token_baru();
+    return "BK-" + upper(potong_teks(&mentah, 0, 10));
+}
+
+// Baris reservasi "id|kode|layanan_id|nama|telepon|tanggal|
+// jam|status" per kode; "" bila tidak ada.
+fn baris_reservasi(b: &db::Db, kode: String) -> String {
+    let hasil: String = db::jalankan(b,
+        "SELECT id, kode, layanan_id, nama, telepon, tanggal, "
+        + "jam, status FROM reservasi WHERE kode = "
+        + db::kutip(&kode) + ";");
+    let baris: Vec<String> = split(hasil, "\n");
+    if baris.len() == 0 {
+        return "";
+    }
+    return trim(baris[0].clone());
+}
+
+fn reservasi_json(baris: String) -> String {
+    let f: Vec<String> = split(baris, "|");
+    if f.len() < 8 {
+        return "{}";
+    }
+    let lay: Layanan = cari_layanan(
+        parse_i64(f[2].clone()).unwrap_or(0));
+    return "{\"id\":" + f[0].clone()
+        + ",\"kode\":\"" + json_escape(f[1].clone()) + "\""
+        + ",\"layanan_id\":" + f[2].clone()
+        + ",\"layanan\":\"" + json_escape(lay.nama.clone()) + "\""
+        + ",\"harga\":" + to_string(lay.harga)
+        + ",\"nama\":\"" + json_escape(f[3].clone()) + "\""
+        + ",\"tanggal\":\"" + json_escape(f[5].clone()) + "\""
+        + ",\"jam\":\"" + json_escape(f[6].clone()) + "\""
+        + ",\"status\":\"" + json_escape(f[7].clone()) + "\"}";
+}
+
+// --- Halaman & API publik ---------------------------------------
+
+fn beranda(ctx: kerangka::Konteks) -> String {
+    let token: String = kerangka::csrf_token(&ctx);
+    let daftar: Vec<Layanan> = layanan();
+    let mut isi: String = "<h1>Booking Layanan</h1>";
+    let mut pilihan: String = "";
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        isi.push_str("<article><h2>"
+            + kerangka::escape_html(daftar[i].nama.clone())
+            + "</h2><p class=\"harga\">"
+            + rupiah(daftar[i].harga) + " / "
+            + to_string(daftar[i].durasi_menit) + " menit</p><p>"
+            + kerangka::escape_html(daftar[i].deskripsi.clone())
+            + "</p></article>");
+        pilihan.push_str("<option value=\""
+            + to_string(daftar[i].id) + "\">"
+            + kerangka::escape_html(daftar[i].nama.clone())
+            + "</option>");
+        i = i + 1;
+    }
+    let mut jam_pilihan: String = "";
+    let mut jam: i64 = 9;
+    while jam <= 16 {
+        let mut menit: i64 = 0;
+        while menit <= 30 {
+            let teks: String = dua_digit(jam) + ":"
+                + dua_digit(menit);
+            jam_pilihan.push_str("<option value=\"" + teks.clone()
+                + "\">" + teks + "</option>");
+            menit = menit + 30;
+        }
+        jam = jam + 1;
+    }
+    isi.push_str("<h2>Buat Reservasi</h2>"
+        + "<form method=\"post\" action=\"/booking\">"
+        + kerangka::csrf_field(token)
+        + "<label>Layanan <select name=\"layanan_id\">"
+        + pilihan + "</select></label>"
+        + "<label>Nama <input name=\"nama\" required></label>"
+        + "<label>Telepon <input name=\"telepon\" required></label>"
+        + "<label>Tanggal <input type=\"date\" name=\"tanggal\" required></label>"
+        + "<label>Jam <select name=\"jam\">" + jam_pilihan
+        + "</select></label>"
+        + "<button type=\"submit\">Booking</button></form>");
+    return halaman("Booking Layanan", isi);
+}
+
+fn dua_digit(n: i64) -> String {
+    if n < 10 {
+        return "0" + to_string(n);
+    }
+    return to_string(n);
+}
+
+fn buat_booking(ctx: kerangka::Konteks) -> String {
+    let layanan_id: i64 = parse_i64(trim(kerangka::form(&ctx,
+        "layanan_id"))).unwrap_or(0);
+    let nama: String = trim(kerangka::form(&ctx, "nama"));
+    let telepon: String = trim(kerangka::form(&ctx, "telepon"));
+    let tanggal: String = trim(kerangka::form(&ctx, "tanggal"));
+    let jam: String = trim(kerangka::form(&ctx, "jam"));
+    let lay: Layanan = cari_layanan(layanan_id);
+    if lay.id == 0 {
+        return galat_html(400, "Layanan tidak dikenal.");
+    }
+    if nama.clone() == "" || !teks_bersih(&nama)
+            || !teks_bersih(&telepon) {
+        return galat_html(400, "Nama wajib diisi.");
+    }
+    if !telepon_sah(&telepon) {
+        return galat_html(400,
+            "Telepon tidak sah (9-16 karakter angka/+/-).");
+    }
+    if !tanggal_sah(&tanggal) {
+        return galat_html(400,
+            "Tanggal harus YYYY-MM-DD yang sah.");
+    }
+    if !jam_sah(&jam) {
+        return galat_html(400,
+            "Jam harus 09:00-16:30 tiap 30 menit.");
+    }
+    let b: db::Db = basis();
+    let bentrok: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM reservasi WHERE layanan_id = "
+        + to_string(layanan_id) + " AND tanggal = "
+        + db::kutip(&tanggal) + " AND jam = " + db::kutip(&jam)
+        + " AND status != 'batal';");
+    if bentrok.clone() != "0" && bentrok.clone() != "" {
+        return galat_html(409,
+            "Slot itu sudah dibooking. Pilih jam lain.");
+    }
+    let kode: String = kode_baru();
+    if kode.clone() == "BK-" {
+        return galat_html(500,
+            "Gagal membuat kode reservasi; coba lagi.");
+    }
+    db::sisip(&b, "reservasi",
+        ["kode", "layanan_id", "nama", "telepon", "tanggal",
+            "jam", "status", "dibuat_ms"],
+        [kode.clone(), to_string(layanan_id), nama, telepon,
+            tanggal, jam, "menunggu".clone(),
+            to_string(time_ms())]);
+    // sqlite_exec tidak melaporkan galat: buktikan baris ada.
+    // Indeks unik parsial menolak slot bentrok saat balapan.
+    if baris_reservasi(&b, kode.clone()) == "" {
+        return galat_html(409,
+            "Slot itu baru saja dibooking orang lain. "
+            + "Pilih jam lain.");
+    }
+    return kerangka::alih("/sukses?kode=" + kode);
+}
+
+fn sukses(ctx: kerangka::Konteks) -> String {
+    let kode: String = trim(kerangka::query(&ctx, "kode"));
+    let b: db::Db = basis();
+    let baris: String = baris_reservasi(&b, kode.clone());
+    if baris.clone() == "" {
+        return galat_html(404, "Kode reservasi tidak ditemukan.");
+    }
+    let f: Vec<String> = split(baris, "|");
+    let lay: Layanan = cari_layanan(
+        parse_i64(f[2].clone()).unwrap_or(0));
+    let isi: String = "<h1>Reservasi Tercatat</h1>"
+        + "<p>Kode: <strong>"
+        + kerangka::escape_html(f[1].clone()) + "</strong></p>"
+        + "<p>" + kerangka::escape_html(lay.nama.clone()) + " ("
+        + rupiah(lay.harga) + ") untuk "
+        + kerangka::escape_html(f[3].clone()) + ", "
+        + kerangka::escape_html(f[5].clone()) + " pukul "
+        + kerangka::escape_html(f[6].clone()) + ".</p>"
+        + "<p>Status: " + kerangka::escape_html(f[7].clone())
+        + ". Simpan kode ini untuk cek/batal.</p>";
+    return halaman("Reservasi Tercatat", isi);
+}
+
+fn cek(ctx: kerangka::Konteks) -> String {
+    let kode: String = trim(kerangka::query(&ctx, "kode"));
+    let mut isi: String = "<h1>Cek Reservasi</h1>"
+        + "<form method=\"get\" action=\"/cek\">"
+        + "<label>Kode <input name=\"kode\" value=\""
+        + kerangka::escape_html(kode.clone())
+        + "\" required></label>"
+        + "<button type=\"submit\">Cek</button></form>";
+    if kode.clone() != "" {
+        let b: db::Db = basis();
+        let baris: String = baris_reservasi(&b, kode.clone());
+        if baris.clone() == "" {
+            return galat_html(404,
+                "Kode reservasi tidak ditemukan.");
+        }
+        let f: Vec<String> = split(baris, "|");
+        let lay: Layanan = cari_layanan(
+            parse_i64(f[2].clone()).unwrap_or(0));
+        isi.push_str("<p>" + kerangka::escape_html(lay.nama.clone())
+            + " untuk " + kerangka::escape_html(f[3].clone())
+            + ", " + kerangka::escape_html(f[5].clone())
+            + " pukul " + kerangka::escape_html(f[6].clone())
+            + " — status <strong>"
+            + kerangka::escape_html(f[7].clone())
+            + "</strong>.</p>");
+        if f[7].clone() == "menunggu"
+                || f[7].clone() == "dikonfirmasi" {
+            let token: String = kerangka::csrf_token(&ctx);
+            isi.push_str("<h2>Batalkan</h2>"
+                + "<form method=\"post\" action=\"/batal\">"
+                + kerangka::csrf_field(token)
+                + "<input type=\"hidden\" name=\"kode\" value=\""
+                + kerangka::escape_html(kode)
+                + "\"><label>Telepon saat booking "
+                + "<input name=\"telepon\" required></label>"
+                + "<button type=\"submit\">Batalkan Reservasi"
+                + "</button></form>");
+        }
+    }
+    return halaman("Cek Reservasi", isi);
+}
+
+fn batal(ctx: kerangka::Konteks) -> String {
+    let kode: String = trim(kerangka::form(&ctx, "kode"));
+    let telepon: String = trim(kerangka::form(&ctx, "telepon"));
+    let b: db::Db = basis();
+    let baris: String = baris_reservasi(&b, kode.clone());
+    if baris.clone() == "" {
+        return galat_html(404, "Kode reservasi tidak ditemukan.");
+    }
+    let f: Vec<String> = split(baris, "|");
+    if f[4].clone() != telepon.clone() {
+        return galat_html(403,
+            "Telepon tidak cocok dengan reservasi ini.");
+    }
+    if f[7].clone() == "batal" || f[7].clone() == "selesai" {
+        return galat_html(409,
+            "Reservasi sudah " + f[7].clone()
+            + ", tidak bisa dibatalkan.");
+    }
+    db::jalankan(&b, "UPDATE reservasi SET status = 'batal' "
+        + "WHERE kode = " + db::kutip(&kode) + ";");
+    return kerangka::alih("/cek?kode=" + kode);
+}
+
+fn api_layanan(ctx: kerangka::Konteks) -> String {
+    let daftar: Vec<Layanan> = layanan();
+    let mut isi: String = "[";
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if i > 0 {
+            isi.push_str(",");
+        }
+        isi.push_str("{\"id\":" + to_string(daftar[i].id)
+            + ",\"nama\":\""
+            + json_escape(daftar[i].nama.clone())
+            + "\",\"harga\":" + to_string(daftar[i].harga)
+            + ",\"durasi_menit\":"
+            + to_string(daftar[i].durasi_menit) + "}");
+        i = i + 1;
+    }
+    isi.push_str("]");
+    return kerangka::json(200, isi);
+}
+
+fn api_reservasi(ctx: kerangka::Konteks) -> String {
+    let kode: String = trim(kerangka::query(&ctx, "kode"));
+    let b: db::Db = basis();
+    let baris: String = baris_reservasi(&b, kode);
+    if baris.clone() == "" {
+        return galat_json(404, "kode reservasi tidak ditemukan");
+    }
+    return kerangka::json(200, reservasi_json(baris));
+}
+
+// --- Admin (Bearer token dari lingkungan) -----------------------
+
+fn sama_konstan(a: &String, b: &String) -> bool {
+    let acs: Vec<char> = chars(a.clone());
+    let bcs: Vec<char> = chars(b.clone());
+    if acs.len() != bcs.len() {
+        return false;
+    }
+    let mut beda: i64 = 0;
+    let mut i: usize = 0;
+    while i < acs.len() {
+        if acs[i] != bcs[i] {
+            beda = beda + 1;
+        }
+        i = i + 1;
+    }
+    return beda == 0;
+}
+
+// "" = lolos; selain itu respons galat siap kirim.
+fn cek_admin(ctx: &kerangka::Konteks) -> String {
+    let token: String = env_var("BOOKING_ADMIN_TOKEN")
+        .unwrap_or("");
+    if token.clone() == "" {
+        return galat_json(503,
+            "API admin mati: atur BOOKING_ADMIN_TOKEN");
+    }
+    let auth: String = kerangka::header(ctx, "Authorization");
+    let diharapkan: String = "Bearer " + token;
+    if !sama_konstan(&auth, &diharapkan) {
+        return galat_json(401, "token admin tidak sah");
+    }
+    return "";
+}
+
+fn api_admin_daftar(ctx: kerangka::Konteks) -> String {
+    let galat: String = cek_admin(&ctx);
+    if galat.clone() != "" {
+        return galat;
+    }
+    let b: db::Db = basis();
+    let hasil: String = db::jalankan(&b,
+        "SELECT id, kode, layanan_id, nama, telepon, tanggal, "
+        + "jam, status FROM reservasi ORDER BY id DESC "
+        + "LIMIT 100;");
+    let mut isi: String = "[";
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut pertama: bool = true;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            if !pertama {
+                isi.push_str(",");
+            }
+            pertama = false;
+            isi.push_str(reservasi_json(trim(baris[i].clone())));
+        }
+        i = i + 1;
+    }
+    isi.push_str("]");
+    return kerangka::json(200, isi);
+}
+
+fn api_admin_status(ctx: kerangka::Konteks) -> String {
+    let galat: String = cek_admin(&ctx);
+    if galat.clone() != "" {
+        return galat;
+    }
+    let id: i64 = parse_i64(trim(kerangka::form(&ctx, "id")))
+        .unwrap_or(0);
+    let status: String = trim(kerangka::form(&ctx, "status"));
+    if status.clone() != "menunggu"
+            && status.clone() != "dikonfirmasi"
+            && status.clone() != "selesai"
+            && status.clone() != "batal" {
+        return galat_json(400,
+            "status harus menunggu/dikonfirmasi/selesai/batal");
+    }
+    let b: db::Db = basis();
+    let kini: String = db::nilai_tunggal(&b,
+        "SELECT status FROM reservasi WHERE id = "
+        + to_string(id) + ";");
+    if kini.clone() == "" {
+        return galat_json(404, "reservasi tidak ditemukan");
+    }
+    if kini.clone() == "batal" || kini.clone() == "selesai" {
+        return galat_json(409,
+            "reservasi sudah " + kini + " (status akhir)");
+    }
+    db::jalankan(&b, "UPDATE reservasi SET status = "
+        + db::kutip(&status) + " WHERE id = " + to_string(id)
+        + ";");
+    let kode: String = db::nilai_tunggal(&b,
+        "SELECT kode FROM reservasi WHERE id = "
+        + to_string(id) + ";");
+    return kerangka::json(200,
+        reservasi_json(baris_reservasi(&b, kode)));
+}
+
+// --- Kesehatan & metrik ------------------------------------------
+
+fn healthz(ctx: kerangka::Konteks) -> String {
+    let mut k: metrik::Kesehatan = metrik::kesehatan_baru();
+    k.tambah(metrik::periksa_db_sqlite("basis_data", db_path()));
+    return metrik::respons_kesehatan(&k);
+}
+
+fn metrics(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let total: i64 = parse_i64(db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM reservasi;")).unwrap_or(0);
+    let menunggu: i64 = parse_i64(db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM reservasi "
+        + "WHERE status = 'menunggu';")).unwrap_or(0);
+    let mut m: metrik::Metrik = metrik::baru();
+    m.bantuan("booking_reservasi_total",
+        "Total reservasi tercatat");
+    m.gauge_taruh("booking_reservasi_total", total);
+    m.bantuan("booking_reservasi_menunggu",
+        "Reservasi menunggu konfirmasi");
+    m.gauge_taruh("booking_reservasi_menunggu", menunggu);
+    return metrik::respons_metrik(&m);
+}
+
+fn handler(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.pakai_log();
+    app.pakai_csrf();
+    app.csrf_kecuali("/api");
+    app.pakai_header_keamanan();
+    app.get("/", beranda);
+    app.post("/booking", buat_booking);
+    app.get("/sukses", sukses);
+    app.get("/cek", cek);
+    app.post("/batal", batal);
+    app.get("/api/layanan", api_layanan);
+    app.get("/api/reservasi", api_reservasi);
+    app.get("/api/admin/reservasi", api_admin_daftar);
+    app.post("/api/admin/status", api_admin_status);
+    app.get("/healthz", healthz);
+    app.get("/metrics", metrics);
+    return app.tangani(request);
+}
+
+fn main() {
+    // Migrasi dulu: gagal = jangan melayani setengah jadi.
+    let hasil: migrasi::HasilMigrasi =
+        migrasi::terapkan(db_path(), daftar_migrasi());
+    if !hasil.berhasil {
+        println("booking: migrasi gagal: " + hasil.galat);
+        exit(1);
+    }
+    let mut port: i64 = 8080;
+    let port_env: Option<String> = env_var("PORT");
+    if port_env.is_some() {
+        port = parse_i64(port_env.unwrap_or("")).unwrap_or(8080);
+    }
+    let argumen: Vec<String> = args();
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(port);
+    }
+    println("Booking DZECK di http://127.0.0.1:"
+        + to_string(port) + "/ (basis data " + db_path()
+        + ", Ctrl+C untuk berhenti)");
+    http_serve(port, handler);
+}

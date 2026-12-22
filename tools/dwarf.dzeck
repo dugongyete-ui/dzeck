@@ -1,0 +1,669 @@
+// tools/dwarf.dzeck — penambah info debug DWARF subset,
+// ditulis dalam DZECK.
+//
+// Pakai:
+//     dwarf <executable-elf> <sumber.dzeck> <keluaran>
+//
+// Menempelkan tiga section DWARF v4 non-alloc ke executable
+// ELF64 x86-64 hasil linker DZECK (tools/link.dzeck):
+//   .debug_abbrev  dua singkatan: compile_unit + subprogram
+//   .debug_info    satu CU (producer, language, name,
+//                  comp_dir, low_pc/high_pc .text, stmt_list)
+//                  dengan satu anak subprogram "main"
+//                  (low_pc dari pola _start linker, decl_file,
+//                  decl_line hasil memindai "fn main" di sumber)
+//   .debug_line    program baris: satu baris di alamat main
+//                  pada baris fn main, lalu end_sequence di
+//                  akhir .text
+// Section lama tidak digeser: data debug, .shstrtab baru, dan
+// tabel section header baru ditempel di akhir berkas, lalu
+// e_shoff/e_shnum/e_shstrndx di ELF header diperbarui.
+// Program header tidak berubah, jadi executable tetap jalan
+// persis seperti sebelumnya; readelf/gdb dapat membaca info
+// debug-nya.
+//
+// Batas jujur (subset): hanya CU + main, tanpa variabel,
+// tipe, frame (.debug_frame/.eh_frame), atau baris per
+// pernyataan — compiler DZECK belum mencatat posisi sumber
+// per instruksi, jadi .debug_line hanya memuat baris main.
+// DW_AT_language memakai kode user-defined 0x8000 karena
+// DWARF tidak punya kode bahasa DZECK. Alamat main dikenali
+// dari pola _start linker DZECK (mov edi, main); bila pola
+// tidak ditemukan, low_pc main memakai awal .text. Berkas
+// yang sudah punya .debug_info ditolak, bukan ditimpa.
+
+extern "C" {
+    fn fopen(path: String, mode: String) -> *mut i32;
+    fn fgetc(f: *mut i32) -> i32;
+    fn fputc(c: i32, f: *mut i32) -> i32;
+    fn fclose(f: *mut i32) -> i32;
+    fn chmod(path: String, mode: i32) -> i32;
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn galat(pesan: String) {
+    let s: String = "dwarf: " + pesan + "\n";
+    write(2, s.clone(), s.len());
+}
+
+fn gagal(pesan: String) {
+    galat(pesan);
+    exit(1);
+}
+
+// Konversi byte i32<->i64 lewat dekomposisi biner (pola yang
+// sama dengan tools/link.dzeck; DZECK belum punya cast).
+fn ke_i32(x: i64) -> i32 {
+    let mut sisa: i64 = x;
+    let mut hasil: i32 = 0;
+    if sisa >= 128 { hasil = hasil + 128; sisa = sisa - 128; }
+    if sisa >= 64 { hasil = hasil + 64; sisa = sisa - 64; }
+    if sisa >= 32 { hasil = hasil + 32; sisa = sisa - 32; }
+    if sisa >= 16 { hasil = hasil + 16; sisa = sisa - 16; }
+    if sisa >= 8 { hasil = hasil + 8; sisa = sisa - 8; }
+    if sisa >= 4 { hasil = hasil + 4; sisa = sisa - 4; }
+    if sisa >= 2 { hasil = hasil + 2; sisa = sisa - 2; }
+    if sisa >= 1 { hasil = hasil + 1; }
+    return hasil;
+}
+
+fn dari_i32(x: i32) -> i64 {
+    let mut sisa: i32 = x;
+    let mut hasil: i64 = 0;
+    if sisa >= 128 { hasil = hasil + 128; sisa = sisa - 128; }
+    if sisa >= 64 { hasil = hasil + 64; sisa = sisa - 64; }
+    if sisa >= 32 { hasil = hasil + 32; sisa = sisa - 32; }
+    if sisa >= 16 { hasil = hasil + 16; sisa = sisa - 16; }
+    if sisa >= 8 { hasil = hasil + 8; sisa = sisa - 8; }
+    if sisa >= 4 { hasil = hasil + 4; sisa = sisa - 4; }
+    if sisa >= 2 { hasil = hasil + 2; sisa = sisa - 2; }
+    if sisa >= 1 { hasil = hasil + 1; }
+    return hasil;
+}
+
+fn char_dari_kode(kode: i64) -> char {
+    let tabel: String = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    if kode >= 32 && kode <= 126 {
+        return tabel[kode - 32];
+    }
+    return '?';
+}
+
+fn kode_char(c: char) -> i64 {
+    let tabel: String = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let mut i: i64 = 0;
+    while i < 95 {
+        if tabel[i] == c { return i + 32; }
+        i = i + 1;
+    }
+    return 63;
+}
+
+// Buffer byte adalah Vec<i64> nilai 0..255 per elemen.
+fn tambah_teks(buf: &mut Vec<i64>, s: String) {
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        buf.push(kode_char(cs[i]));
+        i = i + 1;
+    }
+}
+
+fn tambah_teks_nul(buf: &mut Vec<i64>, s: String) {
+    tambah_teks(buf, s.clone());
+    buf.push(0);
+}
+
+fn tambah_le(buf: &mut Vec<i64>, nilai: i64, n: i64) {
+    let mut v: i64 = nilai;
+    let mut k: i64 = 0;
+    while k < n {
+        buf.push(v % 256);
+        v = v / 256;
+        k = k + 1;
+    }
+}
+
+fn tambah_uleb(buf: &mut Vec<i64>, nilai: i64) {
+    let mut v: i64 = nilai;
+    loop {
+        let mut byte: i64 = v % 128;
+        v = v / 128;
+        if v > 0 { byte = byte + 128; }
+        buf.push(byte);
+        if v == 0 { break; }
+    }
+}
+
+// SLEB128 untuk nilai kecil (selisih baris non-negatif di sini,
+// tetapi bentuk umum ditangani agar benar untuk negatif).
+fn tambah_sleb(buf: &mut Vec<i64>, nilai: i64) {
+    let mut v: i64 = nilai;
+    loop {
+        let mut byte: i64 = v % 128;
+        if byte < 0 { byte = byte + 128; }
+        // Geser aritmetik 7 bit: bagi 128 membulat ke bawah.
+        let mut sisa: i64 = v / 128;
+        if v < 0 && v % 128 != 0 { sisa = sisa - 1; }
+        let tanda: bool = byte >= 64;
+        if (sisa == 0 && !tanda) || (sisa == 0 - 1 && tanda) {
+            buf.push(byte);
+            break;
+        }
+        buf.push(byte + 128);
+        v = sisa;
+    }
+}
+
+fn sejajar(x: i64, align: i64) -> i64 {
+    return ((x + align - 1) / align) * align;
+}
+
+fn baca_u16(b: &Vec<i64>, pos: i64) -> i64 {
+    return b[pos] + b[pos + 1] * 256;
+}
+
+fn baca_u32(b: &Vec<i64>, pos: i64) -> i64 {
+    return b[pos] + b[pos + 1] * 256 + b[pos + 2] * 65536
+        + b[pos + 3] * 16777216;
+}
+
+fn baca_i64(b: &Vec<i64>, pos: i64) -> i64 {
+    let mut v: i64 = 0;
+    let mut k: i64 = 7;
+    while k >= 0 {
+        v = v * 256 + b[pos + k];
+        k = k - 1;
+    }
+    return v;
+}
+
+fn tulis_le(b: &mut Vec<i64>, pos: i64, nilai: i64, n: i64) {
+    let mut v: i64 = nilai;
+    let mut k: i64 = 0;
+    while k < n {
+        b[pos + k] = v % 256;
+        v = v / 256;
+        k = k + 1;
+    }
+}
+
+fn cek_rentang(off: i64, ukuran: i64, total: i64, apa: String) {
+    if off < 0 || ukuran < 0 || off + ukuran > total {
+        gagal(apa.clone() + " di luar batas berkas masukan");
+    }
+}
+
+fn nama_dari(b: &Vec<i64>, pos: i64, batas: i64) -> String {
+    let mut hasil: String = "";
+    let mut p: i64 = pos;
+    while p < batas && b[p] != 0 {
+        hasil.push_str(to_string(char_dari_kode(b[p])));
+        p = p + 1;
+    }
+    return hasil;
+}
+
+// Nama berkas tanpa direktori (untuk DW_AT_name/tabel berkas).
+fn nama_dasar(path: &String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut mulai: usize = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '/' { mulai = i + 1; }
+        i = i + 1;
+    }
+    let mut hasil: String = "";
+    i = mulai;
+    while i < cs.len() {
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() == 2 && (a[1] == "--help" || a[1] == "-h") {
+        println("pakai: dwarf <executable-elf> <sumber.dzeck> <keluaran>");
+        println("Menempelkan .debug_abbrev/.debug_info/.debug_line (DWARF v4 subset: CU + main) ke executable ELF64 hasil linker DZECK.");
+        return;
+    }
+    if a.len() != 4 {
+        galat("pakai: dwarf <executable-elf> <sumber.dzeck> <keluaran>");
+        exit(2);
+    }
+    let masukan: String = a[1].clone();
+    let sumber_path: String = a[2].clone();
+    let keluaran: String = a[3].clone();
+
+    // ---------- baca executable byte demi byte ----------
+    let f: *mut i32 = fopen(masukan.clone(), "rb");
+    if f == null {
+        gagal("tidak dapat membuka berkas masukan: " + masukan.clone());
+    }
+    let mut inp: Vec<i64> = Vec::new();
+    let mut inp_len: i64 = 0;
+    loop {
+        let c: i32 = fgetc(f);
+        if c < 0 || c > 255 { break; }
+        inp.push(dari_i32(c));
+        inp_len = inp_len + 1;
+    }
+    fclose(f);
+
+    if inp_len < 64 {
+        gagal("berkas masukan terlalu kecil untuk ELF header");
+    }
+    if inp[0] != 127 || inp[1] != 69 || inp[2] != 76 || inp[3] != 70 {
+        gagal("berkas masukan bukan ELF (magic salah)");
+    }
+    if inp[4] != 2 { gagal("hanya ELF 64-bit yang didukung"); }
+    if inp[5] != 1 { gagal("hanya ELF little-endian yang didukung"); }
+    let e_type: i64 = baca_u16(&inp, 16);
+    if e_type != 2 && e_type != 3 {
+        gagal("berkas masukan bukan executable (ET_EXEC/ET_DYN)");
+    }
+    if baca_u16(&inp, 18) != 62 {
+        gagal("berkas masukan bukan x86-64");
+    }
+    let e_entry: i64 = baca_i64(&inp, 24);
+    let phoff: i64 = baca_i64(&inp, 32);
+    let shoff: i64 = baca_i64(&inp, 40);
+    let phentsize: i64 = baca_u16(&inp, 54);
+    let phnum: i64 = baca_u16(&inp, 56);
+    let shentsize: i64 = baca_u16(&inp, 58);
+    let shnum: i64 = baca_u16(&inp, 60);
+    let shstrndx: i64 = baca_u16(&inp, 62);
+    if shoff <= 0 || shentsize != 64 || shnum <= 0
+        || shstrndx >= shnum {
+        gagal("section header masukan tidak wajar");
+    }
+    cek_rentang(shoff, shnum * 64, inp_len, "section header".clone());
+
+    // ---------- baca section, cari .text dan .shstrtab ----------
+    let mut sec_name_off: Vec<i64> = Vec::new();
+    let mut sec_type: Vec<i64> = Vec::new();
+    let mut sec_flags: Vec<i64> = Vec::new();
+    let mut sec_addr: Vec<i64> = Vec::new();
+    let mut sec_off: Vec<i64> = Vec::new();
+    let mut sec_size: Vec<i64> = Vec::new();
+    let mut sec_link: Vec<i64> = Vec::new();
+    let mut sec_info: Vec<i64> = Vec::new();
+    let mut sec_align: Vec<i64> = Vec::new();
+    let mut sec_entsize: Vec<i64> = Vec::new();
+    let mut s: i64 = 0;
+    while s < shnum {
+        let p: i64 = shoff + s * 64;
+        sec_name_off.push(baca_u32(&inp, p));
+        sec_type.push(baca_u32(&inp, p + 4));
+        sec_flags.push(baca_i64(&inp, p + 8));
+        sec_addr.push(baca_i64(&inp, p + 16));
+        sec_off.push(baca_i64(&inp, p + 24));
+        sec_size.push(baca_i64(&inp, p + 32));
+        sec_link.push(baca_u32(&inp, p + 40));
+        sec_info.push(baca_u32(&inp, p + 44));
+        sec_align.push(baca_i64(&inp, p + 48));
+        sec_entsize.push(baca_i64(&inp, p + 56));
+        s = s + 1;
+    }
+    let shstr_off_in: i64 = sec_off[shstrndx];
+    let shstr_size_in: i64 = sec_size[shstrndx];
+    cek_rentang(shstr_off_in, shstr_size_in, inp_len,
+        ".shstrtab".clone());
+    let mut text_idx: i64 = -1;
+    s = 0;
+    while s < shnum {
+        let nama: String = nama_dari(&inp,
+            shstr_off_in + sec_name_off[s],
+            shstr_off_in + shstr_size_in);
+        if nama == ".debug_info" {
+            gagal("berkas sudah punya .debug_info; menolak menimpa");
+        }
+        if nama == ".text" { text_idx = s; }
+        s = s + 1;
+    }
+    if text_idx < 0 { gagal("section .text tidak ditemukan"); }
+    let text_addr: i64 = sec_addr[text_idx];
+    let text_size: i64 = sec_size[text_idx];
+    if text_addr <= 0 || text_size <= 0 {
+        gagal("section .text kosong atau tanpa alamat");
+    }
+
+    // ---------- alamat main dari pola _start linker ----------
+    // _start: ... mov edi, main (BF imm32) di entry+20,
+    // call __libc_start_main di entry+25.
+    let mut main_addr: i64 = text_addr;
+    if phoff > 0 && phentsize == 56 && phnum > 0 {
+        cek_rentang(phoff, phnum * 56, inp_len,
+            "program header".clone());
+        let mut entry_off: i64 = 0 - 1;
+        let mut q: i64 = 0;
+        while q < phnum {
+            let p: i64 = phoff + q * 56;
+            if baca_u32(&inp, p) == 1 {
+                let p_off: i64 = baca_i64(&inp, p + 8);
+                let p_vaddr: i64 = baca_i64(&inp, p + 16);
+                let p_filesz: i64 = baca_i64(&inp, p + 32);
+                if e_entry >= p_vaddr
+                    && e_entry < p_vaddr + p_filesz {
+                    entry_off = p_off + (e_entry - p_vaddr);
+                }
+            }
+            q = q + 1;
+        }
+        if entry_off >= 0 && entry_off + 30 <= inp_len
+            && inp[entry_off + 20] == 191
+            && inp[entry_off + 25] == 232 {
+            let kandidat: i64 = baca_u32(&inp, entry_off + 21);
+            if kandidat >= text_addr
+                && kandidat < text_addr + text_size {
+                main_addr = kandidat;
+            }
+        }
+    }
+
+    // ---------- baris fn main di sumber ----------
+    let sumber_opt: Option<String> = read_file(sumber_path.clone());
+    if sumber_opt.is_none() {
+        gagal("tidak dapat membaca berkas sumber: "
+            + sumber_path.clone());
+    }
+    let sumber: String = sumber_opt.unwrap_or("");
+    let baris_list: Vec<String> = split(sumber, "\n");
+    let mut baris_main: i64 = 1;
+    let mut bi: usize = 0;
+    while bi < baris_list.len() {
+        if baris_list[bi].contains("fn main") {
+            let mut hitung: i64 = 0;
+            let mut bj: usize = 0;
+            while bj <= bi {
+                hitung = hitung + 1;
+                bj = bj + 1;
+            }
+            baris_main = hitung;
+            break;
+        }
+        bi = bi + 1;
+    }
+    let sumber_nama: String = nama_dasar(&sumber_path);
+
+    // ---------- .debug_abbrev ----------
+    // Kode singkatan 1: DW_TAG_compile_unit (0x11), anak ya.
+    //   DW_AT_producer 0x25 / DW_FORM_string 0x08
+    //   DW_AT_language 0x13 / DW_FORM_data2 0x05
+    //   DW_AT_name     0x03 / DW_FORM_string 0x08
+    //   DW_AT_comp_dir 0x1b / DW_FORM_string 0x08
+    //   DW_AT_low_pc   0x11 / DW_FORM_addr 0x01
+    //   DW_AT_high_pc  0x12 / DW_FORM_addr 0x01
+    //   DW_AT_stmt_list 0x10 / DW_FORM_sec_offset 0x17
+    // Kode singkatan 2: DW_TAG_subprogram (0x2e), anak tidak.
+    //   DW_AT_name 0x03/string, DW_AT_decl_file 0x3a/data1 0x0b,
+    //   DW_AT_decl_line 0x3b/udata 0x0f,
+    //   DW_AT_low_pc 0x11/addr, DW_AT_external 0x3f/flag 0x0c
+    let mut abbrev: Vec<i64> = Vec::new();
+    tambah_uleb(&mut abbrev, 1);
+    tambah_uleb(&mut abbrev, 17);
+    abbrev.push(1);
+    tambah_uleb(&mut abbrev, 37);
+    tambah_uleb(&mut abbrev, 8);
+    tambah_uleb(&mut abbrev, 19);
+    tambah_uleb(&mut abbrev, 5);
+    tambah_uleb(&mut abbrev, 3);
+    tambah_uleb(&mut abbrev, 8);
+    tambah_uleb(&mut abbrev, 27);
+    tambah_uleb(&mut abbrev, 8);
+    tambah_uleb(&mut abbrev, 17);
+    tambah_uleb(&mut abbrev, 1);
+    tambah_uleb(&mut abbrev, 18);
+    tambah_uleb(&mut abbrev, 1);
+    tambah_uleb(&mut abbrev, 16);
+    tambah_uleb(&mut abbrev, 23);
+    abbrev.push(0);
+    abbrev.push(0);
+    tambah_uleb(&mut abbrev, 2);
+    tambah_uleb(&mut abbrev, 46);
+    abbrev.push(0);
+    tambah_uleb(&mut abbrev, 3);
+    tambah_uleb(&mut abbrev, 8);
+    tambah_uleb(&mut abbrev, 58);
+    tambah_uleb(&mut abbrev, 11);
+    tambah_uleb(&mut abbrev, 59);
+    tambah_uleb(&mut abbrev, 15);
+    tambah_uleb(&mut abbrev, 17);
+    tambah_uleb(&mut abbrev, 1);
+    tambah_uleb(&mut abbrev, 63);
+    tambah_uleb(&mut abbrev, 12);
+    abbrev.push(0);
+    abbrev.push(0);
+    abbrev.push(0);
+
+    // ---------- .debug_info (DWARF v4, 32-bit) ----------
+    let mut info: Vec<i64> = Vec::new();
+    tambah_le(&mut info, 0, 4);
+    tambah_le(&mut info, 4, 2);
+    tambah_le(&mut info, 0, 4);
+    info.push(8);
+    tambah_uleb(&mut info, 1);
+    tambah_teks_nul(&mut info,
+        "DZECK dzeckc + tools/dwarf.dzeck (DWARF subset)".clone());
+    tambah_le(&mut info, 32768, 2);
+    tambah_teks_nul(&mut info, sumber_nama.clone());
+    tambah_teks_nul(&mut info, ".".clone());
+    tambah_le(&mut info, text_addr, 8);
+    tambah_le(&mut info, text_addr + text_size, 8);
+    tambah_le(&mut info, 0, 4);
+    tambah_uleb(&mut info, 2);
+    tambah_teks_nul(&mut info, "main".clone());
+    info.push(1);
+    tambah_uleb(&mut info, baris_main);
+    tambah_le(&mut info, main_addr, 8);
+    info.push(1);
+    info.push(0);
+    let mut info_total: i64 = 0;
+    let mut ii: usize = 0;
+    while ii < info.len() {
+        info_total = info_total + 1;
+        ii = ii + 1;
+    }
+    tulis_le(&mut info, 0, info_total - 4, 4);
+
+    // ---------- .debug_line (DWARF v4) ----------
+    let mut line: Vec<i64> = Vec::new();
+    tambah_le(&mut line, 0, 4);
+    tambah_le(&mut line, 4, 2);
+    tambah_le(&mut line, 0, 4);
+    line.push(1);
+    line.push(1);
+    line.push(1);
+    line.push(251);
+    line.push(14);
+    line.push(13);
+    let opcode_len: Vec<i64> = [0, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 1];
+    let mut oi: usize = 0;
+    while oi < opcode_len.len() {
+        line.push(opcode_len[oi]);
+        oi = oi + 1;
+    }
+    line.push(0);
+    tambah_teks_nul(&mut line, sumber_nama.clone());
+    tambah_uleb(&mut line, 0);
+    tambah_uleb(&mut line, 0);
+    tambah_uleb(&mut line, 0);
+    line.push(0);
+    let mut line_header_end: i64 = 0;
+    ii = 0;
+    while ii < line.len() {
+        line_header_end = line_header_end + 1;
+        ii = ii + 1;
+    }
+    tulis_le(&mut line, 6, line_header_end - 10, 4);
+    line.push(0);
+    tambah_uleb(&mut line, 9);
+    line.push(2);
+    tambah_le(&mut line, main_addr, 8);
+    if baris_main > 1 {
+        line.push(3);
+        tambah_sleb(&mut line, baris_main - 1);
+    }
+    line.push(1);
+    line.push(2);
+    tambah_uleb(&mut line, text_addr + text_size - main_addr);
+    line.push(0);
+    tambah_uleb(&mut line, 1);
+    line.push(1);
+    let mut line_total: i64 = 0;
+    ii = 0;
+    while ii < line.len() {
+        line_total = line_total + 1;
+        ii = ii + 1;
+    }
+    tulis_le(&mut line, 0, line_total - 4, 4);
+
+    // ---------- .shstrtab baru ----------
+    let mut shstr: Vec<i64> = Vec::new();
+    let mut t: i64 = 0;
+    while t < shstr_size_in {
+        shstr.push(inp[shstr_off_in + t]);
+        t = t + 1;
+    }
+    let mut shstr_len: i64 = shstr_size_in;
+    let nama_baru: Vec<String> = [".debug_abbrev", ".debug_info",
+        ".debug_line", ".shstrtab"];
+    let mut nama_off_baru: Vec<i64> = Vec::new();
+    let mut ni: usize = 0;
+    while ni < nama_baru.len() {
+        nama_off_baru.push(shstr_len);
+        let sebelum: i64 = shstr_len;
+        tambah_teks_nul(&mut shstr, nama_baru[ni].clone());
+        shstr_len = sebelum + 1;
+        let cs: Vec<char> = chars(nama_baru[ni].clone());
+        let mut ci: usize = 0;
+        while ci < cs.len() {
+            shstr_len = shstr_len + 1;
+            ci = ci + 1;
+        }
+        ni = ni + 1;
+    }
+
+    // ---------- tata letak tempelan di akhir berkas ----------
+    let abbrev_size: i64 = hitung_panjang(&abbrev);
+    let info_size: i64 = hitung_panjang(&info);
+    let line_size: i64 = hitung_panjang(&line);
+    let abbrev_off: i64 = sejajar(inp_len, 8);
+    let info_off: i64 = abbrev_off + abbrev_size;
+    let line_off: i64 = info_off + info_size;
+    let shstr_off: i64 = line_off + line_size;
+    let shoff_out: i64 = sejajar(shstr_off + shstr_len, 8);
+    let shnum_out: i64 = shnum + 4;
+    let total_file: i64 = shoff_out + shnum_out * 64;
+
+    let mut out: Vec<i64> = Vec::new();
+    t = 0;
+    while t < total_file {
+        if t < inp_len {
+            out.push(inp[t]);
+        } else {
+            out.push(0);
+        }
+        t = t + 1;
+    }
+    salin_ke(&mut out, abbrev_off, &abbrev);
+    salin_ke(&mut out, info_off, &info);
+    salin_ke(&mut out, line_off, &line);
+    salin_ke(&mut out, shstr_off, &shstr);
+
+    tulis_le(&mut out, 40, shoff_out, 8);
+    tulis_le(&mut out, 60, shnum_out, 2);
+    tulis_le(&mut out, 62, shnum_out - 1, 2);
+
+    // Section header lama disalin apa adanya, kecuali
+    // .shstrtab lama diganti entri kosong agar nama tidak
+    // ganda; .shstrtab baru menjadi section terakhir.
+    s = 0;
+    while s < shnum {
+        let p: i64 = shoff_out + s * 64;
+        if s == shstrndx {
+            tulis_le(&mut out, p, 0, 64);
+        } else {
+            tulis_le(&mut out, p, sec_name_off[s], 4);
+            tulis_le(&mut out, p + 4, sec_type[s], 4);
+            tulis_le(&mut out, p + 8, sec_flags[s], 8);
+            tulis_le(&mut out, p + 16, sec_addr[s], 8);
+            tulis_le(&mut out, p + 24, sec_off[s], 8);
+            tulis_le(&mut out, p + 32, sec_size[s], 8);
+            tulis_le(&mut out, p + 40, sec_link[s], 4);
+            tulis_le(&mut out, p + 44, sec_info[s], 4);
+            tulis_le(&mut out, p + 48, sec_align[s], 8);
+            tulis_le(&mut out, p + 56, sec_entsize[s], 8);
+        }
+        s = s + 1;
+    }
+    let debug_off: Vec<i64> = [abbrev_off, info_off, line_off];
+    let debug_size: Vec<i64> = [abbrev_size, info_size, line_size];
+    let mut di: i64 = 0;
+    while di < 3 {
+        let p: i64 = shoff_out + (shnum + di) * 64;
+        tulis_le(&mut out, p, nama_off_baru[di], 4);
+        tulis_le(&mut out, p + 4, 1, 4);
+        tulis_le(&mut out, p + 8, 0, 8);
+        tulis_le(&mut out, p + 16, 0, 8);
+        tulis_le(&mut out, p + 24, debug_off[di], 8);
+        tulis_le(&mut out, p + 32, debug_size[di], 8);
+        tulis_le(&mut out, p + 40, 0, 4);
+        tulis_le(&mut out, p + 44, 0, 4);
+        tulis_le(&mut out, p + 48, 1, 8);
+        tulis_le(&mut out, p + 56, 0, 8);
+        di = di + 1;
+    }
+    let p_shstr: i64 = shoff_out + (shnum_out - 1) * 64;
+    tulis_le(&mut out, p_shstr, nama_off_baru[3], 4);
+    tulis_le(&mut out, p_shstr + 4, 3, 4);
+    tulis_le(&mut out, p_shstr + 24, shstr_off, 8);
+    tulis_le(&mut out, p_shstr + 32, shstr_len, 8);
+    tulis_le(&mut out, p_shstr + 48, 1, 8);
+
+    // ---------- tulis keluaran + chmod +x ----------
+    let g: *mut i32 = fopen(keluaran.clone(), "wb");
+    if g == null {
+        gagal("tidak dapat membuka berkas keluaran: "
+            + keluaran.clone());
+    }
+    t = 0;
+    while t < total_file {
+        let wr: i32 = fputc(ke_i32(out[t]), g);
+        if wr < 0 || wr > 255 {
+            fclose(g);
+            gagal("gagal menulis berkas keluaran: "
+                + keluaran.clone());
+        }
+        t = t + 1;
+    }
+    if fclose(g) != 0 {
+        gagal("gagal menutup berkas keluaran: " + keluaran.clone());
+    }
+    if chmod(keluaran.clone(), 493) != 0 {
+        gagal("gagal chmod +x berkas keluaran: " + keluaran.clone());
+    }
+    println("OK: DWARF subset (.debug_abbrev/.debug_info/.debug_line, main baris "
+        + to_string(baris_main) + ") ditempel ke '" + keluaran + "'");
+}
+
+fn hitung_panjang(buf: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < buf.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn salin_ke(out: &mut Vec<i64>, pos: i64, buf: &Vec<i64>) {
+    let mut i: i64 = 0;
+    let n: i64 = hitung_panjang(buf);
+    while i < n {
+        out[pos + i] = buf[i];
+        i = i + 1;
+    }
+}

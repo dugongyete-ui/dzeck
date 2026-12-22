@@ -24,10 +24,11 @@ Perintah:
 Contoh interpreter:
   dzeck-jalankan $PREFIX/share/dzeck/examples/termux/contoh.dzeck
   dzeck-jalankan $PREFIX/share/dzeck/examples/termux/contoh2.dzeck
+  dzeck-jalankan $PREFIX/share/dzeck/examples/termux/contoh3.dzeck
 
 Sumber contoh ada di $PREFIX/share/dzeck/examples/termux/
 (halo.dzeck, website.dzeck, ular.dzeck, interpreter.dzeck,
-contoh.dzeck, contoh2.dzeck). Compiler penuh DZECK untuk ARM64 belum ada;
+contoh.dzeck, contoh2.dzeck, contoh3.dzeck). Compiler penuh DZECK untuk ARM64 belum ada;
 paket ini berisi program subset yang sudah menjadi binary
 ARM64 statis. Lihat $PREFIX/share/doc/dzeck/TERMUX.md.
 EOF
@@ -56,7 +57,7 @@ case "${1:-bantuan}" in
         exec "$BIN/dzeck-jalankan" "$CONTOH"
         ;;
     versi|--versi)
-        echo "dzeck 2.2.1 (Termux aarch64, subset ARM64)"
+        echo "dzeck 2.2.2 (Termux aarch64, subset ARM64)"
         ;;
     *)
         echo "dzeck-termux: perintah tidak dikenal: $1" >&2

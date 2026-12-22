@@ -1,0 +1,310 @@
+// stdlib/sse.dzeck — Server-Sent Events (text/event-stream)
+// streaming sungguhan, murni DZECK di atas socket FFI.
+//
+// Kenapa modul sendiri: handler http_serve/server::layani
+// berbentuk fn(String) -> String, jadi respons baru terkirim
+// sesudah handler kembali — tidak bisa mengalirkan event satu
+// per satu. Modul ini memegang socket-nya sendiri: kepala
+// respons ditulis, lalu tiap event di-write dan langsung
+// sampai ke klien (curl/browser EventSource) sebelum event
+// berikutnya dibuat, dengan jeda di antaranya.
+//
+//     use stdlib::sse;
+//     fn data_ke(i: i64) -> String {
+//         return "{\"ke\":" + to_string(i + 1) + "}";
+//     }
+//     fn main() {
+//         // 5 event "pesan", jeda 200 ms, lalu koneksi tutup.
+//         sse::layani(18081, "pesan", 5, 200, data_ke);
+//     }
+//     // curl -N http://127.0.0.1:18081/events
+//     // id: 1
+//     // event: pesan
+//     // data: {"ke":1}
+//     // ... berurutan sampai id: 5
+//
+// API:
+// - format_event(nama, data, id) -> String: satu blok event
+//   ("id:/event:/data: ...\n\n"); data multi-baris menjadi
+//   beberapa baris data: sesuai spec SSE. nama kosong =
+//   event tanpa nama (onmessage). id < 0 = tanpa baris id.
+//   CR/LF di nama/id dibuang supaya tidak bisa menyuntikkan
+//   baris event palsu.
+// - format_komentar(teks) -> ": teks\n\n" (heartbeat).
+// - format_retry(ms) -> "retry: ms\n\n" (jeda reconnect
+//   EventSource).
+// - kepala_respons() -> kepala HTTP 200 text/event-stream.
+// - kirim_teks(fd, teks) / kirim_event(fd, nama, data, id)
+//   -> bool: write penuh ke socket fd (i64); false bila
+//   klien putus. Untuk server socket buatan sendiri.
+// - layani(port, nama, jumlah, jeda_ms, penghasil): server
+//   SSE. Tiap koneksi dilayani thread sendiri; request
+//   dibaca secukupnya lalu diabaikan (path apa pun dilayani,
+//   konvensi /events). jumlah > 0: kirim sejumlah itu event
+//   (id 1..jumlah, penghasil(0..jumlah-1)), lalu tutup.
+//   jumlah <= 0: mengalir tanpa batas sampai klien putus
+//   atau write gagal (id naik terus). jeda_ms dijepit >= 0.
+//   Memblokir selamanya bila berhasil start; false + pesan
+//   Indonesia bila gagal bind/listen/port tidak sah.
+//
+// Batas jujur:
+// - Penghasil adalah fn(i64) -> String biasa, bukan closure:
+//   keadaan per-koneksi harus lewat state global (mis.
+//   stdlib::global) atau dihitung dari indeks i saja. Semua
+//   koneksi menerima urutan yang sama dari penghasil yang
+//   sama; tidak ada pub/sub per topik, tidak ada replay
+//   Last-Event-ID, tidak ada autentikasi — itu lapisan di
+//   atasnya (atau pakai format_event/kirim_event di server
+//   sendiri).
+// - Data String berakhir NUL: byte NUL di data terpotong.
+// - Tanpa TLS (http polos); di produksi taruh di belakang
+//   reverse proxy HTTPS. SIGPIPE diabaikan supaya klien
+//   putus tidak membunuh proses.
+// - Dev hot-reload kerangka memakai endpoint
+//   /__dzeck_reload (satu event versi + retry, lihat
+//   kerangka::dev_respons_reload), bukan server ini, karena
+//   server situs dev harus tetap satu port dengan halamannya.
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn bind(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn listen(fd: i32, antre: i32) -> i32;
+    fn accept(fd: i32, addr: *mut i64, len: *mut i64) -> i32;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn close(fd: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, nama: i32, nilai: *mut i64,
+        len: i32) -> i32;
+    fn signal(nomor: i32, penangan: i64) -> i64;
+    fn strlen(s: String) -> i64;
+    fn strdup(s: *mut i64) -> String;
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    fn fflush(stream: *mut i64) -> i32;
+    // Cast tanpa operator cast (pola server/kolam): fungsi
+    // libc ini mengembalikan argumen pertamanya, panjang 0
+    // berarti tidak menyalin byte apa pun.
+    fn labs(p: *mut i64) -> i64;
+    fn abs(x: i64) -> i32;
+    fn llabs(x: i64) -> *mut i64;
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+    fn wmemset(dst: fn(i64) -> String, c: i32, n: i64) -> i64;
+    fn wmempcpy(dst: i64, src: i64, n: i64)
+        -> fn(i64) -> String;
+}
+
+// --- Format event (murni, bisa dites tanpa jaringan) -------------------
+
+fn sse_bersih_baris(s: String) -> String {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] != '\r' && cs[i] != '\n' {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Satu blok event SSE lengkap dengan baris kosong penutup.
+// Data multi-baris (\n atau \r\n) dipecah jadi baris data:
+// per baris, persis seperti spec; klien menggabungkannya
+// kembali dengan \n.
+pub fn format_event(nama: String, data: String, id: i64)
+        -> String {
+    let mut hasil: String = "";
+    if id >= 0 {
+        hasil.push_str("id: " + to_string(id) + "\n");
+    }
+    let nama_bersih: String = sse_bersih_baris(nama);
+    if nama_bersih.clone() != "" {
+        hasil.push_str("event: " + nama_bersih + "\n");
+    }
+    let baris: Vec<String> = split(data, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        hasil.push_str("data: "
+            + sse_bersih_baris(baris[i].clone()) + "\n");
+        i = i + 1;
+    }
+    hasil.push_str("\n");
+    return hasil;
+}
+
+// Baris komentar SSE (heartbeat; diabaikan EventSource).
+pub fn format_komentar(teks: String) -> String {
+    return ": " + sse_bersih_baris(teks) + "\n\n";
+}
+
+// Minta EventSource menunggu ms sebelum reconnect.
+pub fn format_retry(ms: i64) -> String {
+    let mut jeda: i64 = ms;
+    if jeda < 0 {
+        jeda = 0;
+    }
+    return "retry: " + to_string(jeda) + "\n\n";
+}
+
+// Kepala respons HTTP untuk aliran SSE (tanpa Content-Length:
+// aliran ditutup dengan menutup koneksi / chunk tidak dipakai).
+pub fn kepala_respons() -> String {
+    return "HTTP/1.1 200 OK\r\n"
+        + "Content-Type: text/event-stream; charset=utf-8\r\n"
+        + "Cache-Control: no-cache\r\n"
+        + "Connection: close\r\n"
+        + "X-Accel-Buffering: no\r\n"
+        + "\r\n";
+}
+
+// --- Kirim ke socket ----------------------------------------------------
+
+// Tulis seluruh teks ke fd; false bila klien putus/gagal.
+pub fn kirim_teks(fd: i64, teks: String) -> bool {
+    let total: i64 = strlen(teks.clone());
+    let dasar: i64 = strncat(teks, "", 0);
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let n: i64 = write(abs(fd), llabs(dasar + terkirim),
+            total - terkirim);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+// Kirim satu event sekarang juga (write langsung, tanpa
+// buffer tambahan di sisi DZECK).
+pub fn kirim_event(fd: i64, nama: String, data: String,
+        id: i64) -> bool {
+    return kirim_teks(fd, format_event(nama, data, id));
+}
+
+// --- Server -------------------------------------------------------------
+
+// Blok per koneksi (slot i64): 0 fd, 8 jumlah, 16 jeda_ms,
+// 24 alamat penghasil, 32 alamat nama event (String milik
+// blok, hidup selama koneksi). Worker membebaskan blok.
+
+fn sse_baca(blok: i64, offset: i64) -> i64 {
+    let p: *mut i64 = llabs(blok + offset);
+    return *p;
+}
+
+fn sse_tulis(blok: i64, offset: i64, nilai: i64) {
+    let p: *mut i64 = llabs(blok + offset);
+    *p = nilai;
+}
+
+fn sse_pekerja(blok: i64) -> i64 {
+    let fd: i64 = sse_baca(blok, 0);
+    let jumlah: i64 = sse_baca(blok, 8);
+    let jeda: i64 = sse_baca(blok, 16);
+    let penghasil: fn(i64) -> String =
+        wmempcpy(sse_baca(blok, 24), 0, 0);
+    let nama: String = sse_nama_dari(blok);
+    // Baca request secukupnya (kepala saja) supaya write
+    // pertama tidak balapan dengan request klien.
+    let buf: *mut i64 = calloc(1024, 8);
+    if buf != null {
+        recv(abs(fd), buf, 8192, 0);
+        free(buf);
+    }
+    let mut hidup: bool = kirim_teks(fd, kepala_respons());
+    let mut i: i64 = 0;
+    while hidup && (jumlah <= 0 || i < jumlah) {
+        hidup = kirim_event(fd, nama.clone(), penghasil(i),
+            i + 1);
+        i = i + 1;
+        if hidup && jeda > 0 && (jumlah <= 0 || i < jumlah) {
+            sleep_ms(jeda);
+        }
+    }
+    close(abs(fd));
+    free(llabs(blok));
+    return 1;
+}
+
+// Nama event: layani() menyimpan alamat String-nya (hidup
+// selama server jalan) di slot 32; worker menyalinnya.
+fn sse_nama_dari(blok: i64) -> String {
+    let p: *mut i64 = llabs(sse_baca(blok, 32));
+    if p == null {
+        return "";
+    }
+    return strdup(p);
+}
+
+// Layani aliran SSE di port. Lihat kepala berkas untuk
+// semantik jumlah/jeda. Memblokir selamanya bila start
+// berhasil; false bila port tidak sah / bind / listen gagal.
+pub fn layani(port: i64, nama: String, jumlah: i64,
+        jeda_ms: i64, penghasil: fn(i64) -> String) -> bool {
+    if port < 1 || port > 65535 {
+        println("error: port SSE tidak sah: " + to_string(port)
+            + " (harus 1..65535)");
+        fflush(null);
+        return false;
+    }
+    let mut jeda: i64 = jeda_ms;
+    if jeda < 0 {
+        jeda = 0;
+    }
+    signal(13, 1); // SIGPIPE abaikan: klien putus != proses mati
+    let fd_dengar: i32 = socket(2, 1, 0);
+    if fd_dengar < 0 {
+        println("error: gagal membuat socket SSE");
+        fflush(null);
+        return false;
+    }
+    let mut satu: Vec<i64> = [1];
+    setsockopt(fd_dengar, 1, 2, &mut satu[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [2 + port_be * 65536, 0];
+    if bind(fd_dengar, &mut alamat[0], 16) != 0 {
+        println("error: gagal bind port SSE " + to_string(port)
+            + " (sudah dipakai proses lain?)");
+        fflush(null);
+        close(fd_dengar);
+        return false;
+    }
+    if listen(fd_dengar, 128) != 0 {
+        println("error: gagal listen port SSE "
+            + to_string(port));
+        fflush(null);
+        close(fd_dengar);
+        return false;
+    }
+    println("SSE DZECK di http://127.0.0.1:" + to_string(port)
+        + "/events");
+    fflush(null);
+    // Alamat nama + penghasil hidup selama server jalan.
+    let nama_alamat: i64 = strncat(nama, "", 0);
+    let penghasil_alamat: i64 = wmemset(penghasil, 0, 0);
+    loop {
+        let mut alamat_klien: Vec<i64> = [0, 0];
+        let mut panjang_alamat: Vec<i64> = [16];
+        let fd: i32 = accept(fd_dengar, &mut alamat_klien[0],
+            &mut panjang_alamat[0]);
+        if fd < 0 {
+            sleep_ms(10);
+        } else {
+            let blok_ptr: *mut i64 = calloc(5, 8);
+            if blok_ptr == null {
+                close(fd);
+            } else {
+                let blok: i64 = labs(blok_ptr);
+                sse_tulis(blok, 0, fd);
+                sse_tulis(blok, 8, jumlah);
+                sse_tulis(blok, 16, jeda);
+                sse_tulis(blok, 24, penghasil_alamat);
+                sse_tulis(blok, 32, nama_alamat);
+                thread_spawn(sse_pekerja, blok);
+            }
+        }
+    }
+    return true;
+}

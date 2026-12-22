@@ -7,7 +7,7 @@
 # clang/cc untuk binary ARM64-nya.
 #
 # Pakai: sh packaging/termux/build-aarch64-deb.sh [dir-keluaran]
-# Versi: DZECK_VERSI (default 2.2.1).
+# Versi: DZECK_VERSI (default 2.2.2).
 #
 # Isi paket (prefix Termux):
 #   .../usr/bin/dzeck-halo dzeck-website dzeck-ular
@@ -19,7 +19,7 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${1:-$ROOT/dist}"
-VERSI="${DZECK_VERSI:-2.2.1}"
+VERSI="${DZECK_VERSI:-2.2.2}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 STAGE="$(mktemp -d)"
@@ -83,7 +83,7 @@ Description: DZECK subset ARM64 untuk Termux (halo, website, ular, interpreter)
  .dzeck: dzeck-halo, dzeck-website (server HTTP sederhana
  di localhost), dzeck-ular (game ular TUI), dzeck-jalankan
  (interpreter subset DZECK: String/Vec/struct/enum/
- impl/modul inline/match), dan dzeck-termux (bantuan).
+ impl/modul inline/match/closure/float/Map/generik), dan dzeck-termux (bantuan).
  Tanpa dependensi libc; pasang tanpa sudo/root dengan
  pkg install ./dzeck_${VERSI}_aarch64.deb
  .

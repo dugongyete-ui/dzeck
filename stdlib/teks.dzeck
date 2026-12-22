@@ -109,3 +109,167 @@ pub fn ulangi(s: &String, kali: i64) -> String {
     }
     return hasil;
 }
+
+// --- Indeks, subteks, ganti (padanan index_of/substring/replace) ------
+//
+// Metode String bawaan compiler saat ini: starts_with/contains/
+// ends_with/push_str/clone/len. replace/index_of/substring BELUM
+// ada sebagai metode (itu perlu mengubah compiler di selfhost/);
+// fungsi di bawah adalah padanannya di stdlib murni DZECK, dengan
+// nama Indonesia (indeks/subteks/ganti) plus alias Inggris
+// (index_of/substring/replace) supaya mudah dicari. Semua indeks
+// adalah indeks KARAKTER (bukan byte), aman untuk unicode, dan
+// pola kosong ditangani eksplisit di tiap fungsi.
+
+// Jumlah karakter (bukan byte). "héllo" -> 5.
+pub fn panjang_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Indeks karakter kemunculan pertama pola mulai posisi dari
+// (inklusif); -1 bila tidak ketemu. Pola kosong cocok di posisi
+// dari yang dijepit ke 0..panjang (seperti indexOf("") di JS).
+// dari < 0 diperlakukan 0.
+pub fn indeks_dari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let total: i64 = panjang_karakter(s);
+    let mut mulai: i64 = dari;
+    if mulai < 0 {
+        mulai = 0;
+    }
+    if ps.len() == 0 {
+        if mulai > total {
+            return total;
+        }
+        return mulai;
+    }
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Indeks karakter kemunculan pertama pola; -1 bila tidak ada.
+// indeks(&"halo dunia", "dunia") -> 5.
+pub fn indeks(s: &String, pola: String) -> i64 {
+    return indeks_dari(s, pola, 0);
+}
+
+// Alias Inggris indeks (padanan String.index_of yang belum ada
+// sebagai metode compiler).
+pub fn index_of(s: &String, pola: String) -> i64 {
+    return indeks(s, pola);
+}
+
+// Subteks karakter [mulai, akhir). Indeks dijepit ke
+// 0..panjang; akhir <= mulai (sesudah jepit) menghasilkan "".
+// subteks(&"halo dunia", 5, 10) -> "dunia".
+pub fn subteks(s: &String, mulai: i64, akhir: i64) -> String {
+    let total: i64 = panjang_karakter(s);
+    let mut a: i64 = mulai;
+    let mut b: i64 = akhir;
+    if a < 0 {
+        a = 0;
+    }
+    if a > total {
+        a = total;
+    }
+    if b < 0 {
+        b = 0;
+    }
+    if b > total {
+        b = total;
+    }
+    if b <= a {
+        return "";
+    }
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= a && n < b {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+// Alias Inggris subteks (padanan String.substring).
+pub fn substring(s: &String, mulai: i64, akhir: i64) -> String {
+    return subteks(s, mulai, akhir);
+}
+
+// Ganti SEMUA kemunculan dari menjadi ke, tidak tumpang tindih,
+// kiri ke kanan. dari kosong: teks dikembalikan apa adanya
+// (tidak menyisipkan ke di antara tiap karakter).
+// ganti(&"a-b-a", "a", "x") -> "x-b-x".
+pub fn ganti(s: &String, dari: String, ke: String) -> String {
+    let lebar: i64 = panjang_karakter(&dari);
+    if lebar == 0 {
+        return s.clone();
+    }
+    let total: i64 = panjang_karakter(s);
+    let mut hasil: String = "";
+    let mut posisi: i64 = 0;
+    while posisi < total {
+        let ketemu: i64 = indeks_dari(s, dari.clone(), posisi);
+        if ketemu < 0 {
+            hasil.push_str(subteks(s, posisi, total));
+            posisi = total;
+        } else {
+            hasil.push_str(subteks(s, posisi, ketemu));
+            hasil.push_str(ke.clone());
+            posisi = ketemu + lebar;
+        }
+    }
+    return hasil;
+}
+
+// Ganti kemunculan PERTAMA saja. Tidak ketemu / dari kosong:
+// teks apa adanya.
+pub fn ganti_pertama(s: &String, dari: String, ke: String)
+        -> String {
+    let lebar: i64 = panjang_karakter(&dari);
+    if lebar == 0 {
+        return s.clone();
+    }
+    let ketemu: i64 = indeks(s, dari);
+    if ketemu < 0 {
+        return s.clone();
+    }
+    return subteks(s, 0, ketemu) + ke
+        + subteks(s, ketemu + lebar, panjang_karakter(s));
+}
+
+// Alias Inggris ganti (padanan String.replace; mengganti semua,
+// bukan hanya pertama).
+pub fn replace(s: &String, dari: String, ke: String) -> String {
+    return ganti(s, dari, ke);
+}

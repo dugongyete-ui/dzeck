@@ -15,7 +15,7 @@ tambah sumber sekali, lalu `pkg install dzeck`.
 
 ## Langkah pengajuan
 
-1. Buat tag rilis `v2.2.0` di github.com/dugongyete-ui/dzeck
+1. Buat tag rilis `v2.2.2` di github.com/dugongyete-ui/dzeck
    (belum tentu ada; `TERMUX_PKG_SRCURL` menunjuk ke sana).
 2. Unduh tarball tag itu, hitung SHA256-nya, ganti
    `TERMUX_PKG_SHA256=SKIP_CHECKSUM` di `build.sh` dengan

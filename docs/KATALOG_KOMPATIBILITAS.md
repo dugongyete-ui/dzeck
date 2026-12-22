@@ -47,10 +47,11 @@ program DZECK dapat bekerja sama dengan bahasa dan teknologi lain.
    subset (fungsi/variabel/if/for/while/cetak/rekursi), bukan
    kompiler penuh bahasa-bahasa itu.
 
-## Frontend sumber: terbukti subset (12 bahasa)
+## Frontend sumber: terbukti subset (14 bahasa)
 
-Bukti: `scripts/support-all-test.sh` dan
-`scripts/support-all2-test.sh` (contoh diterjemahkan ke
+Bukti: `scripts/support-all-test.sh`,
+`scripts/support-all2-test.sh`, dan
+`scripts/support-all3-test.sh` (contoh diterjemahkan ke
 DZECK, dikompilasi rantai bootstrap, dijalankan, keluaran persis;
 konstruksi di luar subset ditolak pesan Indonesia + nomor baris).
 
@@ -68,6 +69,8 @@ konstruksi di luar subset ditolak pesan Indonesia + nomor baris).
 | Kotlin | `examples/frontend/fib.kt` | fun beranotasi, val/var, if/else-if/else, for `a..b`/`a until b`/`a..<b`, while, println/print, package/import dilewati | class/object/interface/when/data, nullable `Int?`, generik, interpolasi `$` |
 | Swift | `examples/frontend/fib.swift` | func (`_ nama: Int -> Int`), let/var, if/else-if/else tanpa kurung, for `a..<b`/`a...b`, while, print, tingkat atas atau func main, import dilewati | class/struct/enum/protocol/extension, guard, optional (`if let`, `Int?`), generik, interpolasi `\(..)`, `++` |
 | Dart | `examples/frontend/fib.dart` | fungsi bertipe int/double/bool/String/void, var/final/const + deklarasi bertipe, for klasik, if/else-if/else, while, print, import dilewati | class/mixin/extension/enum, async/await/Future, num/dynamic, interpolasi `$`, arrow `=>` |
+| Lua | `examples/frontend/fib.lua` | `[local] function`, local/penugasan pertama, if/elseif/while/for numerik inklusif, print, and/or/not, `~=`, gabung `..`, komentar `--` | tabel/{}/indeks, for generik in/pairs/ipairs, repeat/until, goto, metatable, korutin, multi-return, vararg, `^`/`#`/`//`, pustaka standar |
+| C# | `examples/frontend/fib.cs` | using/direktif `#` dilewati, namespace `{ }`/`;` opsional, satu class, metode static, `Main([string[] args])` void/int, var/const bertipe, for klasik, Console.Write/WriteLine satu argumen | top-level statements, field/properti/event, konstruktor, pewarisan/interface/generik/array, foreach/switch/try/using-statement, async/await/LINQ/lambda, interpolasi `$".."`, verbatim `@".."`, decimal |
 
 Catatan semantik subset: bilangan bulat dipetakan ke i64/u64,
 string ke String, parameter tanpa anotasi i64 (String bila
@@ -75,12 +78,12 @@ digabung literal string di badan fungsi), `let` Rust tanpa `mut`
 menjadi `let mut` DZECK, pembagian mengikuti i64/f64 DZECK.
 TypeScript `number` dipetakan i64 (variabel berliteral desimal
 menjadi f64). `val` Kotlin, `let` Swift, dan `final`/`const`
-Dart menjadi `let mut` DZECK (immutability tidak ditegakkan
-frontend). Program di luar subset ditolak, bukan diterjemahkan
+Dart dan `const` C# menjadi `let mut` DZECK (immutability
+tidak ditegakkan frontend). Program di luar subset ditolak, bukan diterjemahkan
 salah.
 
 Bahasa katalog lain: **belum** ada frontend-nya (termasuk
-C++, C#, Lua, Haskell, dan sisanya).
+C++, Scala, Haskell, dan sisanya).
 
 ## Jembatan runtime
 

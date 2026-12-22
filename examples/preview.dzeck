@@ -1,0 +1,99 @@
+// examples/preview.dzeck — contoh preview website + laporan:
+// teks (indeks/subteks/ganti), state global aman-thread, dan
+// SSE streaming. Tes: sh scripts/preview-test.sh
+//
+//   ./preview teks          -> indeks/subteks/ganti + alias
+//   ./preview global        -> 8 thread x 5000 tambah atomik
+//   ./preview sse [port]    -> server SSE 5 event berurutan
+//                              (curl -N http://127.0.0.1:PORT/events)
+//   ./preview format        -> format_event/komentar/retry
+//
+// Preview website seperti Next.js ada di tools/kerangka:
+//   kerangka dev examples/situs 18080
+// mencetak "Preview: http://localhost:18080" dan browser
+// me-reload sendiri lewat /__dzeck_reload sesudah hot reload.
+
+use stdlib::teks;
+use stdlib::global;
+use stdlib::sse;
+
+fn contoh_teks() {
+    let s: String = "halo dunia, halo DZECK";
+    println(teks::indeks(&s, "dunia"));          // 5
+    println(teks::index_of(&s, "halo"));         // 0
+    println(teks::indeks_dari(&s, "halo", 1));   // 12
+    println(teks::indeks(&s, "tidak-ada"));      // -1
+    println(teks::subteks(&s, 5, 10));           // dunia
+    println(teks::substring(&s, 0, 4));          // halo
+    println(teks::ganti(&s, "halo", "hai"));     // hai dunia, hai DZECK
+    println(teks::replace(&s, "DZECK", "dunia"));
+    println(teks::ganti_pertama(&s, "halo", "hai"));
+    let u: String = "héllo";
+    println(teks::panjang_karakter(&u));         // 5 (karakter)
+    println(teks::subteks(&u, 1, 2));            // é
+}
+
+fn pekerja_counter(g: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < 5000 {
+        global::tambah(g, "permintaan", 1);
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn contoh_global() {
+    let g: i64 = global::buat();
+    global::atur(g, "versi", 3);
+    let mut benang: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 8 {
+        benang.push(thread_spawn(pekerja_counter, g));
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < benang.len() {
+        thread_join(benang[j]);
+        j = j + 1;
+    }
+    // 8 x 5000, tanpa increment hilang.
+    println(global::ambil(g, "permintaan"));     // 40000
+    println(global::ambil(g, "versi"));          // 3
+    println(global::jumlah_kunci(g));            // 2
+    global::bebas(g);
+}
+
+fn data_event(i: i64) -> String {
+    return "{\"ke\":" + to_string(i + 1)
+        + ",\"pesan\":\"event " + to_string(i + 1) + "\"}";
+}
+
+fn contoh_format() {
+    print(sse::format_retry(500));
+    print(sse::format_komentar("heartbeat"));
+    print(sse::format_event("pesan", "baris satu\nbaris dua", 7));
+    print(sse::format_event("", "tanpa nama", 0 - 1));
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    let mut mode: String = "teks";
+    if a.len() > 1 {
+        mode = a[1].clone();
+    }
+    if mode == "global" {
+        contoh_global();
+    } else if mode == "format" {
+        contoh_format();
+    } else if mode == "sse" {
+        let mut port: i64 = 18081;
+        if a.len() > 2 {
+            port = parse_i64(a[2].clone()).unwrap_or(18081);
+        }
+        if !sse::layani(port, "pesan", 5, 200, data_event) {
+            exit(1);
+        }
+    } else {
+        contoh_teks();
+    }
+}

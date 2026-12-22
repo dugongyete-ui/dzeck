@@ -389,6 +389,137 @@ pub fn tambah_header(respons: String, baris: String) -> String {
     return respons;
 }
 
+// --- Dev preview / hot reload browser ----------------------------------
+//
+// Dipakai `kerangka dev` (tools/kerangka.dzeck): alat itu
+// menjalankan server situs dengan env DZECK_DEV=1 dan
+// DZECK_DEV_VERSI=<nomor bangun>, mencetak
+// "Preview: http://localhost:PORT", dan rute.dzeck hasil
+// `kerangka buat` memanggil dua fungsi di bawah di
+// tangani_request. Di produksi (env tidak diset) keduanya
+// tidak melakukan apa-apa: endpoint reload jatuh ke rute
+// biasa (404) dan respons tidak disisipi skrip.
+//
+// Cara kerja: dev_sisip() menyisipkan skrip kecil sebelum
+// </body> pada respons text/html. Skrip membuka EventSource
+// ke /__dzeck_reload; endpoint itu (dev_respons_reload)
+// menjawab SATU event SSE berisi versi bangun + retry: 500,
+// lalu koneksi tutup (model handler fn(String)->String memang
+// tidak bisa menahan aliran terbuka tanpa memblokir server
+// satu port ini). EventSource reconnect sendiri tiap ~500 ms;
+// sesudah hot reload server baru menjawab versi berbeda dan
+// skrip memanggil location.reload(). Aliran SSE sungguhan
+// yang ditahan terbuka ada di stdlib::sse (port sendiri).
+
+// true bila mode dev aktif (env DZECK_DEV=1).
+pub fn dev_aktif() -> bool {
+    let nilai: Option<String> = env_var("DZECK_DEV");
+    if nilai.is_some() {
+        return nilai.unwrap_or("") == "1";
+    }
+    return false;
+}
+
+// Versi bangun dev saat ini (env DZECK_DEV_VERSI, bawaan "0").
+pub fn dev_versi() -> String {
+    let nilai: Option<String> = env_var("DZECK_DEV_VERSI");
+    if nilai.is_some() {
+        let isi: String = nilai.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return "0";
+}
+
+// Path dari baris request pertama, tanpa query; "" bila rusak.
+fn dev_path_request(request: &String) -> String {
+    let baris: Vec<String> = split(request.clone(), "\n");
+    if baris.len() == 0 {
+        return "";
+    }
+    let bagian: Vec<String> = split(trim(baris[0].clone()), " ");
+    if bagian.len() < 2 {
+        return "";
+    }
+    let mut path: String = bagian[1].clone();
+    let tanya: i64 = cari(&path, "?", 0);
+    if tanya >= 0 {
+        path = potong(&path, 0, tanya);
+    }
+    return path;
+}
+
+// Respons SSE satu event untuk GET /__dzeck_reload di mode
+// dev; "" untuk request lain / mode produksi (pemanggil
+// meneruskan ke rute biasa).
+pub fn dev_respons_reload(request: String) -> String {
+    if !dev_aktif() {
+        return "";
+    }
+    if dev_path_request(&request) != "/__dzeck_reload" {
+        return "";
+    }
+    let body: String = "retry: 500\ndata: " + dev_versi()
+        + "\n\n";
+    return "HTTP/1.1 200 OK\r\n"
+        + "Content-Type: text/event-stream; charset=utf-8\r\n"
+        + "Cache-Control: no-cache\r\n"
+        + "Content-Length: " + to_string(body.len()) + "\r\n"
+        + "Connection: close\r\n\r\n" + body;
+}
+
+// Skrip reload yang disisipkan ke halaman dev.
+fn dev_skrip() -> String {
+    return "<script>(function(){var v=null;"
+        + "var e=new EventSource('/__dzeck_reload');"
+        + "e.onmessage=function(m){"
+        + "if(v===null){v=m.data;}"
+        + "else if(m.data!==v){location.reload();}};"
+        + "})();</script>";
+}
+
+// Sisipkan skrip hot-reload sebelum </body> pada respons
+// text/html di mode dev, dan hitung ulang Content-Length.
+// Di luar mode dev / bukan HTML / tanpa </body>: apa adanya.
+pub fn dev_sisip(respons: String) -> String {
+    if !dev_aktif() || !respons.starts_with("HTTP/") {
+        return respons;
+    }
+    let total: i64 = jumlah_karakter(&respons);
+    let batas: i64 = cari(&respons, "\r\n\r\n", 0);
+    if batas < 0 {
+        return respons;
+    }
+    let kepala: String = potong(&respons, 0, batas);
+    let kepala_kecil: String = lower(kepala.clone());
+    if cari(&kepala_kecil, "text/html", 0) < 0 {
+        return respons;
+    }
+    let body: String = potong(&respons, batas + 4, total);
+    let tutup: i64 = cari(&body, "</body>", 0);
+    if tutup < 0 {
+        return respons;
+    }
+    let body_baru: String = potong(&body, 0, tutup)
+        + dev_skrip()
+        + potong(&body, tutup, jumlah_karakter(&body));
+    // Kepala baru: buang Content-Length lama, tulis yang benar.
+    let baris: Vec<String> = split(kepala, "\r\n");
+    let mut kepala_baru: String = "";
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if !lower(baris[i].clone()).starts_with("content-length:") {
+            kepala_baru.push_str(baris[i].clone());
+            kepala_baru.push_str("\r\n");
+        }
+        i = i + 1;
+    }
+    kepala_baru.push_str("Content-Length: "
+        + to_string(body_baru.len()) + "\r\n\r\n");
+    return kepala_baru + body_baru;
+}
+
 // Kepala respons (sebelum baris kosong); seluruh respons
 // bila pemisahnya tidak ada.
 fn kepala_respons(respons: &String) -> String {

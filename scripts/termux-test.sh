@@ -289,6 +289,114 @@ else
     catat "interpreter menolak indeks Vec di luar batas (exit non-nol)" 0
 fi
 
+
+printf '42\n123\n142\n81\n49\n42\n1023\n81\n155.64\n3\n10\n1.5\n9.5\n12\n1024\n2.5\nparse gagal\npi kira-kira 3.14\n7.5\n95\n2\nada Budi\n1\n-1\ntidak kosong\n42\nDZECK\nTrofi\n123\n8\n83\n31\n' \
+    >"$TMP/contoh3.diharapkan"
+if timeout 120 python3 scripts/bukti-target-native.py arm \
+        "$TMP/dzeck-interpreter" examples/termux/contoh3.dzeck \
+        >"$TMP/contoh3.out" 2>"$TMP/sim.log" \
+    && cmp -s "$TMP/contoh3.diharapkan" "$TMP/contoh3.out"; then
+    catat "dzeck-jalankan contoh3.dzeck persis (closure/float/Map/generik)" 0
+else
+    catat "dzeck-jalankan contoh3.dzeck" 1
+    cat "$TMP/sim.log" "$TMP/contoh3.out" 2>/dev/null
+fi
+
+cat >"$TMP/tepi3.dzeck" <<'EOF'
+type Skor = Map<String, i64>;
+struct Kotak<T> { isi: T }
+struct Mesin { f: fn(i64) -> i64 }
+fn identitas<T>(x: T) -> T { return x; }
+fn sapa_generik<T>(x: T) where T: Clone { println(x); }
+fn main() {
+    let mut n: i64 = 0;
+    let naik = || { n += 1; return n; };
+    println(naik());
+    println(naik());
+    let faktorial = |x| {
+        if x <= 1 { return 1; }
+        return x * faktorial(x - 1);
+    };
+    println(faktorial(5));
+    let basis: i64 = 10;
+    let geser = move |x| x + basis;
+    println(geser(5));
+    let v: Vec<i64> = [1, 2, 3, 4];
+    println(v.map(|x| x * x));
+    println(v.filter(|x| x % 2 == 0));
+    let fs: Vec<fn(i64) -> i64> = [|x| x + 1, |x| x + 2];
+    println(fs[1](40));
+    let m: Mesin = Mesin { f: |x| x + 3 };
+    println(m.f(4));
+    let mut skor: Skor = Map::new();
+    println(skor.insert("Ani", 90).unwrap_or(-1));
+    println(skor.insert("Ani", 95).unwrap_or(-1));
+    skor["Budi"] = 60;
+    skor["Ani"] += 5;
+    println(skor["Ani"]);
+    println(skor.keys());
+    println(skor.values());
+    println(skor.remove("Budi").unwrap_or(-1));
+    skor.clear();
+    println(skor.len());
+    println(skor);
+    let mut nama: Map<i64, String> = Map::new();
+    nama.insert(1, "satu");
+    println(nama.get(1).unwrap_or("?"));
+    println(-2.5);
+    println(1 + 2.5);
+    println(10.0 / 4);
+    println(0.1 + 0.2);
+    println(abs_f64(0.0 - 3.5));
+    println(floor_f64(2.75));
+    println(ceil_f64(2.25));
+    println(to_string(4.0));
+    if 2.5 > 2 { println("float besar"); }
+    println(identitas::<i64>(5));
+    let k: Kotak<String> = Kotak::<String> { isi: "x" };
+    println(k.isi);
+    sapa_generik("halo");
+}
+EOF
+printf '1\n2\n120\n15\n[1, 4, 9, 16]\n[2, 4]\n42\n7\n-1\n90\n100\n[Ani, Budi]\n[100, 60]\n60\n0\n{}\nsatu\n-2.5\n3.5\n2.5\n0.3\n3.5\n2\n3\n4\nfloat besar\n5\nx\nhalo\n' \
+    >"$TMP/tepi3.diharapkan"
+if timeout 120 python3 scripts/bukti-target-native.py arm \
+        "$TMP/dzeck-interpreter" "$TMP/tepi3.dzeck" \
+        >"$TMP/tepi3.out" 2>"$TMP/sim.log" \
+    && cmp -s "$TMP/tepi3.diharapkan" "$TMP/tepi3.out"; then
+    catat "interpreter closure counter/rekursif/map/filter, Map indeks/keys/values, float promosi, generik where/turbofish/type-alias persis" 0
+else
+    catat "interpreter uji tepi 3" 1
+    cat "$TMP/sim.log" "$TMP/tepi3.out" 2>/dev/null
+fi
+
+printf 'fn main() { let f = |x| x + 1; println(f(1, 2)); }\n' >"$TMP/rusak3.dzeck"
+if timeout 60 python3 scripts/bukti-target-native.py arm \
+        "$TMP/dzeck-interpreter" "$TMP/rusak3.dzeck" \
+        >"$TMP/rusak3.out" 2>"$TMP/rusak3.err"; then
+    catat "interpreter menolak closure jumlah argumen salah (exit non-nol)" 1
+else
+    catat "interpreter menolak closure jumlah argumen salah (exit non-nol)" 0
+fi
+
+printf 'fn main() { let mut m: Map<String, i64> = Map::new(); m.insert(1.5, 1); }\n' >"$TMP/rusak4.dzeck"
+if timeout 60 python3 scripts/bukti-target-native.py arm \
+        "$TMP/dzeck-interpreter" "$TMP/rusak4.dzeck" \
+        >"$TMP/rusak4.out" 2>"$TMP/rusak4.err"; then
+    catat "interpreter menolak kunci Map float (exit non-nol)" 1
+else
+    catat "interpreter menolak kunci Map float (exit non-nol)" 0
+fi
+
+printf 'fn main() { println(1.0 / 0.0); }\n' >"$TMP/rusak5.dzeck"
+if timeout 60 python3 scripts/bukti-target-native.py arm \
+        "$TMP/dzeck-interpreter" "$TMP/rusak5.dzeck" \
+        >"$TMP/rusak5.out" 2>"$TMP/rusak5.err"; then
+    catat "interpreter menolak bagi float nol (exit non-nol)" 1
+else
+    catat "interpreter menolak bagi float nol (exit non-nol)" 0
+fi
+
 printf 'fn main() { println(tidak_ada); }\n' >"$TMP/rusak.dzeck"
 if timeout 30 python3 scripts/bukti-target-native.py arm \
         "$TMP/dzeck-interpreter" "$TMP/rusak.dzeck" \
@@ -301,14 +409,14 @@ fi
 # --- 6. Paket .deb aarch64 nyata ------------------------------------
 if sh packaging/termux/build-aarch64-deb.sh "$TMP/dist" \
         >"$TMP/deb.log" 2>&1 \
-    && [ -f "$TMP/dist/dzeck_2.2.1_aarch64.deb" ]; then
-    catat "build-aarch64-deb.sh mereproduksi dzeck_2.2.1_aarch64.deb dari sumber" 0
+    && [ -f "$TMP/dist/dzeck_2.2.2_aarch64.deb" ]; then
+    catat "build-aarch64-deb.sh mereproduksi dzeck_2.2.2_aarch64.deb dari sumber" 0
 else
     catat "build-aarch64-deb.sh" 1
     cat "$TMP/deb.log" 2>/dev/null
 fi
 
-DEB="$TMP/dist/dzeck_2.2.1_aarch64.deb"
+DEB="$TMP/dist/dzeck_2.2.2_aarch64.deb"
 deb_ok=0
 ar t "$DEB" >"$TMP/ar.log" 2>&1 || deb_ok=1
 grep -qx "debian-binary" "$TMP/ar.log" || deb_ok=1
@@ -316,7 +424,7 @@ grep -qx "control.tar.gz" "$TMP/ar.log" || deb_ok=1
 grep -qx "data.tar.gz" "$TMP/ar.log" || deb_ok=1
 [ "$(dpkg-deb -f "$DEB" Architecture 2>/dev/null)" = "aarch64" ] \
     || deb_ok=1
-[ "$(dpkg-deb -f "$DEB" Version 2>/dev/null)" = "2.2.1" ] || deb_ok=1
+[ "$(dpkg-deb -f "$DEB" Version 2>/dev/null)" = "2.2.2" ] || deb_ok=1
 dpkg-deb -f "$DEB" Description 2>/dev/null | grep -q "STRUKTUR" \
     && deb_ok=1
 dpkg-deb -c "$DEB" >"$TMP/isi.log" 2>&1 || deb_ok=1
@@ -328,6 +436,7 @@ for jalur in \
     "data/data/com.termux/files/usr/bin/dzeck-termux" \
     "data/data/com.termux/files/usr/share/dzeck/examples/termux/contoh.dzeck" \
     "data/data/com.termux/files/usr/share/dzeck/examples/termux/contoh2.dzeck" \
+    "data/data/com.termux/files/usr/share/dzeck/examples/termux/contoh3.dzeck" \
     "data/data/com.termux/files/usr/share/doc/dzeck/TERMUX.md"; do
     grep -q "$jalur" "$TMP/isi.log" || deb_ok=1
 done
@@ -356,7 +465,7 @@ fi
 
 # --- 7. Dokumentasi persis ------------------------------------------
 dok_ok=0
-grep -q "pkg install ./dzeck_2.2.1_aarch64.deb" docs/TERMUX.md \
+grep -q "pkg install ./dzeck_2.2.2_aarch64.deb" docs/TERMUX.md \
     || dok_ok=1
 grep -q "dzeck-halo" docs/TERMUX.md || dok_ok=1
 grep -q "http://localhost:8080" docs/TERMUX.md || dok_ok=1
@@ -364,6 +473,9 @@ grep -q "dzeck-ular" docs/TERMUX.md || dok_ok=1
 grep -q "dzeck-termux bantuan" docs/TERMUX.md || dok_ok=1
 grep -q "compiler penuh DZECK untuk ARM64 \*\*belum" docs/TERMUX.md \
     || dok_ok=1
+grep -q "contoh3.dzeck" docs/TERMUX.md || dok_ok=1
+grep -q "closure" docs/TERMUX.md || dok_ok=1
+grep -q "fixed-point" docs/TERMUX.md || dok_ok=1
 catat "docs/TERMUX.md: pkg install tanpa sudo + perintah persis + batas jujur compiler ARM64" $dok_ok
 
 echo "RINGKASAN TERMUX: $LULUS/$TOTAL lulus (ELF aarch64 statis + simulasi instruksi/syscall host + .deb nyata; BELUM dijalankan di Termux/CPU ARM asli)"

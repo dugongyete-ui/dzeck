@@ -12,7 +12,11 @@
 //   pernyataan tingkat atas dijalankan langsung.
 // - let/const [mut] nama [: tipe] = expr; penugasan
 //   =, +=, -=, *= termasuk field struct dan indeks Vec.
-// - Nilai i64/bool, String (literal, variabel, parameter,
+// - Nilai i64/bool, float subset (literal 3.14/1.5e2/
+//   2.5f64, + - * / %, banding, negasi, to_string,
+//   parse_f64/sqrt_f64/pow_f64/abs_f64/floor_f64/
+//   ceil_f64; fixed-point 6 digit desimal, bukan IEEE
+//   f64), String (literal, variabel, parameter,
 //   kembalian, gabung +, ==/!= isi, len/panjang, contains,
 //   push_str, clone, is_empty, to_string), Vec i64/String/
 //   struct (literal [..], Vec::new(), push/pop/get/set/
@@ -25,15 +29,33 @@
 //   pola varian + binding, literal, _, binding nama;
 //   Some/None + unwrap/unwrap_or/is_some/is_none), dan
 //   modul inline satu berkas (mod nama { pub fn/struct/
-//   enum/impl ... }, panggil nama::fungsi(), use nama::f;).
+//   enum/impl ... }, panggil nama::fungsi(), use nama::f;),
+//   Map subset (Map::new(), insert/get/contains_key/
+//   remove/len/is_empty/keys/values/clear/clone, indeks
+//   m[k] baca/tulis; kunci String/i64/bool, maks 64
+//   pasangan, urutan sisip), closure subset (|x| expr,
+//   |x: T| -> R { blok }, move |x| ..., maks 4 parameter,
+//   tangkapan snapshot maks 64 variabel yang persisten
+//   antar-panggilan closure yang sama, sebagai nilai/
+//   argumen/kembalian/isi Vec-Map-field, nama fn sebagai
+//   nilai, Vec.map/filter), dan generik subset erasure
+//   (fn/struct/enum/impl <T, U: Bound>, where, turbofish
+//   nama::<T>(...), type alias dilewati; tanpa cek tipe/
+//   bound dan tanpa monomorfisasi). Campuran i64/float
+//   dipromosikan ke float; format float mirip %g sederhana
+//   tanpa notasi eksponen.
 // - print/println satu argumen nilai apa pun di atas.
 // - if/else-if/else, while, loop, for nama in a..b / a..=b /
 //   Vec / String, break, continue, return [expr];
 // - aritmetika + - * / %, perbandingan, && || (hubungsingkat),
 //   ! dan negasi, kurung, literal integer desimal/heksadesimal,
 //   true/false, literal char ASCII, komentar // dan /* */.
-// Belum: modul berkas terpisah (mod nama;), closure, float,
-// generik, Map, trait, pola struct/tuple bersarang, async.
+// Belum: modul berkas terpisah (mod nama;), trait sebagai
+// nilai/dispatch dinamis (deklarasi trait + impl Trait for
+// Tipe + bound generik jalan lewat erasure), pola struct/
+// tuple bersarang, async sungguhan (async fn jalan
+// sinkron, await identitas), float IEEE (NaN/inf),
+// closure rekursif lewat variabel yang bukan let langsung.
 // Heap nilai 10000 slot BSS tanpa GC (bump allocator);
 // String/Vec tumbuh maks kapasitas awal +64. Sumber maks
 // 131072 byte, maks 512 variabel hidup, 64 fungsi, 16 tipe
@@ -54,7 +76,8 @@ fn atur_st(i: i64, v: i64) -> i64 {
 // 9 kedalaman panggil, 10 sp argumen, 11 panjang ident
 // terakhir, 12 hash ident terakhir, 13 heap berikutnya,
 // 14 jumlah tipe. Nilai heap dikodekan 1000000000+slot;
-// tag slot pertama: 1 String, 2 Vec, 3 struct, 4 enum.
+// tag slot pertama: 1 String, 2 Vec, 3 struct, 4 enum,
+// 5 float fixed-point, 6 Map, 7 closure.
 
 fn tulis_angka(fd: i64, n: i64) {
     let mut v: i64 = n;
@@ -278,12 +301,18 @@ fn cari_fn_modul(mod_awal: i64, mod_panjang: i64,
 
 // Lewati anotasi tipe sampai salah satu byte berhenti
 // pada kedalaman kurung nol (byte berhenti tidak dimakan).
+// Panah tipe fn `->` dilewati utuh: '>'-nya bukan penutup
+// generik (fn(i64) -> i64 sebagai parameter/field/let).
 fn lewati_tipe(b1: i64, b2: i64) {
     let mut dalam: i64 = 0;
     loop {
         let b: i64 = byte_di(st(0));
         if b < 0 { galat(); }
         if dalam == 0 && (b == b1 || b == b2) { break; }
+        if b == 45 && byte_di(st(0) + 1) == 62 {
+            atur_st(0, st(0) + 2);
+            continue;
+        }
         if b == 60 || b == 91 || b == 40 { dalam = dalam + 1; }
         if b == 62 || b == 93 || b == 41 {
             if dalam == 0 { break; }
@@ -520,6 +549,421 @@ fn enum_baru(tipe: i64, varian: i64, p1: i64, p2: i64) -> i64 {
     atur_slot_nilai(v, 4, p2);
     return v;
 }
+// --- float subset: [5, nilai * 1000000] fixed-point ---
+fn float_baru(skala: i64) -> i64 {
+    let v: i64 = heap_alokasi(2);
+    if v == 0 { return 0; }
+    atur_slot_nilai(v, 0, 5);
+    atur_slot_nilai(v, 1, skala);
+    return v;
+}
+fn adalah_float(v: i64) -> i64 {
+    return if tag_nilai(v) == 5 { 1 } else { 0 };
+}
+fn ke_skala(v: i64) -> i64 {
+    if tag_nilai(v) == 5 { return slot_nilai(v, 1); }
+    if adalah_heap(v) == 1 { galat(); }
+    return v * 1000000;
+}
+fn string_dari_float(skala: i64) -> i64 {
+    let v: i64 = string_kosong(96);
+    if v == 0 { return 0; }
+    let mut sisa: i64 = skala;
+    let mut i: i64 = 0;
+    if sisa < 0 {
+        atur_string_byte(v, 0, 45);
+        i = 1;
+        sisa = 0 - sisa;
+    }
+    let bulat: i64 = sisa / 1000000;
+    let mut pecahan: i64 = sisa % 1000000;
+    let teks_bulat: i64 = string_dari_angka(bulat);
+    let mut j: i64 = 0;
+    while j < slot_nilai(teks_bulat, 1) {
+        atur_string_byte(v, i, string_byte(teks_bulat, j));
+        i = i + 1;
+        j = j + 1;
+    }
+    let mut digit: [i64; 6] = [0, 0, 0, 0, 0, 0];
+    let mut k: i64 = 6;
+    while k > 0 {
+        k = k - 1;
+        digit[k] = 48 + (pecahan % 10);
+        pecahan = pecahan / 10;
+    }
+    let mut akhir: i64 = 6;
+    while akhir > 0 && digit[akhir - 1] == 48 {
+        akhir = akhir - 1;
+    }
+    if akhir > 0 {
+        atur_string_byte(v, i, 46);
+        i = i + 1;
+    }
+    k = 0;
+    while k < akhir {
+        atur_string_byte(v, i, digit[k]);
+        i = i + 1;
+        k = k + 1;
+    }
+    atur_slot_nilai(v, 1, i);
+    return v;
+}
+fn float_kali_skala(a: i64, b: i64) -> i64 {
+    let mut tanda: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    if x < 0 { tanda = 0 - tanda; x = 0 - x; }
+    if y < 0 { tanda = 0 - tanda; y = 0 - y; }
+    let x_tinggi: i64 = x / 1000;
+    let x_rendah: i64 = x % 1000;
+    let y_tinggi: i64 = y / 1000;
+    let y_rendah: i64 = y % 1000;
+    let hasil: i64 = x_tinggi * y_tinggi
+        + (x_tinggi * y_rendah + x_rendah * y_tinggi) / 1000
+        + (x_rendah * y_rendah) / 1000000;
+    return tanda * hasil;
+}
+fn float_bagi_skala(a: i64, b: i64) -> i64 {
+    if b == 0 { galat(); }
+    let mut tanda: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    if x < 0 { tanda = 0 - tanda; x = 0 - x; }
+    if y < 0 { tanda = 0 - tanda; y = 0 - y; }
+    while y > 900000000000000000 {
+        y = y / 10;
+        x = x / 10;
+    }
+    let bulat: i64 = x / y;
+    let mut sisa: i64 = x % y;
+    let mut pecahan: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 6 {
+        sisa = sisa * 10;
+        pecahan = pecahan * 10 + sisa / y;
+        sisa = sisa % y;
+        i = i + 1;
+    }
+    return tanda * (bulat * 1000000 + pecahan);
+}
+// op: 1 tambah, 2 kurang, 3 kali, 4 bagi, 5 modulo.
+fn operasi_float(op: i64, a: i64, b: i64) -> i64 {
+    let x: i64 = ke_skala(a);
+    let y: i64 = ke_skala(b);
+    if op == 1 { return float_baru(x + y); }
+    if op == 2 { return float_baru(x - y); }
+    if op == 3 { return float_baru(float_kali_skala(x, y)); }
+    if op == 4 { return float_baru(float_bagi_skala(x, y)); }
+    if y == 0 { galat(); }
+    return float_baru(x % y);
+}
+fn float_dari_string(teks: i64) -> i64 {
+    if tag_nilai(teks) != 1 { galat(); }
+    let panjang: i64 = slot_nilai(teks, 1);
+    let mut i: i64 = 0;
+    let mut tanda: i64 = 1;
+    if i < panjang && string_byte(teks, i) == 45 {
+        tanda = 0 - 1;
+        i = i + 1;
+    }
+    if i < panjang && string_byte(teks, i) == 43 {
+        i = i + 1;
+    }
+    let mut bulat: i64 = 0;
+    let mut ada_digit: i64 = 0;
+    while i < panjang && angka(string_byte(teks, i)) == 1 {
+        bulat = bulat * 10 + (string_byte(teks, i) - 48);
+        ada_digit = 1;
+        i = i + 1;
+    }
+    let mut pecahan: i64 = 0;
+    let mut digit_pecahan: i64 = 0;
+    if i < panjang && string_byte(teks, i) == 46 {
+        i = i + 1;
+        while i < panjang && angka(string_byte(teks, i)) == 1 {
+            if digit_pecahan < 6 {
+                pecahan = pecahan * 10
+                    + (string_byte(teks, i) - 48);
+                digit_pecahan = digit_pecahan + 1;
+            }
+            ada_digit = 1;
+            i = i + 1;
+        }
+    }
+    while digit_pecahan < 6 {
+        pecahan = pecahan * 10;
+        digit_pecahan = digit_pecahan + 1;
+    }
+    let mut eksponen: i64 = 0;
+    if i < panjang && (string_byte(teks, i) == 101
+            || string_byte(teks, i) == 69) {
+        i = i + 1;
+        let mut tanda_exp: i64 = 1;
+        if i < panjang && string_byte(teks, i) == 45 {
+            tanda_exp = 0 - 1;
+            i = i + 1;
+        }
+        if i < panjang && string_byte(teks, i) == 43 {
+            i = i + 1;
+        }
+        let mut ada_exp: i64 = 0;
+        while i < panjang && angka(string_byte(teks, i)) == 1 {
+            eksponen = eksponen * 10
+                + (string_byte(teks, i) - 48);
+            ada_exp = 1;
+            i = i + 1;
+        }
+        if ada_exp == 0 {
+            return enum_baru(0 - 1, 0, 0, 0);
+        }
+        eksponen = tanda_exp * eksponen;
+    }
+    if ada_digit == 0 || i != panjang {
+        return enum_baru(0 - 1, 0, 0, 0);
+    }
+    let mut skala: i64 = tanda * (bulat * 1000000 + pecahan);
+    while eksponen > 0 {
+        skala = skala * 10;
+        eksponen = eksponen - 1;
+    }
+    while eksponen < 0 {
+        skala = skala / 10;
+        eksponen = eksponen + 1;
+    }
+    return enum_baru(0 - 1, 1, float_baru(skala), 0);
+}
+fn sqrt_skala(x: i64) -> i64 {
+    if x < 0 { galat(); }
+    if x == 0 { return 0; }
+    let mut y: i64 = if x > 1000000 { x / 2 } else { 1000000 };
+    let mut i: i64 = 0;
+    while i < 80 {
+        let berikut: i64 = (y + float_bagi_skala(x, y)) / 2;
+        if berikut == y { break; }
+        y = berikut;
+        i = i + 1;
+    }
+    return y;
+}
+
+// --- Map subset: [6, panjang, kapasitas, kunci, nilai, ...] ---
+fn map_kosong() -> i64 {
+    let v: i64 = heap_alokasi(3 + 64 * 2);
+    if v == 0 { return 0; }
+    atur_slot_nilai(v, 0, 6);
+    atur_slot_nilai(v, 1, 0);
+    atur_slot_nilai(v, 2, 64);
+    return v;
+}
+fn map_cari(v: i64, kunci: i64) -> i64 {
+    if tag_nilai(kunci) == 5 { galat(); }
+    let mut i: i64 = 0;
+    while i < slot_nilai(v, 1) {
+        if nilai_sama(slot_nilai(v, 3 + i * 2), kunci) == 1 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn map_sisip(v: i64, kunci: i64, nilai: i64) -> i64 {
+    let idx: i64 = map_cari(v, kunci);
+    if idx >= 0 {
+        let lama: i64 = slot_nilai(v, 4 + idx * 2);
+        atur_slot_nilai(v, 4 + idx * 2, nilai);
+        return enum_baru(0 - 1, 1, lama, 0);
+    }
+    let panjang: i64 = slot_nilai(v, 1);
+    if panjang >= slot_nilai(v, 2) { galat(); }
+    atur_slot_nilai(v, 3 + panjang * 2, kunci);
+    atur_slot_nilai(v, 4 + panjang * 2, nilai);
+    atur_slot_nilai(v, 1, panjang + 1);
+    return enum_baru(0 - 1, 0, 0, 0);
+}
+fn map_hapus(v: i64, kunci: i64) -> i64 {
+    let idx: i64 = map_cari(v, kunci);
+    if idx < 0 { return enum_baru(0 - 1, 0, 0, 0); }
+    let lama: i64 = slot_nilai(v, 4 + idx * 2);
+    let panjang: i64 = slot_nilai(v, 1);
+    let mut i: i64 = idx;
+    while i + 1 < panjang {
+        atur_slot_nilai(v, 3 + i * 2,
+            slot_nilai(v, 5 + i * 2));
+        atur_slot_nilai(v, 4 + i * 2,
+            slot_nilai(v, 6 + i * 2));
+        i = i + 1;
+    }
+    atur_slot_nilai(v, 1, panjang - 1);
+    return enum_baru(0 - 1, 1, lama, 0);
+}
+
+// --- closure subset ---
+// [7, pos badan, jumlah param, jumlah tangkapan, blok?,
+//  indeks fn (-1 closure), param (awal,panjang) x4,
+//  tangkapan (awal,panjang,nilai) xN]
+fn closure_baru(pos_badan: i64, jumlah_param: i64,
+        blok_badan: i64) -> i64 {
+    let total_var: i64 = st(2);
+    let mut tangkapan: i64 = total_var;
+    if tangkapan > 64 { tangkapan = 64; }
+    // +1 tangkapan cadangan untuk rekursi lewat let.
+    let v: i64 = heap_alokasi(6 + 8 + (tangkapan + 1) * 3);
+    if v == 0 { return 0; }
+    atur_slot_nilai(v, 0, 7);
+    atur_slot_nilai(v, 1, pos_badan);
+    atur_slot_nilai(v, 2, jumlah_param);
+    atur_slot_nilai(v, 3, tangkapan);
+    atur_slot_nilai(v, 4, blok_badan);
+    atur_slot_nilai(v, 5, 0 - 1);
+    let mut pi: i64 = 0;
+    while pi < 8 {
+        atur_slot_nilai(v, 6 + pi,
+            muat64_buf(22050 + pi));
+        pi = pi + 1;
+    }
+    let mulai: i64 = total_var - tangkapan;
+    let mut i: i64 = 0;
+    while i < tangkapan {
+        atur_slot_nilai(v, 14 + i * 3,
+            var_slot(mulai + i, 0));
+        atur_slot_nilai(v, 15 + i * 3,
+            var_slot(mulai + i, 1));
+        atur_slot_nilai(v, 16 + i * 3,
+            var_slot(mulai + i, 2));
+        i = i + 1;
+    }
+    return v;
+}
+fn fn_sebagai_nilai(idx: i64) -> i64 {
+    let v: i64 = heap_alokasi(14);
+    if v == 0 { return 0; }
+    atur_slot_nilai(v, 0, 7);
+    atur_slot_nilai(v, 1, 0);
+    atur_slot_nilai(v, 2, fn_slot(idx, 3));
+    atur_slot_nilai(v, 3, 0);
+    atur_slot_nilai(v, 4, 0);
+    atur_slot_nilai(v, 5, idx);
+    return v;
+}
+fn closure_tambah_diri(v: i64, awal: i64, panjang: i64) {
+    if tag_nilai(v) != 7 || slot_nilai(v, 5) >= 0 { return; }
+    let tangkapan: i64 = slot_nilai(v, 3);
+    atur_slot_nilai(v, 14 + tangkapan * 3, awal);
+    atur_slot_nilai(v, 15 + tangkapan * 3, panjang);
+    atur_slot_nilai(v, 16 + tangkapan * 3, v);
+    atur_slot_nilai(v, 3, tangkapan + 1);
+}
+fn jalankan_closure(v: i64, dasar_arg: i64,
+        jumlah: i64) -> i64 {
+    if tag_nilai(v) != 7 { galat(); }
+    if slot_nilai(v, 5) >= 0 {
+        return jalankan_fn_idx(slot_nilai(v, 5),
+            dasar_arg, jumlah);
+    }
+    if jumlah != slot_nilai(v, 2) { galat(); }
+    if st(9) >= 200 { galat(); }
+    let simpan_pos: i64 = st(0);
+    let simpan_nvar: i64 = st(2);
+    let simpan_ret: i64 = st(4);
+    let simpan_flag: i64 = st(5);
+    let simpan_break: i64 = st(6);
+    let simpan_cont: i64 = st(7);
+    let tangkapan: i64 = slot_nilai(v, 3);
+    let mut i: i64 = 0;
+    while i < tangkapan {
+        deklarasi(slot_nilai(v, 14 + i * 3),
+            slot_nilai(v, 15 + i * 3),
+            slot_nilai(v, 16 + i * 3));
+        i = i + 1;
+    }
+    i = 0;
+    while i < jumlah {
+        deklarasi(slot_nilai(v, 6 + i * 2),
+            slot_nilai(v, 7 + i * 2),
+            muat64_buf(21000 + dasar_arg + i));
+        i = i + 1;
+    }
+    atur_st(9, st(9) + 1);
+    atur_st(5, 0);
+    atur_st(6, 0);
+    atur_st(7, 0);
+    atur_st(0, slot_nilai(v, 1));
+    let mut hasil: i64 = 0;
+    if slot_nilai(v, 4) == 1 {
+        hasil = blok_nilai();
+        if st(5) == 1 { hasil = st(4); }
+    } else {
+        hasil = expr();
+    }
+    // Tulis balik tangkapan: mutasi counter dsb. persisten
+    // untuk panggilan berikutnya closure yang sama.
+    i = 0;
+    while i < tangkapan {
+        atur_slot_nilai(v, 16 + i * 3,
+            var_slot(simpan_nvar + i, 2));
+        i = i + 1;
+    }
+    atur_st(9, st(9) - 1);
+    atur_st(0, simpan_pos);
+    atur_st(2, simpan_nvar);
+    atur_st(4, simpan_ret);
+    atur_st(5, simpan_flag);
+    atur_st(6, simpan_break);
+    atur_st(7, simpan_cont);
+    return hasil;
+}
+// Pos di '|' pembuka parameter closure.
+fn expr_closure() -> i64 {
+    harap(124);
+    let mut param_awal: [i64; 4] = [0, 0, 0, 0];
+    let mut param_panjang: [i64; 4] = [0, 0, 0, 0];
+    let mut jumlah: i64 = 0;
+    if lihat() != 124 {
+        loop {
+            let simpan_mut: i64 = st(0);
+            if huruf(lihat()) == 1 {
+                baca_ident();
+                if !(st(11) == 3 && st(12) == 1885992) {
+                    atur_st(0, simpan_mut);
+                }
+            }
+            if jumlah >= 4 { galat(); }
+            param_awal[jumlah] = baca_ident();
+            param_panjang[jumlah] = st(11);
+            jumlah = jumlah + 1;
+            if cocok(58) == 1 { lewati_tipe(44, 124); }
+            if cocok(44) == 0 { break; }
+            if lihat() == 124 { break; }
+        }
+    }
+    harap(124);
+    lewati();
+    let mut blok_badan: i64 = 0;
+    if byte_di(st(0)) == 45 && byte_di(st(0) + 1) == 62 {
+        atur_st(0, st(0) + 2);
+        lewati_tipe(123, 59);
+        blok_badan = 1;
+    } else if lihat() == 123 {
+        blok_badan = 1;
+    }
+    let pos_badan: i64 = st(0);
+    if blok_badan == 1 {
+        lewati_blok();
+    } else {
+        atur_st(8, st(8) + 1);
+        expr();
+        atur_st(8, st(8) - 1);
+    }
+    if st(8) > 0 { return 0; }
+    let mut pi: i64 = 0;
+    while pi < 4 {
+        simpan64_buf(22050 + pi * 2, param_awal[pi]);
+        simpan64_buf(22051 + pi * 2, param_panjang[pi]);
+        pi = pi + 1;
+    }
+    return closure_baru(pos_badan, jumlah, blok_badan);
+}
+
 fn kloning(v: i64) -> i64 {
     let tag: i64 = tag_nilai(v);
     if tag == 1 {
@@ -564,9 +1008,32 @@ fn kloning(v: i64) -> i64 {
         return enum_baru(slot_nilai(v, 1), slot_nilai(v, 2),
             kloning(slot_nilai(v, 3)), kloning(slot_nilai(v, 4)));
     }
+    if tag == 5 { return float_baru(slot_nilai(v, 1)); }
+    if tag == 6 {
+        let baru: i64 = map_kosong();
+        if baru == 0 { return 0; }
+        let mut i: i64 = 0;
+        while i < slot_nilai(v, 1) {
+            map_sisip(baru,
+                kloning(slot_nilai(v, 3 + i * 2)),
+                kloning(slot_nilai(v, 4 + i * 2)));
+            i = i + 1;
+        }
+        return baru;
+    }
+    // Closure clone berbagi lingkungan tangkapan yang sama.
     return v;
 }
 fn nilai_sama(a: i64, b: i64) -> i64 {
+    if tag_nilai(a) == 5 || tag_nilai(b) == 5 {
+        if adalah_heap(a) == 1 && tag_nilai(a) != 5 {
+            return 0;
+        }
+        if adalah_heap(b) == 1 && tag_nilai(b) != 5 {
+            return 0;
+        }
+        return if ke_skala(a) == ke_skala(b) { 1 } else { 0 };
+    }
     if tag_nilai(a) == 1 && tag_nilai(b) == 1 {
         return if string_banding(a, b) == 0 { 1 } else { 0 };
     }
@@ -635,6 +1102,29 @@ fn cetak_nilai(v: i64) {
         }
         return;
     }
+    if tag == 5 {
+        let teks: i64 = string_dari_float(slot_nilai(v, 1));
+        tulis_buf(1, (heap_slot(teks) + 3) * 8,
+            slot_nilai(teks, 1));
+        return;
+    }
+    if tag == 6 {
+        tulis_byte(1, 123);
+        let mut i: i64 = 0;
+        while i < slot_nilai(v, 1) {
+            if i > 0 { tulis_teks(1, ", "); }
+            cetak_nilai(slot_nilai(v, 3 + i * 2));
+            tulis_teks(1, ": ");
+            cetak_nilai(slot_nilai(v, 4 + i * 2));
+            i = i + 1;
+        }
+        tulis_byte(1, 125);
+        return;
+    }
+    if tag == 7 {
+        tulis_teks(1, "<fn>");
+        return;
+    }
     print(v);
 }
 
@@ -686,8 +1176,38 @@ fn lewati_generik() {
     while dalam > 0 {
         let b: i64 = byte_di(st(0));
         if b < 0 { galat(); }
+        if b == 45 && byte_di(st(0) + 1) == 62 {
+            atur_st(0, st(0) + 2);
+            continue;
+        }
         if b == 60 { dalam = dalam + 1; }
         if b == 62 { dalam = dalam - 1; }
+        atur_st(0, st(0) + 1);
+    }
+}
+fn lewati_where() {
+    let simpan: i64 = st(0);
+    if huruf(lihat()) == 0 { return; }
+    baca_ident();
+    if !(st(11) == 5 && st(12) == 35281040359) {
+        atur_st(0, simpan);
+        return;
+    }
+    let mut dalam: i64 = 0;
+    loop {
+        let b: i64 = byte_di(st(0));
+        if b < 0 { galat(); }
+        if b == 123 && dalam == 0 { break; }
+        if b == 45 && byte_di(st(0) + 1) == 62 {
+            atur_st(0, st(0) + 2);
+            continue;
+        }
+        if b == 60 || b == 91 || b == 40 {
+            dalam = dalam + 1;
+        }
+        if b == 62 || b == 93 || b == 41 {
+            if dalam > 0 { dalam = dalam - 1; }
+        }
         atur_st(0, st(0) + 1);
     }
 }
@@ -703,6 +1223,7 @@ fn daftarkan_struct(mod_awal: i64, mod_panjang: i64) {
     let nama: i64 = baca_ident();
     let nama_panjang: i64 = st(11);
     lewati_generik();
+    lewati_where();
     let tipe: i64 = daftarkan_tipe(nama, nama_panjang, 1,
         mod_awal, mod_panjang);
     if cocok(40) == 1 {
@@ -740,6 +1261,7 @@ fn daftarkan_enum(mod_awal: i64, mod_panjang: i64) {
     let nama: i64 = baca_ident();
     let nama_panjang: i64 = st(11);
     lewati_generik();
+    lewati_where();
     let tipe: i64 = daftarkan_tipe(nama, nama_panjang, 2,
         mod_awal, mod_panjang);
     harap(123);
@@ -754,6 +1276,10 @@ fn daftarkan_enum(mod_awal: i64, mod_panjang: i64) {
             while dalam > 0 {
                 let b: i64 = byte_di(st(0));
                 if b < 0 { galat(); }
+                if b == 45 && byte_di(st(0) + 1) == 62 {
+                    atur_st(0, st(0) + 2);
+                    continue;
+                }
                 if b == 40 || b == 60 || b == 91 {
                     dalam = dalam + 1;
                 }
@@ -903,6 +1429,23 @@ fn expr_banding() -> i64 {
     if op == 0 { return kiri; }
     atur_st(0, st(0) + if op <= 4 { 2 } else { 1 });
     let kanan: i64 = expr_tambah();
+    if tag_nilai(kiri) == 5 || tag_nilai(kanan) == 5 {
+        if (adalah_heap(kiri) == 1 && tag_nilai(kiri) != 5)
+                || (adalah_heap(kanan) == 1
+                    && tag_nilai(kanan) != 5) {
+            if op == 1 { return 0; }
+            if op == 2 { return 1; }
+            galat();
+        }
+        let x: i64 = ke_skala(kiri);
+        let y: i64 = ke_skala(kanan);
+        if op == 1 { return if x == y { 1 } else { 0 }; }
+        if op == 2 { return if x != y { 1 } else { 0 }; }
+        if op == 3 { return if x <= y { 1 } else { 0 }; }
+        if op == 4 { return if x >= y { 1 } else { 0 }; }
+        if op == 5 { return if x < y { 1 } else { 0 }; }
+        return if x > y { 1 } else { 0 };
+    }
     if tag_nilai(kiri) == 1 || tag_nilai(kanan) == 1 {
         if tag_nilai(kiri) != 1 || tag_nilai(kanan) != 1 {
             if op == 1 { return 0; }
@@ -938,6 +1481,12 @@ fn expr_tambah() -> i64 {
                     galat();
                 }
                 kiri = gabung_string(kiri, kanan);
+            } else if tag_nilai(kiri) == 5
+                    || tag_nilai(kanan) == 5 {
+                kiri = operasi_float(1, kiri, kanan);
+            } else if adalah_heap(kiri) == 1
+                    || adalah_heap(kanan) == 1 {
+                galat();
             } else {
                 kiri = kiri + kanan;
             }
@@ -946,11 +1495,15 @@ fn expr_tambah() -> i64 {
         if b == 45 {
             atur_st(0, st(0) + 1);
             let kanan2: i64 = expr_kali();
-            if adalah_heap(kiri) == 1
+            if tag_nilai(kiri) == 5
+                    || tag_nilai(kanan2) == 5 {
+                kiri = operasi_float(2, kiri, kanan2);
+            } else if adalah_heap(kiri) == 1
                     || adalah_heap(kanan2) == 1 {
                 galat();
+            } else {
+                kiri = kiri - kanan2;
             }
-            kiri = kiri - kanan2;
             continue;
         }
         break;
@@ -962,34 +1515,33 @@ fn expr_kali() -> i64 {
     let mut kiri: i64 = expr_uner();
     loop {
         let b: i64 = lihat();
-        if b == 42 {
-            atur_st(0, st(0) + 1);
-            kiri = kiri * expr_uner();
-            continue;
-        }
-        if b == 47 {
-            atur_st(0, st(0) + 1);
-            let kanan: i64 = expr_uner();
-            if kanan == 0 {
-                if st(8) == 0 { galat(); }
+        let mut op: i64 = 0;
+        if b == 42 { op = 3; }
+        if b == 47 { op = 4; }
+        if b == 37 { op = 5; }
+        if op == 0 { break; }
+        atur_st(0, st(0) + 1);
+        let kanan: i64 = expr_uner();
+        if tag_nilai(kiri) == 5 || tag_nilai(kanan) == 5 {
+            if (op == 4 || op == 5) && ke_skala(kanan) == 0
+                    && st(8) > 0 {
                 kiri = 0;
             } else {
-                kiri = kiri / kanan;
+                kiri = operasi_float(op, kiri, kanan);
             }
-            continue;
+        } else if adalah_heap(kiri) == 1
+                || adalah_heap(kanan) == 1 {
+            galat();
+        } else if op == 3 {
+            kiri = kiri * kanan;
+        } else if kanan == 0 {
+            if st(8) == 0 { galat(); }
+            kiri = 0;
+        } else if op == 4 {
+            kiri = kiri / kanan;
+        } else {
+            kiri = kiri % kanan;
         }
-        if b == 37 {
-            atur_st(0, st(0) + 1);
-            let kanan2: i64 = expr_uner();
-            if kanan2 == 0 {
-                if st(8) == 0 { galat(); }
-                kiri = 0;
-            } else {
-                kiri = kiri % kanan2;
-            }
-            continue;
-        }
-        break;
     }
     return kiri;
 }
@@ -998,11 +1550,17 @@ fn expr_uner() -> i64 {
     let b: i64 = lihat();
     if b == 45 {
         atur_st(0, st(0) + 1);
-        return 0 - expr_uner();
+        let v: i64 = expr_uner();
+        if tag_nilai(v) == 5 {
+            return float_baru(0 - slot_nilai(v, 1));
+        }
+        if adalah_heap(v) == 1 { galat(); }
+        return 0 - v;
     }
     if b == 33 {
         atur_st(0, st(0) + 1);
         let v: i64 = expr_uner();
+        if adalah_heap(v) == 1 { galat(); }
         return if v == 0 { 1 } else { 0 };
     }
     return primer();
@@ -1035,6 +1593,27 @@ fn cetak_string() {
 
 fn primer_dasar() -> i64 {
     let b: i64 = lihat();
+    if b == 124 {
+        return expr_closure();
+    }
+    if b == 46 && angka(byte_di(st(0) + 1)) == 1 {
+        atur_st(0, st(0) + 1);
+        let mut pecahan: i64 = 0;
+        let mut digit: i64 = 0;
+        while angka(byte_di(st(0))) == 1 {
+            if digit < 6 {
+                pecahan = pecahan * 10
+                    + (byte_di(st(0)) - 48);
+                digit = digit + 1;
+            }
+            atur_st(0, st(0) + 1);
+        }
+        while digit < 6 {
+            pecahan = pecahan * 10;
+            digit = digit + 1;
+        }
+        return float_baru(pecahan);
+    }
     if angka(b) == 1 {
         let mut nilai: i64 = 0;
         if b == 48 && (byte_di(st(0) + 1) == 120
@@ -1061,7 +1640,83 @@ fn primer_dasar() -> i64 {
             }
             atur_st(0, st(0) + 1);
         }
-        return nilai;
+        // Float: 3.14, 1.5e2, 2.5f64, 3f64; akhiran
+        // integer 42i64 juga diterima (diabaikan).
+        let mut adalah_f: i64 = 0;
+        let mut pecahan: i64 = 0;
+        if byte_di(st(0)) == 46
+                && angka(byte_di(st(0) + 1)) == 1 {
+            adalah_f = 1;
+            atur_st(0, st(0) + 1);
+            let mut digit: i64 = 0;
+            while angka(byte_di(st(0))) == 1
+                    || byte_di(st(0)) == 95 {
+                if byte_di(st(0)) != 95 {
+                    if digit < 6 {
+                        pecahan = pecahan * 10
+                            + (byte_di(st(0)) - 48);
+                    } else if digit == 6
+                            && byte_di(st(0)) >= 53 {
+                        pecahan = pecahan + 1;
+                    }
+                    digit = digit + 1;
+                }
+                atur_st(0, st(0) + 1);
+            }
+            while digit < 6 {
+                pecahan = pecahan * 10;
+                digit = digit + 1;
+            }
+        }
+        let mut eksponen: i64 = 0;
+        if (byte_di(st(0)) == 101 || byte_di(st(0)) == 69)
+                && (angka(byte_di(st(0) + 1)) == 1
+                    || ((byte_di(st(0) + 1) == 43
+                        || byte_di(st(0) + 1) == 45)
+                        && angka(byte_di(st(0) + 2)) == 1)) {
+            adalah_f = 1;
+            atur_st(0, st(0) + 1);
+            let mut tanda_exp: i64 = 1;
+            if byte_di(st(0)) == 45 {
+                tanda_exp = 0 - 1;
+                atur_st(0, st(0) + 1);
+            }
+            if byte_di(st(0)) == 43 {
+                atur_st(0, st(0) + 1);
+            }
+            while angka(byte_di(st(0))) == 1 {
+                eksponen = eksponen * 10
+                    + (byte_di(st(0)) - 48);
+                atur_st(0, st(0) + 1);
+            }
+            eksponen = tanda_exp * eksponen;
+        }
+        if byte_di(st(0)) == 102
+                && (byte_di(st(0) + 1) == 54
+                    || byte_di(st(0) + 1) == 51)
+                && (byte_di(st(0) + 2) == 52
+                    || byte_di(st(0) + 2) == 50) {
+            adalah_f = 1;
+            atur_st(0, st(0) + 3);
+        } else if byte_di(st(0)) == 105
+                || byte_di(st(0)) == 117 {
+            // Akhiran i64/u32/isize/usize: lewati ident.
+            while huruf(byte_di(st(0))) == 1
+                    || angka(byte_di(st(0))) == 1 {
+                atur_st(0, st(0) + 1);
+            }
+        }
+        if adalah_f == 0 { return nilai; }
+        let mut skala: i64 = nilai * 1000000 + pecahan;
+        while eksponen > 0 {
+            skala = skala * 10;
+            eksponen = eksponen - 1;
+        }
+        while eksponen < 0 {
+            skala = skala / 10;
+            eksponen = eksponen + 1;
+        }
+        return float_baru(skala);
     }
     if b == 40 {
         atur_st(0, st(0) + 1);
@@ -1133,7 +1788,37 @@ fn primer_dasar() -> i64 {
         if panjang == 4 && h == 177270480 {
             return enum_baru(0 - 1, 0, 0, 0);
         }
+        if panjang == 4 && h == 246962349 && lihat() == 124 {
+            return expr_closure();
+        }
+        if panjang == 5 && h == 28835693654 {
+            return expr_uner();
+        }
         lewati();
+        // Turbofish generik: nama::<T, U>(...) / ::<T> { }
+        // / ::<T>::Varian -- argumen tipe dihapus (erasure).
+        if byte_di(st(0)) == 58 && byte_di(st(0) + 1) == 58
+                && byte_di(st(0) + 2) == 60 {
+            atur_st(0, st(0) + 2);
+            lewati_generik();
+            lewati();
+            if byte_di(st(0)) == 58
+                    && byte_di(st(0) + 1) == 58 {
+                return primer_jalur(awal, panjang, h);
+            }
+            if lihat() == 123 {
+                let tipe_tf: i64 = cari_tipe(awal, panjang);
+                if tipe_tf >= 0
+                        && tipe_slot(tipe_tf, 2) == 1 {
+                    return literal_struct(tipe_tf);
+                }
+                galat();
+            }
+            if lihat() == 40 {
+                return panggil(awal, panjang, h);
+            }
+            galat();
+        }
         if byte_di(st(0)) == 58 && byte_di(st(0) + 1) == 58 {
             return primer_jalur(awal, panjang, h);
         }
@@ -1148,8 +1833,12 @@ fn primer_dasar() -> i64 {
         }
         if st(8) > 0 { return 0; }
         let i: i64 = cari_var(awal, panjang);
-        if i < 0 { galat(); }
-        return var_slot(i, 2);
+        if i >= 0 { return var_slot(i, 2); }
+        // Nama fn sebagai nilai callback.
+        let idx_fn: i64 = cari_fn(awal, panjang);
+        if idx_fn >= 0 { return fn_sebagai_nilai(idx_fn); }
+        galat();
+        return 0;
     }
     galat();
     return 0;
@@ -1218,6 +1907,20 @@ fn primer_jalur(awal: i64, panjang: i64, h: i64) -> i64 {
         harap(40);
         harap(41);
         return string_kosong(64);
+    }
+    if panjang == 6 && h == 3236517730661
+            && kedua_panjang == 4 && kedua_h == 231276286 {
+        harap(40);
+        let isi_str: i64 = expr();
+        harap(41);
+        if tag_nilai(isi_str) != 1 { galat(); }
+        return kloning(isi_str);
+    }
+    if panjang == 3 && h == 1334216
+            && kedua_panjang == 3 && kedua_h == 1901060 {
+        harap(40);
+        harap(41);
+        return map_kosong();
     }
     if panjang == 6 && h == 3081026268693 {
         if kedua_panjang == 4 && kedua_h == 188510804 {
@@ -1295,7 +1998,32 @@ fn panggil_idx(idx: i64) -> i64 {
     return hasil;
 }
 
-// Postfix: .field, .metode(args), [indeks]
+// Panggil nilai closure; pos di '('.
+fn panggil_closure_nilai(v: i64) -> i64 {
+    harap(40);
+    let dasar_arg: i64 = st(10);
+    let mut jumlah: i64 = 0;
+    if lihat() != 41 {
+        loop {
+            let arg: i64 = expr();
+            simpan64_buf(21000 + st(10), arg);
+            atur_st(10, st(10) + 1);
+            jumlah = jumlah + 1;
+            if cocok(44) == 0 { break; }
+            if lihat() == 41 { break; }
+        }
+    }
+    harap(41);
+    if st(8) > 0 {
+        atur_st(10, dasar_arg);
+        return 0;
+    }
+    let hasil: i64 = jalankan_closure(v, dasar_arg, jumlah);
+    atur_st(10, dasar_arg);
+    return hasil;
+}
+
+// Postfix: .field, .metode(args), [indeks], (args) closure
 fn primer() -> i64 {
     let mut v: i64 = primer_dasar();
     loop {
@@ -1307,6 +2035,13 @@ fn primer() -> i64 {
             let nama: i64 = baca_ident();
             let nama_panjang: i64 = st(11);
             let nama_h: i64 = st(12);
+            lewati();
+            if byte_di(st(0)) == 58
+                    && byte_di(st(0) + 1) == 58
+                    && byte_di(st(0) + 2) == 60 {
+                atur_st(0, st(0) + 2);
+                lewati_generik();
+            }
             if lihat() == 40 {
                 v = panggil_metode(v, nama, nama_panjang, nama_h);
             } else {
@@ -1318,12 +2053,20 @@ fn primer() -> i64 {
             }
             continue;
         }
+        if b == 40 && tag_nilai(v) == 7 {
+            v = panggil_closure_nilai(v);
+            continue;
+        }
         if b == 91 {
             atur_st(0, st(0) + 1);
             let indeks: i64 = expr();
             harap(93);
             if st(8) > 0 {
                 v = 0;
+            } else if tag_nilai(v) == 6 {
+                let idx_map: i64 = map_cari(v, indeks);
+                if idx_map < 0 { galat(); }
+                v = slot_nilai(v, 4 + idx_map * 2);
             } else if tag_nilai(v) == 2 {
                 if indeks < 0 || indeks >= slot_nilai(v, 1) {
                     galat();
@@ -1383,6 +2126,9 @@ fn metode_bawaan(v: i64, nama: i64, nama_panjang: i64, nama_h: i64,
     }
     if nama_panjang == 9 && nama_h == 0 - 8312066927463731451 {
         if tag == 1 { return kloning(v); }
+        if tag == 5 {
+            return string_dari_float(slot_nilai(v, 1));
+        }
         if tag == 0 { return string_dari_angka(v); }
         galat();
     }
@@ -1482,6 +2228,89 @@ fn metode_bawaan(v: i64, nama: i64, nama_panjang: i64, nama_h: i64,
             }
             return 0;
         }
+        if (nama_panjang == 3 && nama_h == 1883368)
+                || (nama_panjang == 6
+                    && nama_h == 3966275233956)
+                || (nama_panjang == 8
+                    && nama_h == 68095798060945503) {
+            // map/filter/for_each(closure) -- ekstensi
+            // interpreter; closure dipanggil per elemen.
+            if tag_nilai(a0) != 7 { galat(); }
+            let panjang_v: i64 = slot_nilai(v, 1);
+            let hasil_v: i64 = vec_kosong(panjang_v + 64);
+            let dasar_sementara: i64 = st(10);
+            let mut i: i64 = 0;
+            while i < panjang_v {
+                simpan64_buf(21000 + dasar_sementara,
+                    slot_nilai(v, 3 + i));
+                atur_st(10, dasar_sementara + 1);
+                let keluar: i64 = jalankan_closure(a0,
+                    dasar_sementara, 1);
+                if nama_panjang == 3 {
+                    vec_dorong(hasil_v, keluar);
+                }
+                if nama_panjang == 6 && keluar != 0 {
+                    vec_dorong(hasil_v,
+                        slot_nilai(v, 3 + i));
+                }
+                i = i + 1;
+            }
+            atur_st(10, dasar_sementara);
+            if nama_panjang == 8 { return 0; }
+            return hasil_v;
+        }
+        galat();
+    }
+    if tag == 6 {
+        if (nama_panjang == 3 && nama_h == 1866729)
+                || (nama_panjang == 7
+                    && nama_h == 569813117623705) {
+            return slot_nilai(v, 1);
+        }
+        if nama_panjang == 8 && nama_h == 70101470354165604 {
+            return if slot_nilai(v, 1) == 0 { 1 } else { 0 };
+        }
+        if nama_panjang == 6 && nama_h == 4083501683441 {
+            if jumlah != 2 { galat(); }
+            return map_sisip(v, a0, a1);
+        }
+        if nama_panjang == 3 && nama_h == 1780930 {
+            let idx: i64 = map_cari(v, a0);
+            if idx < 0 {
+                return enum_baru(0 - 1, 0, 0, 0);
+            }
+            return enum_baru(0 - 1, 1,
+                slot_nilai(v, 4 + idx * 2), 0);
+        }
+        if nama_panjang == 12
+                && nama_h == 2700968944074989503 {
+            return if map_cari(v, a0) >= 0 { 1 } else { 0 };
+        }
+        if nama_panjang == 6 && nama_h == 4428053274584 {
+            return map_hapus(v, a0);
+        }
+        if (nama_panjang == 4 && nama_h == 242294964)
+                || (nama_panjang == 6
+                    && nama_h == 4581191086166) {
+            let hasil_kv: i64 = vec_kosong(
+                slot_nilai(v, 1) + 64);
+            let mut i: i64 = 0;
+            while i < slot_nilai(v, 1) {
+                if nama_panjang == 4 {
+                    vec_dorong(hasil_kv,
+                        slot_nilai(v, 3 + i * 2));
+                } else {
+                    vec_dorong(hasil_kv,
+                        slot_nilai(v, 4 + i * 2));
+                }
+                i = i + 1;
+            }
+            return hasil_kv;
+        }
+        if nama_panjang == 5 && nama_h == 29400032089 {
+            atur_slot_nilai(v, 1, 0);
+            return 0;
+        }
         galat();
     }
     if tag == 4 {
@@ -1504,6 +2333,18 @@ fn metode_bawaan(v: i64, nama: i64, nama_panjang: i64, nama_h: i64,
         if nama_panjang == 7 && nama_h == 535125748161257 {
             return if slot_nilai(v, 1) < 0
                 && slot_nilai(v, 2) == 0 { 1 } else { 0 };
+        }
+    }
+    // Field struct berisi closure: s.f(args).
+    if tag == 3 {
+        let idx_field: i64 = cari_field(slot_nilai(v, 1),
+            nama, nama_panjang);
+        if idx_field >= 0
+                && tag_nilai(slot_nilai(v, 2 + idx_field))
+                    == 7 {
+            return jalankan_closure(
+                slot_nilai(v, 2 + idx_field),
+                dasar_arg + 1, jumlah);
         }
     }
     // Metode pengguna dari impl.
@@ -1806,8 +2647,69 @@ fn panggil(awal: i64, panjang: i64, h: i64) -> i64 {
         let v: i64 = expr();
         harap(41);
         if tag_nilai(v) == 1 { return kloning(v); }
+        if tag_nilai(v) == 5 {
+            return string_dari_float(slot_nilai(v, 1));
+        }
         if adalah_heap(v) == 1 { galat(); }
         return string_dari_angka(v);
+    }
+    if (panjang == 9 && h == 0 - 8668160598156897844)
+            || (panjang == 8 && h == 76712726143034261)
+            || (panjang == 7 && h == 494044447798163)
+            || (panjang == 9 && h == 8918548817474607809)
+            || (panjang == 8 && h == 66058727663483686) {
+        // parse_f64/sqrt_f64/abs_f64/floor_f64/ceil_f64
+        let v: i64 = expr();
+        harap(41);
+        if st(8) > 0 { return 0; }
+        if panjang == 9 && h == 0 - 8668160598156897844 {
+            return float_dari_string(v);
+        }
+        let skala: i64 = ke_skala(v);
+        if panjang == 8 && h == 76712726143034261 {
+            return float_baru(sqrt_skala(skala));
+        }
+        if panjang == 7 {
+            return float_baru(
+                if skala < 0 { 0 - skala } else { skala });
+        }
+        if panjang == 9 {
+            let mut bulat: i64 = skala / 1000000;
+            if skala < 0 && skala % 1000000 != 0 {
+                bulat = bulat - 1;
+            }
+            return float_baru(bulat * 1000000);
+        }
+        let mut bulat2: i64 = skala / 1000000;
+        if skala > 0 && skala % 1000000 != 0 {
+            bulat2 = bulat2 + 1;
+        }
+        return float_baru(bulat2 * 1000000);
+    }
+    if panjang == 7 && h == 570355856327525 {
+        // pow_f64(x, n): n bilangan bulat -30..=30 subset.
+        let alas: i64 = expr();
+        harap(44);
+        let pangkat: i64 = expr();
+        harap(41);
+        if st(8) > 0 { return 0; }
+        let mut n: i64 = ke_skala(pangkat) / 1000000;
+        if n > 30 || n < 0 - 30 { galat(); }
+        let mut hasil_skala: i64 = 1000000;
+        let alas_skala: i64 = ke_skala(alas);
+        let mut i: i64 = 0;
+        let mut putaran: i64 = n;
+        if putaran < 0 { putaran = 0 - putaran; }
+        while i < putaran {
+            hasil_skala = float_kali_skala(hasil_skala,
+                alas_skala);
+            i = i + 1;
+        }
+        if n < 0 {
+            hasil_skala = float_bagi_skala(1000000,
+                hasil_skala);
+        }
+        return float_baru(hasil_skala);
     }
     let dasar_arg: i64 = st(10);
     let mut jumlah: i64 = 0;
@@ -1826,7 +2728,15 @@ fn panggil(awal: i64, panjang: i64, h: i64) -> i64 {
         atur_st(10, dasar_arg);
         return 0;
     }
-    let hasil: i64 = jalankan_fn(awal, panjang, dasar_arg, jumlah);
+    let idx_var: i64 = cari_var(awal, panjang);
+    let mut hasil: i64 = 0;
+    if idx_var >= 0
+            && tag_nilai(var_slot(idx_var, 2)) == 7 {
+        hasil = jalankan_closure(var_slot(idx_var, 2),
+            dasar_arg, jumlah);
+    } else {
+        hasil = jalankan_fn(awal, panjang, dasar_arg, jumlah);
+    }
     atur_st(10, dasar_arg);
     return hasil;
 }
@@ -1942,6 +2852,7 @@ fn pernyataan() {
         harap(61);
         let nilai: i64 = expr();
         harap(59);
+        closure_tambah_diri(nilai, nama, nama_panjang);
         deklarasi(nama, nama_panjang, nilai);
         return;
     }
@@ -2052,7 +2963,8 @@ fn pernyataan() {
         lewati();
         if !(byte_di(st(0)) == 46 && byte_di(st(0) + 1) == 46) {
             // for nama in Vec / String
-            if tag_nilai(mulai) != 2 && tag_nilai(mulai) != 1 {
+            if tag_nilai(mulai) != 2 && tag_nilai(mulai) != 1
+                    && tag_nilai(mulai) != 6 {
                 galat();
             }
             let jumlah_elemen: i64 = slot_nilai(mulai, 1);
@@ -2069,6 +2981,9 @@ fn pernyataan() {
                 if tag_nilai(mulai) == 2 {
                     atur_var_slot(idx_var2, 2,
                         slot_nilai(mulai, 3 + urutan));
+                } else if tag_nilai(mulai) == 6 {
+                    atur_var_slot(idx_var2, 2,
+                        slot_nilai(mulai, 3 + urutan * 2));
                 } else {
                     let huruf_string: i64 = string_kosong(65);
                     atur_string_byte(huruf_string, 0,
@@ -2155,9 +3070,20 @@ fn pernyataan() {
         if idx < 0 { galat(); }
         let lama: i64 = var_slot(idx, 2);
         let mut baru: i64 = nilai;
-        if op == 2 { baru = lama + nilai; }
-        if op == 3 { baru = lama - nilai; }
-        if op == 4 { baru = lama * nilai; }
+        if op == 2 && tag_nilai(lama) == 1
+                && tag_nilai(nilai) == 1 {
+            baru = gabung_string(lama, nilai);
+        } else if op > 1 && (tag_nilai(lama) == 5
+                || tag_nilai(nilai) == 5) {
+            baru = operasi_float(op - 1, lama, nilai);
+        } else if op > 1 && (adalah_heap(lama) == 1
+                || adalah_heap(nilai) == 1) {
+            galat();
+        } else {
+            if op == 2 { baru = lama + nilai; }
+            if op == 3 { baru = lama - nilai; }
+            if op == 4 { baru = lama * nilai; }
+        }
         atur_var_slot(idx, 2, baru);
         return;
     }
@@ -2255,6 +3181,12 @@ fn penugasan_target(awal: i64, panjang: i64) -> i64 {
             terakhir_kunci = indeks;
             sisa = sisa - 1;
             if sisa == 0 { break; }
+            if tag_nilai(induk) == 6 {
+                let idx_map: i64 = map_cari(induk, indeks);
+                if idx_map < 0 { galat(); }
+                induk = slot_nilai(induk, 4 + idx_map * 2);
+                continue;
+            }
             if tag_nilai(induk) != 2 { galat(); }
             if indeks < 0 || indeks >= slot_nilai(induk, 1) {
                 galat();
@@ -2269,8 +3201,16 @@ fn penugasan_target(awal: i64, panjang: i64) -> i64 {
     let nilai: i64 = expr();
     harap(59);
     let mut lama: i64 = 0;
+    let mut idx_map_akhir: i64 = 0 - 1;
     if terakhir_jenis == 1 {
         lama = slot_nilai(induk, 2 + terakhir_kunci);
+    } else if tag_nilai(induk) == 6 {
+        idx_map_akhir = map_cari(induk, terakhir_kunci);
+        if idx_map_akhir >= 0 {
+            lama = slot_nilai(induk, 4 + idx_map_akhir * 2);
+        } else if op != 1 {
+            galat();
+        }
     } else if tag_nilai(induk) == 2 {
         if terakhir_kunci < 0
                 || terakhir_kunci >= slot_nilai(induk, 1) {
@@ -2287,17 +3227,24 @@ fn penugasan_target(awal: i64, panjang: i64) -> i64 {
         galat();
     }
     let mut baru: i64 = nilai;
-    if op == 2 {
-        if tag_nilai(lama) == 1 && tag_nilai(nilai) == 1 {
-            baru = gabung_string(lama, nilai);
-        } else {
-            baru = lama + nilai;
-        }
+    if op == 2 && tag_nilai(lama) == 1
+            && tag_nilai(nilai) == 1 {
+        baru = gabung_string(lama, nilai);
+    } else if op > 1 && (tag_nilai(lama) == 5
+            || tag_nilai(nilai) == 5) {
+        baru = operasi_float(op - 1, lama, nilai);
+    } else if op > 1 && (adalah_heap(lama) == 1
+            || adalah_heap(nilai) == 1) {
+        galat();
+    } else {
+        if op == 2 { baru = lama + nilai; }
+        if op == 3 { baru = lama - nilai; }
+        if op == 4 { baru = lama * nilai; }
     }
-    if op == 3 { baru = lama - nilai; }
-    if op == 4 { baru = lama * nilai; }
     if terakhir_jenis == 1 {
         atur_slot_nilai(induk, 2 + terakhir_kunci, baru);
+    } else if tag_nilai(induk) == 6 {
+        map_sisip(induk, terakhir_kunci, baru);
     } else if tag_nilai(induk) == 2 {
         atur_slot_nilai(induk, 3 + terakhir_kunci, baru);
     } else {
@@ -2381,6 +3328,7 @@ fn daftarkan_fn_tipe(tipe_awal: i64, tipe_panjang: i64,
         atur_st(0, st(0) + 2);
         lewati_tipe(123, 59);
     }
+    lewati_where();
     lewati();
     atur_fn_slot(idx, 2, st(0));
     atur_st(3, idx + 1);
@@ -2390,7 +3338,7 @@ fn daftarkan_fn_tipe(tipe_awal: i64, tipe_panjang: i64,
 fn main() {
     if arg_jumlah() < 2 || arg_byte(1, 0) == 45 {
         tulis_teks(1, "pakai: dzeck-jalankan program.dzeck\n");
-        tulis_teks(1, "Interpreter subset DZECK (fn/String/Vec/struct/enum/impl/modul/match).\n");
+        tulis_teks(1, "Interpreter subset DZECK (fn/String/Vec/Map/closure/float/generik/struct/enum/impl/modul/match).\n");
         tulis_teks(1, "Contoh: dzeck-jalankan $PREFIX/share/dzeck/examples/termux/contoh.dzeck\n");
         if arg_jumlah() < 2 { keluar(2); }
         return;
@@ -2483,6 +3431,13 @@ fn main() {
                     atur_st(0, st(0) + 1);
                 }
                 atur_st(0, st(0) + 1);
+            } else if panjang == 4 && h == 262869810 {
+                // type Alias<T> = ...; erasure, lewati.
+                while byte_di(st(0)) >= 0
+                        && byte_di(st(0)) != 59 {
+                    atur_st(0, st(0) + 1);
+                }
+                atur_st(0, st(0) + 1);
             }
             let _abaikan: i64 = awal;
             continue;
@@ -2504,6 +3459,7 @@ fn main() {
             if (st(11) == 6 && st(12) == 4471061603997)
                     || (st(11) == 4 && st(12) == 228960337)
                     || (st(11) == 4 && st(12) == 237934884)
+                    || (st(11) == 5 && st(12) == 34419951698)
                     || (st(11) == 3 && st(12) == 1885190) {
                 // Lewati kepala sampai blok, lalu bloknya;
                 // mod nama; tanpa blok juga ditangani.
@@ -2522,7 +3478,8 @@ fn main() {
                 }
                 continue;
             }
-            if st(11) == 3 && st(12) == 2023003 {
+            if (st(11) == 3 && st(12) == 2023003)
+                    || (st(11) == 4 && st(12) == 262869810) {
                 while byte_di(st(0)) >= 0
                         && byte_di(st(0)) != 59 {
                     atur_st(0, st(0) + 1);
@@ -2530,9 +3487,39 @@ fn main() {
                 atur_st(0, st(0) + 1);
                 continue;
             }
+            if st(11) == 5 && st(12) == 28827113792 {
+                // async fn: async belum didukung; fn-nya
+                // terdaftar di lintasan 1, lewati kepalanya
+                // di sini dengan lanjut ke cabang fn.
+                baca_ident();
+                if !(st(11) == 2 && st(12) == 13472) {
+                    galat();
+                }
+                baca_ident();
+                lewati_generik();
+                harap(40);
+                let mut dalam_async: i64 = 1;
+                while dalam_async > 0 {
+                    let c: i64 = byte_di(st(0));
+                    if c < 0 { galat(); }
+                    if c == 40 { dalam_async = dalam_async + 1; }
+                    if c == 41 { dalam_async = dalam_async - 1; }
+                    atur_st(0, st(0) + 1);
+                }
+                lewati();
+                if byte_di(st(0)) == 45
+                        && byte_di(st(0) + 1) == 62 {
+                    atur_st(0, st(0) + 2);
+                    lewati_tipe(123, 59);
+                }
+                lewati_where();
+                lewati_blok();
+                continue;
+            }
             if st(11) == 2 && st(12) == 13472 {
                 // Lewati kepala + badan fn.
                 baca_ident();
+                lewati_generik();
                 harap(40);
                 let mut dalam2: i64 = 1;
                 while dalam2 > 0 {
@@ -2548,6 +3535,7 @@ fn main() {
                     atur_st(0, st(0) + 2);
                     lewati_tipe(123, 59);
                 }
+                lewati_where();
                 lewati_blok();
                 continue;
             }

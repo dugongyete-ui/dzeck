@@ -1,0 +1,35 @@
+// Contoh batch compiler2: optimasi, sanitizer, DWARF.
+//
+//   dzeckc-dzeck examples/compiler2.dzeck contoh.s
+//   dzeckc-dzeck examples/compiler2.dzeck contoh.s --opt
+//   dzeckc-dzeck examples/compiler2.dzeck contoh.s --sanitize
+//
+// --opt melipat konstanta di bawah ini ((2+3)*4 menjadi 20,
+// (10-4)*(3+3) menjadi 36, kondisi if konstan) sehingga
+// assembly lebih sedikit; keluaran program tidak berubah.
+// --sanitize menambah cek batas indeks v[1], cek null, dan
+// laporan leak di akhir program (contoh ini bersih).
+// Info debug DWARF ditempel sesudah link:
+//   dwarf contoh examples/compiler2.dzeck contoh.dbg
+// lalu readelf --debug-dump=info contoh.dbg menampilkan
+// compile unit dan subprogram main beserta barisnya.
+
+fn hitung(x: i64) -> i64 {
+    return (2 + 3) * 4 + (10 - 4) * (3 + 3) + x;
+}
+
+fn main() {
+    let v: Vec<i64> = [10, 20, 30];
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 5 {
+        total = total + (2 + 3) * 4;
+        i = i + 1;
+    }
+    println(hitung(5));
+    println(total);
+    println(v[1]);
+    if (1 < 2) && true {
+        println("cabang konstan");
+    }
+}

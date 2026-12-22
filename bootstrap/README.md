@@ -4,7 +4,7 @@ Direktori ini berisi tiga binary Linux x86-64:
 
 | Berkas | Sumber DZECK | Peran |
 |--------|--------------|-------|
-| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (14.611 baris) | compiler DZECK |
+| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (15.250 baris) | compiler DZECK |
 | `asm-dzeck` | `tools/asm.dzeck` (2.574 baris) | assembler x86-64 DZECK |
 | `link-dzeck` | `tools/link.dzeck` (1.239 baris) | linker ELF DZECK |
 
@@ -24,7 +24,21 @@ sh scripts/rantai-dzeck.sh examples/hello.dzeck hello
 ./hello
 ```
 
-Bibit diperbarui pada integrasi akhir empat batch paralel
+Bibit diperbarui lagi 2026-12-22 sesudah sumber compiler
+berubah pasca-batch compiler2: bibit lama mengompilasi
+sumber baru (genA), genA mengompilasi sumber yang sama
+(genB, binary bibit sekarang), dan genB mengompilasi
+sumber yang sama lagi menghasilkan binary identik
+byte-per-byte (956.008 byte, assembly 4.543.601 byte,
+titik tetap tercapai; paritas gen1=gen2 hijau 39/39).
+Sebelumnya bibit diperbarui pada batch compiler2 2026-12-22 (flag
+opt-in --opt lipat konstanta/cabang/peephole dan --sanitize
+cek batas/null/pembagi nol/double-free/laporan leak;
+tanpa flag keluaran assembly tidak berubah): compiler lama
+mengompilasi sumber baru (gen1), gen1 mengompilasi sumber
+yang sama (gen2), binary dan assembly gen1/gen2 identik
+byte-per-byte (956.008 byte, assembly 4.537.092 byte).
+Tes di `scripts/compiler2-test.sh`. Bibit diperbarui pada integrasi akhir empat batch paralel
 2026-12-22 (perbaikan bug negasi uner f64: `-0.25`/`-x`
 dulu `neg rax` integer pada bit float sehingga menjadi
 -16, kini `xor rax, QWORD PTR [rip+.Lfloat_sign]`

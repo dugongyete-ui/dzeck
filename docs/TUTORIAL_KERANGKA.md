@@ -286,8 +286,12 @@ Tiga mode:
 
 ./kerangka dev    examples/situs 18080
 # bangun, jalankan server, pantau app/** + main.dzeck.
+# Mencetak "Preview: http://localhost:18080" — buka di browser.
 # Berkas berubah -> bangun ulang -> bunuh server lama ->
-# jalankan server baru (hot reload). Ctrl-C berhenti.
+# jalankan server baru (hot reload) -> Preview tercetak lagi
+# dan browser me-reload sendiri lewat EventSource
+# /__dzeck_reload (skrip disisipkan hanya di mode dev).
+# Ctrl-C berhenti. Rincian: docs/PREVIEW.md.
 ```
 
 Rantai compiler untuk `bangun`/`dev` diambil dari env
@@ -344,7 +348,13 @@ HTTPS langsung dengan `server::layani_tls` (libssl sistem).
   nama (boleh bersarang), `{{.}}`/`{{@indeks}}`; tidak ada
   kondisi, filter, atau akses field objek.
 - **Dev hot reload** memantau mtime+ukuran `app/**/*.dzeck` dan
-  `main.dzeck` tiap 500 ms (bukan inotify). Ctrl-C dan
+  `main.dzeck` tiap 500 ms (bukan inotify). Reload browser
+  lewat endpoint SSE `/__dzeck_reload` satu event versi +
+  `retry: 500` (EventSource reconnect; versi berubah sesudah
+  bangun ulang -> `location.reload()`), hanya aktif env
+  `DZECK_DEV=1` yang diset alat dev; produksi tanpa sisipan
+  dan endpoint itu 404. Halaman tanpa `</body>`/bukan HTML
+  tidak disisipi skrip. Ctrl-C dan
   SIGINT/SIGTERM ke alat ikut membunuh server anak; SIGKILL ke
   alat tidak bisa ditangkap siapa pun — pid server ditulis ke
   `<dir_situs>/.kerangka-dev.pid` untuk dibunuh manual. Bangun

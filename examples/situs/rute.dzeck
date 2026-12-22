@@ -356,6 +356,13 @@ fn halaman_5(ctx: kerangka::Konteks) -> String {
 // tangani membuat compiler me-rename metode app.tangani
 // menjadi rute__tangani (E0201, terverifikasi).
 pub fn tangani_request(request: String) -> String {
+    // Dev preview: endpoint SSE /__dzeck_reload hanya
+    // aktif bila env DZECK_DEV=1 (kerangka dev).
+    let reload: String =
+        kerangka::dev_respons_reload(request.clone());
+    if reload != "" {
+        return reload;
+    }
     let mut app: kerangka::Aplikasi = kerangka::baru();
     app.pakai_log();
     app.get("/", halaman_0);
@@ -367,5 +374,6 @@ pub fn tangani_request(request: String) -> String {
     app.get("/tambah", halaman_4);
     app.post("/tambah", halaman_4);
     app.get("/produk/[id]", halaman_5);
-    return app.tangani(request);
+    // dev_sisip: skrip hot-reload hanya di mode dev.
+    return kerangka::dev_sisip(app.tangani(request));
 }

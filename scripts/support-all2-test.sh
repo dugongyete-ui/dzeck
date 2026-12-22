@@ -244,7 +244,7 @@ else
 fi
 
 # --- Katalog jujur -----------------------------------------------------
-grep -q 'terbukti subset (12 bahasa)' \
+grep -q 'terbukti subset (14 bahasa)' \
         docs/KATALOG_KOMPATIBILITAS.md \
     && grep -q 'TypeScript' docs/KATALOG_KOMPATIBILITAS.md \
     && grep -q 'Kotlin' docs/KATALOG_KOMPATIBILITAS.md \
@@ -252,7 +252,7 @@ grep -q 'terbukti subset (12 bahasa)' \
     && grep -q 'Dart' docs/KATALOG_KOMPATIBILITAS.md \
     && grep -q 'bukan.*280 bahasa jalan\|tidak.*280.*jalan' \
         docs/KATALOG_KOMPATIBILITAS.md
-catat "katalog kompatibilitas 12 frontend subset, status jujur" $?
+catat "katalog kompatibilitas 14 frontend subset, status jujur" $?
 
 echo "Hasil: $LULUS/$TOTAL lulus"
 [ "$LULUS" -eq "$TOTAL" ]

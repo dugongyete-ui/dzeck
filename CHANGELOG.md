@@ -6,6 +6,27 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
 ## [Belum dirilis] — integrasi akhir empat batch sesudah 2.2.0
 
+### Ditambah
+
+- Preview website seperti Next.js + laporan
+  (`docs/PREVIEW.md`, contoh `examples/preview.dzeck`, tes
+  `scripts/preview-test.sh` 12/12): `kerangka dev` mencetak
+  `Preview: http://localhost:<port>` (awal + tiap hot
+  reload), menjalankan server anak dengan `DZECK_DEV=1` +
+  `DZECK_DEV_VERSI`, rute hasil `buat` menyisipkan skrip
+  EventSource ke HTML (`kerangka::dev_sisip`) dan menjawab
+  `GET /__dzeck_reload` satu event SSE versi + retry
+  (`dev_respons_reload`) sehingga browser me-reload sendiri;
+  produksi tanpa sisipan, endpoint 404. `stdlib::sse`
+  streaming SSE sungguhan di socket sendiri
+  (`layani`/`format_event`/`kirim_event`, curl menerima 5
+  event berurutan berjeda nyata). `stdlib::global` state
+  global aman-thread subset peta String->i64 ber-mutex
+  (`tambah` atomik, 8x5000=40000 persis). `stdlib::teks`
+  `indeks`/`subteks`/`ganti` + alias
+  `index_of`/`substring`/`replace` sebagai fungsi (metode
+  String-nya belum ada; compiler/selfhost tidak disentuh).
+
 ### Diperbaiki
 
 - Bug negasi uner float di selfhost: `-0.25` dan `-x`
@@ -18,6 +39,23 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   ditambah ke `scripts/bahasa-baru-test.sh`
   (29 -> 31 pemeriksaan: program regresi + assembly
   wajib xor mask tanda).
+- Bug frame `count_slots` di selfhost: slot frame tidak
+  pernah dipakai ulang, tetapi hitungan lama memberi
+  method/call/binary/pathcall hanya +2 padahal codegen
+  mengalokasi push_str +3, insert Map heap +4, slice +6
+  (dulu tidak terhitung), pola variant +1 per payload, dan
+  `finish_call_args` kids-6 slot untuk argumen stack;
+  slack frame +32 habis pada ~36 push_str (40 double-free,
+  100 segfault). Kini `count_slots` menghitung maksimum
+  alokasi tiap node hasil audit semua `g.slot =` (termasuk
+  dispatch dyn/env closure +1 dan metode sintetik
+  negasi/ambil/taruh/overload). Tes regresi baru
+  `scripts/push-str-test.sh` (6 pemeriksaan: push_str
+  x100/x500, slice x100, insert x100, panggilan 9 argumen
+  x100, match variant 8 payload x500); 5/6 gagal pada
+  bibit lama, 6/6 lulus pada compiler baru. Bibit
+  `bootstrap/` wajib dibangun ulang koordinator dari
+  sumber ini (gen2=gen3 identik) agar tes bawaan lulus.
 
 ### Diverifikasi (integrasi bahasa + media2 + jaringan + situs)
 

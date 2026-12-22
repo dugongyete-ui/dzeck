@@ -3,17 +3,21 @@
 ## Status jujur
 - Binary bootstrap DZECK (compiler penuh) baru Linux
   x86-64 glibc; compiler penuh ARM64 belum ada.
-- BARU 2.2.0: `dist/dzeck_2.2.0_aarch64.deb` adalah
+- BARU 2.2.2: `dist/dzeck_2.2.2_aarch64.deb` adalah
   paket Termux NYATA berisi binary ELF AArch64 statis
   subset (dzeck-halo, dzeck-website, dzeck-ular,
   dzeck-jalankan/interpreter subset, dzeck-termux)
   hasil `tools/target.dzeck arm64-exe` dari
-  `examples/termux/*.dzeck`. Pasang tanpa sudo:
-  `pkg install ./dzeck_2.2.0_aarch64.deb`
+  `examples/termux/*.dzeck`. Interpreter 2.2.2 menambah
+  closure/float (fixed-point)/Map/generik erasure
+  (contoh: `examples/termux/contoh3.dzeck`). Pasang tanpa
+  sudo: `pkg install ./dzeck_2.2.2_aarch64.deb`
   (panduan: docs/TERMUX.md; bangun ulang:
   `sh packaging/termux/build-aarch64-deb.sh`; tes:
-  `sh scripts/termux-test.sh`). Belum dijalankan di
-  perangkat Termux asli; bukti ELF + simulasi syscall.
+  `sh scripts/termux-test.sh`). Jalur pasang + dzeck-halo
+  terbukti di perangkat Termux asli pada 2.2.0
+  (docs/TERMUX.md); 2.2.2 sendiri bukti ELF + simulasi
+  instruksi/syscall host, belum di perangkat.
 - BARU: repo apt Termux SENDIRI di `docs/apt/termux/`
   (disajikan GitHub Pages). Pengguna tambah sumber sekali
   lalu `pkg install dzeck` seperti `pkg install python`
@@ -31,13 +35,13 @@
   yang sengaja gagal di aarch64; yang di `packages/dzeck/`
   adalah berkas pengajuan yang berlaku.
 - Paket `*_aarch64-STRUKTUR-SAJA.deb` lama (2.0.0/2.1.0)
-  hanya bukti struktur tanpa binary; yang 2.2.0 sudah
-  diganti paket nyata di atas.
+  hanya bukti struktur tanpa binary; sejak 2.2.0 sudah
+  diganti paket nyata (kini 2.2.2) di atas.
 
 ## Langkah pengajuan ke termux-packages
 Detail + titik peninjauan: `packages/dzeck/README.md`.
 Ringkasnya:
-1. Buat tag rilis v2.2.0, isi TERMUX_PKG_SHA256 sungguhan
+1. Buat tag rilis v2.2.2, isi TERMUX_PKG_SHA256 sungguhan
    (sekarang masih SKIP_CHECKSUM).
 2. Fork https://github.com/termux/termux-packages, salin
    `packages/dzeck/` dari folder ini ke `packages/dzeck/`.

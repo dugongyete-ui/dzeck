@@ -372,7 +372,7 @@ const/kunci Map/rentang/indeks/FFI, tanpa cast
 penyempitan dan `parse_i128`; slice salinan bukan view;
 `&mut dyn`/metode `&mut self`/`Self` pada dyn ditolak;
 NLL konservatif di loop/blok luar/tersimpan; frontend
-hanya subset 12 bahasa (konstruksi luar ditolak);
+hanya subset 14 bahasa (konstruksi luar ditolak);
 jembatan Java/.NET dan Ruby/PHP belum terbukti runtime
 (tidak ada interpreter java/dotnet/ruby/php di VM),
 runtime Go belum; XML tanpa DTD/skema/entitas buatan,
@@ -527,6 +527,7 @@ error[E0102]: diduga ';' untuk menutup 'let', ditemukan 'let'
 - [Web API: GraphQL/OpenAPI/Redis/PostgreSQL/MySQL](docs/WEB_API.md)
 - [Produksi: antrean/cache/email/webhook/metrik/migrasi](docs/PRODUKSI.md)
 - [Contoh toko nyata](examples/toko/README.md)
+- [ChatGPT sederhana 100% DZECK](docs/CHATGPT_DZECK.md)
 - [Katalog Kompatibilitas](docs/KATALOG_KOMPATIBILITAS.md)
 - [Grammar resmi (EBNF) + aturan semantik](docs/GRAMMAR.md)
 - [Laporan Fase 1](docs/LAPORAN_FASE1.md)

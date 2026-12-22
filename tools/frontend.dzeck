@@ -1,11 +1,11 @@
 // tools/frontend.dzeck — frontend bahasa lain, ditulis dalam DZECK.
 //
 // Pakai:
-//     frontend python|js|c|go|rust|java|php|ruby|ts|kotlin|swift|dart|lua
+//     frontend python|js|c|go|rust|java|php|ruby|ts|kotlin|swift|dart|lua|csharp
 //         <masukan> <keluaran.dzeck>
-//     (alias: typescript = ts)
+//     (alias: typescript = ts, cs/c# = csharp)
 //
-// Menerjemahkan subset tiga belas bahasa menjadi DZECK. Bentuk bersama:
+// Menerjemahkan subset empat belas bahasa menjadi DZECK. Bentuk bersama:
 // fungsi + rekursi + return, if/else-if/else, while, for rentang
 // naik langkah 1, break/continue, variabel, penugasan majemuk
 // += -= *= /= %=, aritmetika + - * / %, perbandingan,
@@ -74,6 +74,20 @@
 //   metatable, korutin, multi-return/nilai, vararg (...),
 //   operator ^/#// dan pustaka standar (string./table./math.)
 //   ditolak.
+// - C#: using + direktif # dilewati, namespace { } atau
+//   namespace; (file-scoped) opsional, satu class, metode
+//   static saja, static void/int Main([string[] args]),
+//   tipe int/long/short/byte/sbyte/uint/ulong/ushort/double/
+//   float/bool/char/string/String/void, var/const bertipe,
+//   for klasik (termasuk var), Console.Write/WriteLine satu
+//   argumen, literal char menjadi kode numerik.
+//   Top-level statements, field/properti/event, konstruktor,
+//   pewarisan/interface/generik (List<int>)/array (selain args
+//   Main), foreach/switch/try/using-statement/lock, async/
+//   await/LINQ/lambda (=>), interpolasi $".."/verbatim @"..",
+//   decimal (1.5m), null/new/this/base/is/as/??/?. ditolak.
+//   const menjadi let mut DZECK (immutability tidak
+//   ditegakkan).
 //
 // Di luar subset ditolak dengan pesan Indonesia + nomor baris dan
 // exit non-nol, bukan diterjemahkan salah diam-diam. Nama yang
@@ -292,7 +306,9 @@ fn nama_dzeck(nama: String, bahasa: String) -> String {
         "fileprivate", "lazy", "weak", "unowned", "indirect",
         "precedencegroup", "actor", "some", "any", "unknown",
         "never", "readonly", "declare", "abstract", "implements",
-        "keyof", "infer", "is", "as", "of"];
+        "keyof", "infer", "is", "as", "of", "Console", "using",
+        "foreach", "lock", "checked", "unchecked", "unsafe",
+        "delegate", "event", "params"];
     if mengandung(&kunci, nama.clone()) {
         return nama.clone() + "_";
     }
@@ -739,6 +755,25 @@ fn kata_terlarang_expr(kata: String, bahasa: String) -> bool {
             "Object", "List", "Map", "Set"];
         return mengandung(&daftar, kata);
     }
+    if bahasa == "csharp" {
+        let daftar: Vec<String> = ["null", "new", "class",
+            "public", "private", "protected", "internal",
+            "static", "void", "this", "base", "is", "as",
+            "typeof", "sizeof", "nameof", "await", "async",
+            "yield", "lock", "throw", "try", "catch", "finally",
+            "foreach", "switch", "using", "namespace", "Console",
+            "string", "String", "int", "long", "double", "bool",
+            "char", "byte", "sbyte", "short", "float", "uint",
+            "ulong", "ushort", "decimal", "var", "const",
+            "checked", "unchecked", "unsafe", "delegate",
+            "event", "params", "ref", "out", "in", "virtual",
+            "override", "abstract", "sealed", "readonly",
+            "volatile", "extern", "operator", "implicit",
+            "explicit", "fixed", "stackalloc", "dynamic",
+            "object", "List", "Dictionary", "Task", "IEnumerable",
+            "Func", "Action"];
+        return mengandung(&daftar, kata);
+    }
     if bahasa == "lua" {
         let daftar: Vec<String> = ["nil", "local", "function",
             "end", "then", "do", "repeat", "until", "goto",
@@ -785,7 +820,7 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
         }
         if c == '\'' && (bahasa == "c" || bahasa == "go"
                 || bahasa == "rust" || bahasa == "java"
-                || bahasa == "kotlin") {
+                || bahasa == "kotlin" || bahasa == "csharp") {
             // Literal char menjadi kode numeriknya.
             let h: HasilString = baca_string(&cs, i, bahasa.clone(),
                 baris);
@@ -839,6 +874,11 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
             continue;
         }
         if c == '$' {
+            if bahasa == "csharp" {
+                gagal_baris(bahasa.clone(), baris,
+                    "interpolasi string C# ($\"...\") belum "
+                    + "didukung frontend subset");
+            }
             if bahasa != "php" {
                 gagal_baris(bahasa.clone(), baris,
                     "karakter '$' belum didukung frontend subset");
@@ -969,9 +1009,15 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
                 }
             }
             if j < n && (cs[j] == 'd' || cs[j] == 'D')
-                    && bahasa == "java" {
+                    && (bahasa == "java" || bahasa == "csharp") {
                 ada_titik = true;
                 j = j + 1;
+            }
+            if j < n && (cs[j] == 'm' || cs[j] == 'M')
+                    && bahasa == "csharp" {
+                gagal_baris(bahasa.clone(), baris,
+                    "literal decimal C# (akhiran m) belum "
+                    + "didukung frontend subset");
             }
             if j < n && cs[j] == 'n' && bahasa == "js" {
                 gagal_baris(bahasa.clone(), baris,
@@ -1112,6 +1158,10 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
         } else if c == '!' && bahasa != "python"
                 && bahasa != "ruby" {
             token.push("!".clone());
+        } else if c == '@' && bahasa == "csharp" {
+            gagal_baris(bahasa.clone(), baris,
+                "string verbatim C# (@\"...\")/identifier @nama "
+                + "belum didukung frontend subset");
         } else if c == '=' {
             gagal_baris(bahasa.clone(), baris,
                 "penugasan di dalam ekspresi belum didukung subset");
@@ -1748,7 +1798,8 @@ fn bersihkan_kurawal(src: String, bahasa: String) -> String {
             gagal_baris(bahasa.clone(), baris,
                 "text block Java belum didukung frontend subset");
         }
-        if bahasa == "c" && awal_baris && c == '#' {
+        if (bahasa == "c" || bahasa == "csharp")
+                && awal_baris && c == '#' {
             while i < n && cs[i] != '\n' {
                 i = i + 1;
             }
@@ -2004,6 +2055,14 @@ fn tipe_c_awal(s: String, bahasa: String) -> Pasangan {
         daftar_tipe = ["String", "double", "void", "bool", "int"];
         daftar_dzeck = ["String", "f64", "unit", "bool", "i64"];
     }
+    if bahasa == "csharp" {
+        daftar_tipe = ["string", "String", "bool", "double",
+            "float", "void", "char", "ulong", "uint", "ushort",
+            "long", "sbyte", "byte", "short", "int"];
+        daftar_dzeck = ["String", "String", "bool", "f64",
+            "f64", "unit", "i64", "u64", "u64", "i64",
+            "i64", "i64", "i64", "i64", "i64"];
+    }
     let mut i: i64 = 0;
     while i < ulen(daftar_tipe.len()) {
         let tipe: String = daftar_tipe[i].clone();
@@ -2121,10 +2180,18 @@ fn kepala_for(sisa: String, bahasa: String, baris: i64) -> Pasangan {
                 init = tp.b.clone();
             }
         }
-    } else if bahasa == "c" || bahasa == "java" {
-        let tp: Pasangan = tipe_c_awal(init.clone(), bahasa.clone());
-        if tp.a != "" {
-            init = tp.b.clone();
+    } else if bahasa == "c" || bahasa == "java"
+            || bahasa == "csharp" {
+        if bahasa == "csharp"
+                && diawali_kata(&init, "var".clone()) {
+            let vkp: Pasangan = kata_pertama(&init);
+            init = vkp.b.clone();
+        } else {
+            let tp: Pasangan = tipe_c_awal(init.clone(),
+                bahasa.clone());
+            if tp.a != "" {
+                init = tp.b.clone();
+            }
         }
     }
     let pen: Penugasan = cari_penugasan(&init);
@@ -2891,6 +2958,46 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
             }
             continue;
         }
+        if bahasa == "csharp" && s.starts_with("Console.") {
+            if s.starts_with("Console.WriteLine(")
+                    || s.starts_with("Console.Write(") {
+                let baris_baru: bool = s.starts_with(
+                    "Console.WriteLine(");
+                let buka: i64 = cari(&s, "(".clone());
+                let kd: Pasangan = kurung_dalam(&s, buka,
+                    bahasa.clone(), no);
+                if kd.b != ";" {
+                    gagal_baris(bahasa.clone(), no,
+                        "Console.Write/WriteLine harus "
+                        + "diakhiri ';'");
+                }
+                let fungsi: String = if baris_baru {
+                    "println"
+                } else {
+                    "print"
+                };
+                if potong(kd.a.clone()) == "" {
+                    keluar.push(awalan + fungsi.clone() + "(\"\");");
+                } else {
+                    let argumen: Vec<String> = pisah_koma_atas(
+                        &kd.a, bahasa.clone(), no);
+                    if argumen.len() != 1 {
+                        gagal_baris(bahasa.clone(), no,
+                            "Console.Write/WriteLine subset hanya "
+                            + "satu argumen (format {0} belum "
+                            + "didukung)");
+                    }
+                    keluar.push(awalan + fungsi.clone() + "("
+                        + terjemah_expr(argumen[0].clone(),
+                            bahasa.clone(), no) + ");");
+                }
+            } else {
+                gagal_baris(bahasa.clone(), no,
+                    "Console selain Write/WriteLine belum "
+                    + "didukung frontend subset");
+            }
+            continue;
+        }
         if bahasa == "rust" && (s.starts_with("println!(")
                 || s.starts_with("print!(")) {
             let baris_print: Vec<String> = terjemah_rust_print(
@@ -3367,12 +3474,50 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                 + tipe.clone() + " = " + nilai_dzeck.clone() + ";");
             terdeklarasi.push(nama.clone());
         } else if bahasa == "c" || bahasa == "java"
-                || bahasa == "dart" {
+                || bahasa == "dart" || bahasa == "csharp" {
             let mut teks_decl: String = tanpa_titik.clone();
             if (bahasa == "java" || bahasa == "dart")
                     && diawali_kata(&teks_decl, "final".clone()) {
                 let fkp: Pasangan = kata_pertama(&teks_decl);
                 teks_decl = fkp.b.clone();
+            }
+            if bahasa == "csharp"
+                    && diawali_kata(&teks_decl, "const".clone()) {
+                // const menjadi let mut DZECK (immutability
+                // tidak ditegakkan frontend).
+                let fkp: Pasangan = kata_pertama(&teks_decl);
+                teks_decl = fkp.b.clone();
+            }
+            if bahasa == "csharp" && kata == "var" {
+                // var nama = nilai; (tipe dari literal nilai,
+                // selain itu i64 seperti bahasa tanpa anotasi).
+                let vkp: Pasangan = kata_pertama(&teks_decl);
+                let isi_var: String = vkp.b.clone();
+                let pen_var: Penugasan = cari_penugasan(&isi_var);
+                if pen_var.op != "=" {
+                    gagal_baris(bahasa.clone(), no,
+                        "var C# subset wajib 'var nama = nilai': '"
+                        + s.clone() + "'");
+                }
+                let vcs: Vec<char> = chars(isi_var.clone());
+                let nama_var: String = potong(sub_chars(&vcs, 0,
+                    pen_var.pos));
+                let nilai_var: String = potong(sub_chars(&vcs,
+                    pen_var.pos + 1, ulen(vcs.len())));
+                if !adalah_ident(&nama_var) {
+                    gagal_baris(bahasa.clone(), no,
+                        "nama variabel C# tidak valid: '"
+                        + nama_var.clone() + "'");
+                }
+                let tipe_var: String = tipe_dari_nilai(
+                    nilai_var.clone(), bahasa.clone());
+                keluar.push(awalan.clone() + "let mut "
+                    + nama_dzeck(nama_var.clone(), bahasa.clone())
+                    + ": " + tipe_var.clone() + " = "
+                    + terjemah_expr(nilai_var, bahasa.clone(), no)
+                    + ";");
+                terdeklarasi.push(nama_var.clone());
+                adalah_deklarasi = true;
             }
             let tp: Pasangan = tipe_c_awal(teks_decl.clone(),
                 bahasa.clone());
@@ -4574,6 +4719,265 @@ fn simpulkan_param_string(badan: &Vec<String>,
     return gabung(&hasil, ", ".clone());
 }
 
+// Kepala metode C#: `[public|private|protected|internal]
+// static tipe Nama(tipe param, ...) {`. Main (void/int,
+// tanpa parameter atau string[] args) menjadi main DZECK.
+fn kepala_fungsi_csharp(s: String, baris: i64) -> Pasangan {
+    if s.contains("[") && !s.contains("Main(string[] args)")
+            && !s.contains("Main(String[] args)") {
+        gagal_baris("csharp".clone(), baris,
+            "atribut/array C# belum didukung frontend subset: '"
+            + s.clone() + "'");
+    }
+    let mut teks: String = s.clone();
+    let mut ada_static: bool = false;
+    let mut lagi: bool = true;
+    while lagi {
+        let kp: Pasangan = kata_pertama(&teks);
+        if kp.a == "public" || kp.a == "private"
+                || kp.a == "protected" || kp.a == "internal"
+                || kp.a == "static" {
+            if kp.a == "static" {
+                ada_static = true;
+            }
+            teks = kp.b.clone();
+        } else if kp.a == "async" || kp.a == "virtual"
+                || kp.a == "override" || kp.a == "abstract"
+                || kp.a == "sealed" || kp.a == "extern"
+                || kp.a == "unsafe" || kp.a == "partial"
+                || kp.a == "new" {
+            gagal_baris("csharp".clone(), baris,
+                "pengubah metode C# '" + kp.a.clone()
+                + "' belum didukung frontend subset");
+        } else {
+            lagi = false;
+        }
+    }
+    if !ada_static {
+        gagal_baris("csharp".clone(), baris,
+            "metode C# non-static belum didukung frontend subset "
+            + "(hanya static; konstruktor juga ditolak): '"
+            + s.clone() + "'");
+    }
+    let buka: i64 = cari(&teks, "(".clone());
+    if buka < 0 {
+        gagal_baris("csharp".clone(), baris,
+            "definisi metode C# tidak lengkap");
+    }
+    let tcs: Vec<char> = chars(teks.clone());
+    let sebelum: String = potong(sub_chars(&tcs, 0, buka));
+    if sebelum.contains("<") {
+        gagal_baris("csharp".clone(), baris,
+            "metode generik C# belum didukung frontend subset: '"
+            + sebelum.clone() + "'");
+    }
+    let tp: Pasangan = tipe_c_awal(sebelum.clone(),
+        "csharp".clone());
+    if tp.a == "" {
+        gagal_baris("csharp".clone(), baris,
+            "tipe kembali metode C# belum didukung subset "
+            + "(generik/kelas lain/Task): '" + sebelum.clone()
+            + "'");
+    }
+    let ret: String = tp.a.clone();
+    let nama: String = tp.b.clone();
+    if !adalah_ident(&nama) {
+        gagal_baris("csharp".clone(), baris,
+            "nama metode C# tidak valid: '" + nama.clone() + "'");
+    }
+    let kd: Pasangan = kurung_dalam(&teks, buka,
+        "csharp".clone(), baris);
+    if kd.b != "{" {
+        gagal_baris("csharp".clone(), baris,
+            "metode C# harus memakai kurung kurawal '{' "
+            + "(badan ekspresi => belum didukung)");
+    }
+    if nama == "Main" {
+        let isi: String = potong(kd.a.clone());
+        if isi != "" && isi != "string[] args"
+                && isi != "String[] args" {
+            gagal_baris("csharp".clone(), baris,
+                "Main C# subset harus 'Main()' atau "
+                + "'Main(string[] args)'");
+        }
+        if ret != "unit" && ret != "i64" {
+            gagal_baris("csharp".clone(), baris,
+                "Main C# harus void atau int");
+        }
+        return Pasangan {
+            a: "main|unit".clone(),
+            b: "".clone()
+        };
+    }
+    let mut params_teks: Vec<String> = Vec::new();
+    if potong(kd.a.clone()) != "" {
+        let bagian: Vec<String> = pisah_koma_atas(&kd.a,
+            "csharp".clone(), baris);
+        let mut p: i64 = 0;
+        while p < ulen(bagian.len()) {
+            let param: String = potong(bagian[p].clone());
+            if param.contains("...") || param.contains("[")
+                    || param.contains("=") || param.contains("<")
+                    || diawali_kata(&param, "params".clone())
+                    || diawali_kata(&param, "ref".clone())
+                    || diawali_kata(&param, "out".clone())
+                    || diawali_kata(&param, "in".clone())
+                    || diawali_kata(&param, "this".clone()) {
+                gagal_baris("csharp".clone(), baris,
+                    "parameter C# belum didukung subset "
+                    + "(array/params/ref/out/in/default/"
+                    + "generik): '" + param.clone() + "'");
+            }
+            let ptp: Pasangan = tipe_c_awal(param.clone(),
+                "csharp".clone());
+            if ptp.a == "" || ptp.a == "unit" {
+                gagal_baris("csharp".clone(), baris,
+                    "tipe parameter C# belum didukung subset: '"
+                    + param.clone() + "'");
+            }
+            let nama_p: String = ptp.b.clone();
+            if !adalah_ident(&nama_p) {
+                gagal_baris("csharp".clone(), baris,
+                    "parameter C# tidak valid: '" + param.clone()
+                    + "'");
+            }
+            params_teks.push(nama_dzeck(nama_p.clone(),
+                "csharp".clone()) + ": " + ptp.a.clone());
+            p = p + 1;
+        }
+    }
+    return Pasangan {
+        a: nama + "|" + ret,
+        b: gabung(&params_teks, ", ".clone())
+    };
+}
+
+// Program C#: using/direktif # dilewati, namespace { } atau
+// namespace; opsional, tepat satu class berisi metode static.
+fn dari_csharp(src: String, prog: &mut Program) {
+    let potongan: Potongan = pecah_potongan(src,
+        "csharp".clone());
+    let total: i64 = ulen(potongan.teks.len());
+    let mut i: i64 = 0;
+    let mut dalam_namespace: bool = false;
+    let mut sudah_namespace: bool = false;
+    let mut dalam_kelas: bool = false;
+    let mut sudah_kelas: bool = false;
+    while i < total {
+        let s: String = potongan.teks[i].clone();
+        let no: i64 = potongan.nomor[i];
+        let kp: Pasangan = kata_pertama(&s);
+        if dalam_kelas {
+            if s == "}" {
+                dalam_kelas = false;
+                i = i + 1;
+                continue;
+            }
+            if berakhiran(&s, '{') && s.contains("(") {
+                if s.contains("class ") || s.contains("struct ")
+                        || s.contains("interface ")
+                        || s.contains("enum ")
+                        || s.contains("record ") {
+                    gagal_baris("csharp".clone(), no,
+                        "tipe bersarang C# belum didukung subset");
+                }
+                let kepala: Pasangan = kepala_fungsi_csharp(
+                    s.clone(), no);
+                let pos: i64 = cari(&kepala.a, "|".clone());
+                let acs: Vec<char> = chars(kepala.a.clone());
+                let nama: String = sub_chars(&acs, 0, pos);
+                let ret: String = sub_chars(&acs, pos + 1,
+                    ulen(acs.len()));
+                let kumpulan: Kumpulan = kumpul_badan(&potongan,
+                    i + 1, "csharp".clone(), nama.clone(), no);
+                simpan_fungsi(prog, nama.clone(),
+                    kepala.b.clone(), ret.clone(),
+                    &kumpulan.teks, &kumpulan.nomor,
+                    "csharp".clone(), no, nama == "main");
+                i = kumpulan.berikut;
+                continue;
+            }
+            gagal_baris("csharp".clone(), no,
+                "field/properti/event C# belum didukung "
+                + "frontend subset: '" + s.clone() + "'");
+        }
+        if s == "}" {
+            if dalam_namespace {
+                dalam_namespace = false;
+                i = i + 1;
+                continue;
+            }
+            gagal_baris("csharp".clone(), no,
+                "kurung kurawal tutup berlebih");
+        }
+        if kp.a == "using" && berakhiran(&s, ';') {
+            i = i + 1;
+            continue;
+        }
+        if kp.a == "namespace" {
+            if sudah_namespace {
+                gagal_baris("csharp".clone(), no,
+                    "subset C# hanya satu namespace per berkas");
+            }
+            if berakhiran(&s, ';') {
+                // File-scoped: namespace Nama;
+                sudah_namespace = true;
+                i = i + 1;
+                continue;
+            }
+            if berakhiran(&s, '{') {
+                sudah_namespace = true;
+                dalam_namespace = true;
+                i = i + 1;
+                continue;
+            }
+            gagal_baris("csharp".clone(), no,
+                "kepala namespace C# belum didukung subset: '"
+                + s.clone() + "'");
+        }
+        if berakhiran(&s, '{') && s.contains("class ") {
+            if sudah_kelas {
+                gagal_baris("csharp".clone(), no,
+                    "subset C# hanya satu class per berkas");
+            }
+            if s.contains(":") || s.contains("<") {
+                gagal_baris("csharp".clone(), no,
+                    "pewarisan/interface/generik class C# belum "
+                    + "didukung frontend subset: '" + s.clone()
+                    + "'");
+            }
+            let pos: i64 = cari(&s, "class ".clone());
+            let scs: Vec<char> = chars(s.clone());
+            let sesudah: String = potong(sub_chars(&scs, pos + 6,
+                ulen(scs.len()) - 1));
+            if !adalah_ident(&sesudah) {
+                gagal_baris("csharp".clone(), no,
+                    "kepala class C# belum didukung subset: '"
+                    + s.clone() + "'");
+            }
+            dalam_kelas = true;
+            sudah_kelas = true;
+            i = i + 1;
+            continue;
+        }
+        gagal_baris("csharp".clone(), no,
+            "konstruksi tingkat atas C# belum didukung subset "
+            + "(hanya using/namespace + satu class; top-level "
+            + "statements ditolak): '" + s.clone() + "'");
+    }
+    if dalam_kelas {
+        gagal("csharp: class tidak ditutup");
+    }
+    if dalam_namespace {
+        gagal("csharp: namespace tidak ditutup");
+    }
+    if !prog.ada_main {
+        gagal("program C# subset wajib memiliki "
+            + "static void Main() atau "
+            + "static void Main(string[] args)");
+    }
+}
+
 fn dari_java(src: String, prog: &mut Program) {
     let potongan: Potongan = pecah_potongan(src, "java".clone());
     let total: i64 = ulen(potongan.teks.len());
@@ -4659,6 +5063,10 @@ fn dari_java(src: String, prog: &mut Program) {
 fn dari_kurawal(src: String, bahasa: String, prog: &mut Program) {
     if bahasa == "java" {
         dari_java(src, prog);
+        return;
+    }
+    if bahasa == "csharp" {
+        dari_csharp(src, prog);
         return;
     }
     let potongan: Potongan = pecah_potongan(src, bahasa.clone());
@@ -5396,21 +5804,25 @@ fn main() {
     if a.len() != 4 {
         println("pakai: frontend "
             + "python|js|c|go|rust|java|php|ruby|ts|kotlin|swift|"
-            + "dart|lua <masukan> <keluaran.dzeck>");
+            + "dart|lua|csharp <masukan> <keluaran.dzeck>");
         exit(2);
     }
     let mut bahasa: String = a[1].clone();
     if bahasa == "typescript" {
         bahasa = "ts".clone();
     }
+    if bahasa == "cs" || bahasa == "c#" {
+        bahasa = "csharp".clone();
+    }
     if bahasa != "python" && bahasa != "js" && bahasa != "c"
             && bahasa != "go" && bahasa != "rust" && bahasa != "java"
             && bahasa != "php" && bahasa != "ruby" && bahasa != "ts"
             && bahasa != "kotlin" && bahasa != "swift"
-            && bahasa != "dart" && bahasa != "lua" {
+            && bahasa != "dart" && bahasa != "lua"
+            && bahasa != "csharp" {
         println("error: frontend: bahasa tidak dikenal: " + bahasa.clone()
             + " (pilih python, js, c, go, rust, java, php, ruby, "
-            + "ts, kotlin, swift, dart, atau lua)");
+            + "ts, kotlin, swift, dart, lua, atau csharp)");
         exit(2);
     }
     let src: String = baca_berkas(a[2].clone());

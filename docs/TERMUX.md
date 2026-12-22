@@ -1,6 +1,6 @@
 # DZECK di Termux (Android aarch64)
 
-Paket `dzeck_2.2.1_aarch64.deb` berisi binary **ELF AArch64
+Paket `dzeck_2.2.2_aarch64.deb` berisi binary **ELF AArch64
 statis nyata** hasil target DZECK (`tools/target.dzeck`
 mode `arm64-exe`) dari sumber `.dzeck` di
 `examples/termux/`. Binary-nya memakai syscall Linux
@@ -59,10 +59,10 @@ dengan `pkg uninstall dzeck`, dan hapus sumbernya dengan
 > jalurnya.
 
 Alternatif tanpa menambah sumber: unduh
-`dzeck_2.2.1_aarch64.deb`, lalu di Termux:
+`dzeck_2.2.2_aarch64.deb`, lalu di Termux:
 
 ```bash
-pkg install ./dzeck_2.2.1_aarch64.deb
+pkg install ./dzeck_2.2.2_aarch64.deb
 ```
 
 Keduanya memasang ke prefix Termux
@@ -155,13 +155,37 @@ nilai }`, akses/tulis field, `impl` metode `&self`/
 `&mut self` dan fungsi terkait `Nama::baru()`), **enum**
 sederhana (varian tanpa/dengan 1-2 payload,
 `Nama::Varian(nilai)`, `match` ekspresi/pernyataan dengan
-binding, `Some`/`None` + `unwrap_or`), dan **modul inline
-satu berkas** (`mod nama { pub fn/struct/enum/impl }`,
-panggil `nama::fungsi()`, `use nama::fungsi;`). Contoh
+binding, `Some`/`None` + `unwrap`/`unwrap_or`/`is_some`/
+`is_none`), **modul inline satu berkas** (`mod nama { pub
+fn/struct/enum/impl }`, panggil `nama::fungsi()`,
+`use nama::fungsi;`), **Map** subset (`Map::new()`,
+`insert`/`get`/`contains_key`/`remove`/`len`/`is_empty`/
+`keys`/`values`/`clear`/`clone`, indeks `m[k]` baca/tulis;
+kunci String/i64/bool, maks 64 pasangan, urutan sisip),
+**closure** subset (`|x| expr`, `|x: T| -> R { blok }`,
+`move |x| ...`, maks 4 parameter, tangkapan snapshot yang
+persisten antar-panggilan closure yang sama, sebagai
+nilai/argumen/kembalian/isi Vec-Map-field, nama `fn`
+sebagai nilai, `Vec.map`/`filter`), **float** subset
+(literal `3.14`/`1.5e2`/`2.5f64`, `+ - * / %`, banding,
+negasi, `to_string`, `parse_f64`/`sqrt_f64`/`pow_f64`/
+`abs_f64`/`floor_f64`/`ceil_f64`; fixed-point 6 digit
+desimal, bukan IEEE f64, campuran i64/float dipromosikan
+ke float), dan **generik** subset erasure
+(`fn`/`struct`/`enum`/`impl <T, U: Bound>`, `where`,
+turbofish `nama::<T>(...)`, type alias dilewati; tanpa cek
+tipe/bound dan tanpa monomorfisasi; deklarasi `trait` +
+`impl Trait for Tipe` jalan lewat erasure ini). Contoh
 lengkap: `dzeck-jalankan
-$PREFIX/share/dzeck/examples/termux/contoh2.dzeck`.
-Belum: modul berkas terpisah (`mod nama;`), closure,
-float, generik, Map, trait. Heap nilai tanpa GC,
+$PREFIX/share/dzeck/examples/termux/contoh2.dzeck`
+(String/Vec/struct/enum/modul) dan `dzeck-jalankan
+$PREFIX/share/dzeck/examples/termux/contoh3.dzeck`
+(closure/float/Map/generik).
+Belum: modul berkas terpisah (`mod nama;`), trait sebagai
+nilai/dispatch dinamis, pola struct/tuple bersarang,
+async sungguhan (`async fn` jalan sinkron, `await`
+identitas), float IEEE (NaN/inf), closure rekursif lewat
+variabel yang bukan `let` langsung. Heap nilai tanpa GC,
 String/Vec tumbuh maks kapasitas awal +64, sumber maks
 131072 byte.
 
@@ -175,7 +199,8 @@ dzeck-termux versi
 Sumber semua program ada di
 `$PREFIX/share/dzeck/examples/termux/` (`halo.dzeck`,
 `website.dzeck`, `ular.dzeck`, `interpreter.dzeck`,
-`contoh.dzeck`, `contoh2.dzeck`), dokumen ini di
+`contoh.dzeck`, `contoh2.dzeck`, `contoh3.dzeck`),
+dokumen ini di
 `$PREFIX/share/doc/dzeck/TERMUX.md`.
 
 ## Copot
@@ -191,7 +216,7 @@ bibit bootstrap):
 
 ```bash
 sh packaging/termux/build-aarch64-deb.sh
-# -> dist/dzeck_2.2.1_aarch64.deb
+# -> dist/dzeck_2.2.2_aarch64.deb
 sh scripts/termux-test.sh
 ```
 
@@ -205,7 +230,7 @@ tiap binary, lalu mengemas `.deb` prefix Termux.
 Repo apt yang disajikan GitHub Pages ada di
 `docs/apt/termux/` (`dists/stable/Release`,
 `dists/stable/main/binary-aarch64/Packages` + `.gz`,
-`pool/main/d/dzeck/dzeck_2.2.1_aarch64.deb`). Sesudah
+`pool/main/d/dzeck/dzeck_2.2.2_aarch64.deb`). Sesudah
 .deb baru dibangun, perbarui indeksnya dengan:
 
 ```bash

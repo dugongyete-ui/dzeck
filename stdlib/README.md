@@ -34,7 +34,12 @@ menyebut jalur-jalur itu.
 ## Modul
 
 - `teks.dzeck` — `balik`, `hitung_kata`, `hitung_huruf`,
-  `pad_kiri`, `pad_kanan`, `ulangi`.
+  `pad_kiri`, `pad_kanan`, `ulangi`, plus padanan
+  index_of/substring/replace sebagai fungsi (metodenya belum
+  ada di compiler): `indeks`/`indeks_dari`/`index_of`,
+  `subteks`/`substring`, `ganti`/`ganti_pertama`/`replace`,
+  `panjang_karakter` — semua indeks karakter, aman unicode.
+  Panduan: `docs/PREVIEW.md`.
 - `grafem.dzeck` — klaster grafem Unicode subset UAX #29:
   `daftar`, `jumlah`, `pada`, `iris`, `balik`,
   `kode_poin`, `dari_kode_poin`, `sah_utf8`.
@@ -191,6 +196,10 @@ menyebut jalur-jalur itu.
   override/mati, `app.pakai_hsts()` khusus HTTPS).
   Pembantu manual: `tambah_header`,
   `tambah_header_keamanan`, `respon_dengan_header`.
+  Dev preview: `dev_aktif`/`dev_versi`/`dev_sisip` (sisip
+  skrip EventSource ke HTML) /`dev_respons_reload`
+  (endpoint SSE `/__dzeck_reload`), hanya aktif env
+  `DZECK_DEV=1` dari `kerangka dev`.
   Contoh: `examples/keamanan_web.dzeck`, tesnya
   `sh scripts/keamanan2-test.sh`.
 - `komponen.dzeck` — template komponen bernama/bersarang
@@ -232,6 +241,22 @@ menyebut jalur-jalur itu.
   (saluran, nilai) jadi satu argumen `i64` thread. Handle
   saluran adalah `i64`. Contoh: `examples/saluran.dzeck`
   (4 produsen, total 500500).
+- `global.dzeck` — state global aman-thread subset: peta
+  `String -> i64` ber-mutex pthread, handle `i64` (DZECK
+  belum punya global mut): `buat`/`bebas`, `atur`, `ambil`/
+  `ambil_opt`, `ada`, `tambah` atomik (counter: 8 thread x
+  5000 = 40000 persis), `hapus`, `jumlah_kunci`,
+  `kosongkan`. Nilai hanya i64, pencarian linear.
+- `sse.dzeck` — Server-Sent Events streaming sungguhan di
+  atas socket sendiri (handler `fn(String) -> String` tidak
+  bisa mengalirkan event): `layani(port, nama, jumlah,
+  jeda_ms, penghasil)` thread per koneksi, event ter-write
+  satu per satu berurutan (curl terbukti), `format_event`/
+  `format_komentar`/`format_retry`, `kepala_respons`,
+  `kirim_teks`/`kirim_event`. Tanpa pub/sub/replay/TLS.
+  Contoh ketiganya: `examples/preview.dzeck`, tes
+  `sh scripts/preview-test.sh` 12/12, panduan
+  `docs/PREVIEW.md`.
 - `kolam.dzeck` — thread pool di atas `saluran`:
   `buat(jumlah_pekerja, kapasitas_antrean, fungsi)` dengan
   fungsi `fn(i64) -> i64`, `kirim_tugas`, `ambil_hasil`/
