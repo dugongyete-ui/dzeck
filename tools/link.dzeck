@@ -1,0 +1,1239 @@
+// tools/link.dzeck — linker ELF x86-64 ditulis dalam DZECK.
+//
+// Pakai:
+//     link <masukan.o> <keluaran> [-lm] [-lpthread] [-ldl]
+//     link <masukan.o> -o <keluaran> [flag -l...]
+//
+// Menautkan satu berkas objek relocatable hasil assembler DZECK
+// (dzeckc -c berkas.dzeck) dengan libc dinamis menjadi executable
+// Linux x86-64, tanpa cc/ld. Flag -l... diterima dan diabaikan:
+// libc.so.6, libm.so.6, libpthread.so.0, dan libdl.so.2 selalu
+// dicantumkan sebagai DT_NEEDED, jadi simbol matematika, pthread,
+// dan dlopen/dlsym selalu dapat ditemukan dynamic linker.
+//
+// Desain keluaran (non-PIE, ET_EXEC, basis 0x400000):
+//   PT_INTERP   /lib64/ld-linux-x86-64.so.2
+//   PT_LOAD R+X ELF header, program header, .interp, .dynstr,
+//               .dynsym, .hash, .rela.dyn, _start, PLT, .text,
+//               .rodata
+//   PT_LOAD R+W .got, .dynamic, .bss (memsz > filesz)
+//   PT_DYNAMIC, PT_GNU_STACK (RW, tidak executable)
+// Pengikatan GOT dilakukan sekaligus oleh dynamic linker sebelum
+// entry (DT_BIND_NOW + DT_FLAGS DF_BIND_NOW + DF_1_NOW), jadi PLT
+// cukup berupa jmp *slot_got(%rip) tanpa PLT0/resolver lazy.
+// Relokasi dinamis: R_X86_64_JUMP_SLOT untuk simbol yang dipanggil
+// lewat PLT, R_X86_64_GLOB_DAT untuk simbol eksternal yang hanya
+// diakses lewat GOT (mis. stdout/stderr/stdin), dan
+// R_X86_64_COPY untuk data eksternal yang juga dibaca langsung
+// lewat PC32 (runtime panic DZECK membaca [rip+stderr] selain
+// lewat GOT; salinannya 8 byte di awal .bss). GOTPCREL ke simbol
+// terdefinisi diisi alamat absolutnya langsung di berkas (non-PIE,
+// tidak perlu RELATIVE). _start sendiri memanggil
+// __libc_start_main(main, argc, argv, NULL, NULL, rtld_fini,
+// stack_end) mengikuti pola crt1 glibc.
+//
+// Batas jujur:
+// - Satu berkas .o saja; tidak ada arsip .a, skrip linker, atau
+//   penggabungan beberapa objek.
+// - Section masukan yang ditangani: .text (AX), .rodata (A),
+//   .bss (WA NOBITS), satu .rela.text, .symtab + .strtab-nya,
+//   sesuai keluaran assembler DZECK. Section PROGBITS teralokasi
+//   lain (mis. .data) ditolak dengan pesan error.
+// - Relokasi masukan yang ditangani: R_X86_64_PC32 (2),
+//   R_X86_64_PLT32 (4), R_X86_64_GOTPCREL (9), semuanya di .text.
+//   Jenis lain ditolak dengan pesan error, bukan diam-diam salah.
+// - PC32 ke simbol eksternal tidak dapat dibedakan dari
+//   relokasinya saja antara lea alamat fungsi dan baca data
+//   langsung. Aturan yang dipakai: bila simbol yang sama juga
+//   diakses GOTPCREL dan tidak pernah dipanggil PLT32, itu data
+//   dan PC32 diarahkan ke salinan copy-relocation 8 byte di
+//   .bss (pola stdout/stderr/stdin; ukuran objek data eksternal
+//   yang lebih besar dari 8 byte akan terpotong). Selain itu
+//   PC32 diarahkan ke PLT stub-nya, yang benar untuk pengambilan
+//   alamat fungsi. Baca data eksternal yang HANYA lewat PC32
+//   (tanpa GOTPCREL) akan salah diarahkan ke PLT stub.
+// - Simbol common (SHN_COMMON) dan absolut (SHN_ABS) ditolak.
+// - Simbol main wajib terdefinisi di .o; objek tanpa main
+//   (mis. hasil -c untuk pustaka) tidak dapat ditautkan di sini.
+// - Tidak ada .init_array/.fini_array, TLS, atau konstruktor:
+//   init/fini diteruskan NULL ke __libc_start_main. Runtime DZECK
+//   tidak membutuhkannya; inisialisasi libc tetap berjalan penuh.
+// - DT_NEEDED selalu keempat pustaka di atas walaupun sebagian
+//   tidak dipakai, dan interpreter selalu
+//   /lib64/ld-linux-x86-64.so.2 (Linux x86-64 glibc).
+
+extern "C" {
+    fn fopen(path: String, mode: String) -> *mut i32;
+    fn fgetc(f: *mut i32) -> i32;
+    fn fputc(c: i32, f: *mut i32) -> i32;
+    fn fclose(f: *mut i32) -> i32;
+    fn chmod(path: String, mode: i32) -> i32;
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+// ---------- utilitas kecil ----------
+
+fn galat(pesan: String) {
+    let s: String = "link: " + pesan + "\n";
+    write(2, s.clone(), s.len());
+}
+
+fn gagal(pesan: String) {
+    galat(pesan);
+    exit(1);
+}
+
+// DZECK belum punya operator cast; konversi i32<->i64 untuk nilai
+// byte (0..255) dilakukan dengan dekomposisi biner.
+fn ke_i32(x: i64) -> i32 {
+    let mut sisa: i64 = x;
+    let mut hasil: i32 = 0;
+    if sisa >= 128 { hasil = hasil + 128; sisa = sisa - 128; }
+    if sisa >= 64 { hasil = hasil + 64; sisa = sisa - 64; }
+    if sisa >= 32 { hasil = hasil + 32; sisa = sisa - 32; }
+    if sisa >= 16 { hasil = hasil + 16; sisa = sisa - 16; }
+    if sisa >= 8 { hasil = hasil + 8; sisa = sisa - 8; }
+    if sisa >= 4 { hasil = hasil + 4; sisa = sisa - 4; }
+    if sisa >= 2 { hasil = hasil + 2; sisa = sisa - 2; }
+    if sisa >= 1 { hasil = hasil + 1; }
+    return hasil;
+}
+
+fn dari_i32(x: i32) -> i64 {
+    let mut sisa: i32 = x;
+    let mut hasil: i64 = 0;
+    if sisa >= 128 { hasil = hasil + 128; sisa = sisa - 128; }
+    if sisa >= 64 { hasil = hasil + 64; sisa = sisa - 64; }
+    if sisa >= 32 { hasil = hasil + 32; sisa = sisa - 32; }
+    if sisa >= 16 { hasil = hasil + 16; sisa = sisa - 16; }
+    if sisa >= 8 { hasil = hasil + 8; sisa = sisa - 8; }
+    if sisa >= 4 { hasil = hasil + 4; sisa = sisa - 4; }
+    if sisa >= 2 { hasil = hasil + 2; sisa = sisa - 2; }
+    if sisa >= 1 { hasil = hasil + 1; }
+    return hasil;
+}
+
+fn char_dari_kode(kode: i64) -> char {
+    if kode == 9 { return '\t'; }
+    if kode == 10 { return '\n'; }
+    if kode == 13 { return '\r'; }
+    let tabel: String = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    if kode >= 32 && kode <= 126 {
+        return tabel[kode - 32];
+    }
+    return '?';
+}
+
+fn kode_char(c: char) -> i64 {
+    let tabel: String = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let mut i: i64 = 0;
+    while i < 95 {
+        if tabel[i] == c { return i + 32; }
+        i = i + 1;
+    }
+    return 63;
+}
+
+// Tambahkan byte-byte teks ASCII ke buffer; kembalikan jumlah byte.
+fn tambah_teks(buf: &mut Vec<i64>, s: String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        buf.push(kode_char(cs[i]));
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn tambah_teks_nul(buf: &mut Vec<i64>, s: String) -> i64 {
+    let n: i64 = tambah_teks(buf, s.clone());
+    buf.push(0);
+    return n + 1;
+}
+
+// Tulis byte-byte teks ASCII ke posisi tertentu di buffer keluaran
+// (tanpa NUL; buffer sudah di-nol-kan lebih dulu).
+fn salin_teks(buf: &mut Vec<i64>, pos: i64, s: String) {
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    let mut p: i64 = pos;
+    while i < cs.len() {
+        buf[p] = kode_char(cs[i]);
+        p = p + 1;
+        i = i + 1;
+    }
+}
+
+fn sejajar(x: i64, align: i64) -> i64 {
+    return ((x + align - 1) / align) * align;
+}
+
+// ---------- baca/tulis integer little-endian ----------
+// Buffer byte adalah Vec<i64> dengan nilai 0..255 per elemen;
+// String tidak dipakai untuk data biner karena tidak aman NUL.
+
+fn baca_u16(b: &Vec<i64>, pos: i64) -> i64 {
+    return b[pos] + b[pos + 1] * 256;
+}
+
+fn baca_u32(b: &Vec<i64>, pos: i64) -> i64 {
+    return b[pos] + b[pos + 1] * 256 + b[pos + 2] * 65536
+        + b[pos + 3] * 16777216;
+}
+
+// Dibangun dari byte tertinggi; luapan i64 membungkus (wrap)
+// sehingga addend negatif seperti -4 terbaca benar.
+fn baca_i64(b: &Vec<i64>, pos: i64) -> i64 {
+    let mut v: i64 = 0;
+    let mut k: i64 = 7;
+    while k >= 0 {
+        v = v * 256 + b[pos + k];
+        k = k - 1;
+    }
+    return v;
+}
+
+// Tulis n byte little-endian. Nilai negatif dinormalkan untuk
+// n <= 4 (disp32 relokasi); untuk n == 8 nilai wajib >= 0
+// (alamat, tag, dan ukuran semuanya non-negatif di sini).
+fn tulis_le(b: &mut Vec<i64>, pos: i64, nilai: i64, n: i64) {
+    let mut v: i64 = nilai;
+    if v < 0 {
+        if n == 1 { v = v + 256; }
+        if n == 2 { v = v + 65536; }
+        if n == 4 { v = v + 4294967296; }
+    }
+    let mut k: i64 = 0;
+    while k < n {
+        b[pos + k] = v % 256;
+        v = v / 256;
+        k = k + 1;
+    }
+}
+
+fn cek_rentang(off: i64, ukuran: i64, total: i64, apa: String) {
+    if off < 0 || ukuran < 0 || off + ukuran > total {
+        gagal(apa.clone() + " di luar batas berkas masukan");
+    }
+}
+
+// Nama simbol dari .strtab masukan, berhenti di NUL atau batas.
+fn nama_dari(b: &Vec<i64>, pos: i64, batas: i64) -> String {
+    let mut hasil: String = "";
+    let mut p: i64 = pos;
+    while p < batas && b[p] != 0 {
+        hasil.push_str(to_string(char_dari_kode(b[p])));
+        p = p + 1;
+    }
+    return hasil;
+}
+
+// XOR dua byte tanpa operator bitwise.
+fn xor8(a: i64, b: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut tempat: i64 = 1;
+    while tempat < 256 {
+        let abit: i64 = (a / tempat) % 2;
+        let bbit: i64 = (b / tempat) % 2;
+        if abit != bbit { hasil = hasil + tempat; }
+        tempat = tempat * 2;
+    }
+    return hasil;
+}
+
+// Hash SysV ELF (DT_HASH) dengan aritmetika modulo 2^32:
+//   h = (h << 4) + c; g = h & 0xf0000000;
+//   if g != 0 { h = h ^ (g >> 24); h = h & ~g; }
+fn elf_hash(nama: &String) -> i64 {
+    let cs: Vec<char> = chars(nama.clone());
+    let mut h: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        h = (h * 16 + kode_char(cs[i])) % 4294967296;
+        let g: i64 = h / 268435456;
+        if g != 0 {
+            h = h - g * 268435456;
+            h = h - (h % 256) + xor8(h % 256, g * 16);
+        }
+        i = i + 1;
+    }
+    return h;
+}
+
+fn main() {
+    // ---------- CLI ----------
+    let a: Vec<String> = args();
+    let mut posisional: Vec<String> = Vec::new();
+    let mut n_pos: i64 = 0;
+    let mut keluaran_o: String = "";
+    let mut i: usize = 1;
+    while i < a.len() {
+        let arg: String = a[i].clone();
+        if arg.clone() == "-o" {
+            if i + 1 >= a.len() {
+                galat("flag -o tanpa nama berkas keluaran");
+                exit(2);
+            }
+            keluaran_o = a[i + 1].clone();
+            i = i + 2;
+        } else if arg.clone().starts_with("-l") {
+            // -lm, -lpthread, -ldl, dst.: diterima, diabaikan.
+            i = i + 1;
+        } else if arg.clone().starts_with("-") && arg.clone() != "-" {
+            galat("flag tidak dikenal: " + arg.clone());
+            galat("pakai: link <masukan.o> <keluaran> [-lm] [-lpthread] [-ldl]");
+            exit(2);
+        } else {
+            posisional.push(arg.clone());
+            n_pos = n_pos + 1;
+            i = i + 1;
+        }
+    }
+    let mut masukan: String = "";
+    let mut keluaran: String = "";
+    if n_pos == 2 && keluaran_o.clone() == "" {
+        masukan = posisional[0].clone();
+        keluaran = posisional[1].clone();
+    } else if n_pos == 1 && keluaran_o.clone() != "" {
+        masukan = posisional[0].clone();
+        keluaran = keluaran_o.clone();
+    } else {
+        galat("pakai: link <masukan.o> <keluaran> [-lm] [-lpthread] [-ldl]");
+        exit(2);
+    }
+
+    // ---------- baca berkas masukan byte demi byte ----------
+    let f: *mut i32 = fopen(masukan.clone(), "rb");
+    if f == null {
+        gagal("tidak dapat membuka berkas masukan: " + masukan.clone());
+    }
+    let mut inp: Vec<i64> = Vec::new();
+    let mut inp_len: i64 = 0;
+    loop {
+        let c: i32 = fgetc(f);
+        // EOF adalah -1; sebagian compiler tidak men-sign-extend
+        // kembalian i32 FFI sehingga EOF tampak 4294967295. Kedua
+        // bentuk ditolak oleh cek rentang byte ini.
+        if c < 0 || c > 255 { break; }
+        inp.push(dari_i32(c));
+        inp_len = inp_len + 1;
+    }
+    fclose(f);
+
+    // ---------- periksa ELF header masukan ----------
+    if inp_len < 64 {
+        gagal("berkas masukan terlalu kecil untuk ELF header");
+    }
+    if inp[0] != 127 || inp[1] != 69 || inp[2] != 76 || inp[3] != 70 {
+        gagal("berkas masukan bukan ELF (magic salah)");
+    }
+    if inp[4] != 2 {
+        gagal("hanya ELF 64-bit yang didukung");
+    }
+    if inp[5] != 1 {
+        gagal("hanya ELF little-endian yang didukung");
+    }
+    if baca_u16(&inp, 16) != 1 {
+        gagal("berkas masukan bukan ET_REL (objek relocatable)");
+    }
+    if baca_u16(&inp, 18) != 62 {
+        gagal("berkas masukan bukan x86-64");
+    }
+    let shoff: i64 = baca_i64(&inp, 40);
+    let shentsize: i64 = baca_u16(&inp, 58);
+    let nsec: i64 = baca_u16(&inp, 60);
+    if shoff <= 0 || shentsize != 64 || nsec <= 0 {
+        gagal("section header masukan tidak wajar");
+    }
+    cek_rentang(shoff, nsec * 64, inp_len, "section header".clone());
+
+    // ---------- baca section header, kenali section ----------
+    let mut sec_type: Vec<i64> = Vec::new();
+    let mut sec_flags: Vec<i64> = Vec::new();
+    let mut sec_off: Vec<i64> = Vec::new();
+    let mut sec_size: Vec<i64> = Vec::new();
+    let mut sec_link: Vec<i64> = Vec::new();
+    let mut sec_info: Vec<i64> = Vec::new();
+    let mut text_idx: i64 = -1;
+    let mut rodata_idx: i64 = -1;
+    let mut bss_idx: i64 = -1;
+    let mut rela_idx: i64 = -1;
+    let mut symtab_idx: i64 = -1;
+    let mut s: i64 = 0;
+    while s < nsec {
+        let p: i64 = shoff + s * 64;
+        let typ: i64 = baca_u32(&inp, p + 4);
+        let flags: i64 = baca_i64(&inp, p + 8);
+        sec_type.push(typ);
+        sec_flags.push(flags);
+        sec_off.push(baca_i64(&inp, p + 24));
+        sec_size.push(baca_i64(&inp, p + 32));
+        sec_link.push(baca_u32(&inp, p + 40));
+        sec_info.push(baca_u32(&inp, p + 44));
+        if typ == 1 && flags == 6 {
+            if text_idx >= 0 { gagal("lebih dari satu section .text"); }
+            text_idx = s;
+        } else if typ == 1 && flags == 2 {
+            if rodata_idx >= 0 && sec_size[s] > 0 {
+                gagal("lebih dari satu section PROGBITS baca-saja");
+            }
+            if rodata_idx < 0 { rodata_idx = s; }
+        } else if typ == 8 {
+            if bss_idx >= 0 { gagal("lebih dari satu section .bss"); }
+            bss_idx = s;
+        } else if typ == 4 {
+            if rela_idx >= 0 {
+                gagal("lebih dari satu section relokasi tidak didukung");
+            }
+            rela_idx = s;
+        } else if typ == 2 {
+            if symtab_idx >= 0 { gagal("lebih dari satu .symtab"); }
+            symtab_idx = s;
+        } else if typ == 1 && flags != 0 && sec_size[s] > 0 {
+            gagal("section PROGBITS teralokasi selain .text/.rodata "
+                + "tidak didukung (tipe/flags "
+                + to_string(typ) + "/" + to_string(flags) + ")");
+        }
+        s = s + 1;
+    }
+    if text_idx < 0 { gagal("section .text tidak ditemukan"); }
+    if symtab_idx < 0 { gagal("section .symtab tidak ditemukan"); }
+    let strtab_idx: i64 = sec_link[symtab_idx];
+    if strtab_idx < 0 || strtab_idx >= nsec
+            || sec_type[strtab_idx] != 3 {
+        gagal(".symtab tidak menunjuk .strtab yang sah");
+    }
+    if rela_idx >= 0 && sec_info[rela_idx] != text_idx {
+        gagal("section relokasi bukan untuk .text tidak didukung");
+    }
+    let text_off_in: i64 = sec_off[text_idx];
+    let text_size: i64 = sec_size[text_idx];
+    cek_rentang(text_off_in, text_size, inp_len, ".text".clone());
+    let mut rodata_off_in: i64 = 0;
+    let mut rodata_size: i64 = 0;
+    if rodata_idx >= 0 {
+        rodata_off_in = sec_off[rodata_idx];
+        rodata_size = sec_size[rodata_idx];
+        cek_rentang(rodata_off_in, rodata_size, inp_len, ".rodata".clone());
+    }
+    let mut bss_size: i64 = 0;
+    if bss_idx >= 0 { bss_size = sec_size[bss_idx]; }
+    if bss_size < 0 { gagal("ukuran .bss negatif"); }
+    let symtab_off_in: i64 = sec_off[symtab_idx];
+    let symtab_size: i64 = sec_size[symtab_idx];
+    cek_rentang(symtab_off_in, symtab_size, inp_len, ".symtab".clone());
+    if symtab_size % 24 != 0 { gagal("ukuran .symtab bukan kelipatan 24"); }
+    let nsym: i64 = symtab_size / 24;
+    let strtab_off_in: i64 = sec_off[strtab_idx];
+    let strtab_size: i64 = sec_size[strtab_idx];
+    cek_rentang(strtab_off_in, strtab_size, inp_len, ".strtab".clone());
+    let mut rela_off_in: i64 = 0;
+    let mut nrela: i64 = 0;
+    if rela_idx >= 0 {
+        rela_off_in = sec_off[rela_idx];
+        let rela_size: i64 = sec_size[rela_idx];
+        cek_rentang(rela_off_in, rela_size, inp_len, ".rela.text".clone());
+        if rela_size % 24 != 0 {
+            gagal("ukuran .rela.text bukan kelipatan 24");
+        }
+        nrela = rela_size / 24;
+    }
+
+    // ---------- baca simbol; pisahkan eksternal ----------
+    let mut sym_shndx: Vec<i64> = Vec::new();
+    let mut sym_value: Vec<i64> = Vec::new();
+    let mut sym_name: Vec<String> = Vec::new();
+    let mut sym_ext: Vec<i64> = Vec::new();
+    let mut sym_got_needed: Vec<i64> = Vec::new();
+    let mut sym_got: Vec<i64> = Vec::new();
+    // Simbol eksternal (tak terdefinisi) -> entri .dynsym.
+    let mut ext_sym: Vec<i64> = Vec::new();
+    let mut ext_name: Vec<String> = Vec::new();
+    let mut ext_info: Vec<i64> = Vec::new();
+    let mut ext_other: Vec<i64> = Vec::new();
+    let mut ext_need_plt: Vec<i64> = Vec::new();
+    let mut ext_need_got: Vec<i64> = Vec::new();
+    let mut ext_has_pc32: Vec<i64> = Vec::new();
+    let mut ext_has_plt32: Vec<i64> = Vec::new();
+    let mut ext_need_copy: Vec<i64> = Vec::new();
+    let mut ext_plt: Vec<i64> = Vec::new();
+    let mut ext_got: Vec<i64> = Vec::new();
+    let mut ext_copy: Vec<i64> = Vec::new();
+    let mut ext_count: i64 = 0;
+    let mut main_idx: i64 = -1;
+    let mut libc_def_idx: i64 = -1;
+    let mut libc_ext_idx: i64 = -1;
+    let mut y: i64 = 0;
+    while y < nsym {
+        let p: i64 = symtab_off_in + y * 24;
+        let name_off: i64 = baca_u32(&inp, p);
+        let info: i64 = inp[p + 4];
+        let other: i64 = inp[p + 5];
+        let shndx: i64 = baca_u16(&inp, p + 6);
+        let value: i64 = baca_i64(&inp, p + 8);
+        let mut nama: String = "";
+        if name_off != 0 {
+            if name_off >= strtab_size {
+                gagal("offset nama simbol di luar .strtab");
+            }
+            nama = nama_dari(&inp, strtab_off_in + name_off,
+                strtab_off_in + strtab_size);
+        }
+        if shndx >= 65280 && nama.clone() != "" {
+            gagal("simbol common/absolut tidak didukung: "
+                + nama.clone());
+        }
+        if shndx >= nsec {
+            gagal("indeks section simbol tidak sah: " + nama.clone());
+        }
+        sym_shndx.push(shndx);
+        sym_value.push(value);
+        sym_name.push(nama.clone());
+        sym_ext.push(-1);
+        sym_got_needed.push(0);
+        sym_got.push(-1);
+        if shndx != 0 && nama.clone() == "main" {
+            main_idx = y;
+        }
+        if shndx != 0 && nama.clone() == "__libc_start_main" {
+            libc_def_idx = y;
+        }
+        if shndx == 0 && nama.clone() != "" {
+            sym_ext[y] = ext_count;
+            if nama.clone() == "__libc_start_main" {
+                libc_ext_idx = ext_count;
+            }
+            ext_sym.push(y);
+            ext_name.push(nama.clone());
+            ext_info.push(info);
+            ext_other.push(other);
+            ext_need_plt.push(0);
+            ext_need_got.push(0);
+            ext_has_pc32.push(0);
+            ext_has_plt32.push(0);
+            ext_need_copy.push(0);
+            ext_plt.push(-1);
+            ext_got.push(-1);
+            ext_copy.push(-1);
+            ext_count = ext_count + 1;
+        }
+        y = y + 1;
+    }
+    if main_idx < 0 {
+        gagal("simbol main tidak terdefinisi di berkas masukan");
+    }
+    // _start memanggil __libc_start_main; tambahkan sebagai
+    // simbol eksternal bila belum ada di .o.
+    if libc_def_idx < 0 && libc_ext_idx < 0 {
+        libc_ext_idx = ext_count;
+        ext_sym.push(-1);
+        ext_name.push("__libc_start_main".clone());
+        ext_info.push(18);
+        ext_other.push(0);
+        ext_need_plt.push(0);
+        ext_need_got.push(0);
+        ext_has_pc32.push(0);
+        ext_has_plt32.push(0);
+        ext_need_copy.push(0);
+        ext_plt.push(-1);
+        ext_got.push(-1);
+        ext_copy.push(-1);
+        ext_count = ext_count + 1;
+    }
+    if libc_ext_idx >= 0 {
+        ext_need_plt[libc_ext_idx] = 1;
+    }
+
+    // ---------- pindai relokasi: kebutuhan PLT/GOT ----------
+    let mut r: i64 = 0;
+    while r < nrela {
+        let p: i64 = rela_off_in + r * 24;
+        let r_off: i64 = baca_i64(&inp, p);
+        let r_info: i64 = baca_i64(&inp, p + 8);
+        let r_sym: i64 = r_info / 4294967296;
+        let r_type: i64 = r_info % 4294967296;
+        if r_type != 2 && r_type != 4 && r_type != 9 {
+            gagal("jenis relokasi tidak didukung: "
+                + to_string(r_type)
+                + " (hanya PC32=2, PLT32=4, GOTPCREL=9)");
+        }
+        if r_sym < 0 || r_sym >= nsym {
+            gagal("relokasi menunjuk simbol di luar .symtab");
+        }
+        if r_off < 0 || r_off + 4 > text_size {
+            gagal("offset relokasi di luar .text");
+        }
+        if sym_shndx[r_sym] != 0 {
+            let sh: i64 = sym_shndx[r_sym];
+            if sh != text_idx && sh != rodata_idx && sh != bss_idx {
+                gagal("relokasi ke simbol di section tak dikenal: "
+                    + sym_name[r_sym].clone());
+            }
+            if r_type == 9 {
+                sym_got_needed[r_sym] = 1;
+            }
+        } else {
+            let e: i64 = sym_ext[r_sym];
+            if e < 0 {
+                gagal("relokasi ke simbol tak terdefinisi tanpa nama");
+            }
+            if r_type == 9 {
+                ext_need_got[e] = 1;
+            } else if r_type == 4 {
+                ext_has_plt32[e] = 1;
+                ext_need_plt[e] = 1;
+            } else {
+                ext_has_pc32[e] = 1;
+            }
+        }
+        r = r + 1;
+    }
+
+    // PC32 ke simbol eksternal ambigu dari relokasi saja: bisa
+    // lea alamat fungsi, bisa baca data langsung (mis. runtime
+    // panic DZECK: mov rsi, [rip+stderr]). Bila simbol yang sama
+    // juga diakses lewat GOTPCREL dan tidak pernah dipanggil
+    // lewat PLT32, itu data (pola stdout/stderr/stdin), jadi
+    // PC32 diarahkan ke salinan copy-relocation di .bss.
+    // Selain itu PC32 diarahkan ke PLT stub (alamat fungsi yang
+    // konsisten untuk semua referensi).
+    let mut e: i64 = 0;
+    while e < ext_count {
+        if ext_has_pc32[e] == 1 {
+            if ext_need_got[e] == 1 && ext_has_plt32[e] == 0 {
+                ext_need_copy[e] = 1;
+            } else {
+                ext_need_plt[e] = 1;
+            }
+        }
+        e = e + 1;
+    }
+
+    // ---------- alokasikan slot GOT, stub PLT, salinan copy ----------
+    let mut got_count: i64 = 0;
+    let mut plt_count: i64 = 0;
+    let mut copy_count: i64 = 0;
+    let mut rela_dyn_count: i64 = 0;
+    e = 0;
+    while e < ext_count {
+        if ext_need_plt[e] == 1 {
+            ext_plt[e] = plt_count;
+            plt_count = plt_count + 1;
+        }
+        if ext_need_plt[e] == 1 || ext_need_got[e] == 1 {
+            ext_got[e] = got_count;
+            got_count = got_count + 1;
+            rela_dyn_count = rela_dyn_count + 1;
+        }
+        if ext_need_copy[e] == 1 {
+            ext_copy[e] = copy_count;
+            copy_count = copy_count + 1;
+            rela_dyn_count = rela_dyn_count + 1;
+        }
+        e = e + 1;
+    }
+    y = 0;
+    while y < nsym {
+        if sym_got_needed[y] == 1 {
+            sym_got[y] = got_count;
+            got_count = got_count + 1;
+        }
+        y = y + 1;
+    }
+
+    // ---------- .dynstr ----------
+    let mut libs: Vec<String> = Vec::new();
+    libs.push("libc.so.6".clone());
+    libs.push("libm.so.6".clone());
+    libs.push("libpthread.so.0".clone());
+    libs.push("libdl.so.2".clone());
+    let mut dynstr: Vec<i64> = Vec::new();
+    dynstr.push(0);
+    let mut dynstr_len: i64 = 1;
+    let mut lib_off: Vec<i64> = Vec::new();
+    let mut k: i64 = 0;
+    while k < 4 {
+        lib_off.push(dynstr_len);
+        dynstr_len = dynstr_len
+            + tambah_teks_nul(&mut dynstr, libs[k].clone());
+        k = k + 1;
+    }
+    let mut ext_name_off: Vec<i64> = Vec::new();
+    e = 0;
+    while e < ext_count {
+        ext_name_off.push(dynstr_len);
+        dynstr_len = dynstr_len
+            + tambah_teks_nul(&mut dynstr, ext_name[e].clone());
+        e = e + 1;
+    }
+
+    // ---------- .shstrtab ----------
+    let mut sh_names: Vec<String> = Vec::new();
+    sh_names.push("".clone());
+    sh_names.push(".interp".clone());
+    sh_names.push(".dynsym".clone());
+    sh_names.push(".dynstr".clone());
+    sh_names.push(".hash".clone());
+    sh_names.push(".rela.dyn".clone());
+    sh_names.push(".text".clone());
+    sh_names.push(".rodata".clone());
+    sh_names.push(".got".clone());
+    sh_names.push(".dynamic".clone());
+    sh_names.push(".bss".clone());
+    sh_names.push(".shstrtab".clone());
+    let mut shstrtab: Vec<i64> = Vec::new();
+    shstrtab.push(0);
+    let mut shstr_len: i64 = 1;
+    let mut sh_name_off: Vec<i64> = Vec::new();
+    sh_name_off.push(0);
+    k = 1;
+    while k < 12 {
+        sh_name_off.push(shstr_len);
+        shstr_len = shstr_len
+            + tambah_teks_nul(&mut shstrtab, sh_names[k].clone());
+        k = k + 1;
+    }
+
+    // ---------- tata letak berkas keluaran ----------
+    // Semua offset berkas yang terpetakan beralamat basis+offset,
+    // termasuk segmen R+W yang mulai di batas halaman.
+    let basis: i64 = 4194304;
+    let phnum: i64 = 5;
+    let interp_off: i64 = 64 + phnum * 56;
+    let interp_size: i64 = 28;
+    let dynstr_off: i64 = interp_off + interp_size;
+    let dynsym_off: i64 = sejajar(dynstr_off + dynstr_len, 8);
+    let dynsym_size: i64 = (1 + ext_count) * 24;
+    let hash_off: i64 = dynsym_off + dynsym_size;
+    let nbucket: i64 = 64;
+    let nchain: i64 = 1 + ext_count;
+    let hash_size: i64 = (2 + nbucket + nchain) * 4;
+    let rela_dyn_off: i64 = sejajar(hash_off + hash_size, 8);
+    let rela_dyn_size: i64 = rela_dyn_count * 24;
+    let start_off: i64 = sejajar(rela_dyn_off + rela_dyn_size, 16);
+    let plt_off: i64 = start_off + 32;
+    let text_off: i64 = plt_off + plt_count * 16;
+    let rodata_off: i64 = sejajar(text_off + text_size, 16);
+    let rx_end: i64 = rodata_off + rodata_size;
+    let rw_off: i64 = sejajar(rx_end, 4096);
+    let got_off: i64 = rw_off;
+    let got_size: i64 = (3 + got_count) * 8;
+    let dynamic_off: i64 = got_off + got_size;
+    let ndyn: i64 = 17;
+    let dynamic_size: i64 = ndyn * 16;
+    // Area salinan copy-relocation (8 byte per simbol) di awal
+    // .bss, di luar filesz; .bss masukan sesudahnya.
+    let bss_rel: i64 = sejajar(dynamic_off + dynamic_size, 16);
+    let bss_user_rel: i64 = sejajar(bss_rel + copy_count * 8, 16);
+    let rw_filesz: i64 = bss_rel - rw_off;
+    let rw_memsz: i64 = (bss_user_rel - rw_off) + bss_size;
+    let shstr_off: i64 = rw_off + rw_filesz;
+    let shoff_out: i64 = sejajar(shstr_off + shstr_len, 8);
+    let total_file: i64 = shoff_out + 12 * 64;
+
+    let text_addr: i64 = basis + text_off;
+    let rodata_addr: i64 = basis + rodata_off;
+    let bss_addr: i64 = basis + bss_user_rel;
+    let start_addr: i64 = basis + start_off;
+
+    // Alamat simbol terdefinisi.
+    let mut main_addr: i64 = 0;
+    if sym_shndx[main_idx] == text_idx {
+        main_addr = text_addr + sym_value[main_idx];
+    } else if sym_shndx[main_idx] == rodata_idx {
+        main_addr = rodata_addr + sym_value[main_idx];
+    } else if sym_shndx[main_idx] == bss_idx {
+        main_addr = bss_addr + sym_value[main_idx];
+    } else {
+        gagal("simbol main tidak di .text/.rodata/.bss");
+    }
+    // Sasaran panggilan _start: PLT __libc_start_main, atau
+    // definisinya sendiri bila .o menyediakannya.
+    let mut libc_target: i64 = 0;
+    if libc_def_idx >= 0 {
+        if sym_shndx[libc_def_idx] == text_idx {
+            libc_target = text_addr + sym_value[libc_def_idx];
+        } else {
+            gagal("__libc_start_main terdefinisi di luar .text");
+        }
+    } else {
+        libc_target = basis + plt_off + ext_plt[libc_ext_idx] * 16;
+    }
+
+    // ---------- bangun buffer keluaran (nol semua) ----------
+    let mut out: Vec<i64> = Vec::new();
+    let mut t: i64 = 0;
+    while t < total_file {
+        out.push(0);
+        t = t + 1;
+    }
+
+    // ELF header.
+    out[0] = 127;
+    out[1] = 69;
+    out[2] = 76;
+    out[3] = 70;
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    tulis_le(&mut out, 16, 2, 2);
+    tulis_le(&mut out, 18, 62, 2);
+    tulis_le(&mut out, 20, 1, 4);
+    tulis_le(&mut out, 24, start_addr, 8);
+    tulis_le(&mut out, 32, 64, 8);
+    tulis_le(&mut out, 40, shoff_out, 8);
+    tulis_le(&mut out, 52, 64, 2);
+    tulis_le(&mut out, 54, 56, 2);
+    tulis_le(&mut out, 56, phnum, 2);
+    tulis_le(&mut out, 58, 64, 2);
+    tulis_le(&mut out, 60, 12, 2);
+    tulis_le(&mut out, 62, 11, 2);
+
+    // Program header: INTERP, LOAD R+X, LOAD R+W, DYNAMIC,
+    // GNU_STACK. Ditulis lewat array sejajar agar ringkas.
+    let mut ph_type: Vec<i64> = Vec::new();
+    let mut ph_flags: Vec<i64> = Vec::new();
+    let mut ph_off: Vec<i64> = Vec::new();
+    let mut ph_vaddr: Vec<i64> = Vec::new();
+    let mut ph_filesz: Vec<i64> = Vec::new();
+    let mut ph_memsz: Vec<i64> = Vec::new();
+    let mut ph_align: Vec<i64> = Vec::new();
+    ph_type.push(3);
+    ph_flags.push(4);
+    ph_off.push(interp_off);
+    ph_vaddr.push(basis + interp_off);
+    ph_filesz.push(interp_size);
+    ph_memsz.push(interp_size);
+    ph_align.push(1);
+    ph_type.push(1);
+    ph_flags.push(5);
+    ph_off.push(0);
+    ph_vaddr.push(basis);
+    ph_filesz.push(rw_off);
+    ph_memsz.push(rw_off);
+    ph_align.push(4096);
+    ph_type.push(1);
+    ph_flags.push(6);
+    ph_off.push(rw_off);
+    ph_vaddr.push(basis + rw_off);
+    ph_filesz.push(rw_filesz);
+    ph_memsz.push(rw_memsz);
+    ph_align.push(4096);
+    ph_type.push(2);
+    ph_flags.push(6);
+    ph_off.push(dynamic_off);
+    ph_vaddr.push(basis + dynamic_off);
+    ph_filesz.push(dynamic_size);
+    ph_memsz.push(dynamic_size);
+    ph_align.push(8);
+    ph_type.push(1685382481);
+    ph_flags.push(6);
+    ph_off.push(0);
+    ph_vaddr.push(0);
+    ph_filesz.push(0);
+    ph_memsz.push(0);
+    ph_align.push(16);
+    k = 0;
+    while k < phnum {
+        let p: i64 = 64 + k * 56;
+        tulis_le(&mut out, p, ph_type[k], 4);
+        tulis_le(&mut out, p + 4, ph_flags[k], 4);
+        tulis_le(&mut out, p + 8, ph_off[k], 8);
+        tulis_le(&mut out, p + 16, ph_vaddr[k], 8);
+        tulis_le(&mut out, p + 24, ph_vaddr[k], 8);
+        tulis_le(&mut out, p + 32, ph_filesz[k], 8);
+        tulis_le(&mut out, p + 40, ph_memsz[k], 8);
+        tulis_le(&mut out, p + 48, ph_align[k], 8);
+        k = k + 1;
+    }
+
+    // .interp, .dynstr, .shstrtab.
+    salin_teks(&mut out, interp_off,
+        "/lib64/ld-linux-x86-64.so.2".clone());
+    t = 0;
+    while t < dynstr_len {
+        out[dynstr_off + t] = dynstr[t];
+        t = t + 1;
+    }
+    t = 0;
+    while t < shstr_len {
+        out[shstr_off + t] = shstrtab[t];
+        t = t + 1;
+    }
+
+    // .dynsym: entri 0 null (sudah nol), lalu simbol eksternal.
+    e = 0;
+    while e < ext_count {
+        let p: i64 = dynsym_off + (e + 1) * 24;
+        tulis_le(&mut out, p, ext_name_off[e], 4);
+        out[p + 5] = ext_other[e];
+        if ext_need_copy[e] == 1 {
+            // Copy relocation baku: simbol terdefinisi di .bss
+            // executable (indeks section keluaran 10), ukuran
+            // 8 byte (pointer FILE*), diisi dynamic linker dari
+            // definisi di pustaka bersama.
+            out[p + 4] = 17;
+            tulis_le(&mut out, p + 6, 10, 2);
+            tulis_le(&mut out, p + 8,
+                basis + bss_rel + ext_copy[e] * 8, 8);
+            tulis_le(&mut out, p + 16, 8, 8);
+        } else {
+            out[p + 4] = ext_info[e];
+        }
+        e = e + 1;
+    }
+
+    // .hash (SysV): nbucket, nchain, bucket[], chain[].
+    tulis_le(&mut out, hash_off, nbucket, 4);
+    tulis_le(&mut out, hash_off + 4, nchain, 4);
+    let mut bucket: Vec<i64> = Vec::new();
+    t = 0;
+    while t < nbucket { bucket.push(0); t = t + 1; }
+    let mut chain: Vec<i64> = Vec::new();
+    t = 0;
+    while t < nchain { chain.push(0); t = t + 1; }
+    e = 0;
+    while e < ext_count {
+        let idx: i64 = e + 1;
+        let b: i64 = elf_hash(&ext_name[e]) % nbucket;
+        chain[idx] = bucket[b];
+        bucket[b] = idx;
+        e = e + 1;
+    }
+    t = 0;
+    while t < nbucket {
+        tulis_le(&mut out, hash_off + 8 + t * 4, bucket[t], 4);
+        t = t + 1;
+    }
+    t = 0;
+    while t < nchain {
+        tulis_le(&mut out, hash_off + 8 + nbucket * 4 + t * 4,
+            chain[t], 4);
+        t = t + 1;
+    }
+
+    // .rela.dyn: satu entri per slot GOT eksternal.
+    let mut rd: i64 = 0;
+    e = 0;
+    while e < ext_count {
+        if ext_got[e] >= 0 {
+            let p: i64 = rela_dyn_off + rd * 24;
+            let slot_addr: i64 = basis + got_off
+                + (3 + ext_got[e]) * 8;
+            let mut rtype: i64 = 6;
+            if ext_need_plt[e] == 1 { rtype = 7; }
+            tulis_le(&mut out, p, slot_addr, 8);
+            tulis_le(&mut out, p + 8,
+                (e + 1) * 4294967296 + rtype, 8);
+            tulis_le(&mut out, p + 16, 0, 8);
+            rd = rd + 1;
+        }
+        if ext_need_copy[e] == 1 {
+            let p: i64 = rela_dyn_off + rd * 24;
+            tulis_le(&mut out, p,
+                basis + bss_rel + ext_copy[e] * 8, 8);
+            tulis_le(&mut out, p + 8,
+                (e + 1) * 4294967296 + 5, 8);
+            tulis_le(&mut out, p + 16, 0, 8);
+            rd = rd + 1;
+        }
+        e = e + 1;
+    }
+
+    // .got: [0]=&_DYNAMIC, [1]=[2]=0 cadangan dynamic linker,
+    // slot eksternal diisi dynamic linker (BIND_NOW), slot
+    // simbol terdefinisi diisi alamat absolutnya sekarang.
+    tulis_le(&mut out, got_off, basis + dynamic_off, 8);
+    y = 0;
+    while y < nsym {
+        if sym_got[y] >= 0 {
+            let mut alamat: i64 = 0;
+            if sym_shndx[y] == text_idx {
+                alamat = text_addr + sym_value[y];
+            } else if sym_shndx[y] == rodata_idx {
+                alamat = rodata_addr + sym_value[y];
+            } else if sym_shndx[y] == bss_idx {
+                alamat = bss_addr + sym_value[y];
+            }
+            tulis_le(&mut out, got_off + (3 + sym_got[y]) * 8,
+                alamat, 8);
+        }
+        y = y + 1;
+    }
+
+    // .dynamic.
+    let mut dyn_tag: Vec<i64> = Vec::new();
+    let mut dyn_val: Vec<i64> = Vec::new();
+    k = 0;
+    while k < 4 {
+        dyn_tag.push(1);
+        dyn_val.push(lib_off[k]);
+        k = k + 1;
+    }
+    dyn_tag.push(4);
+    dyn_val.push(basis + hash_off);
+    dyn_tag.push(5);
+    dyn_val.push(basis + dynstr_off);
+    dyn_tag.push(6);
+    dyn_val.push(basis + dynsym_off);
+    dyn_tag.push(10);
+    dyn_val.push(dynstr_len);
+    dyn_tag.push(11);
+    dyn_val.push(24);
+    dyn_tag.push(7);
+    dyn_val.push(basis + rela_dyn_off);
+    dyn_tag.push(8);
+    dyn_val.push(rela_dyn_size);
+    dyn_tag.push(9);
+    dyn_val.push(24);
+    dyn_tag.push(3);
+    dyn_val.push(basis + got_off);
+    dyn_tag.push(24);
+    dyn_val.push(0);
+    dyn_tag.push(30);
+    dyn_val.push(8);
+    dyn_tag.push(1879048187);
+    dyn_val.push(1);
+    dyn_tag.push(0);
+    dyn_val.push(0);
+    k = 0;
+    while k < ndyn {
+        tulis_le(&mut out, dynamic_off + k * 16, dyn_tag[k], 8);
+        tulis_le(&mut out, dynamic_off + k * 16 + 8, dyn_val[k], 8);
+        k = k + 1;
+    }
+
+    // _start (pola crt1 glibc):
+    //   xor ebp, ebp            ; frame pointer nol
+    //   mov r9, rdx             ; rtld_fini dari dynamic linker
+    //   pop rsi                 ; argc
+    //   mov rdx, rsp            ; argv
+    //   and rsp, -16            ; sejajarkan stack
+    //   push rax                ; bantalan penyelarasan
+    //   push rsp                ; stack_end (argumen ke-7)
+    //   xor ecx, ecx            ; init = NULL
+    //   xor r8d, r8d            ; fini = NULL
+    //   mov edi, main
+    //   call __libc_start_main@PLT
+    //   hlt
+    let sp: i64 = start_off;
+    out[sp] = 49;
+    out[sp + 1] = 237;
+    out[sp + 2] = 73;
+    out[sp + 3] = 137;
+    out[sp + 4] = 209;
+    out[sp + 5] = 94;
+    out[sp + 6] = 72;
+    out[sp + 7] = 137;
+    out[sp + 8] = 226;
+    out[sp + 9] = 72;
+    out[sp + 10] = 131;
+    out[sp + 11] = 228;
+    out[sp + 12] = 240;
+    out[sp + 13] = 80;
+    out[sp + 14] = 84;
+    out[sp + 15] = 49;
+    out[sp + 16] = 201;
+    out[sp + 17] = 69;
+    out[sp + 18] = 49;
+    out[sp + 19] = 192;
+    out[sp + 20] = 191;
+    tulis_le(&mut out, sp + 21, main_addr, 4);
+    out[sp + 25] = 232;
+    tulis_le(&mut out, sp + 26, libc_target - (start_addr + 30), 4);
+    out[sp + 30] = 244;
+    out[sp + 31] = 204;
+
+    // Stub PLT: jmp *slot_got(%rip), diisi int3 sampai 16 byte.
+    // GOT sudah terikat penuh sebelum entry (BIND_NOW).
+    e = 0;
+    while e < ext_count {
+        if ext_plt[e] >= 0 {
+            let p: i64 = plt_off + ext_plt[e] * 16;
+            let slot_addr: i64 = basis + got_off
+                + (3 + ext_got[e]) * 8;
+            out[p] = 255;
+            out[p + 1] = 37;
+            tulis_le(&mut out, p + 2,
+                slot_addr - (basis + p + 6), 4);
+            let mut q: i64 = 6;
+            while q < 16 {
+                out[p + q] = 204;
+                q = q + 1;
+            }
+        }
+        e = e + 1;
+    }
+
+    // Salin .text dan .rodata masukan.
+    t = 0;
+    while t < text_size {
+        out[text_off + t] = inp[text_off_in + t];
+        t = t + 1;
+    }
+    t = 0;
+    while t < rodata_size {
+        out[rodata_off + t] = inp[rodata_off_in + t];
+        t = t + 1;
+    }
+
+    // Terapkan relokasi .text.
+    r = 0;
+    while r < nrela {
+        let p: i64 = rela_off_in + r * 24;
+        let r_off: i64 = baca_i64(&inp, p);
+        let r_info: i64 = baca_i64(&inp, p + 8);
+        let r_sym: i64 = r_info / 4294967296;
+        let r_type: i64 = r_info % 4294967296;
+        let r_add: i64 = baca_i64(&inp, p + 16);
+        let tempat: i64 = text_addr + r_off;
+        let mut disp: i64 = 0;
+        if sym_shndx[r_sym] != 0 {
+            if r_type == 9 {
+                let slot_addr: i64 = basis + got_off
+                    + (3 + sym_got[r_sym]) * 8;
+                disp = slot_addr + r_add - tempat;
+            } else {
+                let mut alamat: i64 = 0;
+                if sym_shndx[r_sym] == text_idx {
+                    alamat = text_addr + sym_value[r_sym];
+                } else if sym_shndx[r_sym] == rodata_idx {
+                    alamat = rodata_addr + sym_value[r_sym];
+                } else if sym_shndx[r_sym] == bss_idx {
+                    alamat = bss_addr + sym_value[r_sym];
+                }
+                disp = alamat + r_add - tempat;
+            }
+        } else {
+            let ee: i64 = sym_ext[r_sym];
+            if r_type == 9 {
+                let slot_addr: i64 = basis + got_off
+                    + (3 + ext_got[ee]) * 8;
+                disp = slot_addr + r_add - tempat;
+            } else if ext_need_copy[ee] == 1 {
+                let copy_addr: i64 = basis + bss_rel
+                    + ext_copy[ee] * 8;
+                disp = copy_addr + r_add - tempat;
+            } else {
+                let plt_addr: i64 = basis + plt_off
+                    + ext_plt[ee] * 16;
+                disp = plt_addr + r_add - tempat;
+            }
+        }
+        tulis_le(&mut out, text_off + r_off, disp, 4);
+        r = r + 1;
+    }
+
+    // Section header keluaran (untuk readelf; dynamic linker
+    // hanya memakai program header + .dynamic).
+    let mut sh_type: Vec<i64> = Vec::new();
+    let mut sh_flags: Vec<i64> = Vec::new();
+    let mut sh_addr: Vec<i64> = Vec::new();
+    let mut sh_off: Vec<i64> = Vec::new();
+    let mut sh_size: Vec<i64> = Vec::new();
+    let mut sh_link: Vec<i64> = Vec::new();
+    let mut sh_info: Vec<i64> = Vec::new();
+    let mut sh_align: Vec<i64> = Vec::new();
+    let mut sh_entsize: Vec<i64> = Vec::new();
+    // 0 null
+    sh_type.push(0); sh_flags.push(0); sh_addr.push(0);
+    sh_off.push(0); sh_size.push(0); sh_link.push(0);
+    sh_info.push(0); sh_align.push(0); sh_entsize.push(0);
+    // 1 .interp
+    sh_type.push(1); sh_flags.push(2);
+    sh_addr.push(basis + interp_off); sh_off.push(interp_off);
+    sh_size.push(interp_size); sh_link.push(0); sh_info.push(0);
+    sh_align.push(1); sh_entsize.push(0);
+    // 2 .dynsym
+    sh_type.push(11); sh_flags.push(2);
+    sh_addr.push(basis + dynsym_off); sh_off.push(dynsym_off);
+    sh_size.push(dynsym_size); sh_link.push(3); sh_info.push(1);
+    sh_align.push(8); sh_entsize.push(24);
+    // 3 .dynstr
+    sh_type.push(3); sh_flags.push(2);
+    sh_addr.push(basis + dynstr_off); sh_off.push(dynstr_off);
+    sh_size.push(dynstr_len); sh_link.push(0); sh_info.push(0);
+    sh_align.push(1); sh_entsize.push(0);
+    // 4 .hash
+    sh_type.push(5); sh_flags.push(2);
+    sh_addr.push(basis + hash_off); sh_off.push(hash_off);
+    sh_size.push(hash_size); sh_link.push(2); sh_info.push(0);
+    sh_align.push(8); sh_entsize.push(4);
+    // 5 .rela.dyn
+    sh_type.push(4); sh_flags.push(2);
+    sh_addr.push(basis + rela_dyn_off); sh_off.push(rela_dyn_off);
+    sh_size.push(rela_dyn_size); sh_link.push(2); sh_info.push(0);
+    sh_align.push(8); sh_entsize.push(24);
+    // 6 .text (termasuk _start dan PLT di depannya secara
+    // alamat, tetapi section ini hanya .text masukan)
+    sh_type.push(1); sh_flags.push(6);
+    sh_addr.push(text_addr); sh_off.push(text_off);
+    sh_size.push(text_size); sh_link.push(0); sh_info.push(0);
+    sh_align.push(16); sh_entsize.push(0);
+    // 7 .rodata
+    sh_type.push(1); sh_flags.push(2);
+    sh_addr.push(rodata_addr); sh_off.push(rodata_off);
+    sh_size.push(rodata_size); sh_link.push(0); sh_info.push(0);
+    sh_align.push(16); sh_entsize.push(0);
+    // 8 .got
+    sh_type.push(1); sh_flags.push(3);
+    sh_addr.push(basis + got_off); sh_off.push(got_off);
+    sh_size.push(got_size); sh_link.push(0); sh_info.push(0);
+    sh_align.push(8); sh_entsize.push(0);
+    // 9 .dynamic
+    sh_type.push(6); sh_flags.push(3);
+    sh_addr.push(basis + dynamic_off); sh_off.push(dynamic_off);
+    sh_size.push(dynamic_size); sh_link.push(3); sh_info.push(0);
+    sh_align.push(8); sh_entsize.push(16);
+    // 10 .bss
+    sh_type.push(8); sh_flags.push(3);
+    sh_addr.push(bss_addr); sh_off.push(bss_rel);
+    sh_size.push((bss_user_rel - bss_rel) + bss_size);
+    sh_link.push(0); sh_info.push(0);
+    sh_align.push(16); sh_entsize.push(0);
+    // 11 .shstrtab
+    sh_type.push(3); sh_flags.push(0);
+    sh_addr.push(0); sh_off.push(shstr_off);
+    sh_size.push(shstr_len); sh_link.push(0); sh_info.push(0);
+    sh_align.push(1); sh_entsize.push(0);
+    k = 0;
+    while k < 12 {
+        let p: i64 = shoff_out + k * 64;
+        tulis_le(&mut out, p, sh_name_off[k], 4);
+        tulis_le(&mut out, p + 4, sh_type[k], 4);
+        tulis_le(&mut out, p + 8, sh_flags[k], 8);
+        tulis_le(&mut out, p + 16, sh_addr[k], 8);
+        tulis_le(&mut out, p + 24, sh_off[k], 8);
+        tulis_le(&mut out, p + 32, sh_size[k], 8);
+        tulis_le(&mut out, p + 40, sh_link[k], 4);
+        tulis_le(&mut out, p + 44, sh_info[k], 4);
+        tulis_le(&mut out, p + 48, sh_align[k], 8);
+        tulis_le(&mut out, p + 56, sh_entsize[k], 8);
+        k = k + 1;
+    }
+
+    // ---------- tulis berkas keluaran + chmod +x ----------
+    let g: *mut i32 = fopen(keluaran.clone(), "wb");
+    if g == null {
+        gagal("tidak dapat membuka berkas keluaran: "
+            + keluaran.clone());
+    }
+    t = 0;
+    while t < total_file {
+        let wr: i32 = fputc(ke_i32(out[t]), g);
+        if wr < 0 || wr > 255 {
+            fclose(g);
+            gagal("gagal menulis berkas keluaran: "
+                + keluaran.clone());
+        }
+        t = t + 1;
+    }
+    if fclose(g) != 0 {
+        gagal("gagal menutup berkas keluaran: " + keluaran.clone());
+    }
+    if chmod(keluaran.clone(), 493) != 0 {
+        gagal("gagal chmod +x berkas keluaran: " + keluaran.clone());
+    }
+}

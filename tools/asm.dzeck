@@ -1,0 +1,2574 @@
+// tools/asm.dzeck — assembler x86-64 ditulis dalam DZECK.
+//
+// Pakai:
+//     asm <masukan.s> <keluaran.o>
+//
+// Merakit assembly Intel x86-64 yang dihasilkan compiler DZECK
+// (selfhost/dzeckc.dzeck maupun bootstrap Rust) menjadi ELF
+// relocatable object (.o): section 0 null, 1 .text, 2 .rodata,
+// 3 .bss, 4 .rela.text, 5 .symtab, 6 .strtab, 7 .shstrtab;
+// relokasi PC32 (2), PLT32 (4), GOTPCREL (9); simbol lokal
+// ditulis sebelum simbol global, sama seperti assembler Rust
+// di compiler/src/assembler.rs yang logikanya di-port di sini.
+//
+// Perbedaan yang disengaja dari assembler Rust (di sana bug /
+// belum ditangani, di sini benar):
+// - .double/.float: ditulis sebagai bit pattern IEEE754
+//   little-endian dari literal desimal (Rust mengabaikannya).
+// - .quad 0x8000000000000000: heksadesimal diurai (Rust
+//   parse::<i64> gagal lalu menulis 0, merusak .Lfloat_sign).
+// - Operand WORD PTR / register 16-bit: prefiks 66 + imm16
+//   (Rust menulis imm32 / operasi 32-bit).
+// - inc/dec: FF /0 dan FF /1 (Rust menulis F7, yaitu TEST).
+// - ucomisd dan varian ss/cvtsi2sd/cvttsd2si didukung
+//   (codegen Rust mengeluarkan ucomisd untuk banding f64).
+//
+// Masukan dibaca byte demi byte lewat fgetc (FFI C), bukan
+// read_file+split: char DZECK tidak punya nilai numerik byte,
+// dan isi .asciz harus disalin sebagai byte mentah (termasuk
+// UTF-8) tanpa lewat String. Keluaran biner ditulis lewat
+// fputc karena String DZECK tidak aman untuk byte NUL.
+// Byte disimpan Vec<i64>; simbol dicari lewat Map (hash),
+// jadi assembly selfhost 2,9 MB / 145 ribu baris tidak O(n^2).
+//
+// Batas jujur: hanya subset assembly yang dikeluarkan backend
+// DZECK (instruksi di daftar encode di bawah). Relokasi hanya
+// di .text (PC32/PLT32/GOTPCREL); .quad label tidak didukung.
+// Nama simbol diasumsikan ASCII tercetak. Register byte tinggi
+// ah/bh/ch/dh tidak bisa digabung register r8b-r15b/spl-dil
+// (memang tidak bisa dienkode x86-64).
+
+extern "C" {
+    fn fopen(path: String, mode: String) -> *mut i32;
+    // fgetc dinyatakan mengembalikan i64: EOF (-1 sebagai int)
+    // tidak terdeteksi sebagai i32 negatif oleh codegen
+    // selfhost, tetapi eax yang ter-nol-extend membuat EOF
+    // terbaca 4294967295 > 255 di kedua compiler.
+    fn fgetc(f: *mut i32) -> i64;
+    fn fputc(c: i64, f: *mut i32) -> i32;
+    fn fclose(f: *mut i32) -> i32;
+    // Bantu bit IEEE754 tanpa perbandingan f64: codegen Rust
+    // mengeluarkan ucomisd untuk banding f64, yang tidak
+    // didukung assembler Rust sendiri, dan negasi f64 rusak di
+    // kedua compiler (mask tanda .quad heksadesimal). Jadi
+    // semua uji float di bawah lewat floor/llrint/copysign.
+    fn floor(x: f64) -> f64;
+    fn llrint(x: f64) -> i64;
+    fn copysign(x: f64, y: f64) -> f64;
+    fn fabs(x: f64) -> f64;
+}
+
+// Operand hasil urai. kind: 0 register, 1 immediate, 2 memori,
+// 3 label. base/index -1 berarti tidak ada. hi=1 untuk register
+// byte tinggi ah/bh/ch/dh (tidak boleh ada prefiks REX).
+struct Op {
+    kind: i64,
+    reg: i64,
+    size: i64,
+    hi: i64,
+    imm: i64,
+    base: i64,
+    index: i64,
+    scale: i64,
+    disp: i64,
+    label: String,
+    has_label: i64
+}
+
+struct RegInfo {
+    code: i64,
+    size: i64,
+    hi: i64,
+    ok: i64
+}
+
+// Keadaan assembler. Panjang Vec dilacak manual sebagai i64
+// karena len() mengembalikan usize yang tidak bisa dibandingkan
+// dengan i64, dan konversi per iterasi akan mahal.
+struct Asm {
+    src: Vec<i64>,
+    src_len: i64,
+    text: Vec<i64>,
+    text_len: i64,
+    rodata: Vec<i64>,
+    rodata_len: i64,
+    bss_size: i64,
+    section: i64,
+    sym_names: Vec<String>,
+    sym_sec: Vec<i64>,
+    sym_off: Vec<i64>,
+    sym_glob: Vec<i64>,
+    sym_count: i64,
+    sym_map: Map<String, i64>,
+    globals: Vec<String>,
+    rel_off: Vec<i64>,
+    rel_sym: Vec<String>,
+    rel_kind: Vec<i64>,
+    rel_add: Vec<i64>,
+    rel_count: i64,
+    tabel: Vec<char>,
+    line_no: i64,
+    num_ok: i64
+}
+
+fn gagal(a: &mut Asm, pesan: String) {
+    println("error: asm: " + pesan + " (baris " + to_string(a.line_no) + ")");
+    exit(1);
+}
+
+fn ulen(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+// Byte ke-i (little-endian) dari nilai i64 dua komplemen.
+// DZECK tidak punya operator bitwise/geser, jadi pakai
+// pembagian lantai 256 berulang.
+fn floor_div256(v: i64) -> i64 {
+    if v >= 0 {
+        return v / 256;
+    }
+    return (v + 1) / 256 - 1;
+}
+
+fn byte_ke(v: i64, i: i64) -> i64 {
+    let mut x: i64 = v;
+    let mut j: i64 = 0;
+    while j < i {
+        x = floor_div256(x);
+        j += 1;
+    }
+    let r: i64 = x % 256;
+    if r < 0 {
+        return r + 256;
+    }
+    return r;
+}
+
+fn norm_byte(b: i64) -> i64 {
+    let r: i64 = b % 256;
+    if r < 0 {
+        return r + 256;
+    }
+    return r;
+}
+
+// ---------- Emit byte ke section ----------
+
+fn emit_text(a: &mut Asm, b: i64) {
+    a.text.push(norm_byte(b));
+    a.text_len += 1;
+}
+
+fn emit_rodata(a: &mut Asm, b: i64) {
+    a.rodata.push(norm_byte(b));
+    a.rodata_len += 1;
+}
+
+// section: 0 .text, 1 .rodata, 2 .bss
+fn emit_cur(a: &mut Asm, b: i64) {
+    if a.section == 0 {
+        emit_text(a, b);
+    } else if a.section == 1 {
+        emit_rodata(a, b);
+    } else {
+        a.bss_size += 1;
+    }
+}
+
+fn emit_cur_imm(a: &mut Asm, v: i64, nbyte: i64) {
+    let mut i: i64 = 0;
+    while i < nbyte {
+        emit_cur(a, byte_ke(v, i));
+        i += 1;
+    }
+}
+
+fn emit_text_imm(a: &mut Asm, v: i64, nbyte: i64) {
+    let mut i: i64 = 0;
+    while i < nbyte {
+        emit_text(a, byte_ke(v, i));
+        i += 1;
+    }
+}
+
+fn offset_cur(a: &mut Asm) -> i64 {
+    if a.section == 0 {
+        return a.text_len;
+    }
+    if a.section == 1 {
+        return a.rodata_len;
+    }
+    return a.bss_size;
+}
+
+// ---------- Klasifikasi byte ----------
+
+fn is_space(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 13;
+}
+
+fn is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn is_alpha(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90);
+}
+
+// Karakter nama label/simbol: alfanumerik, '_', '.', '$'.
+fn is_label_char(b: i64) -> bool {
+    return is_alpha(b) || is_digit(b) || b == 95 || b == 46 || b == 36;
+}
+
+fn digit_val(b: i64) -> i64 {
+    if is_digit(b) {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return -1;
+}
+
+// Rentang [s, e) tanpa spasi di kedua ujung: hasil lewat
+// dua fungsi terpisah karena DZECK tidak punya tuple.
+fn trim_awal(a: &mut Asm, s: i64, e: i64) -> i64 {
+    let mut i: i64 = s;
+    while i < e && is_space(a.src[i]) {
+        i += 1;
+    }
+    return i;
+}
+
+fn trim_akhir(a: &mut Asm, s: i64, e: i64) -> i64 {
+    let mut i: i64 = e;
+    while i > s && is_space(a.src[i - 1]) {
+        i -= 1;
+    }
+    return i;
+}
+
+// Byte [s, e) menjadi String (ASCII tercetak; lain-lain '?').
+// Dipakai untuk mnemonic dan nama simbol yang memang ASCII.
+fn str_dari_bytes(a: &mut Asm, s: i64, e: i64) -> String {
+    let mut hasil: String = "";
+    let mut i: i64 = s;
+    while i < e {
+        let b: i64 = a.src[i];
+        if b >= 32 && b <= 126 {
+            hasil.push_str(to_string(a.tabel[b - 32]));
+        } else if b == 9 {
+            hasil.push_str("\t");
+        } else {
+            hasil.push_str("?");
+        }
+        i += 1;
+    }
+    return hasil;
+}
+
+// Kode byte dari char ASCII tercetak (cari di tabel).
+fn kode_char(a: &mut Asm, c: char) -> i64 {
+    let mut i: i64 = 0;
+    while i < 95 {
+        if a.tabel[i] == c {
+            return i + 32;
+        }
+        i += 1;
+    }
+    return 63;
+}
+
+// Urai bilangan [s, e): desimal atau 0x heksadesimal, tanda
+// +/- di depan. a.num_ok=1 bila seluruh rentang bilangan valid.
+// Akumulasi i64 membungkus (wrap), jadi 0x8000000000000000
+// menjadi pola bit yang benar.
+fn parse_num(a: &mut Asm, s0: i64, e0: i64) -> i64 {
+    let s: i64 = trim_awal(a, s0, e0);
+    let e: i64 = trim_akhir(a, s, e0);
+    a.num_ok = 0;
+    if s >= e {
+        return 0;
+    }
+    let mut i: i64 = s;
+    let mut neg: bool = false;
+    if a.src[i] == 45 {
+        neg = true;
+        i += 1;
+    } else if a.src[i] == 43 {
+        i += 1;
+    }
+    if i >= e {
+        return 0;
+    }
+    let mut hasil: i64 = 0;
+    if a.src[i] == 48 && i + 1 < e && (a.src[i + 1] == 120 || a.src[i + 1] == 88) {
+        i += 2;
+        if i >= e {
+            return 0;
+        }
+        while i < e {
+            let d: i64 = digit_val(a.src[i]);
+            if d < 0 {
+                return 0;
+            }
+            hasil = hasil * 16 + d;
+            i += 1;
+        }
+    } else {
+        while i < e {
+            if !is_digit(a.src[i]) {
+                return 0;
+            }
+            hasil = hasil * 10 + (a.src[i] - 48);
+            i += 1;
+        }
+    }
+    a.num_ok = 1;
+    if neg {
+        return 0 - hasil;
+    }
+    return hasil;
+}
+
+// Apakah byte [s, e) persis teks t (ASCII)?
+fn bytes_eq(a: &mut Asm, s: i64, e: i64, t: String) -> bool {
+    if e - s != ulen(t.len()) {
+        return false;
+    }
+    let cs: Vec<char> = chars(t);
+    let mut i: i64 = 0;
+    while i < e - s {
+        if a.src[s + i] != kode_char(a, cs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Apakah byte [s, e) diakhiri teks t?
+fn bytes_ends(a: &mut Asm, s: i64, e: i64, t: String) -> bool {
+    let n: i64 = ulen(t.len());
+    if e - s < n {
+        return false;
+    }
+    return bytes_eq(a, e - n, e, t);
+}
+
+// ---------- Register ----------
+
+fn reg_info(code: i64, size: i64, hi: i64) -> RegInfo {
+    return RegInfo { code: code, size: size, hi: hi, ok: 1 };
+}
+
+// Nama register -> kode + ukuran byte (xmm ukuran 16).
+// Urutan cek dari yang paling sering dikeluarkan backend.
+fn reg_code(nama: String) -> RegInfo {
+    if nama == "rax" { return reg_info(0, 8, 0); }
+    if nama == "rbp" { return reg_info(5, 8, 0); }
+    if nama == "rdi" { return reg_info(7, 8, 0); }
+    if nama == "rsp" { return reg_info(4, 8, 0); }
+    if nama == "eax" { return reg_info(0, 4, 0); }
+    if nama == "rsi" { return reg_info(6, 8, 0); }
+    if nama == "rcx" { return reg_info(1, 8, 0); }
+    if nama == "al" { return reg_info(0, 1, 0); }
+    if nama == "rbx" { return reg_info(3, 8, 0); }
+    if nama == "r12" { return reg_info(12, 8, 0); }
+    if nama == "rdx" { return reg_info(2, 8, 0); }
+    if nama == "r13" { return reg_info(13, 8, 0); }
+    if nama == "r14" { return reg_info(14, 8, 0); }
+    if nama == "r8" { return reg_info(8, 8, 0); }
+    if nama == "r15" { return reg_info(15, 8, 0); }
+    if nama == "r9" { return reg_info(9, 8, 0); }
+    if nama == "ecx" { return reg_info(1, 4, 0); }
+    if nama == "edx" { return reg_info(2, 4, 0); }
+    if nama == "edi" { return reg_info(7, 4, 0); }
+    if nama == "esi" { return reg_info(6, 4, 0); }
+    if nama == "cl" { return reg_info(1, 1, 0); }
+    if nama == "r10" { return reg_info(10, 8, 0); }
+    if nama == "r11" { return reg_info(11, 8, 0); }
+    if nama == "ebx" { return reg_info(3, 4, 0); }
+    if nama == "esp" { return reg_info(4, 4, 0); }
+    if nama == "ebp" { return reg_info(5, 4, 0); }
+    if nama == "r8d" { return reg_info(8, 4, 0); }
+    if nama == "r9d" { return reg_info(9, 4, 0); }
+    if nama == "r10d" { return reg_info(10, 4, 0); }
+    if nama == "r11d" { return reg_info(11, 4, 0); }
+    if nama == "r12d" { return reg_info(12, 4, 0); }
+    if nama == "r13d" { return reg_info(13, 4, 0); }
+    if nama == "r14d" { return reg_info(14, 4, 0); }
+    if nama == "r15d" { return reg_info(15, 4, 0); }
+    if nama == "dl" { return reg_info(2, 1, 0); }
+    if nama == "bl" { return reg_info(3, 1, 0); }
+    if nama == "spl" { return reg_info(4, 1, 0); }
+    if nama == "bpl" { return reg_info(5, 1, 0); }
+    if nama == "sil" { return reg_info(6, 1, 0); }
+    if nama == "dil" { return reg_info(7, 1, 0); }
+    if nama == "ah" { return reg_info(4, 1, 1); }
+    if nama == "ch" { return reg_info(5, 1, 1); }
+    if nama == "dh" { return reg_info(6, 1, 1); }
+    if nama == "bh" { return reg_info(7, 1, 1); }
+    if nama == "ax" { return reg_info(0, 2, 0); }
+    if nama == "cx" { return reg_info(1, 2, 0); }
+    if nama == "dx" { return reg_info(2, 2, 0); }
+    if nama == "bx" { return reg_info(3, 2, 0); }
+    if nama == "sp" { return reg_info(4, 2, 0); }
+    if nama == "bp" { return reg_info(5, 2, 0); }
+    if nama == "si" { return reg_info(6, 2, 0); }
+    if nama == "di" { return reg_info(7, 2, 0); }
+    if nama.starts_with("xmm") {
+        let cs: Vec<char> = chars(nama.clone());
+        if cs.len() == 4 {
+            let n: i64 = parse_i64(to_string(cs[3])).unwrap_or(-1);
+            if n >= 0 && n <= 9 {
+                return reg_info(n, 16, 0);
+            }
+        }
+        if cs.len() == 5 {
+            let teks: String = to_string(cs[3]) + to_string(cs[4]);
+            let n: i64 = parse_i64(teks).unwrap_or(-1);
+            if n >= 10 && n <= 15 {
+                return reg_info(n, 16, 0);
+            }
+        }
+        return RegInfo { code: 0, size: 0, hi: 0, ok: 0 };
+    }
+    if nama.starts_with("r") {
+        // r8b..r15b, r8w..r15w (bentuk d dan polos di atas).
+        let cs: Vec<char> = chars(nama.clone());
+        let n: usize = cs.len();
+        if n >= 3 && (cs[n - 1] == 'b' || cs[n - 1] == 'w') {
+            let mut teks: String = "";
+            let mut i: usize = 1;
+            while i < n - 1 {
+                teks.push_str(to_string(cs[i]));
+                i += 1;
+            }
+            let kode: i64 = parse_i64(teks).unwrap_or(-1);
+            if kode >= 8 && kode <= 15 {
+                if cs[n - 1] == 'b' {
+                    return reg_info(kode, 1, 0);
+                }
+                return reg_info(kode, 2, 0);
+            }
+        }
+    }
+    return RegInfo { code: 0, size: 0, hi: 0, ok: 0 };
+}
+
+fn op_baru() -> Op {
+    return Op {
+        kind: -1, reg: 0, size: 8, hi: 0, imm: 0,
+        base: -1, index: -1, scale: 1, disp: 0,
+        label: "", has_label: 0
+    };
+}
+
+// Urai operand memori: [SIZE PTR] [isi] pada rentang [s, e),
+// kurung siku di posisi bk. Isi: suku-suku dipisah + dan -,
+// mis. rbp-8, rax+rcx*8+16, rip+.Lstr0, rip+stdout@GOTPCREL.
+fn parse_mem(a: &mut Asm, s: i64, e: i64, bk: i64) -> Op {
+    let mut op: Op = op_baru();
+    op.kind = 2;
+    // Ukuran dari huruf pertama prefiks: QWORD/DWORD/WORD/BYTE/
+    // XMMWORD PTR. Tanpa prefiks dianggap 8.
+    let p: i64 = trim_awal(a, s, bk);
+    if p < bk {
+        let c: i64 = a.src[p];
+        if c == 81 {
+            op.size = 8;
+        } else if c == 68 {
+            op.size = 4;
+        } else if c == 87 {
+            op.size = 2;
+        } else if c == 66 {
+            op.size = 1;
+        } else if c == 88 {
+            op.size = 16;
+        }
+    }
+    // Isi di antara kurung siku.
+    let mut isi_s: i64 = bk + 1;
+    let mut isi_e: i64 = e;
+    if isi_e > isi_s && a.src[isi_e - 1] == 93 {
+        isi_e -= 1;
+    }
+    let mut i: i64 = isi_s;
+    let mut sign: i64 = 1;
+    while i <= isi_e {
+        // Satu suku: [i, j) sampai + atau - berikutnya.
+        let mut j: i64 = i;
+        while j < isi_e && a.src[j] != 43 && a.src[j] != 45 {
+            j += 1;
+        }
+        let ts: i64 = trim_awal(a, i, j);
+        let te: i64 = trim_akhir(a, ts, j);
+        if ts < te {
+            if te - ts == 3 && a.src[ts] == 114 && a.src[ts + 1] == 105
+                    && a.src[ts + 2] == 112 {
+                // rip: basis RIP-relative, ditandai label bila ada;
+                // tanpa label berarti disp absolut terhadap rip
+                // (tidak dikeluarkan backend; diperlakukan label
+                // kosong -> relokasi tidak dibuat, disp apa adanya
+                // lewat jalur tanpa basis di modrm_mem).
+                op.base = -2;
+            } else {
+                // Suku berindeks reg*skala?
+                let mut bintang: i64 = -1;
+                let mut k: i64 = ts;
+                while k < te {
+                    if a.src[k] == 42 {
+                        bintang = k;
+                    }
+                    k += 1;
+                }
+                if bintang > ts {
+                    let nama: String = str_dari_bytes(a, ts,
+                        trim_akhir(a, ts, bintang));
+                    let ri: RegInfo = reg_code(nama.clone());
+                    if ri.ok == 1 {
+                        op.index = ri.code;
+                        let skala: i64 = parse_num(a, bintang + 1, te);
+                        if a.num_ok == 1 {
+                            op.scale = skala;
+                        }
+                    } else {
+                        gagal(a, "suku memori tidak dikenal: " + nama);
+                    }
+                } else if is_digit(a.src[ts])
+                        || (a.src[ts] == 45 && ts + 1 < te) {
+                    let v: i64 = parse_num(a, ts, te);
+                    if a.num_ok == 1 {
+                        op.disp += sign * v;
+                    } else {
+                        gagal(a, "disp memori tidak valid");
+                    }
+                } else {
+                    let nama: String = str_dari_bytes(a, ts, te);
+                    let ri: RegInfo = reg_code(nama.clone());
+                    if ri.ok == 1 {
+                        if op.base == -1 && sign > 0 {
+                            op.base = ri.code;
+                        } else if op.index == -1 {
+                            op.index = ri.code;
+                            op.scale = 1;
+                        } else {
+                            gagal(a, "terlalu banyak register memori");
+                        }
+                    } else {
+                        // Label: buang akhiran @PLT, pertahankan
+                        // @GOTPCREL untuk dideteksi modrm_mem.
+                        let mut le: i64 = te;
+                        if bytes_ends(a, ts, te, "@PLT") {
+                            le = te - 4;
+                        }
+                        op.label = str_dari_bytes(a, ts, le);
+                        op.has_label = 1;
+                    }
+                }
+            }
+        }
+        if j >= isi_e {
+            i = isi_e + 1;
+        } else {
+            if a.src[j] == 43 {
+                sign = 1;
+            } else {
+                sign = -1;
+            }
+            i = j + 1;
+        }
+    }
+    if op.base == -2 {
+        op.base = -1;
+    }
+    return op;
+}
+
+// Urai satu operand pada rentang byte [s, e).
+fn parse_operand(a: &mut Asm, s0: i64, e0: i64) -> Op {
+    let s: i64 = trim_awal(a, s0, e0);
+    let e: i64 = trim_akhir(a, s, e0);
+    if s >= e {
+        gagal(a, "operand kosong");
+    }
+    // Memori bila ada kurung siku.
+    let mut i: i64 = s;
+    while i < e {
+        if a.src[i] == 91 {
+            return parse_mem(a, s, e, i);
+        }
+        i += 1;
+    }
+    // Literal char 'x' sebagai immediate.
+    if a.src[s] == 39 && e - s >= 3 && a.src[e - 1] == 39 {
+        let mut op: Op = op_baru();
+        op.kind = 1;
+        if a.src[s + 1] == 92 && e - s >= 4 {
+            let c: i64 = a.src[s + 2];
+            if c == 110 {
+                op.imm = 10;
+            } else if c == 116 {
+                op.imm = 9;
+            } else if c == 114 {
+                op.imm = 13;
+            } else if c == 48 {
+                op.imm = 0;
+            } else {
+                op.imm = c;
+            }
+        } else {
+            op.imm = a.src[s + 1];
+        }
+        return op;
+    }
+    // Bilangan?
+    if is_digit(a.src[s])
+            || ((a.src[s] == 45 || a.src[s] == 43) && s + 1 < e
+                && is_digit(a.src[s + 1])) {
+        let v: i64 = parse_num(a, s, e);
+        if a.num_ok == 1 {
+            let mut op: Op = op_baru();
+            op.kind = 1;
+            op.imm = v;
+            return op;
+        }
+    }
+    // Register atau label.
+    let mut le: i64 = e;
+    if bytes_ends(a, s, e, "@PLT") {
+        le = e - 4;
+    }
+    let nama: String = str_dari_bytes(a, s, le);
+    let ri: RegInfo = reg_code(nama.clone());
+    let mut op: Op = op_baru();
+    if ri.ok == 1 {
+        op.kind = 0;
+        op.reg = ri.code;
+        op.size = ri.size;
+        op.hi = ri.hi;
+    } else {
+        op.kind = 3;
+        op.label = nama;
+        op.has_label = 1;
+    }
+    return op;
+}
+
+// ---------- Simbol dan relokasi ----------
+
+fn define_symbol(a: &mut Asm, nama: String) {
+    let idx: i64 = a.sym_map.get(nama.clone()).unwrap_or(-1);
+    if idx >= 0 {
+        a.sym_sec.set(idx, a.section);
+        a.sym_off.set(idx, offset_cur(a));
+    } else {
+        a.sym_map.insert(nama.clone(), a.sym_count);
+        a.sym_names.push(nama);
+        a.sym_sec.push(a.section);
+        a.sym_off.push(offset_cur(a));
+        a.sym_glob.push(0);
+        a.sym_count += 1;
+    }
+}
+
+fn add_reloc(a: &mut Asm, offset: i64, simbol: String, kind: i64,
+        addend: i64) {
+    a.rel_off.push(offset);
+    a.rel_sym.push(simbol);
+    a.rel_kind.push(kind);
+    a.rel_add.push(addend);
+    a.rel_count += 1;
+}
+
+// ---------- Prefiks REX dan ModRM ----------
+
+// REX: 0x40 + W*8 + R*4 + X*2 + B, ditulis bila perlu.
+fn rex(a: &mut Asm, w: i64, r: i64, x: i64, b: i64) {
+    let mut v: i64 = 64 + w * 8;
+    if r >= 8 {
+        v += 4;
+    }
+    if x >= 8 {
+        v += 2;
+    }
+    if b >= 8 {
+        v += 1;
+    }
+    if v != 64 || w == 1 {
+        emit_text(a, v);
+    }
+}
+
+// Register byte spl/bpl/sil/dil (kode 4-7, bukan hi) butuh
+// prefiks REX apa pun agar tidak terbaca ah/ch/dh/bh.
+fn rex_byte(a: &mut Asm, size: i64, r1: i64, hi1: i64, r2: i64,
+        hi2: i64) {
+    if size != 1 {
+        return;
+    }
+    if hi1 == 1 || hi2 == 1 {
+        // Register byte tinggi tidak boleh digabung register
+        // yang butuh REX (r8b-r15b atau spl-dil).
+        let lain: i64 = if hi1 == 1 { r2 } else { r1 };
+        let lain_hi: i64 = if hi1 == 1 { hi2 } else { hi1 };
+        if lain >= 8 || (lain >= 4 && lain_hi == 0) {
+            gagal(a, "register byte tinggi tidak bisa digabung "
+                + "dengan register ber-REX");
+        }
+        return;
+    }
+    if (r1 >= 4 && r1 < 8) || (r2 >= 4 && r2 < 8) {
+        emit_text(a, 64);
+    }
+}
+
+// Prefiks ukuran operand: 66 untuk 16-bit, lalu REX.
+// w=1 hanya untuk operand 64-bit.
+fn prefix(a: &mut Asm, size: i64, r: i64, x: i64, b: i64) {
+    if size == 2 {
+        emit_text(a, 102);
+    }
+    let w: i64 = if size == 8 { 1 } else { 0 };
+    rex(a, w, r, x, b);
+}
+
+fn modrm_reg(a: &mut Asm, reg: i64, rm: i64) {
+    emit_text(a, 192 + (reg % 8) * 8 + (rm % 8));
+}
+
+// ModRM (+SIB+disp) untuk operand memori, reg adalah field
+// register/opcode-extension. Label -> RIP-relative + relokasi
+// PC32, atau GOTPCREL bila akhiran @GOTPCREL.
+fn modrm_mem(a: &mut Asm, reg: i64, op: &Op) {
+    if op.has_label == 1 {
+        emit_text(a, (reg % 8) * 8 + 5);
+        let off: i64 = a.text_len;
+        emit_text_imm(a, 0, 4);
+        let nama: String = op.label.clone();
+        if nama.contains("@GOTPCREL") {
+            // Buang akhiran 9 karakter "@GOTPCREL".
+            let cs: Vec<char> = chars(nama);
+            let n: usize = cs.len();
+            let mut bersih: String = "";
+            let mut i: usize = 0;
+            while i + 9 < n {
+                bersih.push_str(to_string(cs[i]));
+                i += 1;
+            }
+            add_reloc(a, off, bersih, 9, -4 + op.disp);
+        } else {
+            add_reloc(a, off, nama, 2, -4 + op.disp);
+        }
+        return;
+    }
+    let no_base: bool = op.base == -1;
+    let base: i64 = if no_base { 5 } else { op.base };
+    let need_sib: bool = op.index != -1 || base % 8 == 4 || no_base;
+    let mut disp_size: i64 = 0;
+    if no_base {
+        disp_size = 4;
+    } else if op.disp == 0 && base % 8 != 5 {
+        disp_size = 0;
+    } else if op.disp >= -128 && op.disp <= 127 {
+        disp_size = 1;
+    } else {
+        disp_size = 4;
+    }
+    let mode: i64 = if no_base {
+        0
+    } else if disp_size == 0 {
+        0
+    } else if disp_size == 1 {
+        1
+    } else {
+        2
+    };
+    if need_sib {
+        emit_text(a, mode * 64 + (reg % 8) * 8 + 4);
+        let scale_bits: i64 = if op.scale == 1 {
+            0
+        } else if op.scale == 2 {
+            1
+        } else if op.scale == 4 {
+            2
+        } else {
+            3
+        };
+        let idx: i64 = if op.index == -1 { 4 } else { op.index };
+        emit_text(a, scale_bits * 64 + (idx % 8) * 8 + (base % 8));
+    } else {
+        emit_text(a, mode * 64 + (reg % 8) * 8 + (base % 8));
+    }
+    if disp_size == 1 {
+        emit_text(a, op.disp);
+    } else if disp_size == 4 {
+        emit_text_imm(a, op.disp, 4);
+    }
+}
+
+// Indeks/basis operand memori untuk bit X/B pada REX.
+fn op_index(op: &Op) -> i64 {
+    if op.index == -1 {
+        return 0;
+    }
+    return op.index;
+}
+
+fn op_base(op: &Op) -> i64 {
+    if op.base == -1 {
+        return 0;
+    }
+    return op.base;
+}
+
+// ---------- Encode instruksi ----------
+
+fn cc_code(cc: String) -> i64 {
+    if cc == "o" { return 0; }
+    if cc == "no" { return 1; }
+    if cc == "b" || cc == "c" || cc == "nae" { return 2; }
+    if cc == "ae" || cc == "nb" || cc == "nc" { return 3; }
+    if cc == "e" || cc == "z" { return 4; }
+    if cc == "ne" || cc == "nz" { return 5; }
+    if cc == "be" || cc == "na" { return 6; }
+    if cc == "a" || cc == "nbe" { return 7; }
+    if cc == "s" { return 8; }
+    if cc == "ns" { return 9; }
+    if cc == "p" || cc == "pe" { return 10; }
+    if cc == "np" || cc == "po" { return 11; }
+    if cc == "l" || cc == "nge" { return 12; }
+    if cc == "ge" || cc == "nl" { return 13; }
+    if cc == "le" || cc == "ng" { return 14; }
+    if cc == "g" || cc == "nle" { return 15; }
+    return -1;
+}
+
+// Akhiran mnemonic sesudah n karakter pertama (untuk jcc/setcc).
+fn akhiran(mn: String, n: usize) -> String {
+    let cs: Vec<char> = chars(mn);
+    let mut hasil: String = "";
+    let mut i: usize = n;
+    while i < cs.len() {
+        hasil.push_str(to_string(cs[i]));
+        i += 1;
+    }
+    return hasil;
+}
+
+fn encode_mov(a: &mut Asm, mn: String, o0: &Op, o1: &Op) {
+    let lea: bool = mn == "lea";
+    if o0.kind == 0 && o1.kind == 1 {
+        if lea {
+            gagal(a, "lea dengan immediate tidak didukung");
+        }
+        if o0.size == 8 && (o1.imm < -2147483648 || o1.imm > 2147483647) {
+            rex(a, 1, 0, 0, o0.reg);
+            emit_text(a, 184 + o0.reg % 8);
+            emit_text_imm(a, o1.imm, 8);
+        } else if o0.size == 8 {
+            rex(a, 1, 0, 0, o0.reg);
+            emit_text(a, 199);
+            modrm_reg(a, 0, o0.reg);
+            emit_text_imm(a, o1.imm, 4);
+        } else if o0.size == 4 {
+            rex(a, 0, 0, 0, o0.reg);
+            emit_text(a, 184 + o0.reg % 8);
+            emit_text_imm(a, o1.imm, 4);
+        } else if o0.size == 1 {
+            if o0.hi == 0 && o0.reg >= 4 {
+                emit_text(a, 64 + if o0.reg >= 8 { 1 } else { 0 });
+            }
+            emit_text(a, 176 + o0.reg % 8);
+            emit_text(a, o1.imm);
+        } else {
+            emit_text(a, 102);
+            rex(a, 0, 0, 0, o0.reg);
+            emit_text(a, 184 + o0.reg % 8);
+            emit_text_imm(a, o1.imm, 2);
+        }
+        return;
+    }
+    if o0.kind == 0 && o1.kind == 0 {
+        if lea {
+            gagal(a, "lea register,register tidak didukung");
+        }
+        rex_byte(a, o0.size, o0.reg, o0.hi, o1.reg, o1.hi);
+        prefix(a, o0.size, o1.reg, 0, o0.reg);
+        emit_text(a, if o0.size == 1 { 136 } else { 137 });
+        modrm_reg(a, o1.reg, o0.reg);
+        return;
+    }
+    if o0.kind == 0 && o1.kind == 2 {
+        rex_byte(a, o0.size, o0.reg, o0.hi, 0, 0);
+        prefix(a, o0.size, o0.reg, op_index(o1), op_base(o1));
+        if lea {
+            emit_text(a, 141);
+        } else if o0.size == 1 {
+            emit_text(a, 138);
+        } else {
+            emit_text(a, 139);
+        }
+        modrm_mem(a, o0.reg, o1);
+        return;
+    }
+    if o0.kind == 2 && o1.kind == 0 {
+        if lea {
+            gagal(a, "lea ke memori tidak didukung");
+        }
+        rex_byte(a, o0.size, o1.reg, o1.hi, 0, 0);
+        prefix(a, o0.size, o1.reg, op_index(o0), op_base(o0));
+        emit_text(a, if o0.size == 1 { 136 } else { 137 });
+        modrm_mem(a, o1.reg, o0);
+        return;
+    }
+    if o0.kind == 2 && o1.kind == 1 {
+        if lea {
+            gagal(a, "lea ke memori tidak didukung");
+        }
+        if o0.size == 8 && (o1.imm < -2147483648 || o1.imm > 2147483647) {
+            gagal(a, "immediate 64-bit ke memori tidak bisa dienkode");
+        }
+        prefix(a, o0.size, 0, op_index(o0), op_base(o0));
+        emit_text(a, if o0.size == 1 { 198 } else { 199 });
+        modrm_mem(a, 0, o0);
+        if o0.size == 1 {
+            emit_text(a, o1.imm);
+        } else if o0.size == 2 {
+            emit_text_imm(a, o1.imm, 2);
+        } else {
+            emit_text_imm(a, o1.imm, 4);
+        }
+        return;
+    }
+    gagal(a, "mov/lea tidak didukung");
+}
+
+fn encode_alu(a: &mut Asm, mn: String, o0: &Op, o1: &Op, o2: &Op,
+        n: i64) {
+    if mn == "imul" {
+        if n == 3 {
+            if o0.kind == 0 && o1.kind == 0 && o2.kind == 1 {
+                prefix(a, o0.size, o0.reg, 0, o1.reg);
+                emit_text(a, 105);
+                modrm_reg(a, o0.reg, o1.reg);
+                if o0.size == 2 {
+                    emit_text_imm(a, o2.imm, 2);
+                } else {
+                    emit_text_imm(a, o2.imm, 4);
+                }
+                return;
+            }
+            gagal(a, "imul 3 operand tidak didukung");
+        }
+        if o0.kind == 0 && o1.kind == 0 {
+            prefix(a, o0.size, o0.reg, 0, o1.reg);
+            emit_text(a, 15);
+            emit_text(a, 175);
+            modrm_reg(a, o0.reg, o1.reg);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 2 {
+            prefix(a, o0.size, o0.reg, op_index(o1), op_base(o1));
+            emit_text(a, 15);
+            emit_text(a, 175);
+            modrm_mem(a, o0.reg, o1);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 1 {
+            prefix(a, o0.size, o0.reg, 0, o0.reg);
+            emit_text(a, 105);
+            modrm_reg(a, o0.reg, o0.reg);
+            if o0.size == 2 {
+                emit_text_imm(a, o1.imm, 2);
+            } else {
+                emit_text_imm(a, o1.imm, 4);
+            }
+            return;
+        }
+        gagal(a, "imul tidak didukung");
+    }
+    if mn == "test" {
+        if o0.kind == 0 && o1.kind == 0 {
+            rex_byte(a, o0.size, o0.reg, o0.hi, o1.reg, o1.hi);
+            prefix(a, o0.size, o1.reg, 0, o0.reg);
+            emit_text(a, if o0.size == 1 { 132 } else { 133 });
+            modrm_reg(a, o1.reg, o0.reg);
+            return;
+        }
+        if o0.kind == 2 && o1.kind == 0 {
+            rex_byte(a, o0.size, o1.reg, o1.hi, 0, 0);
+            prefix(a, o0.size, o1.reg, op_index(o0), op_base(o0));
+            emit_text(a, if o0.size == 1 { 132 } else { 133 });
+            modrm_mem(a, o1.reg, o0);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 1 {
+            if o0.size == 1 {
+                rex_byte(a, 1, o0.reg, o0.hi, 0, 0);
+                rex(a, 0, 0, 0, o0.reg);
+                emit_text(a, 246);
+                modrm_reg(a, 0, o0.reg);
+                emit_text(a, o1.imm);
+            } else {
+                prefix(a, o0.size, 0, 0, o0.reg);
+                emit_text(a, 247);
+                modrm_reg(a, 0, o0.reg);
+                if o0.size == 2 {
+                    emit_text_imm(a, o1.imm, 2);
+                } else {
+                    emit_text_imm(a, o1.imm, 4);
+                }
+            }
+            return;
+        }
+        if o0.kind == 2 && o1.kind == 1 {
+            prefix(a, o0.size, 0, op_index(o0), op_base(o0));
+            emit_text(a, if o0.size == 1 { 246 } else { 247 });
+            modrm_mem(a, 0, o0);
+            if o0.size == 1 {
+                emit_text(a, o1.imm);
+            } else if o0.size == 2 {
+                emit_text_imm(a, o1.imm, 2);
+            } else {
+                emit_text_imm(a, o1.imm, 4);
+            }
+            return;
+        }
+        gagal(a, "test tidak didukung");
+    }
+    let ext: i64 = if mn == "add" {
+        0
+    } else if mn == "or" {
+        1
+    } else if mn == "adc" {
+        2
+    } else if mn == "sbb" {
+        3
+    } else if mn == "and" {
+        4
+    } else if mn == "sub" {
+        5
+    } else if mn == "xor" {
+        6
+    } else {
+        7
+    };
+    if o0.kind == 0 && o1.kind == 1 {
+        if o0.size == 1 {
+            rex_byte(a, 1, o0.reg, o0.hi, 0, 0);
+            rex(a, 0, 0, 0, o0.reg);
+            emit_text(a, 128);
+            modrm_reg(a, ext, o0.reg);
+            emit_text(a, o1.imm);
+        } else {
+            prefix(a, o0.size, 0, 0, o0.reg);
+            emit_text(a, 129);
+            modrm_reg(a, ext, o0.reg);
+            if o0.size == 2 {
+                emit_text_imm(a, o1.imm, 2);
+            } else {
+                emit_text_imm(a, o1.imm, 4);
+            }
+        }
+        return;
+    }
+    if o0.kind == 0 && o1.kind == 0 {
+        rex_byte(a, o0.size, o0.reg, o0.hi, o1.reg, o1.hi);
+        prefix(a, o0.size, o1.reg, 0, o0.reg);
+        emit_text(a, ext * 8 + if o0.size == 1 { 0 } else { 1 });
+        modrm_reg(a, o1.reg, o0.reg);
+        return;
+    }
+    if o0.kind == 0 && o1.kind == 2 {
+        rex_byte(a, o0.size, o0.reg, o0.hi, 0, 0);
+        prefix(a, o0.size, o0.reg, op_index(o1), op_base(o1));
+        emit_text(a, ext * 8 + if o0.size == 1 { 2 } else { 3 });
+        modrm_mem(a, o0.reg, o1);
+        return;
+    }
+    if o0.kind == 2 && o1.kind == 0 {
+        rex_byte(a, o0.size, o1.reg, o1.hi, 0, 0);
+        prefix(a, o0.size, o1.reg, op_index(o0), op_base(o0));
+        emit_text(a, ext * 8 + if o0.size == 1 { 0 } else { 1 });
+        modrm_mem(a, o1.reg, o0);
+        return;
+    }
+    if o0.kind == 2 && o1.kind == 1 {
+        prefix(a, o0.size, 0, op_index(o0), op_base(o0));
+        emit_text(a, if o0.size == 1 { 128 } else { 129 });
+        modrm_mem(a, ext, o0);
+        if o0.size == 1 {
+            emit_text(a, o1.imm);
+        } else if o0.size == 2 {
+            emit_text_imm(a, o1.imm, 2);
+        } else {
+            emit_text_imm(a, o1.imm, 4);
+        }
+        return;
+    }
+    gagal(a, "instruksi ALU tidak didukung: " + mn);
+}
+
+// SSE skalar: movsd/addsd/.../comisd/ucomisd/xorpd dan varian ss.
+fn encode_sse(a: &mut Asm, mn: String, o0: &Op, o1: &Op) {
+    let mut prefiks: i64 = 242;
+    let mut opcode: i64 = 0;
+    if mn == "movsd" {
+        opcode = 16;
+    } else if mn == "movss" {
+        prefiks = 243;
+        opcode = 16;
+    } else if mn == "addsd" {
+        opcode = 88;
+    } else if mn == "addss" {
+        prefiks = 243;
+        opcode = 88;
+    } else if mn == "subsd" {
+        opcode = 92;
+    } else if mn == "subss" {
+        prefiks = 243;
+        opcode = 92;
+    } else if mn == "mulsd" {
+        opcode = 89;
+    } else if mn == "mulss" {
+        prefiks = 243;
+        opcode = 89;
+    } else if mn == "divsd" {
+        opcode = 94;
+    } else if mn == "divss" {
+        prefiks = 243;
+        opcode = 94;
+    } else if mn == "comisd" {
+        prefiks = 102;
+        opcode = 47;
+    } else if mn == "comiss" {
+        prefiks = 0;
+        opcode = 47;
+    } else if mn == "ucomisd" {
+        prefiks = 102;
+        opcode = 46;
+    } else if mn == "ucomiss" {
+        prefiks = 0;
+        opcode = 46;
+    } else if mn == "xorpd" {
+        prefiks = 102;
+        opcode = 87;
+    } else if mn == "xorps" {
+        prefiks = 0;
+        opcode = 87;
+    } else if mn == "andpd" {
+        prefiks = 102;
+        opcode = 84;
+    } else if mn == "andps" {
+        prefiks = 0;
+        opcode = 84;
+    } else if mn == "orpd" {
+        prefiks = 102;
+        opcode = 86;
+    } else if mn == "orps" {
+        prefiks = 0;
+        opcode = 86;
+    } else {
+        gagal(a, "instruksi SSE tidak didukung: " + mn.clone());
+    }
+    if prefiks != 0 {
+        emit_text(a, prefiks);
+    }
+    if o0.kind == 0 && o0.size == 16 && o1.kind == 0 && o1.size == 16 {
+        rex(a, 0, o0.reg, 0, o1.reg);
+        emit_text(a, 15);
+        emit_text(a, opcode);
+        modrm_reg(a, o0.reg, o1.reg);
+        return;
+    }
+    if o0.kind == 0 && o0.size == 16 && o1.kind == 2 {
+        rex(a, 0, o0.reg, op_index(o1), op_base(o1));
+        emit_text(a, 15);
+        emit_text(a, opcode);
+        modrm_mem(a, o0.reg, o1);
+        return;
+    }
+    if o0.kind == 2 && o1.kind == 0 && o1.size == 16
+            && (mn == "movsd" || mn == "movss") {
+        rex(a, 0, o1.reg, op_index(o0), op_base(o0));
+        emit_text(a, 15);
+        emit_text(a, 17);
+        modrm_mem(a, o1.reg, o0);
+        return;
+    }
+    gagal(a, "operand SSE tidak didukung: " + mn.clone());
+}
+
+fn encode(a: &mut Asm, mn: String, o0: &Op, o1: &Op, o2: &Op, n: i64) {
+    if mn == "ret" {
+        if n == 1 && o0.kind == 1 {
+            emit_text(a, 194);
+            emit_text_imm(a, o0.imm, 2);
+        } else {
+            emit_text(a, 195);
+        }
+        return;
+    }
+    if mn == "leave" {
+        emit_text(a, 201);
+        return;
+    }
+    if mn == "cqo" {
+        emit_text(a, 72);
+        emit_text(a, 153);
+        return;
+    }
+    if mn == "cdq" {
+        emit_text(a, 153);
+        return;
+    }
+    if mn == "cltq" || mn == "cdqe" {
+        emit_text(a, 72);
+        emit_text(a, 152);
+        return;
+    }
+    if mn == "nop" {
+        emit_text(a, 144);
+        return;
+    }
+    if mn == "int3" {
+        emit_text(a, 204);
+        return;
+    }
+    if mn == "syscall" {
+        emit_text(a, 15);
+        emit_text(a, 5);
+        return;
+    }
+    if mn == "push" {
+        if o0.kind == 0 {
+            rex(a, 0, 0, 0, o0.reg);
+            emit_text(a, 80 + o0.reg % 8);
+        } else if o0.kind == 1 {
+            emit_text(a, 104);
+            emit_text_imm(a, o0.imm, 4);
+        } else if o0.kind == 2 {
+            rex(a, 0, 0, op_index(o0), op_base(o0));
+            emit_text(a, 255);
+            modrm_mem(a, 6, o0);
+        } else {
+            gagal(a, "push tidak didukung");
+        }
+        return;
+    }
+    if mn == "pop" {
+        if o0.kind == 0 {
+            rex(a, 0, 0, 0, o0.reg);
+            emit_text(a, 88 + o0.reg % 8);
+        } else if o0.kind == 2 {
+            rex(a, 0, 0, op_index(o0), op_base(o0));
+            emit_text(a, 143);
+            modrm_mem(a, 0, o0);
+        } else {
+            gagal(a, "pop tidak didukung");
+        }
+        return;
+    }
+    if mn == "call" || mn == "jmp" {
+        if o0.kind == 3 {
+            emit_text(a, if mn == "call" { 232 } else { 233 });
+            let off: i64 = a.text_len;
+            emit_text_imm(a, 0, 4);
+            add_reloc(a, off, o0.label.clone(), 4, -4);
+        } else if o0.kind == 0 {
+            rex(a, 0, 0, 0, o0.reg);
+            emit_text(a, 255);
+            modrm_reg(a, if mn == "call" { 2 } else { 4 }, o0.reg);
+        } else if o0.kind == 2 {
+            rex(a, 0, 0, op_index(o0), op_base(o0));
+            emit_text(a, 255);
+            modrm_mem(a, if mn == "call" { 2 } else { 4 }, o0);
+        } else {
+            gagal(a, mn + " tidak didukung");
+        }
+        return;
+    }
+    if mn.starts_with("j") && ulen(mn.len()) > 1 {
+        let cc: i64 = cc_code(akhiran(mn.clone(), 1));
+        if cc >= 0 {
+            if o0.kind != 3 {
+                gagal(a, "lompatan bersyarat butuh label");
+            }
+            emit_text(a, 15);
+            emit_text(a, 128 + cc);
+            let off: i64 = a.text_len;
+            emit_text_imm(a, 0, 4);
+            add_reloc(a, off, o0.label.clone(), 2, -4);
+            return;
+        }
+    }
+    if mn.starts_with("set") && ulen(mn.len()) > 3 {
+        let cc: i64 = cc_code(akhiran(mn.clone(), 3));
+        if cc >= 0 {
+            if o0.kind == 0 {
+                rex_byte(a, 1, o0.reg, o0.hi, 0, 0);
+                rex(a, 0, 0, 0, o0.reg);
+                emit_text(a, 15);
+                emit_text(a, 144 + cc);
+                modrm_reg(a, 0, o0.reg);
+            } else if o0.kind == 2 {
+                rex(a, 0, 0, op_index(o0), op_base(o0));
+                emit_text(a, 15);
+                emit_text(a, 144 + cc);
+                modrm_mem(a, 0, o0);
+            } else {
+                gagal(a, "setcc tidak didukung");
+            }
+            return;
+        }
+    }
+    if mn.starts_with("cmov") && ulen(mn.len()) > 4 {
+        let cc: i64 = cc_code(akhiran(mn.clone(), 4));
+        if cc >= 0 {
+            if o0.kind == 0 && o1.kind == 0 {
+                prefix(a, o0.size, o0.reg, 0, o1.reg);
+                emit_text(a, 15);
+                emit_text(a, 64 + cc);
+                modrm_reg(a, o0.reg, o1.reg);
+            } else if o0.kind == 0 && o1.kind == 2 {
+                prefix(a, o0.size, o0.reg, op_index(o1), op_base(o1));
+                emit_text(a, 15);
+                emit_text(a, 64 + cc);
+                modrm_mem(a, o0.reg, o1);
+            } else {
+                gagal(a, "cmovcc tidak didukung");
+            }
+            return;
+        }
+    }
+    if mn == "mov" || mn == "lea" {
+        encode_mov(a, mn, o0, o1);
+        return;
+    }
+    if mn == "movzx" || mn == "movsx" || mn == "movsxd" {
+        if o0.kind != 0 {
+            gagal(a, mn + " butuh register tujuan");
+        }
+        let mut opcode: i64 = 0;
+        if mn == "movsxd" {
+            opcode = 99;
+        }
+        if o1.kind == 0 {
+            if mn == "movsx" {
+                opcode = if o1.size == 1 { 190 } else { 191 };
+            } else if mn == "movzx" {
+                opcode = if o1.size == 1 { 182 } else { 183 };
+            }
+            rex_byte(a, o1.size, o1.reg, o1.hi, 0, 0);
+            prefix(a, o0.size, o0.reg, 0, o1.reg);
+            if mn != "movsxd" {
+                emit_text(a, 15);
+            }
+            emit_text(a, opcode);
+            modrm_reg(a, o0.reg, o1.reg);
+            return;
+        }
+        if o1.kind == 2 {
+            if mn == "movsx" {
+                opcode = if o1.size == 1 { 190 } else { 191 };
+            } else if mn == "movzx" {
+                opcode = if o1.size == 1 { 182 } else { 183 };
+            }
+            prefix(a, o0.size, o0.reg, op_index(o1), op_base(o1));
+            if mn != "movsxd" {
+                emit_text(a, 15);
+            }
+            emit_text(a, opcode);
+            modrm_mem(a, o0.reg, o1);
+            return;
+        }
+        gagal(a, mn + " tidak didukung");
+    }
+    if mn == "movsd" || mn == "movss" || mn == "addsd" || mn == "addss"
+            || mn == "subsd" || mn == "subss" || mn == "mulsd"
+            || mn == "mulss" || mn == "divsd" || mn == "divss"
+            || mn == "comisd" || mn == "comiss" || mn == "ucomisd"
+            || mn == "ucomiss" || mn == "xorpd" || mn == "xorps"
+            || mn == "andpd" || mn == "andps" || mn == "orpd"
+            || mn == "orps" {
+        encode_sse(a, mn, o0, o1);
+        return;
+    }
+    if mn == "movq" {
+        if o0.kind == 0 && o0.size == 16 && o1.kind == 0 {
+            emit_text(a, 102);
+            rex(a, 1, o0.reg, 0, o1.reg);
+            emit_text(a, 15);
+            emit_text(a, 110);
+            modrm_reg(a, o0.reg, o1.reg);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 0 && o1.size == 16 {
+            emit_text(a, 102);
+            rex(a, 1, o1.reg, 0, o0.reg);
+            emit_text(a, 15);
+            emit_text(a, 126);
+            modrm_reg(a, o1.reg, o0.reg);
+            return;
+        }
+        if o0.kind == 0 && o0.size == 16 && o1.kind == 2 {
+            emit_text(a, 102);
+            rex(a, 1, o0.reg, op_index(o1), op_base(o1));
+            emit_text(a, 15);
+            emit_text(a, 110);
+            modrm_mem(a, o0.reg, o1);
+            return;
+        }
+        if o0.kind == 2 && o1.kind == 0 && o1.size == 16 {
+            emit_text(a, 102);
+            rex(a, 1, o1.reg, op_index(o0), op_base(o0));
+            emit_text(a, 15);
+            emit_text(a, 126);
+            modrm_mem(a, o1.reg, o0);
+            return;
+        }
+        gagal(a, "movq tidak didukung");
+    }
+    if mn == "movd" {
+        if o0.kind == 0 && o0.size == 16 && o1.kind == 0 {
+            emit_text(a, 102);
+            rex(a, 0, o0.reg, 0, o1.reg);
+            emit_text(a, 15);
+            emit_text(a, 110);
+            modrm_reg(a, o0.reg, o1.reg);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 0 && o1.size == 16 {
+            emit_text(a, 102);
+            rex(a, 0, o1.reg, 0, o0.reg);
+            emit_text(a, 15);
+            emit_text(a, 126);
+            modrm_reg(a, o1.reg, o0.reg);
+            return;
+        }
+        gagal(a, "movd tidak didukung");
+    }
+    if mn == "cvtsd2ss" || mn == "cvtss2sd" {
+        emit_text(a, if mn == "cvtsd2ss" { 242 } else { 243 });
+        if o0.kind == 0 && o1.kind == 0 {
+            rex(a, 0, o0.reg, 0, o1.reg);
+            emit_text(a, 15);
+            emit_text(a, 90);
+            modrm_reg(a, o0.reg, o1.reg);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 2 {
+            rex(a, 0, o0.reg, op_index(o1), op_base(o1));
+            emit_text(a, 15);
+            emit_text(a, 90);
+            modrm_mem(a, o0.reg, o1);
+            return;
+        }
+        gagal(a, mn + " tidak didukung");
+    }
+    if mn == "cvtsi2sd" || mn == "cvtsi2ss" {
+        emit_text(a, if mn == "cvtsi2sd" { 242 } else { 243 });
+        if o0.kind == 0 && o1.kind == 0 {
+            rex(a, if o1.size == 8 { 1 } else { 0 }, o0.reg, 0, o1.reg);
+            emit_text(a, 15);
+            emit_text(a, 42);
+            modrm_reg(a, o0.reg, o1.reg);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 2 {
+            rex(a, if o1.size == 8 { 1 } else { 0 }, o0.reg,
+                op_index(o1), op_base(o1));
+            emit_text(a, 15);
+            emit_text(a, 42);
+            modrm_mem(a, o0.reg, o1);
+            return;
+        }
+        gagal(a, mn + " tidak didukung");
+    }
+    if mn == "cvttsd2si" || mn == "cvttss2si" || mn == "cvtsd2si"
+            || mn == "cvtss2si" {
+        let sd: bool = mn == "cvttsd2si" || mn == "cvtsd2si";
+        emit_text(a, if sd { 242 } else { 243 });
+        let opcode: i64 = if mn.starts_with("cvtt") { 44 } else { 45 };
+        if o0.kind == 0 && o1.kind == 0 {
+            rex(a, if o0.size == 8 { 1 } else { 0 }, o0.reg, 0, o1.reg);
+            emit_text(a, 15);
+            emit_text(a, opcode);
+            modrm_reg(a, o0.reg, o1.reg);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 2 {
+            rex(a, if o0.size == 8 { 1 } else { 0 }, o0.reg,
+                op_index(o1), op_base(o1));
+            emit_text(a, 15);
+            emit_text(a, opcode);
+            modrm_mem(a, o0.reg, o1);
+            return;
+        }
+        gagal(a, mn + " tidak didukung");
+    }
+    if mn == "add" || mn == "sub" || mn == "and" || mn == "or"
+            || mn == "xor" || mn == "cmp" || mn == "adc" || mn == "sbb"
+            || mn == "test" || mn == "imul" {
+        encode_alu(a, mn, o0, o1, o2, n);
+        return;
+    }
+    if mn == "shl" || mn == "shr" || mn == "sar" || mn == "rol"
+            || mn == "ror" {
+        let ext: i64 = if mn == "shl" {
+            4
+        } else if mn == "shr" {
+            5
+        } else if mn == "sar" {
+            7
+        } else if mn == "rol" {
+            0
+        } else {
+            1
+        };
+        if o1.kind == 1 {
+            if o0.kind == 0 {
+                rex_byte(a, o0.size, o0.reg, o0.hi, 0, 0);
+                prefix(a, o0.size, 0, 0, o0.reg);
+                emit_text(a, if o0.size == 1 { 192 } else { 193 });
+                modrm_reg(a, ext, o0.reg);
+                emit_text(a, o1.imm);
+                return;
+            }
+            if o0.kind == 2 {
+                prefix(a, o0.size, 0, op_index(o0), op_base(o0));
+                emit_text(a, if o0.size == 1 { 192 } else { 193 });
+                modrm_mem(a, ext, o0);
+                emit_text(a, o1.imm);
+                return;
+            }
+        }
+        if o1.kind == 0 && o1.reg == 1 && o1.size == 1 {
+            if o0.kind == 0 {
+                rex_byte(a, o0.size, o0.reg, o0.hi, 0, 0);
+                prefix(a, o0.size, 0, 0, o0.reg);
+                emit_text(a, if o0.size == 1 { 210 } else { 211 });
+                modrm_reg(a, ext, o0.reg);
+                return;
+            }
+            if o0.kind == 2 {
+                prefix(a, o0.size, 0, op_index(o0), op_base(o0));
+                emit_text(a, if o0.size == 1 { 210 } else { 211 });
+                modrm_mem(a, ext, o0);
+                return;
+            }
+        }
+        gagal(a, mn + " tidak didukung");
+    }
+    if mn == "xchg" {
+        if o0.kind == 0 && o1.kind == 0 {
+            rex_byte(a, o0.size, o0.reg, o0.hi, o1.reg, o1.hi);
+            prefix(a, o0.size, o1.reg, 0, o0.reg);
+            emit_text(a, if o0.size == 1 { 134 } else { 135 });
+            modrm_reg(a, o1.reg, o0.reg);
+            return;
+        }
+        if o0.kind == 2 && o1.kind == 0 {
+            rex_byte(a, o0.size, o1.reg, o1.hi, 0, 0);
+            prefix(a, o0.size, o1.reg, op_index(o0), op_base(o0));
+            emit_text(a, if o0.size == 1 { 134 } else { 135 });
+            modrm_mem(a, o1.reg, o0);
+            return;
+        }
+        if o0.kind == 0 && o1.kind == 2 {
+            rex_byte(a, o0.size, o0.reg, o0.hi, 0, 0);
+            prefix(a, o0.size, o0.reg, op_index(o1), op_base(o1));
+            emit_text(a, if o0.size == 1 { 134 } else { 135 });
+            modrm_mem(a, o0.reg, o1);
+            return;
+        }
+        gagal(a, "xchg tidak didukung");
+    }
+    if mn == "neg" || mn == "not" || mn == "div" || mn == "idiv"
+            || mn == "mul" || mn == "inc" || mn == "dec" {
+        let ext: i64 = if mn == "neg" {
+            3
+        } else if mn == "not" {
+            2
+        } else if mn == "div" {
+            6
+        } else if mn == "idiv" {
+            7
+        } else if mn == "mul" {
+            4
+        } else if mn == "inc" {
+            0
+        } else {
+            1
+        };
+        let grup_ff: bool = mn == "inc" || mn == "dec";
+        if o0.kind == 0 {
+            rex_byte(a, o0.size, o0.reg, o0.hi, 0, 0);
+            prefix(a, o0.size, 0, 0, o0.reg);
+            if grup_ff {
+                emit_text(a, if o0.size == 1 { 254 } else { 255 });
+            } else {
+                emit_text(a, if o0.size == 1 { 246 } else { 247 });
+            }
+            modrm_reg(a, ext, o0.reg);
+            return;
+        }
+        if o0.kind == 2 {
+            prefix(a, o0.size, 0, op_index(o0), op_base(o0));
+            if grup_ff {
+                emit_text(a, if o0.size == 1 { 254 } else { 255 });
+            } else {
+                emit_text(a, if o0.size == 1 { 246 } else { 247 });
+            }
+            modrm_mem(a, ext, o0);
+            return;
+        }
+        gagal(a, mn + " tidak didukung");
+    }
+    gagal(a, "instruksi tidak didukung assembler DZECK: " + mn);
+}
+
+// ---------- Bit pattern IEEE754 untuk .double/.float ----------
+
+// floor(x) sebagai i64; hanya untuk |x| jauh di bawah 2^62,
+// atau x NaN/tak-hingga yang menghasilkan INT64_MIN di x86-64.
+fn f_floor(x: f64) -> i64 {
+    return llrint(floor(x));
+}
+
+// Apakah v > 0 (v tak negatif, boleh tak hingga)?
+fn f_positif(v: f64) -> bool {
+    let mut y: f64 = v;
+    let mut i: i64 = 0;
+    while i < 1200 {
+        if f_floor(y) != 0 {
+            return true;
+        }
+        y = y * 2.0;
+        i += 1;
+    }
+    return false;
+}
+
+// Mantissa 52 bit dari pecahan m-1 (m di [1,2)) secara eksak:
+// perkalian 2 dan pengurangan 1 tidak menimbulkan galat, dan
+// parse_f64 sudah membulatkan ke f64 terdekat, jadi bit yang
+// diekstrak adalah bit f64 yang sebenarnya.
+fn mantissa52(m: f64) -> i64 {
+    let mut frac: f64 = m - 1.0;
+    let mut mant: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 52 {
+        frac = frac * 2.0;
+        let bit: i64 = f_floor(frac);
+        mant = mant * 2 + bit;
+        if bit == 1 {
+            frac = frac - 1.0;
+        }
+        i += 1;
+    }
+    return mant;
+}
+
+// Normalisasi ax = m * 2^e dengan m di [1,2), ax > 0 hingga.
+// f_normal mengembalikan m, f_eksponen mengembalikan e; keduanya
+// mengulang loop yang sama (jarang dipanggil, hanya .double).
+fn f_normal(ax: f64) -> f64 {
+    let mut m: f64 = ax;
+    while f_floor(m / 2.0) != 0 {
+        m = m / 2.0;
+    }
+    while f_floor(m) == 0 {
+        m = m * 2.0;
+    }
+    return m;
+}
+
+fn f_eksponen(ax: f64) -> i64 {
+    let mut m: f64 = ax;
+    let mut e: i64 = 0;
+    while f_floor(m / 2.0) != 0 {
+        m = m / 2.0;
+        e += 1;
+    }
+    while f_floor(m) == 0 {
+        m = m * 2.0;
+        e -= 1;
+    }
+    return e;
+}
+
+// Bit f64 dari nilai hasil parse_f64. nan_teks menandai literal
+// "nan" (satu-satunya jalan parse_f64 menghasilkan NaN);
+// tak-hingga dideteksi dari x - x yang menjadi NaN.
+fn double_bits(x: f64, nan_teks: bool) -> i64 {
+    let tanda_bit: i64 = 0 - 9223372036854775807 - 1;
+    if nan_teks {
+        return 9221120237041090560;
+    }
+    let mut tanda: i64 = 0;
+    if llrint(copysign(1.0, x)) < 0 {
+        tanda = 1;
+    }
+    if f_floor(x - x) != 0 {
+        let bits: i64 = 2047 * 4503599627370496;
+        if tanda == 1 {
+            return bits + tanda_bit;
+        }
+        return bits;
+    }
+    let ax: f64 = fabs(x);
+    if !f_positif(ax) {
+        if tanda == 1 {
+            return tanda_bit;
+        }
+        return 0;
+    }
+    let e: i64 = f_eksponen(ax);
+    let mut bits: i64 = 0;
+    if e >= -1022 {
+        bits = (e + 1023) * 4503599627370496 + mantissa52(f_normal(ax));
+    } else {
+        // Subnormal: nilai = mantissa * 2^-1074. Skalakan naik
+        // dengan penggandaan eksak lalu ekstrak bit bulatnya.
+        let mut y: f64 = ax;
+        let mut i: i64 = 0;
+        while i < 1074 {
+            y = y * 2.0;
+            i += 1;
+        }
+        let mut mant: i64 = 0;
+        let mut p: f64 = 2251799813685248.0;
+        let mut j: i64 = 0;
+        while j < 52 {
+            let bit: i64 = f_floor(y / p);
+            mant = mant * 2 + bit;
+            if bit == 1 {
+                y = y - p;
+            }
+            p = p / 2.0;
+            j += 1;
+        }
+        bits = mant;
+    }
+    if tanda == 1 {
+        return bits + tanda_bit;
+    }
+    return bits;
+}
+
+// Pembulatan sisa pecahan ulp frac di [0,1) ke terdekat,
+// seri ke genap: naik bila frac > 0.5, atau frac == 0.5 dan
+// mantissa ganjil.
+fn f_bulat_naik(frac: f64, mant: i64) -> bool {
+    let dua: f64 = frac * 2.0;
+    let guard: i64 = f_floor(dua);
+    if guard == 0 {
+        return false;
+    }
+    let sisa: f64 = dua - 1.0;
+    if f_positif(sisa) {
+        return true;
+    }
+    return mant % 2 == 1;
+}
+
+// Bit f32 (dikembalikan sebagai i64 0..2^32) dengan pembulatan
+// ke terdekat, seri ke genap. Masukan lewat parse_f64, jadi
+// pembulatan ganda desimal->f64->f32 mungkin pada kasus langka.
+fn float_bits(x: f64, nan_teks: bool) -> i64 {
+    if nan_teks {
+        return 2143289344;
+    }
+    let mut tanda: i64 = 0;
+    if llrint(copysign(1.0, x)) < 0 {
+        tanda = 1;
+    }
+    if f_floor(x - x) != 0 {
+        return tanda * 2147483648 + 255 * 8388608;
+    }
+    let ax: f64 = fabs(x);
+    if !f_positif(ax) {
+        return tanda * 2147483648;
+    }
+    let e0: i64 = f_eksponen(ax);
+    if e0 > 127 {
+        return tanda * 2147483648 + 255 * 8388608;
+    }
+    if e0 >= -126 {
+        let mut e: i64 = e0;
+        let mut frac: f64 = f_normal(ax) - 1.0;
+        let mut mant: i64 = 0;
+        let mut i: i64 = 0;
+        while i < 23 {
+            frac = frac * 2.0;
+            let bit: i64 = f_floor(frac);
+            mant = mant * 2 + bit;
+            if bit == 1 {
+                frac = frac - 1.0;
+            }
+            i += 1;
+        }
+        if f_bulat_naik(frac, mant) {
+            mant += 1;
+            if mant >= 8388608 {
+                mant = 0;
+                e += 1;
+                if e > 127 {
+                    return tanda * 2147483648 + 255 * 8388608;
+                }
+            }
+        }
+        return tanda * 2147483648 + (e + 127) * 8388608 + mant;
+    }
+    // Subnormal f32: nilai = mantissa * 2^-149.
+    let mut y: f64 = ax;
+    let mut i: i64 = 0;
+    while i < 149 {
+        y = y * 2.0;
+        i += 1;
+    }
+    let mut mant: i64 = 0;
+    let mut p: f64 = 4194304.0;
+    let mut j: i64 = 0;
+    while j < 23 {
+        let bit: i64 = f_floor(y / p);
+        mant = mant * 2 + bit;
+        if bit == 1 {
+            y = y - p;
+        }
+        p = p / 2.0;
+        j += 1;
+    }
+    // y kini sisa di [0,1) satuan ulp mantissa f32.
+    if f_bulat_naik(y, mant) {
+        mant += 1;
+    }
+    return tanda * 2147483648 + mant;
+}
+
+// ---------- Direktif ----------
+
+// Daftar bilangan dipisah koma pada [s, e), masing-masing
+// ditulis nbyte byte ke section aktif. Untuk .byte/.word/
+// .long/.quad dan sejenisnya.
+fn directive_numbers(a: &mut Asm, s: i64, e: i64, nbyte: i64,
+        nama: String) {
+    let mut i: i64 = s;
+    while i <= e {
+        let mut j: i64 = i;
+        while j < e && a.src[j] != 44 {
+            j += 1;
+        }
+        let ts: i64 = trim_awal(a, i, j);
+        let te: i64 = trim_akhir(a, ts, j);
+        if ts < te {
+            if a.src[ts] == 39 && te - ts >= 3 {
+                // Literal char, mis. .byte 'a'.
+                let op: Op = parse_operand(a, ts, te);
+                emit_cur_imm(a, op.imm, nbyte);
+            } else {
+                let v: i64 = parse_num(a, ts, te);
+                if a.num_ok != 1 {
+                    gagal(a, nama + " butuh bilangan, bukan label: "
+                        + str_dari_bytes(a, ts, te));
+                }
+                emit_cur_imm(a, v, nbyte);
+            }
+        }
+        i = j + 1;
+    }
+}
+
+// .asciz/.string (dengan NUL) dan .ascii (tanpa NUL): salin
+// byte mentah isi string, urai escape \n \t \r \0 \\ \" \'
+// serta oktal \ooo dan heksadesimal \xhh ala GNU as.
+fn directive_string(a: &mut Asm, s: i64, e: i64, dengan_nul: bool) {
+    let mut i: i64 = s;
+    let mut ada: bool = false;
+    while i < e {
+        if a.src[i] != 34 {
+            i += 1;
+            continue;
+        }
+        ada = true;
+        i += 1;
+        let mut tutup: bool = false;
+        while i < e {
+            let b: i64 = a.src[i];
+            if b == 34 {
+                tutup = true;
+                i += 1;
+                break;
+            }
+            if b == 92 && i + 1 < e {
+                let c: i64 = a.src[i + 1];
+                if c == 110 {
+                    emit_cur(a, 10);
+                    i += 2;
+                } else if c == 116 {
+                    emit_cur(a, 9);
+                    i += 2;
+                } else if c == 114 {
+                    emit_cur(a, 13);
+                    i += 2;
+                } else if c >= 48 && c <= 55 {
+                    // Oktal sampai 3 digit (termasuk \0).
+                    let mut v: i64 = 0;
+                    let mut k: i64 = 0;
+                    while k < 3 && i + 1 + k < e
+                            && a.src[i + 1 + k] >= 48
+                            && a.src[i + 1 + k] <= 55 {
+                        v = v * 8 + (a.src[i + 1 + k] - 48);
+                        k += 1;
+                    }
+                    emit_cur(a, v);
+                    i += 1 + k;
+                } else if c == 120 {
+                    // \xhh...
+                    let mut v: i64 = 0;
+                    let mut k: i64 = 0;
+                    while i + 2 + k < e
+                            && digit_val(a.src[i + 2 + k]) >= 0 {
+                        v = v * 16 + digit_val(a.src[i + 2 + k]);
+                        k += 1;
+                    }
+                    if k == 0 {
+                        emit_cur(a, 120);
+                        i += 2;
+                    } else {
+                        emit_cur(a, v);
+                        i += 2 + k;
+                    }
+                } else {
+                    emit_cur(a, c);
+                    i += 2;
+                }
+            } else {
+                emit_cur(a, b);
+                i += 1;
+            }
+        }
+        if !tutup {
+            gagal(a, "string direktif tidak ditutup tanda kutip");
+        }
+        if dengan_nul {
+            emit_cur(a, 0);
+        }
+    }
+    if !ada {
+        gagal(a, "direktif string tanpa tanda kutip");
+    }
+}
+
+// .double/.float: daftar literal desimal dipisah koma.
+fn directive_float(a: &mut Asm, s: i64, e: i64, ganda: bool) {
+    let mut i: i64 = s;
+    while i <= e {
+        let mut j: i64 = i;
+        while j < e && a.src[j] != 44 {
+            j += 1;
+        }
+        let ts: i64 = trim_awal(a, i, j);
+        let te: i64 = trim_akhir(a, ts, j);
+        if ts < te {
+            let teks: String = str_dari_bytes(a, ts, te);
+            let nan_teks: bool = teks.contains("nan")
+                || teks.contains("NaN") || teks.contains("NAN");
+            let nilai_opt: Option<f64> = parse_f64(teks.clone());
+            if nilai_opt.is_none() {
+                gagal(a, "literal float tidak valid: " + teks);
+            }
+            let nilai: f64 = nilai_opt.unwrap_or(0.0);
+            if ganda {
+                emit_cur_imm(a, double_bits(nilai, nan_teks), 8);
+            } else {
+                emit_cur_imm(a, float_bits(nilai, nan_teks), 4);
+            }
+        }
+        i = j + 1;
+    }
+}
+
+fn directive(a: &mut Asm, s: i64, e: i64) {
+    // Nama direktif sampai spasi/tab pertama.
+    let mut i: i64 = s;
+    while i < e && !is_space(a.src[i]) {
+        i += 1;
+    }
+    let nama: String = str_dari_bytes(a, s, i);
+    let arg_s: i64 = trim_awal(a, i, e);
+    let arg_e: i64 = trim_akhir(a, arg_s, e);
+    if nama == ".intel_syntax" || nama == ".type" || nama == ".size"
+            || nama == ".ident" || nama == ".file" || nama == ".local"
+            || nama == ".hidden" || nama == ".protected" {
+        return;
+    }
+    if nama == ".text" {
+        a.section = 0;
+        return;
+    }
+    if nama == ".rodata" || nama == ".data" {
+        a.section = 1;
+        return;
+    }
+    if nama == ".bss" {
+        a.section = 2;
+        return;
+    }
+    if nama == ".section" {
+        let arg: String = str_dari_bytes(a, arg_s, arg_e);
+        if arg.starts_with(".text") {
+            a.section = 0;
+        } else if arg.starts_with(".rodata") || arg.starts_with(".data") {
+            a.section = 1;
+        } else if arg.starts_with(".bss") {
+            a.section = 2;
+        } else if arg.starts_with(".note") {
+            // .note.GNU-stack dan sejenisnya: abaikan.
+        } else {
+            println("peringatan: asm: section tidak dikenal diabaikan: "
+                + arg + " (baris " + to_string(a.line_no) + ")");
+        }
+        return;
+    }
+    if nama == ".globl" || nama == ".global" || nama == ".weak" {
+        // Nama simbol pertama pada argumen.
+        let mut j: i64 = arg_s;
+        while j < arg_e && is_label_char(a.src[j]) {
+            j += 1;
+        }
+        if j > arg_s {
+            a.globals.push(str_dari_bytes(a, arg_s, j));
+        }
+        return;
+    }
+    if nama == ".asciz" || nama == ".string" {
+        directive_string(a, arg_s, arg_e, true);
+        return;
+    }
+    if nama == ".ascii" {
+        directive_string(a, arg_s, arg_e, false);
+        return;
+    }
+    if nama == ".byte" {
+        directive_numbers(a, arg_s, arg_e, 1, nama);
+        return;
+    }
+    if nama == ".word" || nama == ".short" || nama == ".hword"
+            || nama == ".value" || nama == ".2byte" {
+        directive_numbers(a, arg_s, arg_e, 2, nama);
+        return;
+    }
+    if nama == ".long" || nama == ".int" || nama == ".4byte" {
+        directive_numbers(a, arg_s, arg_e, 4, nama);
+        return;
+    }
+    if nama == ".quad" || nama == ".8byte" || nama == ".xword" {
+        directive_numbers(a, arg_s, arg_e, 8, nama);
+        return;
+    }
+    if nama == ".double" {
+        directive_float(a, arg_s, arg_e, true);
+        return;
+    }
+    if nama == ".float" || nama == ".single" {
+        directive_float(a, arg_s, arg_e, false);
+        return;
+    }
+    if nama == ".zero" || nama == ".space" {
+        let n: i64 = parse_num(a, arg_s, arg_e);
+        if a.num_ok != 1 || n < 0 {
+            gagal(a, nama + " butuh bilangan tak negatif");
+        }
+        if a.section == 2 {
+            a.bss_size += n;
+        } else {
+            let mut k: i64 = 0;
+            while k < n {
+                emit_cur(a, 0);
+                k += 1;
+            }
+        }
+        return;
+    }
+    if nama == ".align" || nama == ".balign" || nama == ".p2align" {
+        let n0: i64 = parse_num(a, arg_s, arg_e);
+        if a.num_ok != 1 || n0 < 0 {
+            gagal(a, nama + " butuh bilangan tak negatif");
+        }
+        let mut batas: i64 = n0;
+        if nama == ".p2align" {
+            batas = 1;
+            let mut k: i64 = 0;
+            while k < n0 {
+                batas = batas * 2;
+                k += 1;
+            }
+        }
+        if batas > 1 {
+            let sisa: i64 = offset_cur(a) % batas;
+            if sisa != 0 {
+                let pad: i64 = batas - sisa;
+                if a.section == 2 {
+                    a.bss_size += pad;
+                } else {
+                    let mut k: i64 = 0;
+                    while k < pad {
+                        emit_cur(a, 0);
+                        k += 1;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if nama == ".comm" {
+        // .comm nama,ukuran[,align]: simbol global di .bss.
+        let mut j: i64 = arg_s;
+        while j < arg_e && a.src[j] != 44 {
+            j += 1;
+        }
+        let ns: i64 = trim_awal(a, arg_s, j);
+        let ne: i64 = trim_akhir(a, ns, j);
+        let mut k: i64 = j + 1;
+        while k < arg_e && a.src[k] != 44 {
+            k += 1;
+        }
+        let ukuran: i64 = parse_num(a, j + 1, k);
+        if ne <= ns || a.num_ok != 1 {
+            gagal(a, ".comm tidak valid");
+        }
+        let simpan: i64 = a.section;
+        a.section = 2;
+        let nama_simbol: String = str_dari_bytes(a, ns, ne);
+        define_symbol(a, nama_simbol.clone());
+        a.globals.push(nama_simbol);
+        a.bss_size += ukuran;
+        a.section = simpan;
+        return;
+    }
+    println("peringatan: asm: direktif tidak dikenal diabaikan: " + nama
+        + " (baris " + to_string(a.line_no) + ")");
+}
+
+// ---------- Pemrosesan baris ----------
+
+// Potong komentar ekor '#' atau '//' di luar tanda kutip.
+fn potong_komentar(a: &mut Asm, s: i64, e: i64) -> i64 {
+    let mut dalam_string: bool = false;
+    let mut dalam_char: bool = false;
+    let mut i: i64 = s;
+    while i < e {
+        let b: i64 = a.src[i];
+        if b == 92 && (dalam_string || dalam_char) {
+            i += 2;
+            continue;
+        }
+        if dalam_string {
+            if b == 34 {
+                dalam_string = false;
+            }
+        } else if dalam_char {
+            if b == 39 {
+                dalam_char = false;
+            }
+        } else if b == 34 {
+            dalam_string = true;
+        } else if b == 39 {
+            dalam_char = true;
+        } else if b == 35 {
+            return i;
+        } else if b == 47 && i + 1 < e && a.src[i + 1] == 47 {
+            return i;
+        }
+        i += 1;
+    }
+    return e;
+}
+
+fn proses_baris(a: &mut Asm, s0: i64, e0: i64) {
+    let e1: i64 = potong_komentar(a, s0, e0);
+    let mut s: i64 = trim_awal(a, s0, e1);
+    let e: i64 = trim_akhir(a, s, e1);
+    // Label di awal baris, boleh berurutan: "nama:" atau
+    // "nama: .quad 0" atau "nama: mov rax, rbx".
+    loop {
+        if s >= e {
+            return;
+        }
+        let mut i: i64 = s;
+        while i < e && is_label_char(a.src[i]) {
+            i += 1;
+        }
+        if i > s && i < e && a.src[i] == 58 {
+            // Bukan label bila sesudah ':' ada '/' (sisa komentar).
+            define_symbol(a, str_dari_bytes(a, s, i));
+            s = trim_awal(a, i + 1, e);
+            continue;
+        }
+        break;
+    }
+    if s >= e {
+        return;
+    }
+    if a.src[s] == 46 {
+        directive(a, s, e);
+        return;
+    }
+    // Instruksi: mnemonic sampai spasi pertama.
+    let mut i: i64 = s;
+    while i < e && !is_space(a.src[i]) {
+        i += 1;
+    }
+    let mn: String = str_dari_bytes(a, s, i);
+    // Operand dipisah koma di luar kurung siku.
+    let mut o0: Op = op_baru();
+    let mut o1: Op = op_baru();
+    let mut o2: Op = op_baru();
+    let mut n: i64 = 0;
+    let mut awal: i64 = i;
+    let mut depth: i64 = 0;
+    let mut j: i64 = i;
+    while j <= e {
+        if j == e || (a.src[j] == 44 && depth == 0) {
+            let ts: i64 = trim_awal(a, awal, j);
+            let te: i64 = trim_akhir(a, ts, j);
+            if ts < te {
+                if n == 0 {
+                    o0 = parse_operand(a, ts, te);
+                } else if n == 1 {
+                    o1 = parse_operand(a, ts, te);
+                } else if n == 2 {
+                    o2 = parse_operand(a, ts, te);
+                } else {
+                    gagal(a, "terlalu banyak operand: " + mn.clone());
+                }
+                n += 1;
+            }
+            awal = j + 1;
+        } else if a.src[j] == 91 {
+            depth += 1;
+        } else if a.src[j] == 93 {
+            depth -= 1;
+        }
+        j += 1;
+    }
+    encode(a, mn, &o0, &o1, &o2, n);
+}
+
+// ---------- Penulis ELF relocatable ----------
+
+fn dorong(out: &mut Vec<i64>, b: i64) {
+    out.push(norm_byte(b));
+}
+
+fn dorong_imm(out: &mut Vec<i64>, v: i64, nbyte: i64) {
+    let mut i: i64 = 0;
+    while i < nbyte {
+        dorong(out, byte_ke(v, i));
+        i += 1;
+    }
+}
+
+fn dorong_bytes(out: &mut Vec<i64>, sumber: &Vec<i64>, n: i64) {
+    let mut i: i64 = 0;
+    while i < n {
+        out.push(sumber[i]);
+        i += 1;
+    }
+}
+
+// Tambah nama ke tabel string, kembalikan offsetnya.
+fn dorong_nama(a: &mut Asm, tab: &mut Vec<i64>, tab_len: i64,
+        nama: String) -> i64 {
+    let cs: Vec<char> = chars(nama);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        tab.push(kode_char(a, cs[i]));
+        i += 1;
+    }
+    tab.push(0);
+    return tab_len;
+}
+
+fn tulis_elf(a: &mut Asm) -> Vec<i64> {
+    // Tandai simbol global dari .globl.
+    let n_glob: i64 = ulen(a.globals.len());
+    let mut gi: i64 = 0;
+    while gi < n_glob {
+        let idx: i64 = a.sym_map.get(a.globals[gi].clone()).unwrap_or(-1);
+        if idx >= 0 {
+            a.sym_glob.set(idx, 1);
+        }
+        gi += 1;
+    }
+    // Simbol tak terdefinisi dari relokasi menjadi global undef.
+    let mut ri: i64 = 0;
+    while ri < a.rel_count {
+        let nama: String = a.rel_sym[ri].clone();
+        if a.sym_map.get(nama.clone()).is_none() {
+            a.sym_map.insert(nama.clone(), a.sym_count);
+            a.sym_names.push(nama);
+            a.sym_sec.push(-1);
+            a.sym_off.push(0);
+            a.sym_glob.push(1);
+            a.sym_count += 1;
+        }
+        ri += 1;
+    }
+    // Urutan simbol: lokal dulu, lalu global (syarat ELF).
+    let mut urut: Vec<i64> = Vec::new();
+    let mut lokal_count: i64 = 1;
+    let mut i: i64 = 0;
+    while i < a.sym_count {
+        if a.sym_glob[i] == 0 {
+            urut.push(i);
+            lokal_count += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < a.sym_count {
+        if a.sym_glob[i] != 0 {
+            urut.push(i);
+        }
+        i += 1;
+    }
+    let mut sym_index: Map<String, i64> = Map::new();
+    i = 0;
+    while i < a.sym_count {
+        sym_index.insert(a.sym_names[urut[i]].clone(), i + 1);
+        i += 1;
+    }
+    // .strtab
+    let mut strtab: Vec<i64> = Vec::new();
+    strtab.push(0);
+    let mut strtab_len: i64 = 1;
+    let mut name_off: Vec<i64> = Vec::new();
+    i = 0;
+    while i < a.sym_count {
+        let nama: String = a.sym_names[urut[i]].clone();
+        name_off.push(strtab_len);
+        dorong_nama(a, &mut strtab, strtab_len, nama.clone());
+        strtab_len += ulen(nama.len()) + 1;
+        i += 1;
+    }
+    // .shstrtab dibangun sambil mencatat offset nama section.
+    let mut shstrtab: Vec<i64> = Vec::new();
+    shstrtab.push(0);
+    let mut shstrtab_len: i64 = 1;
+    let off_text: i64 = shstrtab_len;
+    dorong_nama(a, &mut shstrtab, shstrtab_len, ".text");
+    shstrtab_len += 6;
+    let off_rodata: i64 = shstrtab_len;
+    dorong_nama(a, &mut shstrtab, shstrtab_len, ".rodata");
+    shstrtab_len += 8;
+    let off_bss: i64 = shstrtab_len;
+    dorong_nama(a, &mut shstrtab, shstrtab_len, ".bss");
+    shstrtab_len += 5;
+    let off_rela: i64 = shstrtab_len;
+    dorong_nama(a, &mut shstrtab, shstrtab_len, ".rela.text");
+    shstrtab_len += 11;
+    let off_symtab: i64 = shstrtab_len;
+    dorong_nama(a, &mut shstrtab, shstrtab_len, ".symtab");
+    shstrtab_len += 8;
+    let off_strtab: i64 = shstrtab_len;
+    dorong_nama(a, &mut shstrtab, shstrtab_len, ".strtab");
+    shstrtab_len += 8;
+    let off_shstrtab: i64 = shstrtab_len;
+    dorong_nama(a, &mut shstrtab, shstrtab_len, ".shstrtab");
+    shstrtab_len += 10;
+    // .rela.text: offset, (indeks simbol << 32) | jenis, addend.
+    let mut rela: Vec<i64> = Vec::new();
+    ri = 0;
+    while ri < a.rel_count {
+        let idx: i64 = sym_index.get(a.rel_sym[ri].clone()).unwrap_or(0);
+        dorong_imm(&mut rela, a.rel_off[ri], 8);
+        dorong_imm(&mut rela, idx * 4294967296 + a.rel_kind[ri], 8);
+        dorong_imm(&mut rela, a.rel_add[ri], 8);
+        ri += 1;
+    }
+    let rela_len: i64 = a.rel_count * 24;
+    // .symtab: simbol null lalu entri 24 byte per simbol.
+    let mut symtab: Vec<i64> = Vec::new();
+    dorong_imm(&mut symtab, 0, 24);
+    i = 0;
+    while i < a.sym_count {
+        let s: i64 = urut[i];
+        dorong_imm(&mut symtab, name_off[i], 4);
+        dorong(&mut symtab, if a.sym_glob[s] != 0 { 16 } else { 0 });
+        dorong(&mut symtab, 0);
+        let shndx: i64 = if a.sym_sec[s] == 0 {
+            1
+        } else if a.sym_sec[s] == 1 {
+            2
+        } else if a.sym_sec[s] == 2 {
+            3
+        } else {
+            0
+        };
+        dorong_imm(&mut symtab, shndx, 2);
+        dorong_imm(&mut symtab, a.sym_off[s], 8);
+        dorong_imm(&mut symtab, 0, 8);
+        i += 1;
+    }
+    let symtab_len: i64 = (a.sym_count + 1) * 24;
+    // Tata letak berkas.
+    let text_off: i64 = 64;
+    let rodata_off: i64 = text_off + a.text_len;
+    let rela_off: i64 = rodata_off + a.rodata_len;
+    let symtab_off: i64 = rela_off + rela_len;
+    let strtab_off: i64 = symtab_off + symtab_len;
+    let shstrtab_off: i64 = strtab_off + strtab_len;
+    let mut shoff: i64 = shstrtab_off + shstrtab_len;
+    while shoff % 8 != 0 {
+        shoff += 1;
+    }
+    let mut out: Vec<i64> = Vec::new();
+    // Ehdr 64 byte.
+    dorong(&mut out, 127);
+    dorong(&mut out, 69);
+    dorong(&mut out, 76);
+    dorong(&mut out, 70);
+    dorong(&mut out, 2);
+    dorong(&mut out, 1);
+    dorong(&mut out, 1);
+    dorong(&mut out, 0);
+    dorong_imm(&mut out, 0, 8);
+    dorong_imm(&mut out, 1, 2);
+    dorong_imm(&mut out, 62, 2);
+    dorong_imm(&mut out, 1, 4);
+    dorong_imm(&mut out, 0, 8);
+    dorong_imm(&mut out, 0, 8);
+    dorong_imm(&mut out, shoff, 8);
+    dorong_imm(&mut out, 0, 4);
+    dorong_imm(&mut out, 64, 2);
+    dorong_imm(&mut out, 0, 2);
+    dorong_imm(&mut out, 0, 2);
+    dorong_imm(&mut out, 64, 2);
+    dorong_imm(&mut out, 8, 2);
+    dorong_imm(&mut out, 7, 2);
+    dorong_bytes(&mut out, &a.text, a.text_len);
+    dorong_bytes(&mut out, &a.rodata, a.rodata_len);
+    dorong_bytes(&mut out, &rela, rela_len);
+    dorong_bytes(&mut out, &symtab, symtab_len);
+    dorong_bytes(&mut out, &strtab, strtab_len);
+    dorong_bytes(&mut out, &shstrtab, shstrtab_len);
+    let mut kini: i64 = shstrtab_off + shstrtab_len;
+    while kini < shoff {
+        dorong(&mut out, 0);
+        kini += 1;
+    }
+    // Section header 64 byte: nama, jenis, flags, addr, offset,
+    // ukuran, link, info, align, entsize.
+    dorong_imm(&mut out, 0, 64);
+    shdr(&mut out, off_text, 1, 6, text_off, a.text_len, 0, 0, 16, 0);
+    shdr(&mut out, off_rodata, 1, 2, rodata_off, a.rodata_len, 0, 0, 8, 0);
+    shdr(&mut out, off_bss, 8, 3, rodata_off, a.bss_size, 0, 0, 8, 0);
+    shdr(&mut out, off_rela, 4, 0, rela_off, rela_len, 5, 1, 8, 24);
+    shdr(&mut out, off_symtab, 2, 0, symtab_off, symtab_len, 6,
+        lokal_count, 8, 24);
+    shdr(&mut out, off_strtab, 3, 0, strtab_off, strtab_len, 0, 0, 1, 0);
+    shdr(&mut out, off_shstrtab, 3, 0, shstrtab_off, shstrtab_len, 0, 0,
+        1, 0);
+    return out;
+}
+
+fn shdr(out: &mut Vec<i64>, nama: i64, jenis: i64, flags: i64,
+        offset: i64, ukuran: i64, link: i64, info: i64, align: i64,
+        entsize: i64) {
+    dorong_imm(out, nama, 4);
+    dorong_imm(out, jenis, 4);
+    dorong_imm(out, flags, 8);
+    dorong_imm(out, 0, 8);
+    dorong_imm(out, offset, 8);
+    dorong_imm(out, ukuran, 8);
+    dorong_imm(out, link, 4);
+    dorong_imm(out, info, 4);
+    dorong_imm(out, align, 8);
+    dorong_imm(out, entsize, 8);
+}
+
+// ---------- Main ----------
+
+fn main() {
+    let arg: Vec<String> = args();
+    if arg.len() < 3 {
+        println("pakai: asm <masukan.s> <keluaran.o>");
+        exit(2);
+    }
+    let masuk: String = arg[1].clone();
+    let keluar: String = arg[2].clone();
+    let tabel: Vec<char> = chars(
+        " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+    let mut a: Asm = Asm {
+        src: Vec::new(),
+        src_len: 0,
+        text: Vec::new(),
+        text_len: 0,
+        rodata: Vec::new(),
+        rodata_len: 0,
+        bss_size: 0,
+        section: 0,
+        sym_names: Vec::new(),
+        sym_sec: Vec::new(),
+        sym_off: Vec::new(),
+        sym_glob: Vec::new(),
+        sym_count: 0,
+        sym_map: Map::new(),
+        globals: Vec::new(),
+        rel_off: Vec::new(),
+        rel_sym: Vec::new(),
+        rel_kind: Vec::new(),
+        rel_add: Vec::new(),
+        rel_count: 0,
+        tabel: tabel,
+        line_no: 0,
+        num_ok: 0
+    };
+    let f_in: *mut i32 = fopen(masuk.clone(), "rb");
+    if f_in == null {
+        println("error: asm: tidak dapat membuka masukan: " + masuk);
+        exit(1);
+    }
+    loop {
+        let c: i64 = fgetc(f_in);
+        if c > 255 {
+            break;
+        }
+        a.src.push(c);
+        a.src_len += 1;
+    }
+    fclose(f_in);
+    // Proses baris demi baris.
+    let mut i: i64 = 0;
+    while i < a.src_len {
+        let mut j: i64 = i;
+        while j < a.src_len && a.src[j] != 10 {
+            j += 1;
+        }
+        a.line_no += 1;
+        proses_baris(&mut a, i, j);
+        i = j + 1;
+    }
+    let obj: Vec<i64> = tulis_elf(&mut a);
+    let obj_len: i64 = ulen(obj.len());
+    let f_out: *mut i32 = fopen(keluar.clone(), "wb");
+    if f_out == null {
+        println("error: asm: tidak dapat membuka keluaran: " + keluar);
+        exit(1);
+    }
+    let mut k: i64 = 0;
+    while k < obj_len {
+        fputc(obj[k], f_out);
+        k += 1;
+    }
+    fclose(f_out);
+    println("OK: objek '" + keluar + "' dihasilkan dari '" + masuk + "'");
+}
