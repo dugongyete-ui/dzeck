@@ -86,6 +86,32 @@ use stdlib::server; server::layani(port, handler) / layani_konfig(konfig, handle
   / layani_tls(port, sertifikat_pem, kunci_pem, handler) — server produksi
   concurrent+keep-alive+rate-limit/CORS/gzip/TLS, handler sama fn(String)->String;
   server::konfig_bawaan(port) -> Konfig (pekerja/batas_rate/cors_origin/gzip/...).
+  Streaming port sama: server::layani_aliran(port, handler, handler_aliran)
+  (+_konfig/layani_tls_aliran) handler_aliran fn(String,i64)->bool dipanggil
+  dulu, false=handler lama; server::aliran_mulai(h,status,tipe)/
+  aliran_kirim(h,teks)/aliran_sse(h,nama,data,id)/aliran_selesai(h) chunked
+  flush per potongan (SSE satu port, tanpa port kedua).
+use stdlib::http; http::http_get/https_get respons chunked didekode transparan;
+  http::http_permintaan_aliran(url,method,body,content_type,header,callback)
+  -> status, callback fn(String)->i64 per potongan body (0=lanjut),
+  closure boleh menangkap handle aliran; dekode_chunked(&body).
+Proyek web bawaan struktur app/ terpecah (dzeck new website): app/page.dzeck
+  GET /, app/layout.dzeck pub fn layout(judul,isi), app/api/route.dzeck GET /api,
+  app/<seg>/page.dzeck, app/api/<seg>/route.dzeck, // metode: POST, dzeck.toml
+  [web] csrf/header_keamanan; dzeck dev hot reload+overlay+log (--senyap),
+  dzeck doctor/info/service systemd|docker. Satu berkas main.dzeck lama tetap sah.
+  SSE/streaming app/ tanpa main kustom: route.dzeck pub fn aliran(ctx: kerangka::Konteks,
+  h: i64) -> bool (sendiri atau menemani pub fn tangani; // metode: GET POST) +
+  use stdlib::server; server::aliran_mulai(h,200,"text/event-stream; charset=utf-8")/
+  aliran_sse(h,nama,data,id)/aliran_selesai(h), return true; false tanpa mulai =
+  terus ke tangani/404/405/403 (middleware+CSRF sama). Generator mendaftarkan
+  app.aliran + entry layani_aliran satu port rute biasa+SSE; tanpa rute aliran
+  entry http_serve lama. main kustom: layani_aliran(port,handler,rute::tangani_aliran_request).
+dzeck tunnel <port> [--server host:port] [--menit N] (alias share) +
+  dzeck tunnel-server: reverse-tunnel self-host, token env DZECK_TUNNEL_TOKEN;
+  dzeck deploy [--produksi|--pratinjau] [--env K=V] + daftar/hapus/log/
+  rollback/status-deploy + deploy-server: platform lokal/self-host chunk+resume.
+  Server koordinasi/hosting publik DZECK belum live (docs/TUNNEL.md, docs/DEPLOY.md).
 use stdlib::session; session::buat(db,nama,ttl_detik) token / nama(db,token)
   / perpanjang / hapus / cookie(token,ttl,aman) — session SQLite persisten
   + kedaluwarsa, bertahan restart.
@@ -114,6 +140,11 @@ tools/fmt.dzeck formatter penuh idempoten (indentasi+spasi operator/koma):
   fmt berkas [keluaran] | fmt -i berkas... | fmt --check berkas...
 Error compiler nama tak terdefinisi/field/metode/varian menyarankan nama
   mirip: "; maksud Anda 'println'?" (jarak Damerau <= 2).
+Diagnostik E0xxx (termasuk parser E0101) mencetak berkas:baris:kolom +
+  cuplikan 1-3 baris + tanda ^ + "saran: ..." Indonesia. Move di dalam
+  blok if tanpa else tetap dihitung move sesudah if (E0501 bila dipakai
+  lagi), kecuali cabang pasti berhenti (return/break/exit/panic) atau
+  variabel diisi ulang di cabang yang sama; pakai .clone() bila perlu.
 use stdlib::bytes; bytes::baru()/dari_string(&s)/dari_hex(&s)/baca_berkas(jalur)
   -> Bytes{data,len,cap}/Hasil{data,galat}; b.push(0..255)/ambil/potong/sama/hex/
   ke_string_utuh()->Option<String>/tulis_ke_berkas(jalur)/salin()/bebas()
@@ -172,6 +203,167 @@ use stdlib::cari_dok; indeks=cari_dok::baru(); indeks.tambah(judul,url,isi)/tamb
 http_response(status, content_type, body) String;
 sqlite_exec(db_path, sql) String — baris hasil, kolom dipisah |.
 
+## Instalasi (dari nol, Linux x86-64 glibc)
+Syarat jujur: bibit bootstrap hanya Linux x86-64 glibc; Windows
+pakai WSL2, macOS/ARM64/Termux belum terbukti di perangkat.
+Dari checkout/tarball DZECK yang sudah diekstrak (cara pasti):
+```sh
+sh install.sh            # ke ~/.local/dzeck, tanpa sudo/Rust/cc
+export PATH="$HOME/.local/dzeck/bin:$PATH"   # shell ini saja;
+                         # terminal baru otomatis via ~/.profile
+dzeck --version          # dzeck 2.2.0
+dzeckc --version
+dzeck new situs-saya     # template website struktur app/
+cd situs-saya && dzeck dev   # Preview: http://localhost:3000
+```
+Satu perintah dari internet hanya bila aset rilis
+`dzeck-2.2.0.tar.gz` sudah terbit di GitHub Releases:
+`curl -fsSL https://raw.githubusercontent.com/dugongyete-ui/dzeck/main/install.sh | sh`
+Bila unduhan rilis 404, jangan mengarang URL lain: pakai
+`... | DZECK_CHANNEL=main sh` (arsip main, hash bibit tetap
+diverifikasi) atau ekstrak tarball lalu `sh install.sh`.
+Installer idempoten (pasang ulang aman, satu baris PATH
+berpenanda `# DZECK`) dan memverifikasi sendiri
+`dzeck --version` + `dzeck new` + `dzeck bangun` sebelum
+menukar instalasi lama. `dzeck: command not found` sesudah
+pasang = PATH shell ini belum memuat bin: jalankan export di
+atas atau buka terminal baru, bukan pasang ulang membabi buta.
+
+## Proyek web: struktur app/ (bawaan dzeck new website)
+```
+situs-saya/
+  dzeck.toml                 [web] csrf/header_keamanan, port
+  app/layout.dzeck           pub fn layout(judul, isi) -> String
+  app/page.dzeck             GET /
+  app/tentang/page.dzeck     GET /tentang
+  app/produk/[id]/page.dzeck GET /produk/<id> (kerangka::param)
+  app/api/route.dzeck        GET /api
+  app/api/halo/route.dzeck   GET /api/halo
+  app/kirim/route.dzeck      POST /kirim
+```
+- Halaman/API baru = folder baru + `page.dzeck`/`route.dzeck`.
+  Metode selain GET ditulis komentar di atas berkas:
+  `// metode: POST` (bawaan GET).
+- Handler selalu bentuk ini (bukan main):
+```dzeck
+use stdlib::kerangka;
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    return layout("Judul", "<h1>Halo</h1>");
+    // API: return kerangka::json(200, "{\"ok\":true}");
+}
+```
+  Bantuan: `kerangka::html/json/teks(status, ...)`,
+  `kerangka::query(&ctx,"nama")`, `kerangka::form(&ctx,"nama")`,
+  `kerangka::param(&ctx,"id")`, `kerangka::escape_html(...)`,
+  `kerangka::csrf_token(&ctx)` + `kerangka::csrf_field(token)`
+  WAJIB di setiap form POST (tanpanya 403 bila csrf=true).
+- JANGAN menulis `fn main()` kustom / `main.dzeck` sendiri di
+  proyek app/, dan jangan menyunting `rute.dzeck`/`entry.dzeck`
+  (dibangkitkan alat, masuk .gitignore). Titik masuk dibangkitkan
+  dari app/**; main kustom membuat rute/layout/CSRF tidak
+  terpasang seperti yang kamu kira. Mode lama satu berkas
+  `main.dzeck` + `fn main()` tetap sah untuk program non-app
+  (CLI/game/server manual) — pilih satu mode, jangan dicampur.
+- Aplikasi wajib menerima port dari argumen atau env `PORT`
+  (proksi `dzeck dev` dan platform deploy meneruskannya);
+  hardcode port = preview/deploy tidak terjangkau (502).
+
+## SSE / streaming satu port
+Untuk aplikasi web pakai `server::layani_aliran(port, handler,
+handler_aliran)` — SSE di port yang sama dengan halaman/API,
+tanpa port kedua (penting di balik proksi/hosting satu port):
+```dzeck
+use stdlib::server;
+fn aliran(request: String, h: i64) -> bool {
+    if !request.contains("/api/aliran") { return false; }
+    // false = teruskan ke handler lama (halaman/API/404).
+    server::aliran_mulai(h, 200, "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "mulai", "{}", 1);
+    server::aliran_sse(h, "potongan", "{\"teks\":\"halo\"}", 2);
+    server::aliran_sse(h, "selesai", "{}", 3);
+    server::aliran_selesai(h);
+    return true;
+}
+fn main() { server::layani_aliran(8080, handler, aliran); }
+```
+Jebakan: handler aliran dipanggil DULU; kembalikan `false`
+untuk rute lain. `true` tanpa `aliran_mulai` dijawab 500.
+Handle `h` hanya sah selama handler berjalan. EventSource
+browser hanya bisa GET; untuk POST streaming (chat) pakai
+`fetch` + `response.body.getReader()` dan urai blok
+`event:`/`data:` sendiri (contoh: examples/chatgpt.dzeck).
+`stdlib::sse::layani` adalah server SSE lama di port terpisah
+— jangan dipakai untuk aplikasi web satu port. Meneruskan
+streaming API eksternal: `http::http_permintaan_aliran(...)`
+dengan closure callback yang menangkap handle `h`.
+
+## Preview & deploy (jujur)
+- `dzeck dev` = preview LOKAL http://localhost:3000, hot
+  reload + overlay galat; bukan URL publik. Orang lain tidak
+  bisa membukanya dari internet.
+- `dzeck tunnel <port>` (share) dan `dzeck deploy` sudah ada
+  sebagai klien + platform lokal/self-host, TETAPI hosting
+  publik resmi DZECK (domain/DNS wildcard/TLS) BELUM live:
+  tanpa server sendiri (`dzeck tunnel-server` /
+  `dzeck deploy-server` + token env) perintah itu menolak
+  dengan pesan jelas. Jangan menjanjikan URL publik/deploy
+  sekali klik; untuk publik hari ini: `dzeck bangun` lalu
+  jalankan executable-nya di server/container sendiri
+  (env `PORT`), atau self-host platform deploy
+  (docs/DEPLOY.md, docs/TUNNEL.md).
+- Executable hasil `dzeck bangun`/`dzeckc -o` berdiri sendiri
+  di Linux x86-64 lain tanpa DZECK terpasang.
+
+## Contoh chat: examples/chatgpt.dzeck
+Satu berkas 100% DZECK: UI chat gelap (sidebar; di layar
+<=760px hamburger membuka sidebar sebagai overlay) + API:
+`GET /`, `GET /api/health`, `POST /api/chat` JSON, dan
+`POST /api/chat/aliran` SSE satu port (event
+mulai/potongan/selesai). BUKAN model AI/OpenAI, tanpa API
+key/internet; jawaban aturan lokal (sapaan, hitungan
+`12 + 4` / `144/12` / `2,5 * 4` tanpa awalan "hitung",
+`fib 10`, jam WIB, riwayat dari request). Rute halaman tak
+dikenal = 404 ber-UI, `/api/*` tak dikenal = 404 JSON.
+Bangun/jalan: `dzeckc examples/chatgpt.dzeck -o /tmp/chat-dzeck
+&& /tmp/chat-dzeck` lalu http://127.0.0.1:18082/ (argumen/env
+`PORT` mengganti port). Env opsional `DZECK_AI_URL` meneruskan
+jawaban streaming dari API eksternal itu. Riwayat percakapan
+hanya di memori browser, dikirim tiap request (stateless).
+
+## Jebakan yang sering menjerat AI (Manus dkk.)
+- `extern` konflik nama: compiler menggabungkan deklarasi
+  `extern "C"` berdasarkan NAMA di semua modul. Mendeklarasi
+  ulang fungsi libc yang sudah dideklarasi modul stdlib yang
+  kamu `use` (mis. memcpy/strlen/socket/close) dengan tanda
+  tangan berbeda = galat E0205. Jangan deklarasi extern
+  sendiri untuk yang sudah disediakan stdlib; bila terpaksa,
+  salin tanda tangan persis dari modul stdlib-nya. Simbol
+  libssl/libGL/SDL tidak bisa di-extern langsung (DT_NEEDED
+  linker tetap libc/libm/libpthread/libdl; program gagal
+  muat sebelum main) — lewat dlopen/dlsym atau stdlib-nya.
+- String/HTML besar: jangan satu literal raksasa (compiler
+  jadi sangat lambat) dan jangan puluhan `push_str`
+  berurutan dalam satu fungsi. Pecah jadi fungsi kecil yang
+  mengembalikan potongan, gabung dengan `+`
+  (pola halaman_* di examples/chatgpt.dzeck). Escape `"` dan
+  `\` di HTML/JS inline; JS template literal/backtick dan
+  `${}` tidak punya arti khusus di string DZECK.
+- Metode String yang ADA: `len/contains/starts_with/
+  push_str/clone`. `ends_with/replace/index_of/substring`
+  BUKAN metode (ditolak compiler saat ini) — pakai
+  `use stdlib::teks;` `teks::indeks(&s,pola)`,
+  `teks::subteks(&s,a,b)`, `teks::ganti(&s,pola,baru)`
+  (indeks karakter, aman unicode).
+- Tidak ada cast numerik eksplisit (`x as i64` bukan
+  konversi): pakai `parse_i64/parse_f64/to_string`, dan
+  rancang tipe sejak awal (i64 vs f64 vs usize; `len()`
+  usize, indeks Vec i64).
+- `println` tepat 1 argumen; `String + angka` galat
+  (pakai `to_string`); nilai heap berpindah saat dioper
+  (`.clone()`/`&x`); `let` tanpa `mut` tidak bisa diubah.
+- Jangan mengarang perintah/URL/flag: CLI nyata di bawah;
+  cek `dzeck --help`, `dzeck template`, `dzeck doctor`.
+
 ## Website contoh
 ```dzeck
 fn handler(request: String) -> String {
@@ -188,9 +380,16 @@ fn main() { http_serve(8080, handler); }
 Callback: parameter `fn(i64) -> i64`, pointer mentah `*mut T`/`*const T`, `null`.
 
 ## CLI
+dzeck --version | --help | template | doctor [dir] | info [dir]
+dzeck new <nama> [template]     buat proyek (bawaan website app/)
+dzeck dev [dir] [port] [--senyap]  preview localhost:3000 hot reload
+dzeck bangun [dir] [keluaran]   executable produksi
+dzeck jalankan [dir] [port]     bangun + jalankan
+dzeck tunnel <port> | deploy [dir]  self-host saja (lihat di atas)
 dzeckc program.dzeck            periksa saja
 dzeckc program.dzeck -o program kompilasi executable
-dzeckc new nama / pkg add|list|publish|install / --fmt / --lsp / debug
+dzeckc --version | --help
+pkg add|list|publish|install / fmt / --lsp / debug
 dzeckc --bindgen header.h / --emit-header berkas.dzeck
 dzeckc --from-python|js|c berkas / --target wasm|arm64|windows|macos|windows-exe|macos-exe|arm64-exe
 

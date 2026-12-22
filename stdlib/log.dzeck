@@ -27,7 +27,16 @@
 // dan Pencatat.ke_stderr bisa dimatikan untuk stdout.
 
 extern "C" {
-    fn write(fd: i32, buf: String, n: usize) -> i64;
+    // Tanda tangan write kanonik stdlib: (i32, *mut i64, i64),
+    // sama persis dengan stdlib::server/sse, supaya modul bisa
+    // diimpor bersama (deklarasi nama sama beda tanda tangan
+    // membuat panggilan modul lain gagal E0205). Alamat data
+    // String diambil lewat strncat(teks, "", 0) + llabs, pola
+    // stdlib::sse; strlen == baris.len() (keduanya strlen libc).
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn strlen(s: String) -> i64;
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
     fn strndup(s: *mut i64, n: i64) -> String;
 }
 
@@ -238,7 +247,9 @@ impl Pencatat {
         let baris: String = format_baris(self.nama.clone(),
             level, pesan, time_ms(), self.json) + "\n";
         if self.ke_stderr {
-            write(2, baris.clone(), baris.len());
+            let total: i64 = strlen(baris.clone());
+            let dasar: i64 = strncat(baris, "", 0);
+            write(2, llabs(dasar), total);
         } else {
             print(baris);
         }

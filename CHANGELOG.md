@@ -4,6 +4,33 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — rute aliran/SSE app/ satu port
+
+### Ditambah
+
+- Konvensi `app/` untuk SSE/streaming tanpa `main.dzeck`
+  kustom: berkas route mendefinisikan
+  `pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool`
+  (sendiri atau menemani `pub fn tangani`, metode dari
+  `// metode:`), memakai `server::aliran_mulai`/
+  `aliran_sse`/`aliran_selesai`. Generator
+  `tools/kerangka.dzeck` mendaftarkannya
+  (`app.aliran`, dispatcher `rute::tangani_aliran_request`)
+  dan entry hasil generate memakai
+  `server::layani_aliran` sehingga rute biasa + SSE satu
+  port; tanpa rute aliran entry tetap `http_serve`.
+  `stdlib::kerangka` mendapat `Aplikasi.aliran`/
+  `tangani_aliran` (middleware + CSRF yang sama, `false`
+  tanpa memulai aliran meneruskan ke handler biasa,
+  405/403 mengenal rute aliran). Tes regresi proyek
+  hanya `app/` + `dzeck.toml` di
+  `scripts/kerangka-test.sh` (SSE berurutan + rute biasa
+  konkuren satu port, param, campur tangani+aliran,
+  CSRF, 405). Batas: header keamanan/Set-Cookie CSRF
+  otomatis tidak diterapkan ke respons aliran; handler
+  aliran konkuren wajib aman-thread; `main.dzeck` kustom
+  lama wajib memakai `layani_aliran` sendiri.
+
 ## [Belum dirilis] — perbaikan dzeck-website Termux (SIGSYS)
 
 ### Diperbaiki

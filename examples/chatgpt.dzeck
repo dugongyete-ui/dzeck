@@ -26,12 +26,19 @@
 //        streaming dari API eksternal itu (chunked didekode
 //        per potongan); tanpa env, jawaban lokal dialirkan
 //        kata demi kata. UI memakai endpoint aliran ini.
-//   rute lain -> 404 JSON; metode salah di /api/chat -> 405.
+//   rute /api/* lain -> 404 JSON; rute halaman lain ->
+//   404 ber-UI (tautan kembali ke /); metode salah di
+//   /api/chat -> 405.
 //
-// Yang bisa dijawab lokal: sapaan, "fib 10" (Fibonacci
-// 0-90), "jam berapa"/tanggal (WIB, stdlib::waktu),
-// "tadi saya bilang apa" (dari riwayat request), bantuan,
-// identitas, terima kasih; sisanya fallback jujur.
+// Yang bisa dijawab lokal: sapaan, hitungan tanpa awalan
+// wajib ("12 + 4", "144/12", "144 / 12", "2,5 * 4",
+// "(12 + 4) * 3"; awalan "hitung"/"berapa" juga diterima),
+// "fib 10" (Fibonacci 0-90), "jam berapa"/tanggal (WIB,
+// stdlib::waktu), "tadi saya bilang apa" (dari riwayat
+// request), bantuan, identitas, terima kasih; sisanya
+// fallback jujur. UI punya sidebar: di layar sempit
+// (<=760px) sidebar tersembunyi dan tombol hamburger
+// membukanya sebagai overlay (klik latar/Esc menutup).
 //
 // Catatan: halaman HTML dirakit dari beberapa fungsi kecil
 // dengan konkatenasi "+", bukan puluhan push_str berurutan
@@ -53,12 +60,43 @@ fn halaman_kepala() -> String {
         + "body{margin:0;background:#212121;color:#ececec;"
         + "font-family:system-ui,-apple-system,'Segoe UI',sans-serif}"
         + "header{padding:14px 20px;border-bottom:1px solid #333;"
-        + "display:flex;justify-content:space-between;align-items:center}"
-        + "header b{font-size:17px}header span{color:#9b9b9b;font-size:13px}";
+        + "display:flex;justify-content:space-between;align-items:center;"
+        + "gap:12px;margin-left:260px}"
+        + "header .kiri{display:flex;align-items:center;gap:12px}"
+        + "header b{font-size:17px}header span{color:#9b9b9b;font-size:13px}"
+        + "#hamburger{background:none;border:1px solid #424242;"
+        + "color:#ececec;border-radius:10px;width:40px;height:40px;"
+        + "font-size:20px;line-height:1;cursor:pointer;flex:none}"
+        + "#hamburger:hover{background:#2f2f2f}";
 }
 
 fn halaman_gaya() -> String {
-    return "main{max-width:760px;margin:0 auto;padding:20px 16px 130px}"
+    // Sidebar: desktop tetap terlihat di kiri; layar sempit
+    // (<=760px) jadi overlay geser yang dibuka hamburger.
+    return "#sidebar{position:fixed;top:0;left:0;bottom:0;width:260px;"
+        + "background:#171717;border-right:1px solid #333;"
+        + "padding:18px 14px;z-index:50;overflow-y:auto;"
+        + "transition:transform .25s ease}"
+        + "#sidebar h2{font-size:15px;margin:0 0 14px}"
+        + "#sidebar .baru{width:100%;text-align:left;background:#2f2f2f;"
+        + "border:1px solid #424242;color:#ececec;border-radius:12px;"
+        + "padding:10px 12px;cursor:pointer;font-size:14px;margin-bottom:16px}"
+        + "#sidebar .label{color:#9b9b9b;font-size:12px;"
+        + "text-transform:uppercase;letter-spacing:.06em;margin:0 0 8px}"
+        + "#sidebar .contoh-menu{display:block;width:100%;text-align:left;"
+        + "background:none;border:none;color:#ececec;border-radius:10px;"
+        + "padding:9px 10px;cursor:pointer;font-size:14px}"
+        + "#sidebar .contoh-menu:hover{background:#2f2f2f}"
+        + "#overlay{display:none}"
+        + "body.sidebar-tertutup #sidebar{transform:translateX(-100%)}"
+        + "body.sidebar-tertutup header,body.sidebar-tertutup main,"
+        + "body.sidebar-tertutup footer{margin-left:0}"
+        + "body.sidebar-tertutup footer{left:0}";
+}
+
+fn halaman_gaya2() -> String {
+    return "main{margin-left:260px;padding:20px 16px 130px}"
+        + "main .bungkus{max-width:760px;margin:0 auto}"
         + "#kotak{display:flex;flex-direction:column;gap:14px}"
         + ".pesan{max-width:85%;padding:10px 14px;border-radius:18px;"
         + "line-height:1.5;white-space:pre-wrap;word-wrap:break-word}"
@@ -71,40 +109,80 @@ fn halaman_gaya() -> String {
         + "#contoh{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}";
 }
 
-fn halaman_gaya2() -> String {
-    return "footer{position:fixed;left:0;right:0;bottom:0;"
+fn halaman_gaya3() -> String {
+    return "footer{position:fixed;left:260px;right:0;bottom:0;"
         + "background:#212121;padding:12px 16px 18px}"
         + "form{max-width:760px;margin:0 auto;display:flex;gap:10px;"
         + "background:#2f2f2f;border:1px solid #424242;border-radius:26px;"
         + "padding:8px 8px 8px 18px}"
         + "input{flex:1;background:none;border:none;outline:none;"
-        + "color:#ececec;font-size:16px}"
+        + "color:#ececec;font-size:16px;min-width:0}"
         + "button#kirim{background:#ececec;color:#212121;border:none;"
         + "border-radius:999px;padding:9px 18px;font-weight:600;cursor:pointer}"
         + "button#kirim:disabled{opacity:.45;cursor:default}"
         + ".catatan{max-width:760px;margin:8px auto 0;text-align:center;"
         + "color:#9b9b9b;font-size:12px}"
+        + "@media (max-width:760px){"
+        + "header,main{margin-left:0}footer{left:0}"
+        + "#sidebar{transform:translateX(-100%);"
+        + "box-shadow:0 0 40px rgba(0,0,0,.6)}"
+        + "body.sidebar-terbuka #sidebar{transform:translateX(0)}"
+        + "body.sidebar-tertutup #sidebar{transform:translateX(-100%)}"
+        + "#overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);"
+        + "z-index:40}"
+        + "body.sidebar-terbuka #overlay{display:block}"
+        + "header span{display:none}}"
         + "</style></head><body>";
 }
 
+fn halaman_sidebar() -> String {
+    return "<aside id=\"sidebar\" aria-label=\"Menu percakapan\">"
+        + "<h2>Chat DZECK</h2>"
+        + "<button class=\"baru\" onclick=\"percakapanBaru()\">"
+        + "+ Percakapan baru</button>"
+        + "<p class=\"label\">Coba tanya</p>"
+        + "<button class=\"contoh-menu\" "
+        + "onclick=\"contoh(this.textContent)\">Halo!</button>"
+        + "<button class=\"contoh-menu\" "
+        + "onclick=\"contoh(this.textContent)\">12 + 4</button>"
+        + "<button class=\"contoh-menu\" "
+        + "onclick=\"contoh(this.textContent)\">144 / 12</button>"
+        + "<button class=\"contoh-menu\" "
+        + "onclick=\"contoh(this.textContent)\">fib 10</button>"
+        + "<button class=\"contoh-menu\" "
+        + "onclick=\"contoh(this.textContent)\">"
+        + "Jam berapa sekarang?</button>"
+        + "<button class=\"contoh-menu\" "
+        + "onclick=\"contoh(this.textContent)\">"
+        + "Kamu bisa apa?</button>"
+        + "</aside>"
+        + "<div id=\"overlay\" onclick=\"tutupSidebar()\"></div>";
+}
+
 fn halaman_badan() -> String {
-    return "<header><b>Chat DZECK</b>"
+    return "<header><div class=\"kiri\">"
+        + "<button id=\"hamburger\" type=\"button\" "
+        + "aria-label=\"Buka/tutup menu\" aria-controls=\"sidebar\" "
+        + "aria-expanded=\"false\" onclick=\"alihSidebar()\">"
+        + "&#9776;</button><b>Chat DZECK</b></div>"
         + "<span>model: dzeck-lokal (aturan, bukan AI)</span></header>"
-        + "<main><div id=\"kotak\">"
+        + "<main><div class=\"bungkus\"><div id=\"kotak\">"
         + "<div class=\"pesan asisten\">Halo! Saya asisten lokal "
-        + "100% DZECK. Coba tanya: fib 10, jam berapa sekarang, "
-        + "atau kamu bisa apa?</div></div>"
+        + "100% DZECK. Coba tanya: 12 + 4, 144 / 12, fib 10, "
+        + "jam berapa sekarang, atau kamu bisa apa?</div></div>"
         + "<div id=\"contoh\">"
         + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">Halo!</button>"
+        + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">12 + 4</button>"
+        + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">144 / 12</button>"
         + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">fib 10</button>"
         + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">Jam berapa sekarang?</button>"
         + "<button class=\"chip\" onclick=\"contoh(this.textContent)\">Kamu bisa apa?</button>"
-        + "</div></main>";
+        + "</div></div></main>";
 }
 
 fn halaman_form() -> String {
     return "<footer><form onsubmit=\"return kirimForm()\">"
-        + "<input id=\"masukan\" placeholder=\"Ketik pesan...\" "
+        + "<input id=\"masukan\" placeholder=\"Ketik pesan, mis. 12 + 4\" "
         + "autocomplete=\"off\" autofocus>"
         + "<button id=\"kirim\" type=\"submit\">Kirim</button></form>"
         + "<p class=\"catatan\">Jawaban dibuat lokal oleh aturan DZECK "
@@ -119,12 +197,36 @@ fn halaman_skrip() -> String {
         + "var kotak=document.getElementById('kotak');"
         + "var masukan=document.getElementById('masukan');"
         + "var tombol=document.getElementById('kirim');"
+        + "var hamburger=document.getElementById('hamburger');"
+        + "function sempit(){return window.innerWidth<=760;}"
+        + "function sinkronSidebar(){"
+        + "var terbuka=sempit()"
+        + "?document.body.classList.contains('sidebar-terbuka')"
+        + ":!document.body.classList.contains('sidebar-tertutup');"
+        + "hamburger.setAttribute('aria-expanded',"
+        + "terbuka?'true':'false');}"
+        + "function alihSidebar(){"
+        + "if(sempit()){"
+        + "document.body.classList.toggle('sidebar-terbuka');}"
+        + "else{document.body.classList.toggle('sidebar-tertutup');}"
+        + "sinkronSidebar();}"
+        + "function tutupSidebar(){"
+        + "document.body.classList.remove('sidebar-terbuka');"
+        + "sinkronSidebar();}"
+        + "document.addEventListener('keydown',function(e){"
+        + "if(e.key==='Escape'){tutupSidebar();}});"
+        + "window.addEventListener('resize',sinkronSidebar);"
+        + "sinkronSidebar();"
+        + "function percakapanBaru(){riwayat=[];kotak.innerHTML='';"
+        + "tambah('asisten','Percakapan baru. Coba tanya: 12 + 4, '"
+        + "+'144 / 12, fib 10, atau jam berapa sekarang.');"
+        + "tutupSidebar();masukan.focus();}"
         + "function tambah(peran,teks){"
         + "var d=document.createElement('div');"
         + "d.className='pesan '+peran;d.textContent=teks;"
         + "kotak.appendChild(d);"
         + "window.scrollTo(0,document.body.scrollHeight);}"
-        + "function contoh(teks){kirim(teks);}"
+        + "function contoh(teks){tutupSidebar();kirim(teks);}"
         + "function kirimForm(){kirim(masukan.value.trim());return false;}";
 }
 
@@ -176,8 +278,33 @@ fn halaman_skrip2() -> String {
 
 fn halaman() -> String {
     return halaman_kepala() + halaman_gaya() + halaman_gaya2()
+        + halaman_gaya3() + halaman_sidebar()
         + halaman_badan() + halaman_form()
         + halaman_skrip() + halaman_skrip2();
+}
+
+fn halaman_404() -> String {
+    return "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>404 — Chat DZECK</title><style>"
+        + "*{box-sizing:border-box}"
+        + "body{margin:0;background:#212121;color:#ececec;"
+        + "font-family:system-ui,-apple-system,'Segoe UI',sans-serif;"
+        + "display:flex;min-height:100vh;align-items:center;"
+        + "justify-content:center;padding:20px}"
+        + "main{text-align:center;max-width:480px}"
+        + "h1{font-size:64px;margin:0 0 8px}"
+        + "p{color:#9b9b9b;line-height:1.6}"
+        + "a{display:inline-block;margin-top:14px;background:#ececec;"
+        + "color:#212121;text-decoration:none;font-weight:600;"
+        + "border-radius:999px;padding:10px 20px}"
+        + "</style></head><body><main>"
+        + "<h1>404</h1>"
+        + "<p>Halaman tidak ditemukan. Alamatnya mungkin salah "
+        + "ketik, atau halamannya memang tidak ada di Chat DZECK.</p>"
+        + "<a href=\"/\">Kembali ke Chat DZECK</a>"
+        + "</main></body></html>";
 }
 
 // --- Otak lokal (aturan sederhana) ----------------------------
@@ -227,6 +354,413 @@ fn fibonacci(n: i64) -> i64 {
     return a;
 }
 
+// --- Hitungan --------------------------------------------------
+// Format yang disarankan UI diterima apa adanya, tanpa awalan
+// "hitung": "12 + 4", "144/12", "144 / 12", "2,5 * 4"
+// (desimal koma atau titik), "(12 + 4) * 3", "12 x 4",
+// "144 : 12". Awalan "hitung"/"berapa" dan kata operator
+// ("ditambah", "dikali", ...) juga diterima.
+
+fn panjang_i64(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+fn potong_awalan(t: String, awalan: String) -> String {
+    if !t.starts_with(awalan.clone()) {
+        return t;
+    }
+    let cs: Vec<char> = chars(t);
+    let mulai: usize = chars(awalan).len();
+    let mut hasil: String = "";
+    let mut i: usize = mulai;
+    while i < cs.len() {
+        hasil = hasil + to_string(cs[i]);
+        i = i + 1;
+    }
+    return trim(hasil);
+}
+
+fn ganti_semua(t: String, pola: String, ganti: String) -> String {
+    let cs: Vec<char> = chars(t);
+    let ps: Vec<char> = chars(pola);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let mut cocok: bool = ps.len() > 0
+            && i + ps.len() <= cs.len();
+        let mut j: usize = 0;
+        while cocok && j < ps.len() {
+            if cs[i + j] != ps[j] {
+                cocok = false;
+            }
+            j = j + 1;
+        }
+        if cocok {
+            hasil = hasil + ganti.clone();
+            i = i + ps.len();
+        } else {
+            hasil = hasil + to_string(cs[i]);
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+fn buang_akhiran_hitung(t: String) -> String {
+    let mut hasil: String = trim(t);
+    let mut lagi: bool = true;
+    while lagi {
+        lagi = false;
+        let cs: Vec<char> = chars(hasil.clone());
+        if cs.len() > 0 {
+            let akhir: char = cs[cs.len() - 1];
+            if akhir == '?' || akhir == '=' {
+                let mut baru: String = "";
+                let mut i: usize = 0;
+                while i + 1 < cs.len() {
+                    baru = baru + to_string(cs[i]);
+                    i = i + 1;
+                }
+                hasil = trim(baru);
+                lagi = true;
+            }
+        }
+    }
+    return hasil;
+}
+
+// "" = bukan hitungan; selain itu ekspresi ringkas tanpa
+// spasi (boleh saja bentuknya rusak, dinilai belakangan).
+fn normalisasi_hitung(t: String) -> String {
+    let mut s: String = buang_akhiran_hitung(t);
+    let mut putaran: i64 = 0;
+    while putaran < 3 {
+        s = potong_awalan(s, "hitunglah ");
+        s = potong_awalan(s, "hitung ");
+        s = potong_awalan(s, "hitung:");
+        s = potong_awalan(s, "berapa hasil dari ");
+        s = potong_awalan(s, "berapa hasil ");
+        s = potong_awalan(s, "berapa ");
+        s = potong_awalan(s, "hasil dari ");
+        s = potong_awalan(s, "hasil ");
+        putaran = putaran + 1;
+    }
+    s = buang_akhiran_hitung(s);
+    s = ganti_semua(s, " ditambah ", "+");
+    s = ganti_semua(s, " dikurang ", "-");
+    s = ganti_semua(s, " dikurangi ", "-");
+    s = ganti_semua(s, " dikali ", "*");
+    s = ganti_semua(s, " dibagi ", "/");
+    s = ganti_semua(s, " tambah ", "+");
+    s = ganti_semua(s, " kurang ", "-");
+    s = ganti_semua(s, " kali ", "*");
+    s = ganti_semua(s, " bagi ", "/");
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "";
+    let mut ada_digit: bool = false;
+    let mut ada_operator: bool = false;
+    let mut sebelum: char = ' ';
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == ' ' || c == '\t' {
+            i = i + 1;
+        } else if c >= '0' && c <= '9' {
+            hasil = hasil + to_string(c);
+            ada_digit = true;
+            sebelum = c;
+            i = i + 1;
+        } else if c == '.' || c == ',' {
+            hasil = hasil + ".";
+            sebelum = '.';
+            i = i + 1;
+        } else if c == '+' || c == '-' || c == '*'
+                || c == '/' || c == '%' || c == '('
+                || c == ')' || c == 'x' || c == ':'
+                || c == '×' || c == '÷' {
+            let mut op: String = to_string(c);
+            if c == 'x' || c == '×' {
+                op = "*";
+            }
+            if c == ':' || c == '÷' {
+                op = "/";
+            }
+            if op.clone() != "(" && op.clone() != ")"
+                    && ((sebelum >= '0' && sebelum <= '9')
+                    || sebelum == ')') {
+                ada_operator = true;
+            }
+            hasil = hasil + op;
+            sebelum = c;
+            i = i + 1;
+        } else {
+            return "";
+        }
+    }
+    if !ada_digit || !ada_operator {
+        return "";
+    }
+    return hasil;
+}
+
+fn adalah_operator(token: String) -> bool {
+    return token == "+" || token == "-" || token == "*"
+        || token == "/" || token == "%" || token == "neg";
+}
+
+fn prioritas(token: String) -> i64 {
+    if token == "neg" {
+        return 3;
+    }
+    if token == "*" || token == "/" || token == "%" {
+        return 2;
+    }
+    return 1;
+}
+
+fn token_hitung(normal: String) -> Vec<String> {
+    let cs: Vec<char> = chars(normal);
+    let mut token: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if (c >= '0' && c <= '9') || c == '.' {
+            let mut angka: String = "";
+            while i < cs.len()
+                    && ((cs[i] >= '0' && cs[i] <= '9')
+                    || cs[i] == '.') {
+                angka = angka + to_string(cs[i]);
+                i = i + 1;
+            }
+            token.push(angka);
+        } else {
+            let mut op: String = to_string(c);
+            // Minus/plus di awal atau sesudah operator/kurung
+            // buka adalah unary, bukan operator biner.
+            let unary: bool = token.len() == 0
+                || adalah_operator(
+                    token[panjang_i64(token.len()) - 1].clone())
+                || token[panjang_i64(token.len()) - 1]
+                    .clone() == "(";
+            if c == '-' && unary {
+                op = "neg";
+            }
+            if !(c == '+' && unary) {
+                token.push(op);
+            }
+            i = i + 1;
+        }
+    }
+    return token;
+}
+
+fn sisa_f64(a: f64, b: f64) -> f64 {
+    let mut r: f64 = a;
+    if r < 0.0 {
+        r = 0.0 - r;
+    }
+    let mut pembagi: f64 = b;
+    if pembagi < 0.0 {
+        pembagi = 0.0 - pembagi;
+    }
+    let mut langkah: i64 = 0;
+    while r >= pembagi && langkah < 1000000 {
+        r = r - pembagi;
+        langkah = langkah + 1;
+    }
+    if langkah >= 1000000 {
+        return 0.0 / 0.0;
+    }
+    if a < 0.0 {
+        return 0.0 - r;
+    }
+    return r;
+}
+
+// [status, hasil]: status ok/galatan/nol/besar.
+fn nilai_hitung(normal: String) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let token: Vec<String> = token_hitung(normal);
+    // Shunting-yard: token -> RPN (kurung + presedensi).
+    let mut rpn: Vec<String> = Vec::new();
+    let mut tumpukan: Vec<String> = Vec::new();
+    let mut i: i64 = 0;
+    while i < panjang_i64(token.len()) {
+        let t: String = token[i].clone();
+        if t.clone() == "(" {
+            tumpukan.push(t);
+        } else if t.clone() == ")" {
+            let mut ketemu: bool = false;
+            while tumpukan.len() > 0 {
+                let atas: String = tumpukan[
+                    panjang_i64(tumpukan.len()) - 1].clone();
+                tumpukan.pop();
+                if atas.clone() == "(" {
+                    ketemu = true;
+                } else {
+                    rpn.push(atas);
+                }
+                if ketemu {
+                    break;
+                }
+            }
+            if !ketemu {
+                hasil.push("galat");
+                hasil.push("");
+                return hasil;
+            }
+        } else if adalah_operator(t.clone()) {
+            while tumpukan.len() > 0 {
+                let atas: String = tumpukan[
+                    panjang_i64(tumpukan.len()) - 1].clone();
+                if !adalah_operator(atas.clone()) {
+                    break;
+                }
+                if prioritas(atas.clone()) > prioritas(t.clone())
+                        || (prioritas(atas.clone())
+                            == prioritas(t.clone())
+                        && t.clone() != "neg") {
+                    rpn.push(atas);
+                    tumpukan.pop();
+                } else {
+                    break;
+                }
+            }
+            tumpukan.push(t);
+        } else {
+            rpn.push(t);
+        }
+        i = i + 1;
+    }
+    while tumpukan.len() > 0 {
+        let atas: String =
+            tumpukan[panjang_i64(tumpukan.len()) - 1].clone();
+        tumpukan.pop();
+        if atas.clone() == "(" {
+            hasil.push("galat");
+            hasil.push("");
+            return hasil;
+        }
+        rpn.push(atas);
+    }
+    // Nilai RPN.
+    let mut nilai: Vec<f64> = Vec::new();
+    let mut j: i64 = 0;
+    while j < panjang_i64(rpn.len()) {
+        let t: String = rpn[j].clone();
+        if t.clone() == "neg" {
+            if nilai.len() < 1 {
+                hasil.push("galat");
+                hasil.push("");
+                return hasil;
+            }
+            let a: f64 = nilai[panjang_i64(nilai.len()) - 1];
+            nilai.pop();
+            nilai.push(0.0 - a);
+        } else if adalah_operator(t.clone()) {
+            if nilai.len() < 2 {
+                hasil.push("galat");
+                hasil.push("");
+                return hasil;
+            }
+            let b: f64 = nilai[panjang_i64(nilai.len()) - 1];
+            nilai.pop();
+            let a: f64 = nilai[panjang_i64(nilai.len()) - 1];
+            nilai.pop();
+            if (t.clone() == "/" || t.clone() == "%")
+                    && b == 0.0 {
+                hasil.push("nol");
+                hasil.push("");
+                return hasil;
+            }
+            let mut c: f64 = 0.0;
+            if t.clone() == "+" {
+                c = a + b;
+            } else if t.clone() == "-" {
+                c = a - b;
+            } else if t.clone() == "*" {
+                c = a * b;
+            } else if t.clone() == "/" {
+                c = a / b;
+            } else {
+                c = sisa_f64(a, b);
+            }
+            nilai.push(c);
+        } else {
+            let angka: f64 = parse_f64(t).unwrap_or(0.0 / 0.0);
+            nilai.push(angka);
+        }
+        j = j + 1;
+    }
+    if nilai.len() != 1 {
+        hasil.push("galat");
+        hasil.push("");
+        return hasil;
+    }
+    let akhir: f64 = nilai[0];
+    if akhir != akhir {
+        hasil.push("galat");
+        hasil.push("");
+        return hasil;
+    }
+    if akhir != 0.0 && akhir / akhir != 1.0 {
+        hasil.push("besar");
+        hasil.push("");
+        return hasil;
+    }
+    hasil.push("ok");
+    hasil.push(to_string(akhir));
+    return hasil;
+}
+
+fn tampilan_hitung(normal: String) -> String {
+    let cs: Vec<char> = chars(normal);
+    let mut hasil: String = "";
+    let mut sebelum: char = ' ';
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let biner: bool = (c == '+' || c == '-' || c == '*'
+                || c == '/' || c == '%')
+            && ((sebelum >= '0' && sebelum <= '9')
+            || sebelum == ')');
+        if biner {
+            hasil = hasil + " " + to_string(c) + " ";
+        } else if c == '.' {
+            hasil = hasil + ",";
+        } else {
+            hasil = hasil + to_string(c);
+        }
+        sebelum = c;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// "" bila pesan bukan hitungan.
+fn jawaban_hitung(t: String) -> String {
+    let normal: String = normalisasi_hitung(t);
+    if normal.clone() == "" {
+        return "";
+    }
+    let nilai: Vec<String> = nilai_hitung(normal.clone());
+    if nilai[0].clone() == "nol" {
+        return "Tidak bisa dibagi nol. Coba hitungan lain, "
+            + "misalnya: 144 / 12.";
+    }
+    if nilai[0].clone() == "besar" {
+        return "Hasilnya terlalu besar untuk saya hitung.";
+    }
+    if nilai[0].clone() != "ok" {
+        return "Format hitungannya belum pas. Contoh yang "
+            + "saya terima: 12 + 4, 144/12, 144 / 12, "
+            + "2,5 * 4, atau (12 + 4) * 3.";
+    }
+    return tampilan_hitung(normal) + " = "
+        + ganti_semua(nilai[1].clone(), ".", ",") + ".";
+}
+
+
 fn jawaban_fib(pesan: String) -> String {
     let mut n: i64 = angka_pertama(pesan);
     if n < 0 {
@@ -249,6 +783,7 @@ fn jawaban_jam() -> String {
 fn jawaban_bantuan() -> String {
     return "Saya asisten lokal sederhana. Yang bisa saya jawab:\n"
         + "- sapaan, misalnya: halo\n"
+        + "- hitungan, misalnya: 12 + 4, 144 / 12, 2,5 * 4\n"
         + "- Fibonacci, misalnya: fib 10\n"
         + "- jam/tanggal sekarang (WIB)\n"
         + "- tadi saya bilang apa (dari riwayat percakapan ini)\n"
@@ -268,6 +803,10 @@ fn jawaban_lokal(pesan: String, jumlah_riwayat: i64,
         return "Pesan terakhirmu sebelum ini: \"" + terakhir
             + "\" (total " + to_string(jumlah_riwayat)
             + " pesan di riwayat).";
+    }
+    let hitungan: String = jawaban_hitung(t.clone());
+    if hitungan != "" {
+        return hitungan;
     }
     if t.contains("fib") {
         return jawaban_fib(t.clone());
@@ -299,11 +838,13 @@ fn jawaban_lokal(pesan: String, jumlah_riwayat: i64,
             || t.contains("selamat malam")
             || t == "hai" || t.starts_with("hai ")
             || t == "hei" || t.starts_with("hei ") {
-        return "Halo! Senang bertemu. Coba tanya \"fib 10\", "
+        return "Halo! Senang bertemu. Coba tanya \"12 + 4\", "
+            + "\"fib 10\", "
             + "\"jam berapa sekarang\", atau \"kamu bisa apa\".";
     }
     return "Maaf, saya belum paham \"" + trim(pesan)
         + "\". Saya hanya asisten aturan lokal; coba \"halo\", "
+        + "\"12 + 4\", "
         + "\"fib 10\", \"jam berapa sekarang\", atau \"bantuan\".";
 }
 
@@ -407,7 +948,10 @@ fn handler(request: String) -> String {
         let urai: Vec<String> = urai_pesan(req.body.clone());
         return json_galat(400, urai[3].clone());
     }
-    return json_galat(404, "rute tidak ditemukan");
+    if req.path.starts_with("/api/") {
+        return json_galat(404, "rute tidak ditemukan");
+    }
+    return http::respon_html(404, halaman_404());
 }
 
 // Satu event potongan SSE berisi {"teks":"..."}.

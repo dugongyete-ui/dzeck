@@ -28,9 +28,20 @@
 use stdlib::tui;
 
 extern "C" {
-    // Tanda tangan sama dengan stdlib::argumen/log.
-    fn write(fd: i32, buf: String, n: usize) -> i64;
+    // Tanda tangan write kanonik stdlib (server/sse):
+    // (i32, *mut i64, i64); alamat String lewat
+    // strncat(teks, "", 0) + llabs (lihat tulis_stderr).
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn strlen(s: String) -> i64;
+    fn strncat(dst: String, src: String, n: i64) -> i64;
 }
+
+fn tulis_stderr(teks: String) {
+    let total: i64 = strlen(teks.clone());
+    let dasar: i64 = strncat(teks, "", 0);
+    write(2, llabs(dasar), total);
+}
+
 
 // --- Logika murni -------------------------------------------------------
 
@@ -421,7 +432,7 @@ fn main_interaktif() {
             "ular: mode interaktif perlu terminal (TTY); "
             + "jalankan './ular --demo' untuk demo "
             + "non-interaktif\n";
-        write(2, pesan.clone(), pesan.len());
+        tulis_stderr(pesan.clone());
         exit(2);
     }
     let ukuran: tui::Ukuran = tui::ukuran_terminal();
@@ -433,7 +444,7 @@ fn main_interaktif() {
         let pesan: String =
             "ular: terminal terlalu kecil (perlu "
             + "sekurang-kurangnya 20x10)\n";
-        write(2, pesan.clone(), pesan.len());
+        tulis_stderr(pesan.clone());
         exit(2);
     }
     let mut mentah: tui::ModeMentah =
@@ -442,7 +453,7 @@ fn main_interaktif() {
         let pesan: String =
             "ular: tidak bisa memasang mode mentah "
             + "terminal\n";
-        write(2, pesan.clone(), pesan.len());
+        tulis_stderr(pesan.clone());
         exit(2);
     }
     let mut u: Ular = ular_baru(lebar, tinggi, time_ms());
@@ -518,7 +529,7 @@ fn main() {
     } else {
         let pesan: String = "ular: argumen tidak dikenal: "
             + mode + "\n";
-        write(2, pesan.clone(), pesan.len());
+        tulis_stderr(pesan.clone());
         bantuan();
         exit(2);
     }

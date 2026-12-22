@@ -1,7 +1,8 @@
 #!/bin/sh
 # Tes kerangka DZECK: routing berbasis berkas (tools/kerangka.dzeck),
-# contoh situs (examples/situs), bangun satu binary, dan dev hot
-# reload. Semua lewat rantai DZECK tanpa cc dari bibit bootstrap/:
+# contoh situs (examples/situs), bangun satu binary, rute
+# aliran/SSE app/ satu port tanpa main.dzeck kustom, dan dev
+# hot reload. Semua lewat rantai DZECK tanpa cc dari bibit bootstrap/:
 # bibit membangun compiler generasi-1 dari selfhost/dzeckc.dzeck
 # (pola backend-test.sh, membuktikan compiler dari sumber) dan
 # alat kerangka (alat tidak memakai stdlib, langsung dari bibit);
@@ -255,6 +256,269 @@ if [ "$kode" = "404" ]; then
     catat "curl GET /tidak-ada -> 404" 0
 else
     catat "curl GET /tidak-ada -> 404 (dapat $kode)" 1
+fi
+
+kill "$PID_SERVER" 2>/dev/null || true
+PID_SERVER=""
+
+# --- 3b. aliran/SSE app/: satu port, tanpa main.dzeck ---------------
+# Regresi Manus: generator app/ standar dulu tidak menangani
+# SSE sehingga pengguna terpaksa main.dzeck kustom + app/.
+# Proyek sementara ini HANYA app/ + dzeck.toml (tanpa
+# main.dzeck authored): route ber-`pub fn aliran(ctx, h)`
+# harus dilayani entry hasil generate (layani_aliran) di
+# port yang sama dengan rute biasa.
+mkdir -p "$TMP/tanpa-handler/app"
+cat >"$TMP/tanpa-handler/app/page.dzeck" <<'EOF'
+use stdlib::kerangka;
+fn bukan_handler(ctx: kerangka::Konteks) -> String {
+    return kerangka::teks(200, "x");
+}
+EOF
+if "$KERANGKA" buat "$TMP/tanpa-handler" >"$TMP/buat-tanpa.log" 2>&1; then
+    catat "buat: berkas tanpa tangani/aliran ditolak" 1
+else
+    grep -q 'pub fn aliran' "$TMP/buat-tanpa.log"
+    catat "buat: berkas tanpa tangani/aliran ditolak + pesan menyebut aliran" $?
+fi
+
+DIR_ALIRAN="$TMP/situs-aliran"
+mkdir -p "$DIR_ALIRAN/app/api/aliran" "$DIR_ALIRAN/app/api/halo" \
+    "$DIR_ALIRAN/app/api/sapa/[nama]" "$DIR_ALIRAN/app/api/campur" \
+    "$DIR_ALIRAN/app/aliran-form"
+cat >"$DIR_ALIRAN/dzeck.toml" <<'EOF'
+[proyek]
+nama = "situs-aliran"
+[web]
+csrf = true
+header_keamanan = true
+EOF
+cat >"$DIR_ALIRAN/app/page.dzeck" <<'EOF'
+// metode: GET
+use stdlib::kerangka;
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let token: String = kerangka::csrf_token(&ctx);
+    return kerangka::html(200, "<html><body><h1>Beranda Aliran</h1>"
+        + "<form method=\"post\" action=\"/aliran-form\">"
+        + kerangka::csrf_field(token)
+        + "<button>Kirim</button></form></body></html>");
+}
+EOF
+cat >"$DIR_ALIRAN/app/api/halo/route.dzeck" <<'EOF'
+// metode: GET
+use stdlib::kerangka;
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    return kerangka::json(200, "{\"pesan\":\"halo\"}");
+}
+EOF
+cat >"$DIR_ALIRAN/app/api/aliran/route.dzeck" <<'EOF'
+// metode: GET POST
+use stdlib::kerangka;
+use stdlib::server;
+pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool {
+    server::aliran_mulai(h, 200,
+        "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "mulai",
+        "{\"metode\":\"" + ctx.method.clone() + "\"}", 1);
+    sleep_ms(250);
+    server::aliran_sse(h, "potongan", "{\"teks\":\"halo\"}", 2);
+    sleep_ms(250);
+    server::aliran_sse(h, "selesai", "{}", 3);
+    server::aliran_selesai(h);
+    return true;
+}
+EOF
+cat >"$DIR_ALIRAN/app/api/sapa/[nama]/route.dzeck" <<'EOF'
+// metode: GET
+use stdlib::kerangka;
+use stdlib::server;
+pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool {
+    server::aliran_mulai(h, 200,
+        "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "sapa",
+        "{\"nama\":\"" + kerangka::param(&ctx, "nama") + "\"}", 1);
+    server::aliran_selesai(h);
+    return true;
+}
+EOF
+cat >"$DIR_ALIRAN/app/api/campur/route.dzeck" <<'EOF'
+// metode: GET
+use stdlib::kerangka;
+use stdlib::server;
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    return kerangka::json(200, "{\"mode\":\"biasa\"}");
+}
+pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool {
+    if kerangka::query(&ctx, "mode") == "biasa" {
+        return false;
+    }
+    server::aliran_mulai(h, 200,
+        "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "campur", "{\"mode\":\"aliran\"}", 1);
+    server::aliran_selesai(h);
+    return true;
+}
+EOF
+cat >"$DIR_ALIRAN/app/aliran-form/route.dzeck" <<'EOF'
+// metode: POST
+use stdlib::kerangka;
+use stdlib::server;
+pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool {
+    server::aliran_mulai(h, 200,
+        "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "form", "{\"ok\":true}", 1);
+    server::aliran_selesai(h);
+    return true;
+}
+EOF
+if [ ! -f "$DIR_ALIRAN/main.dzeck" ] &&
+   "$KERANGKA" bangun "$DIR_ALIRAN" "$TMP/run/situs-aliran" \
+        >"$TMP/bangun-aliran.log" 2>&1 &&
+   [ -x "$TMP/run/situs-aliran" ] &&
+   [ ! -f "$DIR_ALIRAN/main.dzeck" ] &&
+   grep -q 'server::layani_aliran' "$DIR_ALIRAN/entry.dzeck" &&
+   grep -q 'app.aliran("GET", "/api/aliran", aliran_' \
+        "$DIR_ALIRAN/rute.dzeck" &&
+   grep -q 'pub fn tangani_aliran_request' \
+        "$DIR_ALIRAN/rute.dzeck" &&
+   [ "$(grep -c '^use stdlib::server;$' \
+        "$DIR_ALIRAN/rute.dzeck")" -eq 1 ] &&
+   grep -q '\[aliran\]' "$TMP/bangun-aliran.log"; then
+    catat "bangun aliran: app/+dzeck.toml saja (tanpa main.dzeck) -> entry layani_aliran" 0
+else
+    catat "bangun aliran: app/+dzeck.toml saja -> entry layani_aliran" 1
+    tail -n 10 "$TMP/bangun-aliran.log" 2>/dev/null
+fi
+
+"$TMP/run/situs-aliran" "$PORT" >"$TMP/aliran-server.log" 2>&1 &
+PID_SERVER=$!
+ok=1
+i=0
+while [ $i -lt 60 ]; do
+    if curl -sf "http://127.0.0.1:$PORT/api/halo" \
+            >"$TMP/aliran-halo.json" 2>/dev/null; then
+        ok=0
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.5
+done
+if [ $ok -eq 0 ] && grep -q '"pesan":"halo"' \
+        "$TMP/aliran-halo.json" &&
+   curl -sf -D "$TMP/aliran-beranda.header" \
+        "http://127.0.0.1:$PORT/" >"$TMP/aliran-beranda.html" \
+        2>/dev/null &&
+   grep -q 'Beranda Aliran' "$TMP/aliran-beranda.html" &&
+   grep -qi '^X-Content-Type-Options: nosniff' \
+        "$TMP/aliran-beranda.header"; then
+    catat "aliran: rute biasa / + /api/halo jalan di port yang sama" 0
+else
+    catat "aliran: rute biasa / + /api/halo satu port" 1
+    cat "$TMP/aliran-server.log" 2>/dev/null
+fi
+
+# SSE berurutan + streaming nyata + rute biasa menjawab
+# selagi aliran masih terbuka (konkuren, satu port).
+python3 - "$PORT" >"$TMP/aliran-sse.out" 2>&1 <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+s = socket.create_connection(('127.0.0.1', port), timeout=10)
+s.sendall(b'GET /api/aliran HTTP/1.1\r\nHost: x\r\n'
+          b'Connection: close\r\n\r\n')
+mulai = time.time(); data = b''
+t_mulai = t_selesai = None; halo_ok = False
+while True:
+    d = s.recv(4096)
+    if not d: break
+    data += d
+    kini = time.time() - mulai
+    if t_mulai is None and b'event: mulai' in data:
+        t_mulai = kini
+        s2 = socket.create_connection(('127.0.0.1', port), timeout=5)
+        s2.sendall(b'GET /api/halo HTTP/1.1\r\nHost: x\r\n'
+                   b'Connection: close\r\n\r\n')
+        resp = b''
+        while True:
+            d2 = s2.recv(4096)
+            if not d2: break
+            resp += d2
+        halo_ok = (b'"pesan":"halo"' in resp
+                   and b'event: selesai' not in data)
+    if t_selesai is None and b'event: selesai' in data:
+        t_selesai = kini
+teks = data.decode('utf-8', 'replace')
+print(teks)
+print('mulai=%s selesai=%s halo=%s' % (t_mulai, t_selesai, halo_ok))
+ok = ('text/event-stream' in teks
+      and 'Transfer-Encoding: chunked' in teks
+      and teks.index('event: mulai') < teks.index('event: potongan')
+      < teks.index('event: selesai')
+      and '"metode":"GET"' in teks and halo_ok
+      and t_mulai is not None and t_selesai is not None
+      and t_selesai - t_mulai >= 0.4)
+sys.exit(0 if ok else 1)
+PY
+KODE_SSE=$?
+catat "aliran: SSE GET berurutan + streaming nyata + rute biasa konkuren satu port" $KODE_SSE
+if [ $KODE_SSE -ne 0 ]; then cat "$TMP/aliran-sse.out" 2>/dev/null; fi
+
+if curl -sN -m 10 -X POST -H 'Content-Type: application/json' \
+        -d '{"pesan":"halo"}' "http://127.0.0.1:$PORT/api/aliran" \
+        >"$TMP/aliran-post.txt" 2>/dev/null &&
+   grep -qx 'data: {"metode":"POST"}' "$TMP/aliran-post.txt" &&
+   grep -qx 'event: selesai' "$TMP/aliran-post.txt"; then
+    catat "aliran: SSE POST /api/aliran (chat streaming, CSRF kecuali /api)" 0
+else
+    catat "aliran: SSE POST /api/aliran" 1
+    cat "$TMP/aliran-post.txt" 2>/dev/null
+fi
+
+if curl -sN -m 10 "http://127.0.0.1:$PORT/api/sapa/budi" \
+        >"$TMP/aliran-sapa.txt" 2>/dev/null &&
+   grep -qx 'data: {"nama":"budi"}' "$TMP/aliran-sapa.txt"; then
+    catat "aliran: param rute [nama] terbaca di handler aliran" 0
+else
+    catat "aliran: param rute [nama]" 1
+    cat "$TMP/aliran-sapa.txt" 2>/dev/null
+fi
+
+ok=0
+curl -sN -m 10 "http://127.0.0.1:$PORT/api/campur" 2>/dev/null \
+    | grep -qx 'event: campur' || ok=1
+curl -sf "http://127.0.0.1:$PORT/api/campur?mode=biasa" 2>/dev/null \
+    | grep -q '"mode":"biasa"' || ok=1
+catat "aliran: tangani+aliran satu berkas, false meneruskan ke tangani" $ok
+
+kode="$(curl -s -o /dev/null -D "$TMP/aliran-405.header" \
+    -w '%{http_code}' -X DELETE "http://127.0.0.1:$PORT/api/aliran")"
+if [ "$kode" = "405" ] &&
+   grep -qi '^Allow: GET, POST' "$TMP/aliran-405.header"; then
+    catat "aliran: DELETE rute aliran -> 405 Allow GET, POST" 0
+else
+    catat "aliran: DELETE rute aliran -> 405 (dapat $kode)" 1
+fi
+
+# CSRF tidak bisa dilewati lewat rute aliran non-/api.
+kode="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    "http://127.0.0.1:$PORT/aliran-form")"
+if [ "$kode" = "403" ]; then
+    catat "aliran: POST non-/api tanpa token CSRF -> 403" 0
+else
+    catat "aliran: POST non-/api tanpa token CSRF -> 403 (dapat $kode)" 1
+fi
+curl -sf -c "$TMP/aliran-cookies.txt" "http://127.0.0.1:$PORT/" \
+    >"$TMP/aliran-form.html" 2>/dev/null
+TOKEN="$(sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' \
+    "$TMP/aliran-form.html" | head -n 1)"
+if [ -n "$TOKEN" ] &&
+   curl -sN -m 10 -b "$TMP/aliran-cookies.txt" -X POST \
+        -d "_csrf=$TOKEN" "http://127.0.0.1:$PORT/aliran-form" \
+        >"$TMP/aliran-form.txt" 2>/dev/null &&
+   grep -qx 'event: form' "$TMP/aliran-form.txt"; then
+    catat "aliran: POST non-/api dengan token CSRF -> SSE jalan" 0
+else
+    catat "aliran: POST non-/api dengan token CSRF -> SSE" 1
+    cat "$TMP/aliran-form.txt" 2>/dev/null
 fi
 
 kill "$PID_SERVER" 2>/dev/null || true

@@ -202,6 +202,41 @@ pub fn tangani(ctx: kerangka::Konteks) -> String {
 Lihat `examples/situs/app/api/produk.dzeck` untuk versi lengkapnya
 (SQLite lewat `db::pilih`/`db::sisip`, JSON lewat `json::`).
 
+## SSE / streaming satu port (`pub fn aliran`)
+
+Route yang mengalirkan event (SSE, chat streaming, progres)
+mendefinisikan handler aliran, menggantikan atau menemani
+`tangani` di berkas yang sama — tanpa `main.dzeck` kustom,
+entry hasil generate melayani rute biasa + SSE di satu port:
+
+```dzeck
+// app/api/aliran/route.dzeck -> GET/POST /api/aliran
+// metode: GET POST
+use stdlib::kerangka;
+use stdlib::server;
+
+pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool {
+    server::aliran_mulai(h, 200,
+        "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "mulai", "{}", 1);
+    sleep_ms(200);
+    server::aliran_sse(h, "potongan",
+        "{\"teks\":\"halo\"}", 2);
+    server::aliran_sse(h, "selesai", "{}", 3);
+    server::aliran_selesai(h);
+    return true;
+}
+```
+
+`ctx` sama seperti `tangani` (param/query/header/body),
+`// metode:` menentukan metode, middleware + CSRF yang sama
+berlaku. Kembali `false` tanpa `aliran_mulai` meneruskan ke
+`tangani` rute yang sama (atau 404/405/403); `true` wajib
+sudah memulai aliran. Begitu ada rute aliran, servernya
+`server::layani_aliran` yang konkuren — handler wajib
+aman-thread (hati-hati state bersama/`sqlite_exec` global).
+Rincian + batas: `docs/PREVIEW.md` bagian 3.
+
 ## Basis data
 
 Tiap halaman yang butuh database membuka sendiri dan menjalankan

@@ -19,8 +19,18 @@ use stdlib::gui;
 use stdlib::sdl;
 
 extern "C" {
-    fn write(fd: i32, buf: String, n: usize) -> i64;
+    // Tanda tangan write kanonik stdlib (server/sse):
+    // (i32, *mut i64, i64); alamat String lewat
+    // strncat(teks, "", 0) + llabs (lihat tulis_stderr).
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
 }
+
+fn tulis_stderr(teks: String) {
+    let total: i64 = strlen(teks.clone());
+    let dasar: i64 = strncat(teks, "", 0);
+    write(2, llabs(dasar), total);
+}
+
 
 fn buat_ui() -> gui::Antarmuka {
     let mut ui: gui::Antarmuka = gui::baru(480, 360);
@@ -37,7 +47,7 @@ fn buat_ui() -> gui::Antarmuka {
 
 fn gagal(pesan: String) {
     let baris: String = "gui_widget: " + pesan + "\n";
-    write(2, baris.clone(), baris.len());
+    tulis_stderr(baris.clone());
     exit(1);
 }
 

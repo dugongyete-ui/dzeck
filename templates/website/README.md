@@ -37,6 +37,31 @@ pub fn tangani(ctx: kerangka::Konteks) -> String {
 `kerangka::escape_html(...)`, segmen dinamis
 `app/produk/[id]/page.dzeck` + `kerangka::param(&ctx, "id")`.
 
+SSE/streaming satu port tanpa `main.dzeck` kustom: buat
+`app/api/aliran/route.dzeck` ber-handler aliran
+(menggantikan/menemani `tangani`):
+
+```dzeck
+// metode: GET POST
+use stdlib::kerangka;
+use stdlib::server;
+
+pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool {
+    server::aliran_mulai(h, 200,
+        "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "pesan", "{\"ke\":1}", 1);
+    server::aliran_sse(h, "selesai", "{}", 2);
+    server::aliran_selesai(h);
+    return true;
+}
+```
+
+Generator mendaftarkannya dan entry hasil generate
+melayani rute biasa + SSE di port yang sama
+(`server::layani_aliran`, konkuren). Kembali `false`
+tanpa `aliran_mulai` meneruskan ke `tangani`/404/405;
+middleware + CSRF yang sama berlaku.
+
 ## Jalankan
 
 ```sh

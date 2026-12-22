@@ -88,9 +88,17 @@ extern "C" {
     fn abs(x: i64) -> i32;
     fn llabs(x: i64) -> *mut i64;
     fn strncat(dst: String, src: String, n: i64) -> i64;
-    fn wmemset(dst: fn(i64) -> String, c: i32, n: i64) -> i64;
-    fn wmempcpy(dst: i64, src: i64, n: i64)
-        -> fn(i64) -> String;
+    // Cast fn(i64) -> String <-> i64. Nama wmemset/wmempcpy
+    // TIDAK dipakai di sini: tanda tangan kanoniknya di stdlib
+    // adalah cast fn(i64) -> i64 milik stdlib::kolam, dan
+    // deklarasi nama sama beda tanda tangan membuat gabungan
+    // kolam+sse gagal E0205. Penggantinya sama-sama
+    // mengembalikan argumen pertamanya tanpa menulis byte:
+    // strcasestr(fn, "") (jarum kosong) dan wcsstr(alamat,
+    // wide-kosong) dengan wide-kosong = blok calloc nol
+    // (String "" DZECK bukan wide string kosong yang sah).
+    fn strcasestr(dst: fn(i64) -> String, src: String) -> i64;
+    fn wcsstr(dst: i64, src: *mut i64) -> fn(i64) -> String;
 }
 
 // --- Format event (murni, bisa dites tanpa jaringan) -------------------
@@ -187,7 +195,9 @@ pub fn kirim_event(fd: i64, nama: String, data: String,
 
 // Blok per koneksi (slot i64): 0 fd, 8 jumlah, 16 jeda_ms,
 // 24 alamat penghasil, 32 alamat nama event (String milik
-// blok, hidup selama koneksi). Worker membebaskan blok.
+// blok, hidup selama koneksi), 40 alamat wide-kosong untuk
+// cast wcsstr (hidup selama server jalan). Worker
+// membebaskan blok.
 
 fn sse_baca(blok: i64, offset: i64) -> i64 {
     let p: *mut i64 = llabs(blok + offset);
@@ -204,7 +214,7 @@ fn sse_pekerja(blok: i64) -> i64 {
     let jumlah: i64 = sse_baca(blok, 8);
     let jeda: i64 = sse_baca(blok, 16);
     let penghasil: fn(i64) -> String =
-        wmempcpy(sse_baca(blok, 24), 0, 0);
+        wcsstr(sse_baca(blok, 24), llabs(sse_baca(blok, 40)));
     let nama: String = sse_nama_dari(blok);
     // Baca request secukupnya (kepala saja) supaya write
     // pertama tidak balapan dengan request klien.
@@ -282,8 +292,18 @@ pub fn layani(port: i64, nama: String, jumlah: i64,
         + "/events");
     fflush(null);
     // Alamat nama + penghasil hidup selama server jalan.
+    // Wide-kosong untuk cast wcsstr di worker: blok nol
+    // (wchar_t 0) yang tidak pernah ditulis/diubah.
+    let wide_kosong: *mut i64 = calloc(1, 8);
+    if wide_kosong == null {
+        println("error: gagal mengalokasi memori SSE");
+        fflush(null);
+        close(fd_dengar);
+        return false;
+    }
+    let wide_kosong_alamat: i64 = labs(wide_kosong);
     let nama_alamat: i64 = strncat(nama, "", 0);
-    let penghasil_alamat: i64 = wmemset(penghasil, 0, 0);
+    let penghasil_alamat: i64 = strcasestr(penghasil, "");
     loop {
         let mut alamat_klien: Vec<i64> = [0, 0];
         let mut panjang_alamat: Vec<i64> = [16];
@@ -292,7 +312,7 @@ pub fn layani(port: i64, nama: String, jumlah: i64,
         if fd < 0 {
             sleep_ms(10);
         } else {
-            let blok_ptr: *mut i64 = calloc(5, 8);
+            let blok_ptr: *mut i64 = calloc(6, 8);
             if blok_ptr == null {
                 close(fd);
             } else {
@@ -302,6 +322,7 @@ pub fn layani(port: i64, nama: String, jumlah: i64,
                 sse_tulis(blok, 16, jeda);
                 sse_tulis(blok, 24, penghasil_alamat);
                 sse_tulis(blok, 32, nama_alamat);
+                sse_tulis(blok, 40, wide_kosong_alamat);
                 thread_spawn(sse_pekerja, blok);
             }
         }

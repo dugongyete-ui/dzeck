@@ -13,7 +13,8 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 AKAR="$(pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+PID_DEV=""
+trap 'if [ -n "$PID_DEV" ]; then kill "$PID_DEV" 2>/dev/null || true; fi; rm -rf "$TMP"' EXIT
 
 LULUS=0
 TOTAL=0
@@ -29,7 +30,7 @@ catat() {
 
 # --- 1. Mode checkout lokal -------------------------------------
 mkdir -p "$TMP/home1"
-if HOME="$TMP/home1" sh install.sh >"$TMP/install1.log" 2>&1 \
+if HOME="$TMP/home1" SHELL=/usr/bin/fish sh install.sh >"$TMP/install1.log" 2>&1 \
         && [ -x "$TMP/home1/.local/dzeck/bin/dzeckc" ] \
         && [ -x "$TMP/home1/.local/dzeck/bin/pkg" ] \
         && [ -x "$TMP/home1/.local/dzeck/bin/doc" ] \
@@ -40,20 +41,42 @@ if HOME="$TMP/home1" sh install.sh >"$TMP/install1.log" 2>&1 \
         && [ -f "$TMP/home1/.local/dzeck/examples/toko/main.dzeck" ] \
         && grep -q "SHA-256 bibit bootstrap/dzeckc-dzeck cocok" \
             "$TMP/install1.log" \
-        && grep -q "uji asap hello jalan" "$TMP/install1.log"; then
+        && grep -q "uji asap hello jalan" "$TMP/install1.log" \
+        && grep -q "verifikasi dzeck 2.2.0" "$TMP/install1.log" \
+        && grep -q "verifikasi dzeck new" "$TMP/install1.log" \
+        && grep -q "dzeck --version" "$TMP/install1.log" \
+        && grep -q "http://localhost:3000" "$TMP/install1.log" \
+        && [ -f "$TMP/home1/.local/dzeck/examples/chatgpt.dzeck" ] \
+        && grep -q "fish_add_path" \
+            "$TMP/home1/.config/fish/config.fish"; then
     catat "installer lokal: rantai+tools+contoh toko, hash bibit, uji asap" 0
 else
     catat "installer lokal: rantai+tools+contoh toko, hash bibit, uji asap" 1
     tail -n 10 "$TMP/install1.log"
 fi
 
-# PATH: satu baris di .profile, pasang ulang tidak menggandakan.
+# PATH: baris basi berpenanda diganti, pasang ulang tidak
+# menggandakan (tetap tepat 1 baris DZECK, path yang benar).
+printf 'export PATH="/path/basi/bin:$PATH" # DZECK\n' \
+    >>"$TMP/home1/.profile"
 HOME="$TMP/home1" sh install.sh >"$TMP/install1b.log" 2>&1
-JUMLAH_PATH=$(grep -c ".local/dzeck/bin" "$TMP/home1/.profile" \
+JUMLAH_PATH=$(grep -c ' # DZECK$' "$TMP/home1/.profile" \
     2>/dev/null || echo 0)
 [ "$JUMLAH_PATH" = "1" ] \
-    && grep -q "PATH sudah ada" "$TMP/install1b.log"
-catat "installer lokal: PATH idempoten (1 baris sesudah 2x pasang)" $?
+    && grep -q "$TMP/home1/.local/dzeck/bin" "$TMP/home1/.profile" \
+    && ! grep -q "/path/basi" "$TMP/home1/.profile"
+catat "installer lokal: PATH idempoten, baris basi diganti (1 baris)" $?
+
+# Verifikasi perintah hasil install persis seperti panduan.
+if [ "$("$TMP/home1/.local/dzeck/bin/dzeck" --version)" = "dzeck 2.2.0" ] \
+        && "$TMP/home1/.local/dzeck/bin/dzeckc" --version \
+            | grep -q "dzeckc 2.2.0" \
+        && "$TMP/home1/.local/dzeck/bin/dzeckc" --help \
+            | grep -q "dzeck new"; then
+    catat "installer lokal: dzeck/dzeckc --version + dzeckc --help" 0
+else
+    catat "installer lokal: dzeck/dzeckc --version" 1
+fi
 
 # Hello dari hasil install benar-benar jalan.
 if "$TMP/home1/.local/dzeck/bin/dzeckc" \
@@ -80,14 +103,41 @@ else
     tail -n 10 "$TMP/new-install.log"
 fi
 
+# dzeck dev hasil install benar-benar menyajikan preview.
+PORT_DEV="${INSTALLER_DEV_PORT:-18765}"
+(cd "$TMP/kerja-new" && exec "$TMP/home1/.local/dzeck/bin/dzeck" \
+    dev situs-saya "$PORT_DEV" --senyap) \
+    >"$TMP/dev-install.log" 2>&1 &
+PID_DEV=$!
+dev_ok=1
+i=0
+while [ $i -lt 40 ]; do
+    if curl -sf "http://127.0.0.1:$PORT_DEV/" \
+            >"$TMP/dev.html" 2>/dev/null; then
+        dev_ok=0
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.5
+done
+kill "$PID_DEV" 2>/dev/null || true
+PID_DEV=""
+if [ "$dev_ok" -eq 0 ] && grep -qi "dzeck" "$TMP/dev.html"; then
+    catat "installer lokal: dzeck dev menyajikan preview HTTP" 0
+else
+    catat "installer lokal: dzeck dev preview" 1
+    tail -n 10 "$TMP/dev-install.log"
+fi
+
 # --- 2. Mode pipa stdin (simulasi curl|sh) -----------------------
 # $0 menjadi nama shell, jadi installer tidak boleh mengira
 # direktori kerja sebagai checkout; sumber diberi eksplisit.
 mkdir -p "$TMP/home2" "$TMP/kerja"
-if (cd "$TMP/kerja" && HOME="$TMP/home2" \
+if (cd "$TMP/kerja" && HOME="$TMP/home2" SHELL=/bin/zsh \
         DZECK_SOURCE_DIR="$AKAR" sh <"$AKAR/install.sh") \
         >"$TMP/install2.log" 2>&1 \
-        && [ -x "$TMP/home2/.local/dzeck/bin/dzeckc" ]; then
+        && [ -x "$TMP/home2/.local/dzeck/bin/dzeckc" ] \
+        && grep -q ".local/dzeck/bin" "$TMP/home2/.zshrc"; then
     catat "installer pipa stdin (curl|sh): terpasang dari sumber eksplisit" 0
 else
     catat "installer pipa stdin (curl|sh): terpasang dari sumber eksplisit" 1
@@ -151,6 +201,27 @@ if (cd "$TMP/kerja" && HOME="$TMP/home6" \
 else
     grep -q "harus https" "$TMP/install6.log"
     catat "installer URL: http ditolak, hanya https" $?
+fi
+
+# --- 7. Galat jelas dari nol -------------------------------------
+if env -u HOME -u DZECK_HOME sh install.sh \
+        >"$TMP/install7.log" 2>&1; then
+    catat "installer: HOME kosong ditolak jelas" 1
+else
+    grep -q "HOME tidak diset" "$TMP/install7.log"
+    catat "installer: HOME kosong ditolak jelas (Indonesia)" $?
+fi
+mkdir -p "$TMP/sumber-kurang/bootstrap" \
+    "$TMP/sumber-kurang/stdlib" "$TMP/sumber-kurang/tools"
+touch "$TMP/sumber-kurang/bootstrap/dzeckc-dzeck"
+mkdir -p "$TMP/home7"
+if HOME="$TMP/home7" DZECK_SOURCE_DIR="$TMP/sumber-kurang" \
+        sh install.sh >"$TMP/install8.log" 2>&1; then
+    catat "installer: sumber tidak lengkap ditolak" 1
+else
+    grep -q "sumber tidak lengkap" "$TMP/install8.log" \
+        && [ ! -e "$TMP/home7/.local/dzeck" ]
+    catat "installer: sumber tidak lengkap ditolak, tidak terpasang" $?
 fi
 
 echo "RINGKASAN INSTALLER: $LULUS/$TOTAL lulus (offline; unduhan rilis belum diuji)"

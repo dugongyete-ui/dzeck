@@ -70,7 +70,14 @@ extern "C" {
     // modul ini menyimpan nilai fn(i64) -> i64 sebagai i64 di
     // blok heap dan mengambilnya lagi, karena DZECK tidak
     // punya cast. Nilai fn DZECK adalah penunjuk ke env
-    // closure [penunjuk kode, tangkapan...].
+    // closure [penunjuk kode, tangkapan...]. Tanda tangan di
+    // bawah adalah yang KANONIK untuk nama wmemset/wmempcpy
+    // (dan wmemcpy: (*mut i64, *mut i64, i64) -> i64) di
+    // seluruh stdlib: modul yang butuh cast fn bertipe lain
+    // (mis. fn(i64) -> String di stdlib::sse) harus memakai
+    // nama libc lain, bukan mendeklarasikan ulang nama ini
+    // dengan tanda tangan berbeda (gabungan modul gagal
+    // E0205 karena compiler menggabungkan extern per nama).
     fn wmemset(dst: fn(i64) -> i64, c: i32, n: i64) -> i64;
     fn wmempcpy(dst: i64, src: i64, n: i64) -> fn(i64) -> i64;
     fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64) -> i64;

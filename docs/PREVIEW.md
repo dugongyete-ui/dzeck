@@ -116,10 +116,60 @@ proksi (halaman galat 502 menjelaskan).
 
 ## 3. Streaming port yang sama — `server::layani_aliran`
 
-Handler lama `fn(String) -> String` tetap jalan tanpa
-edit. Untuk streaming, daftarkan handler aliran kedua;
-ia dipanggil lebih dulu, kembalikan `false` untuk
-meneruskan ke handler lama:
+Di proyek `app/` tidak perlu `main.dzeck` kustom untuk
+SSE: berkas route mendefinisikan handler aliran
+(menggantikan atau menemani `pub fn tangani` di berkas
+yang sama), generator mendaftarkannya dan entry hasil
+generate memakai `server::layani_aliran` — rute biasa +
+SSE satu port:
+
+```dzeck
+// app/api/aliran/route.dzeck -> GET/POST /api/aliran
+// metode: GET POST
+use stdlib::kerangka;
+use stdlib::server;
+
+pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool {
+    server::aliran_mulai(h, 200,
+        "text/event-stream; charset=utf-8");
+    server::aliran_sse(h, "mulai", "{}", 1);
+    sleep_ms(200);
+    server::aliran_sse(h, "potongan",
+        "{\"teks\":\"halo\"}", 2);
+    server::aliran_sse(h, "selesai", "{}", 3);
+    server::aliran_selesai(h);
+    return true;
+}
+```
+
+`ctx` sama seperti handler `tangani` (param `[id]`/
+`[...sisa]`, query, header, body), komentar
+`// metode:` menentukan metodenya (bawaan GET, mis.
+`// metode: POST` untuk chat streaming), dan middleware
++ CSRF yang sama berlaku sebelum handler aliran (POST
+non-`/api` tanpa token sah dijawab 403, bukan dilewati).
+Handler aliran dipanggil lebih dulu untuk rute+metode
+itu; kembali `false` TANPA `aliran_mulai` meneruskan
+request ke `tangani` rute yang sama (atau 404/405),
+`true` wajib sudah memulai aliran. Tanpa rute aliran,
+entry tetap `http_serve` seperti lama; dengan rute
+aliran, servernya konkuren (`layani_aliran`: kolam
+pekerja, keep-alive, rate limit) jadi handler wajib
+aman-thread. Header keamanan + Set-Cookie token CSRF
+otomatis tidak diterapkan ke respons aliran (kepalanya
+dari `aliran_mulai`). Proyek lama ber-`main.dzeck`
+kustom yang ingin rute aliran memakai
+`server::layani_aliran(port, handler,
+rute::tangani_aliran_request)` sendiri. Tes:
+`scripts/kerangka-test.sh` bagian aliran (proyek hanya
+`app/` + `dzeck.toml`, SSE berurutan + rute biasa
+konkuren di port yang sama).
+
+Di luar proyek `app/` (satu berkas/manual), handler lama
+`fn(String) -> String` tetap jalan tanpa edit. Untuk
+streaming, daftarkan handler aliran kedua; ia dipanggil
+lebih dulu, kembalikan `false` untuk meneruskan ke
+handler lama:
 
 ```dzeck
 use stdlib::server;

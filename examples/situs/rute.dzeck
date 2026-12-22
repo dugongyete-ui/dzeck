@@ -352,17 +352,7 @@ fn halaman_5(ctx: kerangka::Konteks) -> String {
 }
 
 
-// Nama tangani_request, bukan tangani: fn lokal bernama
-// tangani membuat compiler me-rename metode app.tangani
-// menjadi rute__tangani (E0201, terverifikasi).
-pub fn tangani_request(request: String) -> String {
-    // Dev preview: endpoint SSE /__dzeck_reload hanya
-    // aktif bila env DZECK_DEV=1 (kerangka dev).
-    let reload: String =
-        kerangka::dev_respons_reload(request.clone());
-    if reload != "" {
-        return reload;
-    }
+fn buat_aplikasi_rute() -> kerangka::Aplikasi {
     let mut app: kerangka::Aplikasi = kerangka::baru();
     app.pakai_log();
     app.get("/", halaman_0);
@@ -374,6 +364,29 @@ pub fn tangani_request(request: String) -> String {
     app.get("/tambah", halaman_4);
     app.post("/tambah", halaman_4);
     app.get("/produk/[id]", halaman_5);
-    // dev_sisip: skrip hot-reload hanya di mode dev.
-    return kerangka::dev_sisip(app.tangani(request));
+    return app;
+}
+
+// Nama tangani_request, bukan tangani (lihat di atas).
+pub fn tangani_request(request: String) -> String {
+    // Dev preview: endpoint SSE
+    // /__dzeck_reload hanya aktif bila env
+    // DZECK_DEV=1 (kerangka dev).
+    let reload: String =
+        kerangka::dev_respons_reload(request.clone());
+    if reload != "" {
+        return reload;
+    }
+    // dev_sisip: skrip hot-reload hanya di
+    // mode dev.
+    return kerangka::dev_sisip(buat_aplikasi_rute().tangani(request));
+}
+
+// Handler aliran/SSE untuk
+// server::layani_aliran (satu port dengan rute
+// biasa): false = teruskan ke tangani_request.
+pub fn tangani_aliran_request(request: String,
+        handle: i64) -> bool {
+    return buat_aplikasi_rute()
+        .tangani_aliran(request, handle);
 }

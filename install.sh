@@ -31,6 +31,17 @@
 #   DZECK_VERSION=2.2.0       versi aset rilis bawaan
 #   DZECK_NO_MODIFY_PATH=1    jangan sentuh ~/.profile dkk.
 #
+# Sesudah terpasang installer memverifikasi sendiri:
+# dzeck --version, dzeckc --version, uji asap hello, dan
+# dzeck new + dzeck bangun proyek website contoh di folder
+# sementara (gagal = instalasi lama tidak ditukar). Lalu:
+#   export PATH="$HOME/.local/dzeck/bin:$PATH"  # shell ini saja
+#   dzeck --version
+#   dzeck new situs-saya && cd situs-saya && dzeck dev
+#   # buka http://localhost:3000  (Ctrl+C untuk berhenti)
+# Terminal baru tidak perlu export: PATH sudah ditulis
+# idempoten ke ~/.profile (+ .bashrc/.zshrc/fish bila ada).
+#
 # Keamanan:
 # - Unduhan hanya https:// (curl --proto '=https' --tlsv1.2).
 # - Tarball rilis bawaan diverifikasi terhadap SHA-256 yang
@@ -53,7 +64,16 @@ set -eu
 umask 022
 
 VERSI="${DZECK_VERSION:-2.2.0}"
+if [ -z "${DZECK_HOME:-}" ] && [ -z "${HOME:-}" ]; then
+    echo "galat: HOME tidak diset dan DZECK_HOME kosong;" \
+        "set salah satunya, mis. DZECK_HOME=$PWD/.local/dzeck sh install.sh" >&2
+    exit 1
+fi
 TUJUAN="${DZECK_HOME:-$HOME/.local/dzeck}"
+case "$TUJUAN" in
+    /*) ;;
+    *) TUJUAN="$PWD/$TUJUAN" ;;  # PATH harus absolut
+esac
 # SHA-256 dzeck-2.2.0.tar.gz (dist/SHA256SUMS saat rilis
 # dibangun). Perbarui bersama VERSI setiap rilis baru.
 PIN_SHA256_2_2_0="369f851711d2647df075cc830d36ae5552236ac576eab1d0ee3dc2bd8d588faa"
@@ -61,7 +81,7 @@ URL_RILIS="https://github.com/dugongyete-ui/dzeck/releases/download/v$VERSI/dzec
 URL_MAIN="https://github.com/dugongyete-ui/dzeck/archive/refs/heads/main.tar.gz"
 
 gagal() {
-    echo "error: $1" >&2
+    echo "galat: $1" >&2
     exit 1
 }
 
@@ -76,7 +96,7 @@ case "$MESIN" in
     *) gagal "bibit bootstrap DZECK hanya x86-64 (terdeteksi $MESIN). ARM64/Termux belum terbukti di perangkat; lihat docs/TERMUX_ARM64.md." ;;
 esac
 case "$TUJUAN" in
-    ""|"/"|"$HOME") gagal "DZECK_HOME tidak aman: '$TUJUAN'" ;;
+    ""|"/"|"${HOME:-/tidak-ada}") gagal "DZECK_HOME tidak aman: '$TUJUAN'" ;;
 esac
 
 # --- SHA-256 ----------------------------------------------------
@@ -207,6 +227,16 @@ fi
     || gagal "bootstrap/dzeckc-dzeck tidak ditemukan di $SUMBER"
 [ -d "$SUMBER/stdlib" ] && [ -d "$SUMBER/tools" ] \
     || gagal "stdlib/ atau tools/ tidak ditemukan di $SUMBER"
+for wajib in tools/pkg.dzeck tools/doc.dzeck tools/fmt.dzeck \
+        tools/kerangka.dzeck tools/tunnel.dzeck \
+        tools/deploy.dzeck tools/buat.dzeck \
+        templates/website/app/page.dzeck \
+        templates/website/app/layout.dzeck \
+        templates/website/app/api/route.dzeck \
+        examples/hello.dzeck; do
+    [ -f "$SUMBER/$wajib" ] \
+        || gagal "sumber tidak lengkap: $wajib tidak ada di $SUMBER (unduh ulang tarball/checkout utuh)"
+done
 
 # Catatan: bibit di arsip GitHub/clone bisa bermode 644
 # (tidak executable); itu wajar, salinan di staging diberi
@@ -238,14 +268,14 @@ cp "$SUMBER"/tools/*.dzeck "$STAGE/tools/"
 cp "$SUMBER/tools/README.md" "$STAGE/tools/" 2>/dev/null || true
 cp "$SUMBER/examples/hello.dzeck" "$SUMBER/examples/website.dzeck" \
     "$STAGE/examples/"
+cp "$SUMBER/examples/chatgpt.dzeck" "$STAGE/examples/" \
+    2>/dev/null || true
 if [ -f "$SUMBER/examples/toko/main.dzeck" ]; then
     cp "$SUMBER/examples/toko/main.dzeck" "$STAGE/examples/toko/"
     cp "$SUMBER/examples/toko/README.md" \
         "$STAGE/examples/toko/" 2>/dev/null || true
 fi
-if [ -d "$SUMBER/templates" ]; then
-    cp -r "$SUMBER/templates" "$STAGE/templates"
-fi
+cp -r "$SUMBER/templates" "$STAGE/templates"
 cp "$SUMBER/scripts/rantai-dzeck.sh" "$STAGE/scripts/" \
     2>/dev/null || true
 if [ -d "$SUMBER/packaging/android" ]; then
@@ -262,6 +292,19 @@ cat >"$STAGE/bin/dzeckc" <<'EOF'
 # dzeckc <sumber.dzeck> [keluaran.s]   (assembly saja)
 set -eu
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+case "${1:-}" in
+    --version|versi)
+        echo "dzeckc 2.2.0 (rantai DZECK: compiler+assembler+linker, tanpa cc)"
+        exit 0 ;;
+    --help|-h|bantuan|"")
+        echo "pakai:"
+        echo "  dzeckc <sumber.dzeck> -o <executable>  kompilasi jadi executable"
+        echo "  dzeckc <sumber.dzeck> [keluaran.s]     assembly saja"
+        echo "  dzeckc --version"
+        echo "Proyek website: dzeck new situs-saya && cd situs-saya && dzeck dev"
+        if [ -z "${1:-}" ]; then exit 2; fi
+        exit 0 ;;
+esac
 export DZECK_STDLIB="${DZECK_STDLIB:-$DIR/stdlib}"
 if [ "${2:-}" = "-o" ] && [ -n "${3:-}" ]; then
     TMP="$(mktemp -d)"
@@ -303,6 +346,27 @@ case "$KELUARAN" in
     *) gagal "uji asap hello gagal (keluaran: $KELUARAN)" ;;
 esac
 
+VERSI_DZECK="$("$STAGE/bin/dzeck" --version)" \
+    || gagal "dzeck --version gagal di staging"
+case "$VERSI_DZECK" in
+    "dzeck "*) echo "OK: verifikasi $VERSI_DZECK" ;;
+    *) gagal "dzeck --version tidak dikenal: $VERSI_DZECK" ;;
+esac
+"$STAGE/bin/dzeckc" --version >/dev/null \
+    || gagal "dzeckc --version gagal di staging"
+echo "OK: verifikasi dzeckc --version"
+mkdir -p "$TMP/uji-new"
+if (cd "$TMP/uji-new" && "$STAGE/bin/dzeck" new situs-uji \
+        && "$STAGE/bin/dzeck" bangun situs-uji) \
+        >"$TMP/uji-new.log" 2>&1 \
+        && [ -f "$TMP/uji-new/situs-uji/app/page.dzeck" ] \
+        && [ -x "$TMP/uji-new/situs-uji/situs-uji" ]; then
+    echo "OK: verifikasi dzeck new (app/) + dzeck bangun jalan"
+else
+    tail -n 10 "$TMP/uji-new.log" >&2 || true
+    gagal "verifikasi dzeck new/bangun gagal (instalasi lama tidak ditukar)"
+fi
+
 # --- Tukar staging menjadi instalasi -----------------------------
 LAMA=""
 if [ -e "$TUJUAN" ]; then
@@ -324,15 +388,29 @@ echo "OK: DZECK terpasang di $TUJUAN"
 # --- PATH ---------------------------------------------------------
 BARIS_PATH="export PATH=\"$TUJUAN/bin:\$PATH\" # DZECK"
 tambah_path() {
-    # $1 berkas profil; buat bila $2 = buat
+    # $1 berkas profil, $2 buat|ada, $3 baris (bawaan BARIS_PATH)
+    BARIS="${3:-$BARIS_PATH}"
     if [ ! -f "$1" ] && [ "$2" != "buat" ]; then
         return
     fi
-    if [ -f "$1" ] && grep -Fq "$TUJUAN/bin" "$1"; then
+    mkdir -p "$(dirname "$1")"
+    JUMLAH_BERPENANDA=0
+    if [ -f "$1" ]; then
+        JUMLAH_BERPENANDA=$(grep -c ' # DZECK$' "$1" || true)
+    fi
+    if [ "$JUMLAH_BERPENANDA" = "1" ] \
+            && grep -Fxq "$BARIS" "$1"; then
         echo "OK: PATH sudah ada di $1"
         return
     fi
-    printf '\n%s\n' "$BARIS_PATH" >>"$1"
+    if [ "$JUMLAH_BERPENANDA" != "0" ]; then
+        # Instalasi lama di path lain: ganti baris berpenanda
+        # supaya tidak menumpuk dan tidak menunjuk path basi.
+        grep -v ' # DZECK$' "$1" >"$TMP/profil-baru" || true
+        cat "$TMP/profil-baru" >"$1"
+        echo "OK: baris PATH DZECK lama di $1 diganti"
+    fi
+    printf '\n%s\n' "$BARIS" >>"$1"
     echo "OK: PATH ditambahkan ke $1"
 }
 if [ "${DZECK_NO_MODIFY_PATH:-}" = "1" ]; then
@@ -341,17 +419,35 @@ elif [ -n "${HOME:-}" ]; then
     tambah_path "$HOME/.profile" buat
     tambah_path "$HOME/.bashrc" ada
     tambah_path "$HOME/.zshrc" ada
+    tambah_path "$HOME/.config/fish/config.fish" ada \
+        "fish_add_path \"$TUJUAN/bin\" # DZECK"
+    # Shell bawaan zsh/fish yang belum punya berkas rc:
+    # .profile tidak dibaca keduanya, jadi buat rc-nya.
+    case "${SHELL:-}" in
+        */zsh) tambah_path "$HOME/.zshrc" buat ;;
+        */fish) tambah_path "$HOME/.config/fish/config.fish" buat \
+            "fish_add_path \"$TUJUAN/bin\" # DZECK" ;;
+    esac
 else
     echo "Peringatan: HOME tidak diset; PATH tidak diubah."
 fi
 
-echo "Untuk shell ini jalankan (atau buka terminal baru):"
-echo "  $BARIS_PATH"
-echo "Coba (seperti npx create-next-app):"
-echo "  dzeck new situs-saya"
-echo "  cd situs-saya && dzeck dev   # Preview: http://localhost:3000"
-echo "  dzeck new situs-saya website"
-echo "  dzeck template              # daftar semua template"
+echo ""
+echo "Selesai. Langkah berikutnya:"
+echo "  1) Untuk shell ini jalankan (terminal baru tidak perlu):"
+echo "       $BARIS_PATH"
+echo "  2) Verifikasi:"
+echo "       dzeck --version        # $VERSI_DZECK"
+echo "       dzeckc --version"
+echo "  3) Buat website pertama (seperti npx create-next-app):"
+echo "       dzeck new situs-saya"
+echo "       cd situs-saya && dzeck dev"
+echo "       # buka http://localhost:3000 (Ctrl+C berhenti)"
+echo "  Template lain: dzeck template"
+if [ -f "$TUJUAN/examples/chatgpt.dzeck" ]; then
+    echo "  Contoh chat lokal: dzeckc $TUJUAN/examples/chatgpt.dzeck -o /tmp/chat-dzeck && /tmp/chat-dzeck"
+    echo "  # lalu buka http://127.0.0.1:18082/ (coba ketik: 12 + 4)"
+fi
 if [ -f "$TUJUAN/examples/toko/main.dzeck" ]; then
     echo "  dzeckc $TUJUAN/examples/toko/main.dzeck -o /tmp/toko && /tmp/toko 18080"
     echo "  # lalu buka http://127.0.0.1:18080/"

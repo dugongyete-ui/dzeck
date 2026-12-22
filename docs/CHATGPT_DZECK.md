@@ -26,10 +26,11 @@ sh scripts/rantai-dzeck.sh examples/chatgpt.dzeck chatgpt
 
 | Rute | Hasil |
 |------|-------|
-| `GET /` | UI chat gelap (HTML/CSS/JS inline, fetch ke API) |
+| `GET /` | UI chat gelap + sidebar (layar <=760px: hamburger membuka overlay), streaming fetch ke API aliran |
 | `GET /api/health` | `{"status":"ok","model":"dzeck-lokal"}` |
-| `POST /api/chat` | jawaban lokal, lihat di bawah |
-| rute lain | 404 JSON; metode salah di `/api/chat` 405 |
+| `POST /api/chat` | jawaban lokal JSON, lihat di bawah |
+| `POST /api/chat/aliran` | SSE satu port: event mulai/potongan/selesai |
+| rute halaman lain | 404 ber-UI (tautan kembali); `/api/*` lain 404 JSON; metode salah 405 |
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' \
@@ -47,6 +48,11 @@ pesan kosong dijawab 400 JSON.
 ## Yang bisa dijawab
 
 - Sapaan: `halo`, `selamat pagi`, dan sejenisnya.
+- Hitungan tanpa awalan wajib, persis format chip UI:
+  `12 + 4`, `144/12`, `144 / 12`, desimal `2,5 * 4` /
+  `10 / 4` (= 2,5), kurung `(12 + 4) * 3`, `12 x 4`,
+  `144 : 12`; awalan `hitung`/`berapa` juga diterima.
+  Bagi nol dan format rusak dijawab pesan jelas + contoh.
 - Fibonacci: `fib 10` (0-90, dibatasi supaya muat di i64).
 - Jam/tanggal: `jam berapa sekarang?` (WIB).
 - Ingatan riwayat: `tadi saya bilang apa?`
@@ -62,6 +68,7 @@ sh scripts/chatgpt-test.sh
 
 Tes membangun contoh lewat rantai DZECK tanpa cc dari bibit
 `bootstrap/`, lalu memeriksa lewat curl: `GET /` 200 berisi
-UI, jawaban sapaan/fib/jam/fallback, riwayat dari request,
-galat 400/404/405, dan 10 request beruntun dengan server
-tetap hidup.
+UI sidebar/hamburger/overlay mobile + chip hitungan, jawaban
+sapaan/fib/hitungan (9 format)/jam/fallback, riwayat dari
+request, galat 400, 404 halaman ber-UI vs 404 `/api` JSON,
+405, dan 10 request beruntun dengan server tetap hidup.

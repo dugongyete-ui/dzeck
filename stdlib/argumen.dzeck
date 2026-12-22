@@ -37,7 +37,16 @@
 // --nama=-sesuatu bila nilainya memang diawali "-".
 
 extern "C" {
-    fn write(fd: i32, buf: String, n: usize) -> i64;
+    // Tanda tangan write kanonik stdlib: (i32, *mut i64, i64),
+    // sama persis dengan stdlib::server/sse, supaya modul bisa
+    // diimpor bersama (deklarasi nama sama beda tanda tangan
+    // membuat panggilan modul lain gagal E0205). Alamat data
+    // String diambil lewat strncat(teks, "", 0) + llabs, pola
+    // stdlib::sse; strlen == teks.len() (keduanya strlen libc).
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn strlen(s: String) -> i64;
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
 }
 
 pub struct Opsi {
@@ -155,7 +164,9 @@ fn bilangan_negatif(s: &String) -> bool {
 
 fn tulis_stderr(s: String) {
     let teks: String = s.clone();
-    write(2, teks.clone(), teks.len());
+    let total: i64 = strlen(teks.clone());
+    let dasar: i64 = strncat(teks, "", 0);
+    write(2, llabs(dasar), total);
 }
 
 // --- Skema --------------------------------------------------------------

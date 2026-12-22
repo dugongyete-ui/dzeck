@@ -27,6 +27,21 @@
 //     }
 //     fn main() { http_serve(8080, handler); }
 //
+// Rute aliran/SSE port yang sama: daftarkan handler aliran
+// fn(Konteks, i64) -> bool lewat app.aliran(metode, pola,
+// handler), lalu layani dengan server::layani_aliran(port,
+// handler, handler_aliran) di mana handler_aliran memanggil
+// buat_app().tangani_aliran(request, handle). Di proyek app/
+// generator kerangka melakukan semua itu otomatis: berkas
+// route mendefinisikan pub fn aliran(ctx, h) -> bool (boleh
+// menggantikan atau menemani pub fn tangani), entry hasil
+// generate memakai layani_aliran, jadi SSE dan rute biasa
+// satu port tanpa main.dzeck kustom. Handler aliran wajib
+// server::aliran_mulai(...) sebelum mengirim event
+// (server::aliran_sse/aliran_kirim) dan mengembalikan true,
+// atau false TANPA memulai aliran untuk meneruskan request
+// ke handler biasa (tangani rute yang sama / 404 / 405).
+//
 // Catatan modul: berkas ini sengaja mandiri dan TIDAK mengimpor
 // stdlib::http. Rename modul compiler membuat tipe dari modul
 // lain yang diimpor di sini berbeda nama dari tipe yang sama di
@@ -57,6 +72,16 @@
 //   supaya log/auth melihat semua request. Middleware yang
 //   mengembalikan string bukan kosong memotong rantai; string
 //   itu harus respons HTTP lengkap (mis. dari html()/json()).
+// - Rute aliran: middleware + pemeriksaan CSRF yang sama
+//   berlaku sebelum handler aliran (potongan middleware /
+//   CSRF gagal diteruskan ke handler biasa yang menjawab
+//   respons potongannya / 403, jadi middleware bisa berjalan
+//   dua kali pada jalur terus itu — buat idempoten). Header
+//   keamanan + Set-Cookie token CSRF otomatis TIDAK
+//   diterapkan ke respons aliran (kepalanya ditulis
+//   server::aliran_mulai). Handler aliran berjalan serentak
+//   antar-koneksi (kolam pekerja server): wajib aman-thread,
+//   dan handle hanya sah selama handler berjalan.
 
 extern "C" {
     fn strlen(s: String) -> i64;
@@ -409,7 +434,11 @@ pub fn tambah_header(respons: String, baris: String) -> String {
 // satu port ini). EventSource reconnect sendiri tiap ~500 ms;
 // sesudah hot reload server baru menjawab versi berbeda dan
 // skrip memanggil location.reload(). Aliran SSE sungguhan
-// yang ditahan terbuka ada di stdlib::sse (port sendiri).
+// yang ditahan terbuka: rute aliran app/ (pub fn aliran,
+// dilayani server::layani_aliran satu port dengan halaman)
+// atau stdlib::sse (server mandiri port sendiri). Bila rute
+// aliran ada, generator menyerahkan sisipan/endpoint dev
+// ini ke stdlib::server supaya tidak dobel.
 
 // true bila mode dev aktif (env DZECK_DEV=1) dan sisipan
 // tidak diambil alih proksi dzeck dev (DZECK_DEV_PROKSI=1:
@@ -1304,6 +1333,16 @@ struct Rute {
     handler: fn(Konteks) -> String
 }
 
+// Rute aliran/SSE: handler menerima konteks + handle aliran
+// server (i64, untuk server::aliran_mulai/aliran_sse);
+// true = aliran ditangani, false tanpa memulai aliran =
+// teruskan ke handler biasa.
+struct RuteAliran {
+    method: String,
+    pola: String,
+    handler: fn(Konteks, i64) -> bool
+}
+
 struct Lapisan {
     fungsi: fn(Konteks) -> String
 }
@@ -1419,6 +1458,7 @@ fn cocokkan(pola: String, path: String) -> HasilCocok {
 
 pub struct Aplikasi {
     rute: Vec<Rute>,
+    rute_aliran: Vec<RuteAliran>,
     middleware: Vec<Lapisan>,
     csrf_aktif: bool,
     csrf_aman: bool,
@@ -1432,10 +1472,12 @@ pub struct Aplikasi {
 // keamanan mati sampai dinyalakan eksplisit.
 pub fn baru() -> Aplikasi {
     let rute: Vec<Rute> = Vec::new();
+    let rute_aliran: Vec<RuteAliran> = Vec::new();
     let middleware: Vec<Lapisan> = Vec::new();
     let kecuali: Vec<String> = Vec::new();
     return Aplikasi {
         rute: rute,
+        rute_aliran: rute_aliran,
         middleware: middleware,
         csrf_aktif: false,
         csrf_aman: false,
@@ -1481,6 +1523,26 @@ impl Aplikasi {
     pub fn post(&mut self, pola: String,
             handler: fn(Konteks) -> String) {
         self.rute("POST", pola, handler);
+    }
+
+    // Daftarkan rute aliran/SSE untuk method apa pun. Pola
+    // sama dengan rute(): statis, [id], [...sisa]. Handler
+    // fn(Konteks, i64) -> bool menerima handle aliran
+    // server: wajib server::aliran_mulai(handle, ...) dulu
+    // lalu server::aliran_sse/aliran_kirim dan kembali
+    // true, atau kembali false tanpa memulai aliran untuk
+    // meneruskan ke handler biasa. Dilayani lewat
+    // tangani_aliran() dari handler aliran
+    // server::layani_aliran (port yang sama dengan rute
+    // biasa); generator app/ mendaftarkannya otomatis dari
+    // pub fn aliran(ctx, h) di berkas route.
+    pub fn aliran(&mut self, method: String, pola: String,
+            handler: fn(Konteks, i64) -> bool) {
+        self.rute_aliran.push(RuteAliran {
+            method: upper(trim(method)),
+            pola: normalisasi_path(pola),
+            handler: handler
+        });
     }
 
     // Tambah middleware; berjalan berurutan pendaftaran sebelum
@@ -1605,8 +1667,68 @@ impl Aplikasi {
         return self.selesai_respons(respons, set_cookie_csrf);
     }
 
+    // Tangani satu request mentah sebagai aliran/SSE:
+    // dipanggil handler aliran server::layani_aliran
+    // SEBELUM handler biasa. Rute aliran pertama yang
+    // cocok (method + pola, parameter terisi) yang jalan,
+    // sesudah middleware + pemeriksaan CSRF yang sama
+    // dengan rute biasa. false berarti request diteruskan
+    // ke handler biasa (tangani()): tidak ada rute aliran
+    // cocok, middleware memotong (respons potongannya
+    // dijawab jalur biasa), CSRF gagal (jalur biasa
+    // menjawab 403), atau handler aliran sendiri kembali
+    // false tanpa memulai aliran. true tanpa
+    // server::aliran_mulai dijawab 500 oleh server.
+    pub fn tangani_aliran(&self, request: String,
+            handle: i64) -> bool {
+        let mut ctx: Konteks = urai_request(request);
+        let mut terpilih: i64 = 0 - 1;
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.rute_aliran.len() {
+            if terpilih < 0
+                    && self.rute_aliran[i].method == ctx.method {
+                let hasil: HasilCocok = cocokkan(
+                    self.rute_aliran[i].pola.clone(),
+                    ctx.path.clone());
+                if hasil.cocok {
+                    terpilih = n;
+                    ctx.nama_param = hasil.nama.clone();
+                    ctx.nilai_param = hasil.nilai.clone();
+                }
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        if terpilih < 0 {
+            return false;
+        }
+        let mut m: usize = 0;
+        while m < self.middleware.len() {
+            let fungsi: fn(Konteks) -> String =
+                self.middleware[m].fungsi;
+            if fungsi(salin_konteks(&ctx)) != "" {
+                return false;
+            }
+            m = m + 1;
+        }
+        if self.csrf_aktif
+                && !self.csrf_dikecualikan(ctx.path.clone())
+                && !csrf_sah(&ctx) {
+            return false;
+        }
+        let handler: fn(Konteks, i64) -> bool =
+            self.rute_aliran[terpilih].handler;
+        return handler(salin_konteks(&ctx), handle);
+    }
+
     fn tangani_konteks(&self, mut ctx: Konteks) -> String {
         let mut terpilih: i64 = 0 - 1;
+        // Rute aliran cocok method+path: request ini sampai
+        // ke jalur biasa karena handler aliran kembali
+        // false / CSRF gagal, jadi CSRF + 405 di bawah
+        // harus mengenalnya juga.
+        let mut aliran_terpilih: bool = false;
         let mut path_cocok: bool = false;
         let mut diizinkan: Vec<String> = Vec::new();
         let mut i: usize = 0;
@@ -1643,6 +1765,40 @@ impl Aplikasi {
             i = i + 1;
             n = n + 1;
         }
+        // Rute aliran ikut menentukan 405 (path cocok,
+        // method tidak) dan pemeriksaan CSRF, walau
+        // handler-nya sendiri jalan lewat tangani_aliran.
+        i = 0;
+        while i < self.rute_aliran.len() {
+            let hasil: HasilCocok = cocokkan(
+                self.rute_aliran[i].pola.clone(),
+                ctx.path.clone());
+            if hasil.cocok {
+                if !path_cocok {
+                    ctx.nama_param = hasil.nama.clone();
+                    ctx.nilai_param = hasil.nilai.clone();
+                }
+                path_cocok = true;
+                if self.rute_aliran[i].method == ctx.method {
+                    aliran_terpilih = true;
+                } else {
+                    let mut sudah: bool = false;
+                    let mut j: usize = 0;
+                    while j < diizinkan.len() {
+                        if diizinkan[j]
+                                == self.rute_aliran[i].method {
+                            sudah = true;
+                        }
+                        j = j + 1;
+                    }
+                    if !sudah {
+                        diizinkan.push(
+                            self.rute_aliran[i].method.clone());
+                    }
+                }
+            }
+            i = i + 1;
+        }
         let mut m: usize = 0;
         while m < self.middleware.len() {
             let fungsi: fn(Konteks) -> String =
@@ -1654,13 +1810,18 @@ impl Aplikasi {
             }
             m = m + 1;
         }
-        if terpilih >= 0 && self.csrf_aktif
+        if (terpilih >= 0 || aliran_terpilih)
+                && self.csrf_aktif
                 && !self.csrf_dikecualikan(ctx.path.clone())
                 && !csrf_sah(&ctx) {
             return galat403_csrf(&ctx);
         }
         if terpilih < 0 {
-            if path_cocok {
+            // aliran_terpilih: method ini sah untuk rute
+            // aliran tetapi handler-nya menolak (false)
+            // dan tidak ada handler biasa -> 404, bukan
+            // 405 (method-nya memang diizinkan).
+            if path_cocok && !aliran_terpilih {
                 return galat405(ctx.method.clone(),
                     ctx.path.clone(), diizinkan);
             }

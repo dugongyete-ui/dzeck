@@ -607,7 +607,10 @@ fn lex(src: &String, berkas: &String) -> Vec<Token> {
             let mut pagar: usize = 0;
             while i < n && cs[i] == '#' { pagar = pagar + 1; i = i + 1; }
             i = i + 1;
-            let mut teks: String = "";
+            // Potongan + join sekali di akhir: push_str per
+            // karakter menyalin ulang seluruh teks tiap langkah
+            // (kuadratik untuk literal besar).
+            let mut potongan: Vec<String> = Vec::new();
             let mut selesai: bool = false;
             while i < n && !selesai {
                 if cs[i] == '"' {
@@ -621,15 +624,15 @@ fn lex(src: &String, berkas: &String) -> Vec<Token> {
                         i = i + 1 + pagar;
                         selesai = true;
                     } else {
-                        teks.push_str(to_string(cs[i]));
+                        potongan.push(to_string(cs[i]));
                         i = i + 1;
                     }
                 } else {
-                    teks.push_str(to_string(cs[i]));
+                    potongan.push(to_string(cs[i]));
                     i = i + 1;
                 }
             }
-            toks.push(Token { kind: 3, text: teks, num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
+            toks.push(Token { kind: 3, text: join(potongan, ""), num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
         } else if is_alpha(c) {
             let mut teks: String = "";
             while i < n && (is_alpha(cs[i]) || is_digit(cs[i])) {
@@ -710,7 +713,9 @@ fn lex(src: &String, berkas: &String) -> Vec<Token> {
             }
         } else if c == '"' {
             i = i + 1;
-            let mut teks: String = "";
+            // Potongan + join sekali di akhir (lihat cabang
+            // string mentah): push_str per karakter kuadratik.
+            let mut potongan: Vec<String> = Vec::new();
             while i < n && cs[i] != '"' {
                 if cs[i] == '\\' && i + 1 < n {
                     i = i + 1;
@@ -753,7 +758,7 @@ fn lex(src: &String, berkas: &String) -> Vec<Token> {
                             diag_gagal("E0219",
                                 "escape unicode di luar rentang Unicode yang sah (maksimum U+10FFFF, bukan surrogate)", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                         }
-                        teks.push_str(string_dari_kode(kode_u));
+                        potongan.push(string_dari_kode(kode_u));
                     }
                     else if e == 'x' {
                         // Dua digit heksadesimal ASCII.
@@ -784,22 +789,22 @@ fn lex(src: &String, berkas: &String) -> Vec<Token> {
                             diag_gagal("E0219",
                                 "escape heksadesimal hanya untuk ASCII (00-7F); gunakan escape unicode untuk kode yang lebih besar", berkas.clone(), ambil_pos(&baris_di, i), ambil_pos(&kolom_di, i));
                         }
-                        teks.push_str(string_dari_kode(kode_x));
+                        potongan.push(string_dari_kode(kode_x));
                         i = i + 2;
                     }
-                    else if e == 'n' { teks.push_str("\n"); }
-                    else if e == 't' { teks.push_str("\t"); }
-                    else if e == 'r' { teks.push_str("\r"); }
-                    else if e == '0' { teks.push_str("\0"); }
-                    else { teks.push_str(to_string(e)); }
+                    else if e == 'n' { potongan.push("\n"); }
+                    else if e == 't' { potongan.push("\t"); }
+                    else if e == 'r' { potongan.push("\r"); }
+                    else if e == '0' { potongan.push("\0"); }
+                    else { potongan.push(to_string(e)); }
                     i = i + 1;
                 } else {
-                    teks.push_str(to_string(cs[i]));
+                    potongan.push(to_string(cs[i]));
                     i = i + 1;
                 }
             }
             i = i + 1;
-            toks.push(Token { kind: 3, text: teks, num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
+            toks.push(Token { kind: 3, text: join(potongan, ""), num: 0, baris: baris_di[mulai], kolom: kolom_di[mulai] });
         } else if c == 'r' && i + 1 < n && cs[i + 1] == '#' {
             diag_gagal("E0101", "string mentah belum didukung compiler DZECK",
                 berkas.clone(), baris_di[mulai], kolom_di[mulai]);
@@ -1810,7 +1815,8 @@ fn buat_turunan(item: &Node, daftar: &Vec<String>) -> Node {
 fn atribut_jenis(entri: &String) -> String {
     let mut hasil: String = "";
     let mut i: usize = 0;
-    while i < char_len(entri) && entri[i] != '|' {
+    let total: usize = char_len(entri);
+    while i < total && entri[i] != '|' {
         hasil.push_str(to_string(entri[i]));
         i = i + 1;
     }
@@ -1821,7 +1827,8 @@ fn atribut_arg(entri: &String) -> String {
     let mut hasil: String = "";
     let mut sesudah: bool = false;
     let mut i: usize = 0;
-    while i < char_len(entri) {
+    let total: usize = char_len(entri);
+    while i < total {
         if sesudah {
             hasil.push_str(to_string(entri[i]));
         } else if entri[i] == '|' {
@@ -3118,19 +3125,24 @@ fn escape_asm(s: &String) -> String {
     // lexer); di sini hanya kutip, garis miring, dan kontrol
     // yang perlu di-escape untuk .asciz. Karakter non-ASCII
     // ditulis apa adanya sebagai byte UTF-8.
-    let mut hasil: String = "";
+    // Linear: chars() sekali + potongan di-join sekali. Cara
+    // lama (while i < char_len(s) dengan s[i] per karakter)
+    // kubik untuk literal besar karena char_len dan indeks
+    // String sama-sama memindai dari awal.
+    let cs: Vec<char> = chars(s.clone());
+    let mut potongan: Vec<String> = Vec::new();
     let mut i: usize = 0;
-    while i < char_len(s) {
-        let c: char = s[i];
-        if c == '"' { hasil.push_str("\\\""); }
-        else if c == '\\' { hasil.push_str("\\\\"); }
-        else if c == '\n' { hasil.push_str("\\n"); }
-        else if c == '\t' { hasil.push_str("\\t"); }
-        else if c == '\r' { hasil.push_str("\\r"); }
-        else { hasil.push_str(to_string(c)); }
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '"' { potongan.push("\\\""); }
+        else if c == '\\' { potongan.push("\\\\"); }
+        else if c == '\n' { potongan.push("\\n"); }
+        else if c == '\t' { potongan.push("\\t"); }
+        else if c == '\r' { potongan.push("\\r"); }
+        else { potongan.push(to_string(c)); }
         i = i + 1;
     }
-    return hasil;
+    return join(potongan, "");
 }
 
 fn find_enum(g: &Gen, nama: &String) -> i32 {
@@ -5883,7 +5895,8 @@ fn peringatan_usang(g: &Gen, target: &String, tampil: &String) {
         if entri.starts_with(awalan.clone()) {
             let mut pesan: String = "";
             let mut j: usize = awalan.len();
-            while j < char_len(&entri) {
+            let total_entri: usize = char_len(&entri);
+            while j < total_entri {
                 pesan.push_str(to_string(entri[j]));
                 j = j + 1;
             }
@@ -10399,17 +10412,26 @@ fn gen_binary(g: &mut Gen, n: &Node) -> String {
             ins(g, "mov QWORD PTR [rbp-" + slot_off(slot_l + 1) + "], rax");
             ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot_l) + "]");
             ins(g, "mov rsi, QWORD PTR [rbp-" + slot_off(slot_l + 1) + "]");
-            emit_call(g, "dzeck_rt_str_concat");
-            ins(g, "push rax");
-            if bebas_l == 1 {
-                ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot_l) + "]");
-                emit_call(g, "free@PLT");
+            if bebas_l == 1 && bebas_r == 1 {
+                // Kedua operand dimiliki: realloc kiri di
+                // tempat (rantai s = s + ... tidak menyalin
+                // ulang seluruh string tiap langkah).
+                emit_call(g, "dzeck_rt_str_append");
+            } else {
+                // Salah satu operand alias (String + char dari
+                // variabel): salin, bebaskan yang dimiliki saja.
+                emit_call(g, "dzeck_rt_str_concat");
+                ins(g, "push rax");
+                if bebas_l == 1 {
+                    ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot_l) + "]");
+                    emit_call(g, "free@PLT");
+                }
+                if bebas_r == 1 {
+                    ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot_l + 1) + "]");
+                    emit_call(g, "free@PLT");
+                }
+                ins(g, "pop rax");
             }
-            if bebas_r == 1 {
-                ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot_l + 1) + "]");
-                emit_call(g, "free@PLT");
-            }
-            ins(g, "pop rax");
             return "String";
         }
     }
@@ -10866,8 +10888,10 @@ fn gen_method(g: &mut Gen, n: &Node, owned_ctx: i32) -> String {
         return rty;
     }
     if n.name == "push_str" {
-        // Penerima variabel/field diperbarui di tempat; nilai lama
-        // dan argumen dibebaskan sesudah concat.
+        // Penerima variabel/field diperbarui di tempat lewat
+        // dzeck_rt_str_append (realloc nilai lama, argumen
+        // dibebaskan runtime); concat malloc+memcpy menyalin
+        // ulang seluruh string tiap push_str (kuadratik).
         let slot_m: i32 = g.slot;
         g.slot = g.slot + 3;
         let mut simpan_ke: i32 = 0;
@@ -10895,13 +10919,7 @@ fn gen_method(g: &mut Gen, n: &Node, owned_ctx: i32) -> String {
         ins(g, "mov QWORD PTR [rbp-" + slot_off(slot_m + 1) + "], rax");
         ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot_m) + "]");
         ins(g, "mov rsi, QWORD PTR [rbp-" + slot_off(slot_m + 1) + "]");
-        emit_call(g, "dzeck_rt_str_concat");
-        ins(g, "push rax");
-        ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot_m) + "]");
-        emit_call(g, "free@PLT");
-        ins(g, "mov rdi, QWORD PTR [rbp-" + slot_off(slot_m + 1) + "]");
-        emit_call(g, "free@PLT");
-        ins(g, "pop rax");
+        emit_call(g, "dzeck_rt_str_append");
         if simpan_ke == 1 {
             if is_ref(&var_penerima.ty) {
                 ins(g, "mov rcx, rax");
@@ -11815,10 +11833,30 @@ fn gen_call(g: &mut Gen, n: &Node) -> String {
 }
 
 fn char_len(s: &String) -> usize {
+    // Pindai byte sekali jalan: hitung byte yang bukan byte
+    // lanjutan UTF-8 (10xxxxxx), berhenti di NUL — persis
+    // semantik dzeck_rt_str_len_chars. Cara lama
+    // (for c in s) kuadratik: codegen for-iter String
+    // memanggil len_chars + char_at (keduanya memindai dari
+    // awal) pada SETIAP langkah, dan pemanggil yang menaruh
+    // char_len di kondisi while (escape_asm lama) membuatnya
+    // kubik — literal 15KB macet berjam-jam.
+    let alamat: i64 = strncat(s.clone(), "", 0);
     let mut total: usize = 0;
-    for c in s.clone() {
-        total = total + 1;
-        if c == '\0' { total = total + 0; }
+    let mut i: i64 = 0;
+    let mut slot: Vec<i64> = [0];
+    let mut jalan: bool = true;
+    while jalan {
+        memcpy(&mut slot[0], llabs(alamat + i), 1);
+        let b: i64 = slot[0] % 256;
+        if b == 0 {
+            jalan = false;
+        } else {
+            if b < 128 || b >= 192 {
+                total = total + 1;
+            }
+            i = i + 1;
+        }
     }
     return total;
 }
@@ -12110,6 +12148,59 @@ fn runtime_asm(sanitize: i32) -> String {
     s.push("    call memcpy@PLT\n");
     s.push("    add rsp, 8\n");
     s.push("    pop rax\n");
+    s.push("    pop r14\n");
+    s.push("    pop r13\n");
+    s.push("    pop r12\n");
+    s.push("    pop rbx\n");
+    s.push("    leave\n");
+    s.push("    ret\n");
+    s.push("# rdi=a (dimiliki), rsi=b (dimiliki); hasil rax=a+b dengan\n");
+    s.push("# a di-realloc di tempat dan b dibebaskan (kecuali b==a:\n");
+    s.push("# self-append, b sudah terkonsumsi realloc). Untuk\n");
+    s.push("# push_str/concat berulang: concat malloc+memcpy menyalin\n");
+    s.push("# ulang seluruh string tiap langkah (kuadratik), realloc\n");
+    s.push("# glibc biasanya memperluas chunk di tempat. Pemanggil\n");
+    s.push("# wajib memiliki kedua alokasi (bukan alias/literal).\n");
+    s.push("dzeck_rt_str_append:\n");
+    s.push("    push rbp\n");
+    s.push("    mov rbp, rsp\n");
+    s.push("    push rbx\n");
+    s.push("    push r12\n");
+    s.push("    push r13\n");
+    s.push("    push r14\n");
+    s.push("    mov rbx, rdi\n");
+    s.push("    mov r12, rsi\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    mov r13, rax\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    mov r14, rax\n");
+    s.push("    mov rdi, rbx\n");
+    s.push("    lea rsi, [r13+r14+1]\n");
+    s.push("    call realloc@PLT\n");
+    s.push("    test rax, rax\n");
+    s.push("    je dzeck_rt_oom\n");
+    s.push("    cmp r12, rbx\n");
+    s.push("    jne .Lappend_arg\n");
+    s.push("    mov r12, rax\n");
+    s.push(".Lappend_arg:\n");
+    s.push("    lea rdi, [rax+r13]\n");
+    s.push("    mov rsi, r12\n");
+    s.push("    lea rdx, [r14+1]\n");
+    s.push("    push rax\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    call memmove@PLT\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop rax\n");
+    s.push("    cmp r12, rax\n");
+    s.push("    je .Lappend_done\n");
+    s.push("    push rax\n");
+    s.push("    sub rsp, 8\n");
+    s.push("    mov rdi, r12\n");
+    s.push("    call free@PLT\n");
+    s.push("    add rsp, 8\n");
+    s.push("    pop rax\n");
+    s.push(".Lappend_done:\n");
     s.push("    pop r14\n");
     s.push("    pop r13\n");
     s.push("    pop r12\n");
@@ -13204,6 +13295,10 @@ fn runtime_asm(sanitize: i32) -> String {
     s.push("dzeck_rt_std_exit:\n");
     s.push("    jmp exit@PLT\n");
     s.push("# rdi=Vec<String> rsi=pemisah; hasil String baru\n");
+    s.push("# Linear: offset tulis dicatat di [rbp-48] dan tiap item\n");
+    s.push("# di-memcpy ke buf+offset. Cara lama strcat memindai ulang\n");
+    s.push("# seluruh hasil pada tiap item (kuadratik; join keluaran\n");
+    s.push("# compiler sendiri jadi bottleneck program besar).\n");
     s.push("dzeck_rt_std_join:\n");
     s.push("    push rbp\n");
     s.push("    mov rbp, rsp\n");
@@ -13212,7 +13307,7 @@ fn runtime_asm(sanitize: i32) -> String {
     s.push("    push r13\n");
     s.push("    push r14\n");
     s.push("    push r15\n");
-    s.push("    sub rsp, 8\n");
+    s.push("    sub rsp, 24\n");
     s.push("    mov rbx, rdi\n");
     s.push("    mov r12, rsi\n");
     s.push("    mov rdi, r12\n");
@@ -13236,7 +13331,7 @@ fn runtime_asm(sanitize: i32) -> String {
     s.push("    test rax, rax\n");
     s.push("    je dzeck_rt_oom\n");
     s.push("    mov r14, rax\n");
-    s.push("    mov BYTE PTR [r14], 0\n");
+    s.push("    mov QWORD PTR [rbp-48], 0\n");
     s.push("    xor r15d, r15d\n");
     s.push(".Ljoin_loop:\n");
     s.push("    cmp r15, QWORD PTR [rbx+8]\n");
@@ -13244,18 +13339,36 @@ fn runtime_asm(sanitize: i32) -> String {
     s.push("    test r15, r15\n");
     s.push("    je .Ljoin_item\n");
     s.push("    mov rdi, r14\n");
+    s.push("    add rdi, QWORD PTR [rbp-48]\n");
     s.push("    mov rsi, r12\n");
-    s.push("    call strcat@PLT\n");
+    s.push("    mov rdx, r13\n");
+    s.push("    call memcpy@PLT\n");
+    s.push("    mov rax, QWORD PTR [rbp-48]\n");
+    s.push("    add rax, r13\n");
+    s.push("    mov QWORD PTR [rbp-48], rax\n");
     s.push(".Ljoin_item:\n");
     s.push("    mov rax, QWORD PTR [rbx]\n");
-    s.push("    mov rsi, QWORD PTR [rax+r15*8]\n");
+    s.push("    mov rax, QWORD PTR [rax+r15*8]\n");
+    s.push("    mov QWORD PTR [rbp-56], rax\n");
+    s.push("    mov rdi, rax\n");
+    s.push("    call strlen@PLT\n");
+    s.push("    mov QWORD PTR [rbp-64], rax\n");
     s.push("    mov rdi, r14\n");
-    s.push("    call strcat@PLT\n");
+    s.push("    add rdi, QWORD PTR [rbp-48]\n");
+    s.push("    mov rsi, QWORD PTR [rbp-56]\n");
+    s.push("    mov rdx, rax\n");
+    s.push("    call memcpy@PLT\n");
+    s.push("    mov rax, QWORD PTR [rbp-48]\n");
+    s.push("    add rax, QWORD PTR [rbp-64]\n");
+    s.push("    mov QWORD PTR [rbp-48], rax\n");
     s.push("    add r15, 1\n");
     s.push("    jmp .Ljoin_loop\n");
     s.push(".Ljoin_done:\n");
     s.push("    mov rax, r14\n");
-    s.push("    add rsp, 8\n");
+    s.push("    add rax, QWORD PTR [rbp-48]\n");
+    s.push("    mov BYTE PTR [rax], 0\n");
+    s.push("    mov rax, r14\n");
+    s.push("    add rsp, 24\n");
     s.push("    pop r15\n");
     s.push("    pop r14\n");
     s.push("    pop r13\n");

@@ -25,7 +25,9 @@
 //       env DZECK_DEV=1 + DZECK_DEV_VERSI=<nomor bangun>, rute
 //       hasil buat menyisipkan skrip EventSource
 //       /__dzeck_reload ke halaman HTML (kerangka::dev_sisip /
-//       dev_respons_reload), dan sesudah bangun ulang versi
+//       dev_respons_reload; bila ada rute aliran,
+//       stdlib::server yang menyisipkan/menjawabnya supaya
+//       tidak dobel), dan sesudah bangun ulang versi
 //       berubah sehingga browser me-reload dirinya. Tanpa env
 //       itu (bangun/produksi) tidak ada sisipan/endpoint.
 //
@@ -42,7 +44,35 @@
 // Berkas page/route mendefinisikan
 //   pub fn tangani(ctx: kerangka::Konteks) -> String
 // dan boleh punya komentar metode, mis. `// metode: GET POST`
-// (bawaan GET). Bentuk lama tetap kompatibel:
+// (bawaan GET). Untuk SSE/streaming port yang sama, berkas
+// route mendefinisikan handler aliran (menggantikan atau
+// menemani tangani di berkas yang sama):
+//   // metode: GET        (atau POST, mis. chat streaming)
+//   use stdlib::kerangka;
+//   use stdlib::server;
+//   pub fn aliran(ctx: kerangka::Konteks, h: i64) -> bool {
+//       server::aliran_mulai(h, 200,
+//           "text/event-stream; charset=utf-8");
+//       server::aliran_sse(h, "pesan", "{\"ke\":1}", 1);
+//       sleep_ms(200);
+//       server::aliran_sse(h, "selesai", "{}", 2);
+//       server::aliran_selesai(h);
+//       return true;
+//   }
+// Handler aliran dipanggil lebih dulu untuk rute+metode
+// itu (ctx berisi param/query/header/body seperti tangani,
+// middleware + CSRF yang sama berlaku); kembali false
+// TANPA aliran_mulai meneruskan request ke tangani rute
+// yang sama (atau 404/405/403), true wajib sudah memulai
+// aliran. Bila ada rute aliran, entry hasil generate
+// memakai server::layani_aliran (satu port untuk rute
+// biasa + SSE, konkuren) dan rute.dzeck memuat
+// stdlib::server; tanpa rute aliran entry tetap
+// http_serve seperti lama. main.dzeck kustom lama yang
+// ingin rute aliran wajib memakai server::layani_aliran
+// sendiri dengan rute::tangani_aliran_request sebagai
+// handler aliran (http_serve tidak bisa streaming).
+// Bentuk lama tetap kompatibel:
 //   app/index.dzeck          -> /
 //   app/produk/[id].dzeck    -> /produk/[id]
 //   app/api/produk.dzeck     -> /api/produk
@@ -350,12 +380,22 @@ fn metode_dari_isi(isi: &String) -> String {
     return "GET";
 }
 
-// Salin isi halaman: buang `use stdlib::...;`, ganti nama handler
-// tangani menjadi nama unik. Mengembalikan "" bila handler tidak ada.
-fn salin_halaman(isi: &String, nama_handler: String) -> String {
+// true bila isi mendefinisikan handler bernama itu
+// (fn <nama>( atau fn <nama> (), mis. tangani / aliran.
+fn ada_handler(isi: &String, nama: String) -> bool {
+    return isi.contains("fn " + nama.clone() + "(")
+        || isi.contains("fn " + nama + " (");
+}
+
+// Salin isi halaman: buang `use stdlib::...;`, ganti nama
+// handler tangani/aliran menjadi nama unik (halaman_N /
+// aliran_N, N sama). Berkas boleh punya salah satu atau
+// keduanya. Mengembalikan "" bila tidak ada handler.
+fn salin_halaman(isi: &String, nama_handler: String,
+        nama_aliran: String) -> String {
     let baris: Vec<String> = split(isi.clone(), "\n");
     let mut hasil: String = "";
-    let mut ada_handler: bool = false;
+    let mut ada: bool = false;
     let mut i: usize = 0;
     while i < baris.len() {
         let mentah: String = baris[i].clone();
@@ -364,11 +404,33 @@ fn salin_halaman(isi: &String, nama_handler: String) -> String {
             // Dibuang: rute.dzeck memuat stdlib sekali di atas.
         } else if t.contains("fn tangani(")
                 || t.contains("fn tangani (") {
-            ada_handler = true;
+            ada = true;
+            // Jangkar "(" wajib: tanpa itu ganti kedua
+            // menimpa hasil ganti pertama untuk nama
+            // aliran_N (awalan "aliran" sama).
             let mut baru: String = ganti_semua(mentah.clone(),
-                "pub fn tangani", "fn " + nama_handler.clone());
-            baru = ganti_semua(baru, "fn tangani",
-                "fn " + nama_handler.clone());
+                "pub fn tangani(", "fn " + nama_handler.clone()
+                + "(");
+            baru = ganti_semua(baru, "pub fn tangani (",
+                "fn " + nama_handler.clone() + " (");
+            baru = ganti_semua(baru, "fn tangani(",
+                "fn " + nama_handler.clone() + "(");
+            baru = ganti_semua(baru, "fn tangani (",
+                "fn " + nama_handler.clone() + " (");
+            hasil.push_str(baru);
+            hasil.push_str("\n");
+        } else if t.contains("fn aliran(")
+                || t.contains("fn aliran (") {
+            ada = true;
+            let mut baru: String = ganti_semua(mentah.clone(),
+                "pub fn aliran(", "fn " + nama_aliran.clone()
+                + "(");
+            baru = ganti_semua(baru, "pub fn aliran (",
+                "fn " + nama_aliran.clone() + " (");
+            baru = ganti_semua(baru, "fn aliran(",
+                "fn " + nama_aliran.clone() + "(");
+            baru = ganti_semua(baru, "fn aliran (",
+                "fn " + nama_aliran.clone() + " (");
             hasil.push_str(baru);
             hasil.push_str("\n");
         } else {
@@ -377,7 +439,7 @@ fn salin_halaman(isi: &String, nama_handler: String) -> String {
         }
         i = i + 1;
     }
-    if !ada_handler {
+    if !ada {
         return "";
     }
     return hasil;
@@ -485,6 +547,9 @@ fn buat(dir_mentah: String) -> bool {
     let mut rute: Vec<String> = Vec::new();
     let mut metode: Vec<String> = Vec::new();
     let mut isi_halaman: Vec<String> = Vec::new();
+    // Per berkas: 1 bila mendefinisikan handler itu.
+    let mut punya_tangani: Vec<i64> = Vec::new();
+    let mut punya_aliran: Vec<i64> = Vec::new();
     let mut isi_layout: String = "";
     let mut stdlib_tambahan: Vec<String> = Vec::new();
     let mut i: usize = 0;
@@ -525,22 +590,62 @@ fn buat(dir_mentah: String) -> bool {
                 return false;
             }
             let nama_handler: String = "halaman_" + to_string(berkas.len());
-            let salinan: String = salin_halaman(&isi, nama_handler);
+            let nama_aliran: String = "aliran_" + to_string(berkas.len());
+            let salinan: String = salin_halaman(&isi, nama_handler,
+                nama_aliran);
             if salinan == "" {
                 cetak("error: " + path + " tidak mendefinisikan "
-                    + "pub fn tangani(ctx: kerangka::Konteks) -> String");
+                    + "pub fn tangani(ctx: kerangka::Konteks) -> String "
+                    + "maupun pub fn aliran(ctx: kerangka::Konteks, "
+                    + "h: i64) -> bool (SSE/streaming)");
                 return false;
             }
             berkas.push(path);
             rute.push(rute_dari_relatif(relatif));
             metode.push(metode_dari_isi(&isi));
             isi_halaman.push(salinan);
+            if ada_handler(&isi, "tangani") {
+                punya_tangani.push(1);
+            } else {
+                punya_tangani.push(0);
+            }
+            if ada_handler(&isi, "aliran") {
+                punya_aliran.push(1);
+            } else {
+                punya_aliran.push(0);
+            }
         }
         i = i + 1;
     }
     if berkas.len() == 0 {
         cetak("error: tidak ada halaman .dzeck di " + dir.clone() + "/app");
         return false;
+    }
+    // Ada rute aliran? Entry hasil generate lalu memakai
+    // server::layani_aliran (satu port) dan rute.dzeck
+    // wajib memuat stdlib::server sekali (handler aliran
+    // memakai server::aliran_mulai/aliran_sse), walau
+    // berkas route lupa menulis use-nya.
+    let mut ada_aliran: bool = false;
+    let mut p: usize = 0;
+    while p < punya_aliran.len() {
+        if punya_aliran[p] == 1 {
+            ada_aliran = true;
+        }
+        p = p + 1;
+    }
+    if ada_aliran {
+        let mut server_tercatat: bool = false;
+        p = 0;
+        while p < stdlib_tambahan.len() {
+            if stdlib_tambahan[p] == "server" {
+                server_tercatat = true;
+            }
+            p = p + 1;
+        }
+        if !server_tercatat {
+            stdlib_tambahan.push("server");
+        }
     }
     // Cek rute+metode ganda.
     let mut a: usize = 0;
@@ -616,23 +721,31 @@ fn buat(dir_mentah: String) -> bool {
         let idx: usize = urutan[n];
         let nama_baru: String = "halaman_" + to_string(n);
         let nama_lama: String = "halaman_" + to_string(idx);
+        let mut penanda: String = "";
+        if punya_aliran[idx] == 1 && punya_tangani[idx] == 1 {
+            penanda = " [tangani+aliran]";
+        } else if punya_aliran[idx] == 1 {
+            penanda = " [aliran]";
+        }
         keluar.push_str("\n// --- " + metode[idx].clone() + " "
-            + rute[idx].clone() + "  (" + berkas[idx].clone() + ")\n");
-        keluar.push_str(ganti_semua(isi_halaman[idx].clone(),
-            "fn " + nama_lama + "(", "fn " + nama_baru + "("));
+            + rute[idx].clone() + penanda + "  ("
+            + berkas[idx].clone() + ")\n");
+        let salinan_urut: String = ganti_semua(
+            isi_halaman[idx].clone(),
+            "fn " + nama_lama + "(", "fn " + nama_baru + "(");
+        keluar.push_str(ganti_semua(salinan_urut,
+            "fn aliran_" + to_string(idx) + "(",
+            "fn aliran_" + to_string(n) + "("));
         n = n + 1;
     }
-    keluar.push_str("\n// Nama tangani_request, bukan tangani: fn lokal bernama\n"
-        + "// tangani membuat compiler me-rename metode app.tangani\n"
-        + "// menjadi rute__tangani (E0201, terverifikasi).\n"
-        + "pub fn tangani_request(request: String) -> String {\n"
-        + "    // Dev preview: endpoint SSE /__dzeck_reload hanya\n"
-        + "    // aktif bila env DZECK_DEV=1 (kerangka dev).\n"
-        + "    let reload: String =\n"
-        + "        kerangka::dev_respons_reload(request.clone());\n"
-        + "    if reload != \"\" {\n"
-        + "        return reload;\n"
-        + "    }\n"
+    // Satu pembangun aplikasi untuk handler biasa +
+    // handler aliran, supaya middleware/CSRF/rute tidak
+    // pernah beda antara keduanya. Nama tangani_request,
+    // bukan tangani: fn lokal bernama tangani membuat
+    // compiler me-rename metode app.tangani menjadi
+    // rute__tangani (E0201, terverifikasi).
+    keluar.push_str("\nfn buat_aplikasi_rute()"
+        + " -> kerangka::Aplikasi {\n"
         + "    let mut app: kerangka::Aplikasi = kerangka::baru();\n"
         // app.pakai(kerangka::middleware_log) tidak bisa: fungsi
         // modul sebagai nilai belum didukung compiler (E0208).
@@ -651,23 +764,65 @@ fn buat(dir_mentah: String) -> bool {
         let ms: Vec<String> = split(metode[idx].clone(), " ");
         let mut j: usize = 0;
         while j < ms.len() {
-            if ms[j] == "GET" {
-                keluar.push_str("    app.get(\"" + rute[idx].clone()
-                    + "\", " + nama.clone() + ");\n");
-            } else if ms[j] == "POST" {
-                keluar.push_str("    app.post(\"" + rute[idx].clone()
-                    + "\", " + nama.clone() + ");\n");
-            } else {
-                keluar.push_str("    app.rute(\"" + ms[j].clone()
-                    + "\", \"" + rute[idx].clone() + "\", "
-                    + nama.clone() + ");\n");
+            if punya_tangani[idx] == 1 {
+                if ms[j] == "GET" {
+                    keluar.push_str("    app.get(\""
+                        + rute[idx].clone() + "\", "
+                        + nama.clone() + ");\n");
+                } else if ms[j] == "POST" {
+                    keluar.push_str("    app.post(\""
+                        + rute[idx].clone() + "\", "
+                        + nama.clone() + ");\n");
+                } else {
+                    keluar.push_str("    app.rute(\""
+                        + ms[j].clone() + "\", \""
+                        + rute[idx].clone() + "\", "
+                        + nama.clone() + ");\n");
+                }
+            }
+            if punya_aliran[idx] == 1 {
+                keluar.push_str("    app.aliran(\""
+                    + ms[j].clone() + "\", \""
+                    + rute[idx].clone() + "\", aliran_"
+                    + to_string(n) + ");\n");
             }
             j = j + 1;
         }
         n = n + 1;
     }
-    keluar.push_str("    // dev_sisip: skrip hot-reload hanya di mode dev.\n"
-        + "    return kerangka::dev_sisip(app.tangani(request));\n}\n");
+    keluar.push_str("    return app;\n}\n\n"
+        + "// Nama tangani_request, bukan tangani (lihat di atas).\n"
+        + "pub fn tangani_request(request: String) -> String {\n");
+    if ada_aliran {
+        // stdlib::server (layani_aliran) yang menyisipkan
+        // skrip dev + menjawab /__dzeck_reload; di sini
+        // tidak, supaya tidak dobel.
+        keluar.push_str("    // Rute aliran ada: sisipan/endpoint\n"
+            + "    // dev ditangani stdlib::server.\n"
+            + "    return buat_aplikasi_rute()"
+            + ".tangani(request);\n}\n");
+    } else {
+        keluar.push_str("    // Dev preview: endpoint SSE\n"
+            + "    // /__dzeck_reload hanya aktif bila env\n"
+            + "    // DZECK_DEV=1 (kerangka dev).\n"
+            + "    let reload: String =\n"
+            + "        kerangka::dev_respons_reload("
+            + "request.clone());\n"
+            + "    if reload != \"\" {\n"
+            + "        return reload;\n"
+            + "    }\n"
+            + "    // dev_sisip: skrip hot-reload hanya di\n"
+            + "    // mode dev.\n"
+            + "    return kerangka::dev_sisip("
+            + "buat_aplikasi_rute().tangani(request));\n}\n");
+    }
+    keluar.push_str("\n// Handler aliran/SSE untuk\n"
+        + "// server::layani_aliran (satu port dengan rute\n"
+        + "// biasa): false = teruskan ke tangani_request.\n"
+        + "pub fn tangani_aliran_request(request: String,\n"
+        + "        handle: i64) -> bool {\n"
+        + "    return buat_aplikasi_rute()\n"
+        + "        .tangani_aliran(request, handle);\n}\n");
     if !write_file(dir.clone() + "/rute.dzeck", keluar) {
         cetak("error: gagal menulis " + dir.clone() + "/rute.dzeck");
         return false;
@@ -676,16 +831,28 @@ fn buat(dir_mentah: String) -> bool {
     // main.dzeck authored (struktur app/ bawaan). Proyek
     // lama dengan main.dzeck tetap memakai berkas itu.
     if !file_exists(dir.clone() + "/main.dzeck") {
-        let entry: String =
+        let mut entry: String =
             "// entry.dzeck — DIBANGKITKAN oleh kerangka, "
             + "jangan disunting tangan.\n"
             + "// Entry proyek app/ (page/layout/route); "
             + "port argumen > env PORT > 3000.\n\n"
-            + "mod rute;\n\n"
-            + "fn handler(request: String) -> String {\n"
+            + "mod rute;\n\n";
+        if ada_aliran {
+            // Rute aliran/SSE ada: server satu port
+            // (rute biasa + aliran), tanpa main kustom.
+            entry.push_str("use stdlib::server;\n\n");
+        }
+        entry.push_str("fn handler(request: String) -> String {\n"
             + "    return rute::tangani_request(request);\n"
-            + "}\n\n"
-            + "fn main() {\n"
+            + "}\n\n");
+        if ada_aliran {
+            entry.push_str("fn handler_aliran(request: String,\n"
+                + "        handle: i64) -> bool {\n"
+                + "    return rute::tangani_aliran_request(\n"
+                + "        request, handle);\n"
+                + "}\n\n");
+        }
+        entry.push_str("fn main() {\n"
             + "    let mut port: i64 = 3000;\n"
             + "    let port_env: Option<String> = "
             + "env_var(\"PORT\");\n"
@@ -700,9 +867,19 @@ fn buat(dir_mentah: String) -> bool {
             + ".unwrap_or(port);\n"
             + "    }\n"
             + "    println(\"DZECK di http://127.0.0.1:\" "
-            + "+ to_string(port) + \"/\");\n"
-            + "    http_serve(port, handler);\n"
-            + "}\n";
+            + "+ to_string(port) + \"/\");\n");
+        if ada_aliran {
+            entry.push_str("    // Satu port: rute biasa + "
+                + "aliran/SSE.\n"
+                + "    if !server::layani_aliran(port, handler,\n"
+                + "            handler_aliran) {\n"
+                + "        exit(1);\n"
+                + "    }\n"
+                + "}\n");
+        } else {
+            entry.push_str("    http_serve(port, handler);\n"
+                + "}\n");
+        }
         if !write_file(dir.clone() + "/entry.dzeck", entry) {
             cetak("error: gagal menulis " + dir.clone()
                 + "/entry.dzeck");
@@ -714,8 +891,14 @@ fn buat(dir_mentah: String) -> bool {
     n = 0;
     while n < urutan.len() {
         let idx: usize = urutan[n];
+        let mut penanda: String = "";
+        if punya_aliran[idx] == 1 && punya_tangani[idx] == 1 {
+            penanda = " [tangani+aliran]";
+        } else if punya_aliran[idx] == 1 {
+            penanda = " [aliran]";
+        }
         cetak("  " + metode[idx].clone() + " " + rute[idx].clone()
-            + "  <- " + berkas[idx].clone());
+            + penanda + "  <- " + berkas[idx].clone());
         n = n + 1;
     }
     return true;

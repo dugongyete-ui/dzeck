@@ -156,16 +156,23 @@ extern "C" {
     // dan dengan panjang 0 tidak menulis apa pun; pola yang
     // sama dipakai stdlib/http.dzeck untuk OpenSSL.
     fn dlvsym(handle: *mut i64, nama: String, versi: String) -> i64;
-    fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64)
-        -> fn(i64, i64, i64, i64) -> i64;
-    fn wmemmove(dst: *mut i64, src: String, n: i64)
-        -> fn(i64, String, i64, i64) -> i64;
-    fn wmemset(dst: *mut i64, c: i32, n: i64)
-        -> fn(i64, *mut i64, i64, i64) -> i64;
+    // Cast env -> fn(i64,i64,i64,i64) / fn(i64,String,i64,i64)
+    // / fn(i64,*mut i64,i64,i64) memakai memcpy/memmove/
+    // mempcpy yang sudah dideklarasikan stdlib::http dengan
+    // tanda tangan persis itu (dipanggil langsung, tidak
+    // dideklarasikan ulang). Nama wmemcpy/wmemmove/wmemset/
+    // wmempcpy TIDAK dipakai: tanda tangan kanoniknya di
+    // stdlib adalah cast alamat/fn(i64) -> i64 (saluran/
+    // kolam), jadi deklarasi beda di sini membuat gabungan
+    // dengan modul itu gagal E0205. Untuk cast
+    // fn(*mut i64,i64,i64,i64) dipakai strtok_r(env, "",
+    // &simpan): pemisah kosong mengembalikan env apa adanya
+    // dan hanya menulis ulang byte NUL yang sudah ada di
+    // alamat fungsi env.
+    fn strtok_r(dst: *mut i64, src: String, simpan: *mut i64)
+        -> fn(*mut i64, i64, i64, i64) -> i64;
     fn wcsncpy(dst: *mut i64, src: String, n: i64)
         -> fn(i64, i64, i64, String) -> i64;
-    fn wmempcpy(dst: *mut i64, src: *mut i64, n: i64)
-        -> fn(*mut i64, i64, i64, i64) -> i64;
     fn memfrob(dst: *mut i64, n: i64)
         -> fn(String, i64, i64, i64) -> i64;
     fn stpncpy(dst: *mut i64, src: String, n: i64)
@@ -200,9 +207,10 @@ extern "C" {
     // byte-offset (partial send yang benar untuk UTF-8).
     fn strncat(dst: String, src: String, n: i64) -> i64;
     // Antrean koneksi antar-thread (bagian server di bawah).
-    // stdlib::saluran tidak diimpor di sini karena nama cast
-    // wmemcpy/wmemmove-nya bentrok dengan deklarasi di atas
-    // (E0203); antrean kecilnya ditulis langsung di berkas
+    // stdlib::saluran tidak diimpor di sini karena nama
+    // extern di bawah (calloc/labs/llabs/pthread_*) akan
+    // dideklarasikan ulang terhadap modul itu (E0203);
+    // antrean kecilnya ditulis langsung di berkas
     // ini di atas pthread mutex/cond. labs/llabs adalah cast
     // *mut i64 <-> i64 (alamat heap positif, abs = identitas)
     // karena DZECK tidak punya cast dan thread_spawn hanya
@@ -738,19 +746,20 @@ fn gh_get(url: String, token: String) -> GhRespons {
         return gagal;
     }
     let socket_fn: fn(i64, i64, i64, i64) -> i64 =
-        wmemcpy(&mut env_socket[0], null, 0);
+        memcpy(&mut env_socket[0], null, 0);
     let connect_fn: fn(i64, *mut i64, i64, i64) -> i64 =
-        wmemset(&mut env_connect[0], 0, 0);
+        mempcpy(&mut env_connect[0], null, 0);
     let send_fn: fn(i64, String, i64, i64) -> i64 =
-        wmemmove(&mut env_send[0], "", 0);
+        memmove(&mut env_send[0], 0, 0);
     let recv_fn: fn(i64, *mut i64, i64, i64) -> i64 =
-        wmemset(&mut env_recv[0], 0, 0);
+        mempcpy(&mut env_recv[0], null, 0);
     let close_fn: fn(i64, i64, i64, i64) -> i64 =
-        wmemcpy(&mut env_close[0], null, 0);
+        memcpy(&mut env_close[0], null, 0);
     let ghbn_fn: fn(String, i64, i64, i64) -> i64 =
         memfrob(&mut env_ghbn[0], 0);
+    let mut simpan_token: Vec<i64> = [0];
     let memcpy_fn: fn(*mut i64, i64, i64, i64) -> i64 =
-        wmempcpy(&mut env_memcpy[0], null, 0);
+        strtok_r(&mut env_memcpy[0], "", &mut simpan_token[0]);
     let strlen_fn: fn(String, i64, i64, i64) -> i64 =
         memfrob(&mut env_strlen[0], 0);
     let strndup_fn: fn(*mut i64, i64, i64, i64) -> String =
@@ -835,25 +844,25 @@ fn gh_get(url: String, token: String) -> GhRespons {
             return gagal;
         }
         let tls_metode: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_metode[0], null, 0);
+            memcpy(&mut env_metode[0], null, 0);
         let ctx_baru: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_ctx_baru[0], null, 0);
+            memcpy(&mut env_ctx_baru[0], null, 0);
         let ctx_ca: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_ca[0], null, 0);
+            memcpy(&mut env_ca[0], null, 0);
         let ssl_baru: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_ssl_baru[0], null, 0);
+            memcpy(&mut env_ssl_baru[0], null, 0);
         let ssl_set_fd: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_set_fd[0], null, 0);
+            memcpy(&mut env_set_fd[0], null, 0);
         let ssl_ctrl: fn(i64, i64, i64, String) -> i64 =
             wcsncpy(&mut env_ctrl[0], "", 0);
         let ssl_set_verify: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_set_verify[0], null, 0);
+            memcpy(&mut env_set_verify[0], null, 0);
         let ssl_set_host: fn(i64, String, i64, i64) -> i64 =
-            wmemmove(&mut env_set_host[0], "", 0);
+            memmove(&mut env_set_host[0], 0, 0);
         let ssl_connect: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_ssl_connect[0], null, 0);
+            memcpy(&mut env_ssl_connect[0], null, 0);
         let ssl_hasil_verify: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_hasil_verify[0], null, 0);
+            memcpy(&mut env_hasil_verify[0], null, 0);
         ctx = ctx_baru(tls_metode(0, 0, 0, 0), 0, 0, 0);
         if ctx == 0 {
             close_fn(fd, 0, 0, 0);
@@ -863,7 +872,7 @@ fn gh_get(url: String, token: String) -> GhRespons {
         ssl = ssl_baru(ctx, 0, 0, 0);
         if ssl == 0 {
             let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
-                wmemcpy(&mut env_ctx_bebas[0], null, 0);
+                memcpy(&mut env_ctx_bebas[0], null, 0);
             ctx_bebas(ctx, 0, 0, 0);
             close_fn(fd, 0, 0, 0);
             return gagal;
@@ -880,9 +889,9 @@ fn gh_get(url: String, token: String) -> GhRespons {
         }
         if !sambung_ok {
             let ssl_bebas: fn(i64, i64, i64, i64) -> i64 =
-                wmemcpy(&mut env_ssl_bebas[0], null, 0);
+                memcpy(&mut env_ssl_bebas[0], null, 0);
             let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
-                wmemcpy(&mut env_ctx_bebas[0], null, 0);
+                memcpy(&mut env_ctx_bebas[0], null, 0);
             // SSL_free ikut menutup fd.
             ssl_bebas(ssl, 0, 0, 0);
             ctx_bebas(ctx, 0, 0, 0);
@@ -902,9 +911,9 @@ fn gh_get(url: String, token: String) -> GhRespons {
     req.push_str("Connection: close\r\n\r\n");
 
     let ssl_write: fn(i64, String, i64, i64) -> i64 =
-        wmemmove(&mut env_ssl_write[0], "", 0);
+        memmove(&mut env_ssl_write[0], 0, 0);
     let ssl_read: fn(i64, *mut i64, i64, i64) -> i64 =
-        wmemset(&mut env_ssl_read[0], 0, 0);
+        mempcpy(&mut env_ssl_read[0], null, 0);
     let total: i64 = strlen_fn(req.clone(), 0, 0, 0);
     let mut terkirim: i64 = 0;
     let mut kirim_gagal: bool = false;
@@ -952,11 +961,11 @@ fn gh_get(url: String, token: String) -> GhRespons {
     }
     if u.tls {
         let ssl_shutdown: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_ssl_shutdown[0], null, 0);
+            memcpy(&mut env_ssl_shutdown[0], null, 0);
         let ssl_bebas: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_ssl_bebas[0], null, 0);
+            memcpy(&mut env_ssl_bebas[0], null, 0);
         let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
-            wmemcpy(&mut env_ctx_bebas[0], null, 0);
+            memcpy(&mut env_ctx_bebas[0], null, 0);
         ssl_shutdown(ssl, 0, 0, 0);
         ssl_bebas(ssl, 0, 0, 0);
         ctx_bebas(ctx, 0, 0, 0);
@@ -2753,17 +2762,17 @@ fn layani_koneksi(fd: i64, ip_peer: String) {
         return;
     }
     let kirim_fn: fn(i64, i64, i64, i64) -> i64 =
-        wmemcpy(&mut env_send[0], null, 0);
+        memcpy(&mut env_send[0], null, 0);
     let terima_fn: fn(i64, *mut i64, i64, i64) -> i64 =
-        wmemset(&mut env_recv[0], 0, 0);
+        mempcpy(&mut env_recv[0], null, 0);
     let tutup_fn: fn(i64, i64, i64, i64) -> i64 =
-        wmemcpy(&mut env_close[0], null, 0);
+        memcpy(&mut env_close[0], null, 0);
     let opsi_fn: fn(i64, i64, i64, *mut i64, i64) -> i64 =
         strcat(&mut env_opsi[0], "");
     let strndup_fn: fn(*mut i64, i64, i64, i64) -> String =
         wcpncpy(&mut env_strndup[0], "", 0);
     let bebas_fn: fn(i64, i64, i64, i64) -> i64 =
-        wmemcpy(&mut env_free[0], null, 0);
+        memcpy(&mut env_free[0], null, 0);
     // Idle keep-alive 10 detik; kirim macet maks 30 detik.
     let mut batas_terima: Vec<i64> = [10, 0];
     opsi_fn(fd, 1, 20, &mut batas_terima[0], 16);
@@ -3020,7 +3029,7 @@ fn layani_registry(port: i64) {
         exit(1);
     }
     let socket_fn: fn(i64, i64, i64, i64) -> i64 =
-        wmemcpy(&mut env_socket[0], null, 0);
+        memcpy(&mut env_socket[0], null, 0);
     let opsi_fn: fn(i64, i64, i64, *mut i64, i64) -> i64 =
         strcat(&mut env_opsi[0], "");
     let fd: i64 = socket_fn(2, 1, 0, 0);

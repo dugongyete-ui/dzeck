@@ -15,9 +15,20 @@
 use stdlib::sdl;
 
 extern "C" {
-    // Tanda tangan sama dengan stdlib::argumen/log.
-    fn write(fd: i32, buf: String, n: usize) -> i64;
+    // Tanda tangan write kanonik stdlib (server/sse):
+    // (i32, *mut i64, i64); alamat String lewat
+    // strncat(teks, "", 0) + llabs (lihat tulis_stderr).
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn strlen(s: String) -> i64;
+    fn strncat(dst: String, src: String, n: i64) -> i64;
 }
+
+fn tulis_stderr(teks: String) {
+    let total: i64 = strlen(teks.clone());
+    let dasar: i64 = strncat(teks, "", 0);
+    write(2, llabs(dasar), total);
+}
+
 
 fn gambar_bingkai(j: &sdl::Jendela, x: i64, y: i64)
         -> bool {
@@ -40,7 +51,7 @@ fn demo() {
         sdl::buka("DZECK SDL demo", 320, 240);
     if j.galat != "" {
         let pesan: String = "jendela_sdl: " + j.galat + "\n";
-        write(2, pesan.clone(), pesan.len());
+        tulis_stderr(pesan.clone());
         exit(1);
     }
     let mut bingkai: i64 = 0;
@@ -81,7 +92,7 @@ fn interaktif() {
         sdl::buka("DZECK SDL", 640, 480);
     if j.galat != "" {
         let pesan: String = "jendela_sdl: " + j.galat + "\n";
-        write(2, pesan.clone(), pesan.len());
+        tulis_stderr(pesan.clone());
         exit(1);
     }
     let mut x: i64 = 280;
@@ -145,7 +156,7 @@ fn main() {
         let pesan: String =
             "jendela_sdl: argumen tidak dikenal: "
             + mode + "\n";
-        write(2, pesan.clone(), pesan.len());
+        tulis_stderr(pesan.clone());
         bantuan();
         exit(2);
     }
