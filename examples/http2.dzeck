@@ -1,0 +1,80 @@
+// Contoh server HTTP/2 cleartext (h2c) DZECK
+// (stdlib::http2, RFC 9113 + HPACK RFC 7541).
+//
+// Jalankan:  ./http2 [port]          (bawaan 18083,
+//                                     atau env PORT)
+// Uji:       curl --http2-prior-knowledge \
+//                http://127.0.0.1:18083/
+//            curl --http2-prior-knowledge \
+//                -d 'halo' http://127.0.0.1:18083/echo
+//
+//   GET  /        -> 200 teks "Halo HTTP/2 DZECK"
+//   GET  /halo    -> 200 JSON {"pesan":"halo","protokol":"HTTP/2"}
+//   POST /echo    -> 200 body permintaan apa adanya
+//   GET  /header  -> 200 nilai header x-uji (kosong bila
+//                    tidak dikirim); membuktikan header
+//                    HPACK/Huffman sampai ke handler
+//   GET  /besar   -> 200 body 200000 byte 'a' (uji flow
+//                    control: melebihi jendela awal 65535)
+//   rute lain     -> 404 JSON
+//
+// Handler sama gayanya dengan stdlib::server: menerima
+// teks "METHOD path HTTP/2" + header + body, diurai
+// dengan http::parse, mengembalikan respons HTTP lengkap.
+
+use stdlib::http;
+use stdlib::http2;
+
+fn handler(request: String) -> String {
+    let req: http::Permintaan = http::parse(&request);
+    if (req.method == "GET" || req.method == "HEAD")
+            && req.path == "/" {
+        return http::respon_teks(200, "Halo HTTP/2 DZECK\n");
+    }
+    if req.method == "GET" && req.path == "/halo" {
+        return http::respon_json(200,
+            "{\"pesan\":\"halo\",\"protokol\":\"HTTP/2\"}");
+    }
+    if req.method == "POST" && req.path == "/echo" {
+        return http::respon_teks(200, req.body.clone());
+    }
+    if req.method == "GET" && req.path == "/header" {
+        return http::respon_teks(200,
+            http::header(&req, "x-uji"));
+    }
+    if req.method == "GET" && req.path == "/besar" {
+        let mut body: String = "";
+        let mut i: i64 = 0;
+        while i < 200 {
+            let mut blok: String = "";
+            let mut j: i64 = 0;
+            while j < 1000 {
+                blok.push_str("a");
+                j = j + 1;
+            }
+            body.push_str(blok);
+            i = i + 1;
+        }
+        return http::respon_teks(200, body);
+    }
+    return http::respon_json(404,
+        "{\"error\":\"rute tidak ditemukan\"}");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18083;
+    let dari_env: Option<String> = env_var("PORT");
+    if dari_env.is_some() {
+        port = parse_i64(dari_env.unwrap_or("18083"))
+            .unwrap_or(18083);
+    }
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(port);
+    }
+    println("HTTP/2 DZECK (h2c) di http://127.0.0.1:"
+        + to_string(port));
+    if !http2::layani(port, handler) {
+        exit(1);
+    }
+}

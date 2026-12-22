@@ -1,0 +1,169 @@
+// Contoh render segitiga OpenGL DZECK (fase 59) di atas
+// stdlib::gpu: konteks GL lewat SDL2, shader GLSL 330,
+// segitiga dari VAO/VBO, bukti piksel tengah vs latar
+// dibaca balik dengan glReadPixels.
+//
+//   ./gpu_segitiga              sama dengan --uji
+//   ./gpu_segitiga --uji        satu bingkai, cetak
+//                               renderer/versi/piksel,
+//                               lalu keluar sendiri
+//   ./gpu_segitiga --interaktif jendela segitiga warna-
+//                               warni, q/Esc/tutup keluar
+//   ./gpu_segitiga --bantuan    bantuan ini
+//
+// Headless: SDL_VIDEODRIVER=dummy tidak punya OpenGL;
+// pakai xvfb-run + perangkat lunak Mesa, mis.
+//   LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ./gpu_segitiga --uji
+// Di mesin ber-GPU asli jalankan tanpa xvfb dan tanpa
+// LIBGL_ALWAYS_SOFTWARE; baris renderer= menyebut GPU
+// yang sebenarnya dipakai driver.
+
+use stdlib::gpu;
+use stdlib::sdl;
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn gagal(pesan: String) {
+    let baris: String = "gpu_segitiga: " + pesan + "\n";
+    write(2, baris.clone(), baris.len());
+    exit(1);
+}
+
+fn teks_piksel(p: &gpu::Piksel) -> String {
+    return to_string(p.r) + "," + to_string(p.g) + ","
+        + to_string(p.b) + "," + to_string(p.a);
+}
+
+fn uji() {
+    println("gpu.tersedia="
+        + to_string(gpu::tersedia()));
+    println("gpu.simbol_hilang="
+        + gpu::simbol_hilang());
+    println("vulkan.tersedia="
+        + to_string(gpu::vulkan_tersedia()));
+    println("vulkan.versi=" + gpu::vulkan_versi());
+    println("vulkan.ekstensi="
+        + to_string(gpu::vulkan_jumlah_ekstensi()));
+    let mut k: gpu::Konteks =
+        gpu::buka("DZECK GPU Segitiga", 320, 240);
+    if k.galat.clone() != "" {
+        gagal(k.galat.clone());
+    }
+    println("renderer=" + gpu::info_renderer(&k));
+    println("versi_gl=" + gpu::info_versi(&k));
+    println("vendor=" + gpu::info_vendor(&k));
+    println("glsl=" + gpu::info_glsl(&k));
+    let program_ok: bool = gpu::buat_program(&mut k);
+    println("shader_program=" + to_string(program_ok)
+        + " id=" + to_string(k.program));
+    if !program_ok {
+        let pesan: String = k.galat_terakhir.clone();
+        gpu::tutup(&mut k);
+        gagal(pesan);
+    }
+    // Latar gelap kebiruan, segitiga hijau terang.
+    let mut ok: bool = gpu::bersihkan(&k, 16, 24, 40);
+    ok = gpu::gambar_segitiga(&mut k, 40, 200, 90) && ok;
+    println("segitiga=" + to_string(ok));
+    if !ok {
+        let pesan: String = k.galat_terakhir.clone();
+        gpu::tutup(&mut k);
+        gagal(pesan);
+    }
+    // Baca sebelum tampilkan (swap): sesudah swap isi
+    // back buffer tidak ditentukan.
+    let tengah: gpu::Piksel =
+        gpu::baca_piksel(&k, 160, 120);
+    let latar: gpu::Piksel = gpu::baca_piksel(&k, 4, 4);
+    println("piksel_tengah=" + teks_piksel(&tengah));
+    println("piksel_latar=" + teks_piksel(&latar));
+    println("galat_gl=" + to_string(gpu::galat_gl(&k)));
+    gpu::tampilkan(&k);
+    gpu::tutup(&mut k);
+    // Tengah harus hijau segitiga, pojok harus latar
+    // gelap, dan keduanya jelas berbeda.
+    let tengah_ok: bool = tengah.g > 150
+        && tengah.r < 100 && tengah.b < 150;
+    let latar_ok: bool = latar.r < 60 && latar.g < 80
+        && latar.b < 100;
+    let beda: bool = tengah.g - latar.g > 100;
+    let semua: bool = tengah_ok && latar_ok && beda;
+    println("uji.ok=" + to_string(semua));
+    if !semua {
+        exit(1);
+    }
+}
+
+fn interaktif() {
+    let mut k: gpu::Konteks =
+        gpu::buka("DZECK GPU Segitiga", 640, 480);
+    if k.galat.clone() != "" {
+        gagal(k.galat.clone());
+    }
+    println("renderer=" + gpu::info_renderer(&k));
+    println("versi_gl=" + gpu::info_versi(&k));
+    let mut jalan: bool = true;
+    while jalan {
+        let mut ev: sdl::Kejadian =
+            sdl::kejadian_berikutnya();
+        while ev.jenis != sdl::kejadian_tidak_ada() {
+            if ev.jenis == sdl::kejadian_keluar() {
+                jalan = false;
+            }
+            if ev.jenis == sdl::kejadian_tombol_turun()
+                && (ev.tombol == sdl::tombol_q()
+                    || ev.tombol
+                        == sdl::tombol_escape()) {
+                jalan = false;
+            }
+            ev = sdl::kejadian_berikutnya();
+        }
+        gpu::bersihkan(&k, 16, 24, 40);
+        if !gpu::segitiga_warna(&mut k) {
+            let pesan: String = k.galat_terakhir.clone();
+            gpu::tutup(&mut k);
+            gagal(pesan);
+        }
+        gpu::tampilkan(&k);
+        sdl::tunda(16);
+    }
+    gpu::tutup(&mut k);
+}
+
+fn bantuan() {
+    println("Penggunaan: gpu_segitiga "
+        + "[--uji|--interaktif|--bantuan]");
+    println("  --uji         satu bingkai + bukti "
+        + "piksel, keluar sendiri (headless: xvfb-run)");
+    println("  --interaktif  jendela segitiga "
+        + "warna-warni, q/Esc keluar");
+    println("  --bantuan     bantuan ini");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() < 2 {
+        uji();
+        return;
+    }
+    let mode: String = argumen[1].clone();
+    if mode.clone() == "--uji"
+        || mode.clone() == "--demo" {
+        uji();
+    } else if mode.clone() == "--interaktif" {
+        interaktif();
+    } else if mode.clone() == "--bantuan"
+        || mode.clone() == "--help"
+        || mode.clone() == "-h" {
+        bantuan();
+    } else {
+        let pesan: String =
+            "gpu_segitiga: argumen tidak dikenal: "
+            + mode.clone() + "\n";
+        write(2, pesan.clone(), pesan.len());
+        bantuan();
+        exit(2);
+    }
+}

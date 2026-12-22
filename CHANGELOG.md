@@ -4,6 +4,38 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — fase belum terakhir + uji perangkat
+
+### Ditambah
+
+- Fase 44 HTTP/2: `stdlib/http2.dzeck` server h2c
+  prior-knowledge murni DZECK (HPACK + Huffman RFC 7541,
+  multiplexing, flow control), contoh
+  `examples/http2.dzeck`, tes lawan curl/nghttp2 nyata
+  `scripts/http2-test.sh` 26/26, `docs/HTTP2.md`
+  termasuk penilaian HTTP/3. Batas: tanpa TLS/ALPN.
+- Fase 59 GPU: `stdlib/gpu.dzeck` binding OpenGL
+  dlopen + konteks SDL_GL, contoh segitiga ter-render
+  piksel tepat di llvmpipe Xvfb, `scripts/gpu-test.sh`
+  26/26, `docs/GPU.md`. Vulkan baru deteksi loader;
+  GPU fisik belum.
+- Fase 78 bare metal: target `cortex-m`/
+  `cortex-m-stm32` firmware Thumb-2 subset DZECK +
+  MMIO/semihosting, `scripts/bare-metal-test.sh` 10/10
+  simulasi, `docs/BARE_METAL.md`. QEMU/papan asli belum.
+- Fase 99 komunitas: infrastruktur `docs/KOMUNITAS.md`,
+  `docs/showcase.html`, templat entri + issue showcase,
+  `scripts/komunitas-test.sh` 11/11. Komunitas belum
+  hidup (aktivasi Discussions oleh pemilik + pengguna
+  asli), status fase tetap belum.
+- `docs/UJI_PERANGKAT.md`: langkah uji persis untuk
+  pengguna — 6 fase butuh perangkat (66 iOS, 68 API
+  perangkat, 70 Play/TestFlight, 71 Windows, 72 macOS,
+  73 ARM64) + APK Android, Termux, GPU, bare metal;
+  ditandai mana yang bisa sekarang dari HP.
+- Hitungan 100 fase: 93 selesai sebagian, 1 belum
+  (99 komunitas hidup), 6 butuh perangkat.
+
 ## [Belum dirilis] — tunnel + deploy lokal/self-host (P0.1/P0.2)
 
 ### Ditambah

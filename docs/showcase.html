@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Showcase DZECK — Proyek Nyata</title>
+<meta name="description" content="Proyek nyata yang dibangun dengan DZECK: toko, chat, booking, paket hitung-uang, dan template website. Infrastruktur showcase siap; entri pengguna luar pertama belum ada.">
+<style>
+:root{color-scheme:dark}
+body{font-family:system-ui,sans-serif;margin:0;background:#0f1220;color:#e8eaf2}
+.wrap{max-width:880px;margin:0 auto;padding:48px 20px}
+h1{font-size:44px;margin:0 0 8px;letter-spacing:-1px}
+h1 span{color:#8b7cff}
+.tag{font-size:18px;color:#b9c0da;line-height:1.5}
+.status{background:#2a2113;border:1px solid #6b5518;border-radius:12px;padding:16px 18px;line-height:1.6}
+.status strong{color:#ffd479}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px;margin:28px 0}
+.card{background:#171b30;border:1px solid #2a3054;border-radius:12px;padding:18px}
+.card h2{margin:0 0 6px;font-size:20px}
+.card .kat{color:#8b7cff;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.06em}
+.card p{color:#b9c0da;line-height:1.55}
+.card .batas{font-size:14px}
+pre{background:#0b0e1a;border:1px solid #2a3054;border-radius:10px;padding:12px;overflow:auto}
+code{font:13px/1.6 ui-monospace,monospace}
+a{color:#a99aff}
+.btn{display:inline-block;background:#6c5cff;color:#fff;text-decoration:none;
+ padding:12px 24px;border-radius:10px;font-weight:600;margin:6px 10px 6px 0}
+.btn.alt{background:#232947}
+footer{color:#7d86a8;margin-top:40px;font-size:14px;line-height:1.6}
+.lewati{position:absolute;left:-9999px}.lewati:focus{position:static}
+:focus-visible{outline:3px solid #8b7cff;outline-offset:2px}
+</style></head><body><div class="wrap">
+<a class="lewati" href="#konten">Lewati ke konten utama</a>
+<header>
+<h1>Showcase <span>DZECK</span></h1>
+<p class="tag">Proyek nyata yang dibangun dengan DZECK — satu binary,
+tanpa framework luar, compiler dan standard library-nya ditulis
+dalam DZECK sendiri.</p>
+<p><a class="btn" href="KOMUNITAS.md">Cara mengajukan proyekmu</a>
+<a class="btn alt" href="index.html">Beranda DZECK</a>
+<a class="btn alt" href="https://github.com/dugongyete-ui/dzeck">GitHub</a></p>
+</header>
+<main id="konten" tabindex="-1">
+<section class="status" aria-label="Status jujur showcase">
+<strong>Status jujur:</strong> infrastruktur showcase ini siap
+(halaman ini, templat entri, templat issue), tetapi
+<strong>komunitasnya belum hidup</strong> — semua entri di bawah
+adalah proyek nyata dari repo DZECK sendiri, belum ada entri dari
+pengguna luar, dan GitHub Discussions belum diaktifkan pemilik.
+Detail dan langkah aktivasinya ada di
+<a href="KOMUNITAS.md">docs/KOMUNITAS.md</a> (fase 99 di
+<a href="FASE_100.md">FASE_100.md</a>).
+</section>
+
+<div class="grid">
+<article class="card">
+<p class="kat">Web · Ecommerce</p>
+<h2>Toko DZECK</h2>
+<p>Website toko lengkap dalam satu berkas DZECK: produk dari
+SQLite (Kopi Tubruk, Teh Manis, Roti Bakar), keranjang session
+persisten yang bertahan sesudah restart, checkout form yang
+mencatat pesanan dan mengurangi stok. Teruji curl + cookie jar
+oleh <code>scripts/toko-test.sh</code>.</p>
+<pre><code>./toko 18080
+# buka http://127.0.0.1:18080/</code></pre>
+<p class="batas">Batas: belum ada akun/login, pembayaran, ongkir,
+atau halaman admin.</p>
+<p><a href="https://github.com/dugongyete-ui/dzeck/tree/main/examples/toko">examples/toko di GitHub</a></p>
+</article>
+
+<article class="card">
+<p class="kat">Web · Blog + Toko + Chat</p>
+<h2>Situs Lengkap (termasuk Chat)</h2>
+<p>Satu binary berisi blog, ecommerce, <strong>chat</strong>
+(<code>/chat</code> kirim pesan), dan pencarian dokumentasi,
+di atas template komponen, i18n Indonesia/Inggris, dan SQLite.
+Teruji <code>scripts/situs-test.sh</code>.</p>
+<pre><code>./situs_lengkap 18080
+# / blog · /toko · /chat · /cari?q=komponen</code></pre>
+<p class="batas">Batas: contoh satu binary untuk beban kecil;
+chat-nya contoh, bukan layanan chat produksi berskala besar.</p>
+<p><a href="https://github.com/dugongyete-ui/dzeck/tree/main/examples/situs_lengkap">examples/situs_lengkap di GitHub</a></p>
+</article>
+
+<article class="card">
+<p class="kat">Web · SaaS Mini</p>
+<h2>Template Booking</h2>
+<p>Reservasi layanan satu berkas: daftar layanan + harga, form
+booking ber-CSRF, kode reservasi <code>BK-...</code>, cek status,
+pembatalan terverifikasi telepon, API JSON + API admin
+ber-token, <code>/healthz</code> dan <code>/metrics</code>.
+Data persisten SQLite bermigrasi; satu slot tidak bisa
+dibooking dua kali.</p>
+<pre><code>./booking 8080
+# buka http://127.0.0.1:8080/</code></pre>
+<p class="batas">Batas: server serial untuk beban kecil; belum
+ada kapasitas &gt;1 per slot, pengingat, atau pembayaran.</p>
+<p><a href="https://github.com/dugongyete-ui/dzeck/tree/main/templates/booking">templates/booking di GitHub</a></p>
+</article>
+
+<article class="card">
+<p class="kat">Paket · Registry</p>
+<h2>hitung-uang</h2>
+<p>Paket komunitas contoh untuk registry DZECK:
+<code>format_rupiah(1234567)</code> menghasilkan
+<code>"Rp1.234.567"</code>, plus <code>harga_diskon</code> dan
+<code>kembalian</code>. Formatnya <code>dzeck.toml</code> +
+<code>src/lib.dzeck</code>; komentar <code>///</code> menjadi
+dokumentasi paket.</p>
+<pre><code>use hitung_uang::format_rupiah;
+println(format_rupiah(1234567));
+# Rp1.234.567</code></pre>
+<p class="batas">Batas: paket contoh pemelihara, bukan paket
+pengguna luar; tiga fungsi saja.</p>
+<p><a href="https://github.com/dugongyete-ui/dzeck/tree/main/examples/komunitas/hitung-uang">examples/komunitas/hitung-uang di GitHub</a></p>
+</article>
+
+<article class="card">
+<p class="kat">Web · Template</p>
+<h2>Template Website</h2>
+<p>Website berstruktur <code>app/</code> seperti Next.js —
+halaman baru cukup folder baru berisi <code>page.dzeck</code>,
+API baru folder <code>app/api/&lt;nama&gt;/route.dzeck</code> —
+dikompilasi menjadi satu executable, dengan preview hot reload.</p>
+<pre><code>dzeck new situs-saya
+cd situs-saya
+dzeck dev     # http://localhost:3000
+dzeck bangun  # executable produksi</code></pre>
+<p class="batas">Batas: subset kerangka DZECK, bukan Next.js
+penuh; lihat status jujur di FASE_100.md.</p>
+<p><a href="https://github.com/dugongyete-ui/dzeck/tree/main/templates/website">templates/website di GitHub</a></p>
+</article>
+
+<article class="card">
+<p class="kat">Punyamu di sini?</p>
+<h2>Ajukan Proyekmu</h2>
+<p>Syaratnya: proyek nyata yang bisa dicoba, bukti jalan
+(keluaran persis / tangkapan layar / demo hidup), dan batas
+jujur yang disebut apa adanya. Salin templat entrinya, isi,
+lalu ajukan lewat issue showcase atau PR ke halaman ini.</p>
+<p><a href="https://github.com/dugongyete-ui/dzeck/blob/main/examples/komunitas/TEMPLATE_SHOWCASE.md">Templat entri showcase</a><br>
+<a href="https://github.com/dugongyete-ui/dzeck/blob/main/examples/komunitas/CONTOH_ENTRI_SHOWCASE.md">Contoh entri terisi</a><br>
+<a href="KOMUNITAS.md">Aturan komunitas + moderasi</a></p>
+</article>
+</div>
+</main>
+<footer>
+<p>DZECK — <a href="https://dugongyete-ui.github.io/dzeck/">situs</a> ·
+<a href="https://dzeck-playground-z0lq45.hostkb.com/">playground</a> ·
+<a href="https://dzeck-registry-iqw13u.hostkb.com/">registry paket</a> ·
+<a href="https://github.com/dugongyete-ui/dzeck">repo GitHub</a>.
+Halaman ini bagian dari infrastruktur fase 99; komunitas hidup dan
+entri pengguna asli adalah bukti selesainya, dan itu belum terjadi.</p>
+</footer>
+</div></body></html>

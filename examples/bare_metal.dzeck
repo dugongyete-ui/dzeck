@@ -1,0 +1,60 @@
+// Contoh bare metal Cortex-M DZECK (fase 78).
+//
+// Hasilkan firmware Thumb-2 mentah tanpa libc/OS:
+//   target cortex-m       examples/bare_metal.dzeck firmware.bin
+//   target cortex-m-stm32 examples/bare_metal.dzeck firmware-stm32.bin
+//
+// cortex-m = flash 0x00000000 untuk QEMU lm3s6965evb /
+// mps2-an385; cortex-m-stm32 = flash 0x08000000 untuk
+// STM32F407. print/println lewat semihosting BKPT 0xAB
+// (terlihat di QEMU -semihosting / debugger; di papan asli
+// tanpa debugger BKPT memicu HardFault). Panduan lengkap,
+// cara flash, dan batas subset: docs/BARE_METAL.md.
+//
+// Bagian LED di bawah memakai peta register lm3s6965evb
+// (GPIO Port F, LED pengguna PF0). Untuk STM32F4 ganti
+// alamatnya sesuai docs/BARE_METAL.md (GPIOD PD12..PD15).
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    println("Halo Cortex-M");
+    println(fib(15));
+
+    let mut total: i64 = 0;
+    for i in 1..=10 {
+        total += i;
+    }
+    println(total);
+
+    let mut x: i64 = 0;
+    while x < 100 {
+        x += 7;
+        if x > 30 { break; }
+    }
+    println(x);
+    println((0 - 17) / 5);
+    println((0 - 17) % 5);
+
+    // Kedip LED PF0 lm3s6965evb lewat MMIO mentah:
+    // aktifkan clock GPIOF, jadikan PF0 keluaran digital,
+    // lalu tulis DATA bergantian 1/0 dengan delay putaran.
+    mmio_tulis(0x400FE108, 32);
+    mmio_tulis(0x40025400, 1);
+    mmio_tulis(0x4002551C, 1);
+    let mut kedip: i64 = 0;
+    while kedip < 3 {
+        mmio_tulis(0x400253FC, 1);
+        tidur_putaran(2000);
+        mmio_tulis(0x400253FC, 0);
+        tidur_putaran(2000);
+        kedip += 1;
+    }
+    mmio_tulis(0x400253FC, 1);
+    print("LED=");
+    println(mmio_baca(0x400253FC));
+    println("Selesai");
+}

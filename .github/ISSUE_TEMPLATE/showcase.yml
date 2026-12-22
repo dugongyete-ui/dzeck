@@ -1,0 +1,79 @@
+name: Showcase proyek
+description: Ajukan proyek DZECK nyata untuk halaman showcase
+title: "[showcase] "
+labels: ["showcase"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Syarat showcase: proyek nyata yang bisa dicoba, bukti
+        jalan (keluaran persis / tangkapan layar / demo hidup),
+        dan batas jujur disebut apa adanya. Aturan lengkap di
+        docs/KOMUNITAS.md; templat entri di
+        examples/komunitas/TEMPLATE_SHOWCASE.md. Jangan tempel
+        rahasia (token/kata sandi) di sini.
+  - type: input
+    id: nama
+    attributes:
+      label: Nama proyek + satu kalimat penjelasan
+      placeholder: "mis. hitung-uang — format rupiah sederhana"
+    validations:
+      required: true
+  - type: input
+    id: tautan
+    attributes:
+      label: Tautan proyek (repo publik atau demo hidup)
+      placeholder: "https://github.com/..."
+    validations:
+      required: true
+  - type: dropdown
+    id: kategori
+    attributes:
+      label: Kategori
+      options:
+        - web
+        - API
+        - CLI
+        - game
+        - paket
+        - mobile
+        - alat
+        - lain
+    validations:
+      required: true
+  - type: input
+    id: versi_platform
+    attributes:
+      label: Versi DZECK + platform yang benar-benar diuji
+      description: Tulis hanya platform yang sungguh dijalankan, bukan yang seharusnya bisa
+      placeholder: "mis. DZECK 2.2.2, Linux x86-64 + Termux aarch64"
+    validations:
+      required: true
+  - type: textarea
+    id: cara_mencoba
+    attributes:
+      label: Cara mencoba (perintah persis dari nol sampai jalan)
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: bukti
+    attributes:
+      label: Bukti jalan
+      description: Keluaran persis, tautan tangkapan layar, atau URL demo yang hidup
+    validations:
+      required: true
+  - type: textarea
+    id: batas
+    attributes:
+      label: Batas jujur
+      description: Yang belum selesai, belum diuji, atau masih data contoh
+    validations:
+      required: true
+  - type: input
+    id: lisensi
+    attributes:
+      label: Lisensi proyek
+      placeholder: "mis. MIT"
+    validations:
+      required: true

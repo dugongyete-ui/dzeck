@@ -1,0 +1,2140 @@
+// stdlib/http2.dzeck — server HTTP/2 cleartext (h2c,
+// prior-knowledge) murni DZECK, subset nyata RFC 9113
+// (frame) + RFC 7541 (HPACK).
+//
+//     use stdlib::http;
+//     use stdlib::http2;
+//     fn handler(request: String) -> String {
+//         let req: http::Permintaan = http::parse(&request);
+//         return http::respon_teks(200, "halo " + req.path);
+//     }
+//     fn main() {
+//         if !http2::layani(18083, handler) { exit(1); }
+//     }
+//     // curl --http2-prior-knowledge http://127.0.0.1:18083/
+//
+// Handler sama persis gayanya dengan stdlib::server /
+// http_serve: menerima teks permintaan berbentuk HTTP/1.1
+// yang disintesis dari pseudo-header + header + DATA:
+//
+//     GET /path?query HTTP/2\r\n
+//     Host: < :authority >\r\n
+//     <header reguler huruf kecil: nilai>\r\n
+//     \r\n
+//     <body>
+//
+// jadi http::parse / kerangka yang sudah ada langsung bisa
+// dipakai (req.versi == "HTTP/2"). Handler mengembalikan
+// respons HTTP lengkap ("HTTP/1.1 200 OK\r\n...\r\n\r\n
+// body", mis. lewat http::respon_teks/respon_json); modul
+// ini mengurai status + header-nya lalu mengodekannya
+// sebagai frame HEADERS (+DATA) HPACK. Header respons
+// connection/keep-alive/transfer-encoding/content-length
+// dari handler dibuang (content-length ditulis ulang yang
+// benar), nama header diturunkan jadi huruf kecil sesuai
+// aturan HTTP/2. Respons kosong/bukan HTTP dijawab 500.
+//
+// Yang diimplementasikan:
+// - Preface klien 24 byte "PRI * HTTP/2.0..." divalidasi;
+//   frame pertama wajib SETTINGS. Server mengirim SETTINGS
+//   sendiri (HEADER_TABLE_SIZE 4096, ENABLE_PUSH 0,
+//   MAX_CONCURRENT_STREAMS 100, INITIAL_WINDOW_SIZE 1 MiB,
+//   MAX_FRAME_SIZE 16384, MAX_HEADER_LIST_SIZE 65536) +
+//   WINDOW_UPDATE koneksi 1 MiB, dan membalas SETTINGS
+//   klien dengan SETTINGS ACK. SETTINGS klien yang dikenal
+//   (INITIAL_WINDOW_SIZE, MAX_FRAME_SIZE, ENABLE_PUSH)
+//   divalidasi dan diterapkan; yang tidak dikenal diabaikan.
+// - Frame: DATA, HEADERS, PRIORITY (diabaikan), RST_STREAM,
+//   SETTINGS, PUSH_PROMISE (dari klien = galat koneksi),
+//   PING -> PING ACK payload sama, GOAWAY, WINDOW_UPDATE
+//   (koneksi + stream), CONTINUATION (blok header
+//   terfragmentasi digabung), frame tak dikenal diabaikan.
+//   Padding DATA/HEADERS dan field prioritas HEADERS
+//   diurai. Frame > 16384 byte = GOAWAY FRAME_SIZE_ERROR.
+// - HPACK decoder penuh untuk subset ini: indexed field,
+//   literal with incremental indexing (tabel dinamis
+//   4096 byte dengan eviksi + dynamic table size update),
+//   literal without indexing, literal never indexed,
+//   tabel statis 61 entri, integer prefix, dan string
+//   Huffman (decoder tabel RFC 7541 Appendix B; kode
+//   dibangun kanonik dari panjang kode tiap simbol,
+//   padding EOS divalidasi, simbol EOS di tengah string
+//   ditolak). HPACK encoder: indexed untuk :status umum,
+//   literal without indexing (nama terindeks bila dikenal),
+//   tanpa Huffman — sah menurut RFC 7541 dan diterima
+//   klien nyata (curl/nghttp2).
+// - Multiplexing: banyak stream dalam satu koneksi,
+//   HEADERS/DATA stream berbeda boleh berselang-seling;
+//   handler dipanggil saat stream mencapai END_STREAM
+//   (sekuensial per koneksi, jadi handler yang lambat
+//   menunda stream lain di koneksi yang sama — batas di
+//   bawah). Koneksi berbeda dilayani thread terpisah,
+//   handler wajib aman dipanggil serentak antar-koneksi.
+// - Flow control kirim dihormati: DATA respons dipotong
+//   menurut jendela koneksi + stream + MAX_FRAME_SIZE
+//   klien; sisa yang belum bisa dikirim ditahan dan
+//   dilanjutkan saat WINDOW_UPDATE/SETTINGS membuka
+//   jendela. Flow control terima: jendela 1 MiB dan
+//   WINDOW_UPDATE pengisian ulang dikirim untuk tiap
+//   DATA yang diterima.
+// - Trailer HEADERS sesudah DATA diterima dan diabaikan
+//   isinya (tetap didekode agar keadaan HPACK sinkron).
+//   Expect: 100-continue dijawab HEADERS interim :status
+//   100. HEAD: header + content-length tanpa DATA.
+// - Galat protokol: GOAWAY (PROTOCOL_ERROR /
+//   FRAME_SIZE_ERROR / FLOW_CONTROL_ERROR /
+//   COMPRESSION_ERROR) untuk galat koneksi, RST_STREAM
+//   untuk galat stream (pseudo-header hilang/ganda,
+//   header connection-specific, nama header huruf besar,
+//   content-length tidak cocok, stream tertutup).
+//
+// Batas jujur:
+// - Hanya h2c prior-knowledge (cleartext). Tidak ada
+//   upgrade HTTP/1.1 (h2c Upgrade), tidak ada HTTP/2 di
+//   atas TLS (ALPN "h2") — untuk itu perlu integrasi
+//   OpenSSL ALPN di stdlib::server; lihat docs/HTTP2.md.
+//   HTTP/3 (QUIC) juga belum; penilaian di docs/HTTP2.md.
+// - Tanpa server push (ENABLE_PUSH 0 diumumkan), tanpa
+//   prioritas stream (PRIORITY diterima lalu diabaikan),
+//   tanpa pengaturan ulang jendela terima selain
+//   pengisian ulang penuh.
+// - Handler sekuensial per koneksi dan respons dibangun
+//   utuh di memori (tidak ada streaming respons); body
+//   permintaan maksimum 16 MiB, blok header maksimum
+//   1 MiB, maks 100 stream terbuka bersamaan per koneksi.
+// - String DZECK berakhir NUL: body permintaan/respons
+//   biner ber-NUL terpotong di handler, sama seperti
+//   stdlib::server. Nilai header ber-NUL juga terpotong.
+// - Thread per koneksi tanpa batas jumlah (backlog listen
+//   128); koneksi idle ditutup sesudah 60 detik tanpa
+//   frame. layani memblokir selamanya bila berhasil
+//   start; hanya kembali false saat gagal setup.
+// - Ukuran/konstanta socket adalah Linux (SOL_SOCKET,
+//   TCP_NODELAY, MSG_NOSIGNAL), sama seperti server/ws.
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn bind(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn listen(fd: i32, antre: i32) -> i32;
+    fn accept(fd: i32, addr: *mut i64, len: *mut i64) -> i32;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, nama: i32, nilai: *mut i64,
+        len: i32) -> i32;
+    fn signal(nomor: i32, penangan: i64) -> i64;
+    // send() lewat dlsym seperti stdlib::ws: deklarasi
+    // extern send(*mut i64) bentrok tanda tangan dengan
+    // send(String) stdlib::http sehingga modul ini tidak
+    // bisa diimpor bersama http (padahal handler memakai
+    // http::parse). write() juga bentrok dengan
+    // stdlib::argumen/log.
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    fn labs(p: *mut i64) -> i64;
+    fn abs(x: i64) -> i32;
+    fn llabs(x: i64) -> *mut i64;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    // Tanda tangan sama persis dengan stdlib::http/ws agar
+    // bisa diimpor bersama; nilai kembali tidak dipakai
+    // selain sebagai cast fungsi.
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    // Cast handler fn(String) -> String <-> i64 untuk
+    // thread_spawn, pola stdlib::server (n=0 wajib: dst
+    // adalah alamat kode, menulis ke sana crash).
+    fn wcsncpy(dst: fn(String) -> String, src: String,
+        n: i64) -> i64;
+    fn wcpncpy(dst: i64, src: String, n: i64)
+        -> fn(String) -> String;
+}
+
+// --- Util byte/teks ----------------------------------------------------
+
+fn panjang(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn pangkat2(n: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        hasil = hasil * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Geser kanan logis 8 bit pada kata 64-bit bertanda.
+fn geser_kanan_byte(kata: i64) -> i64 {
+    let sisa: i64 = kata % 256;
+    if kata >= 0 {
+        return (kata - sisa) / 256;
+    }
+    if sisa < 0 {
+        return kata / 256 - 1 + 72057594037927936;
+    }
+    return kata / 256 + 72057594037927936;
+}
+
+// n byte pertama dari kata-kata buffer (little-endian).
+fn byte_dari_kata(buf: Vec<i64>, n: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            kata = geser_kanan_byte(kata);
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+// Byte (0..255) dikemas jadi kata-kata buffer little-endian.
+fn kata_dari_byte(byte: &Vec<i64>) -> Vec<i64> {
+    let total: i64 = panjang(byte);
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < total + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    let jumlah_kata: i64 = (total + 7) / 8;
+    let mut q: i64 = 0;
+    while q < jumlah_kata {
+        let mut kata: i64 = 0;
+        let mut geser: i64 = 7;
+        while geser >= 0 {
+            let pos: i64 = q * 8 + geser;
+            let mut b: i64 = 0;
+            if pos < total {
+                b = byte[pos];
+            }
+            kata = kata * 256 + b;
+            geser = geser - 1;
+        }
+        buf[q] = kata;
+        q = q + 1;
+    }
+    return buf;
+}
+
+// Byte UTF-8 dari teks (berhenti di NUL pertama, String
+// DZECK memang berakhir NUL).
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if n > 0 {
+        strncpy(&mut buf[0], s, n);
+    }
+    return byte_dari_kata(buf, n);
+}
+
+// Teks dari rentang byte [mulai, akhir); byte NUL di
+// dalamnya memotong hasil (batas String DZECK).
+fn teks_dari_byte(byte: &Vec<i64>, mulai: i64,
+        akhir: i64) -> String {
+    let total: i64 = panjang(byte);
+    let mut dari: i64 = mulai;
+    let mut sampai: i64 = akhir;
+    if dari < 0 { dari = 0; }
+    if sampai > total { sampai = total; }
+    if sampai <= dari {
+        return "";
+    }
+    let mut potongan: Vec<i64> = Vec::new();
+    let mut i: i64 = dari;
+    while i < sampai {
+        potongan.push(byte[i]);
+        i = i + 1;
+    }
+    let mut buf: Vec<i64> = kata_dari_byte(&potongan);
+    return strndup(&mut buf[0], sampai - dari);
+}
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong_teks(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari_teks(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn ada_bit(nilai: i64, bit: i64) -> bool {
+    return (nilai / bit) % 2 == 1;
+}
+
+fn kecil(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+// --- Keadaan koneksi ---------------------------------------------------
+// Stream disimpan sebagai array paralel berindeks sama:
+// s_keadaan 1 = terbuka (HEADERS diterima, menunggu DATA/
+// END_STREAM), 2 = selesai dijawab/ditutup, 3 = di-reset.
+// Respons DATA yang tertahan jendela flow control disimpan
+// di p_*: byte semua pending di p_byte datar, tiap
+// entri menunjuk rentang [p_mulai, +p_panjang) dan
+// p_offset yang sudah terkirim; p_id 0 = entri selesai
+// (dibersihkan saat tidak ada pending aktif).
+
+struct Koneksi {
+    fd: i32,
+    handler: fn(String) -> String,
+    huff_kode: Vec<i64>,
+    huff_panjang: Vec<i64>,
+    din_nama: Vec<String>,
+    din_nilai: Vec<String>,
+    din_ukuran: i64,
+    din_maks: i64,
+    set_jendela_awal: i64,
+    set_frame_maks: i64,
+    jendela_koneksi: i64,
+    s_id: Vec<i64>,
+    s_metode: Vec<String>,
+    s_path: Vec<String>,
+    s_skema: Vec<String>,
+    s_otoritas: Vec<String>,
+    s_kepala: Vec<String>,
+    s_badan: Vec<String>,
+    s_keadaan: Vec<i64>,
+    s_kepala_ada: Vec<i64>,
+    s_jendela: Vec<i64>,
+    s_panjang_isi: Vec<i64>,
+    p_id: Vec<i64>,
+    p_byte: Vec<i64>,
+    p_mulai: Vec<i64>,
+    p_panjang: Vec<i64>,
+    p_offset: Vec<i64>,
+    terakhir_id: i64
+}
+
+fn koneksi_baru(fd: i32,
+        handler: fn(String) -> String) -> Koneksi {
+    let mut k: Koneksi = Koneksi {
+        fd: fd,
+        handler: handler,
+        huff_kode: Vec::new(),
+        huff_panjang: huffman_panjang(),
+        din_nama: Vec::new(),
+        din_nilai: Vec::new(),
+        din_ukuran: 0,
+        din_maks: 4096,
+        set_jendela_awal: 65535,
+        set_frame_maks: 16384,
+        jendela_koneksi: 65535,
+        s_id: Vec::new(),
+        s_metode: Vec::new(),
+        s_path: Vec::new(),
+        s_skema: Vec::new(),
+        s_otoritas: Vec::new(),
+        s_kepala: Vec::new(),
+        s_badan: Vec::new(),
+        s_keadaan: Vec::new(),
+        s_kepala_ada: Vec::new(),
+        s_jendela: Vec::new(),
+        s_panjang_isi: Vec::new(),
+        p_id: Vec::new(),
+        p_byte: Vec::new(),
+        p_mulai: Vec::new(),
+        p_panjang: Vec::new(),
+        p_offset: Vec::new(),
+        terakhir_id: 0
+    };
+    k.huff_kode = huffman_kode(&k.huff_panjang);
+    return k;
+}
+
+fn cari_stream(k: &Koneksi, id: i64) -> i64 {
+    let total: i64 = panjang(&k.s_id);
+    let mut i: i64 = 0;
+    while i < total {
+        if k.s_id[i] == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// --- Huffman HPACK (RFC 7541 Appendix B) -------------------------------
+// Tabelnya kode kanonik: mengurutkan simbol menurut
+// (panjang kode, nilai simbol) lalu memberi kode berurutan
+// menghasilkan persis tabel RFC, jadi yang disimpan cukup
+// panjang kode 257 simbol (256 = EOS). Terverifikasi
+// terhadap contoh tabel: '0' = 00000 [5], 'a' = 00011 [5],
+// ' ' = 010100 [6], EOS = 3fffffff [30].
+
+fn huffman_panjang() -> Vec<i64> {
+    return [
+        13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+        28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+        6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+        5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+        13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+        15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+        6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+        20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+        24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+        22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+        21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+        26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+        19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+        20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+        26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+        30
+    ];
+}
+
+// Kode kanonik tiap simbol dari panjangnya.
+fn huffman_kode(panjang_kode: &Vec<i64>) -> Vec<i64> {
+    let mut kode: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 257 {
+        kode.push(0);
+        i = i + 1;
+    }
+    let mut berikut: i64 = 0;
+    let mut len: i64 = 1;
+    while len <= 30 {
+        let mut sym: i64 = 0;
+        while sym < 257 {
+            if panjang_kode[sym] == len {
+                kode[sym] = berikut;
+                berikut = berikut + 1;
+            }
+            sym = sym + 1;
+        }
+        berikut = berikut * 2;
+        len = len + 1;
+    }
+    return kode;
+}
+
+struct HasilTeks {
+    teks: String,
+    posisi: i64,
+    galat: bool
+}
+
+// Dekode string Huffman byte [mulai, akhir). Galat bila
+// simbol EOS muncul, kode melebihi 30 bit, atau padding
+// akhir bukan bit 1 semua / lebih dari 7 bit.
+fn huffman_dekode(k: &Koneksi, byte: &Vec<i64>, mulai: i64,
+        akhir: i64) -> HasilTeks {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut kode: i64 = 0;
+    let mut len: i64 = 0;
+    let mut pos: i64 = mulai;
+    while pos < akhir {
+        let b: i64 = byte[pos];
+        let mut bit_pos: i64 = 7;
+        while bit_pos >= 0 {
+            let bit: i64 = (b / pangkat2(bit_pos)) % 2;
+            kode = kode * 2 + bit;
+            len = len + 1;
+            if len > 30 {
+                return HasilTeks {
+                    teks: "", posisi: akhir, galat: true
+                };
+            }
+            if len >= 5 {
+                let mut sym: i64 = 0;
+                let mut ketemu: i64 = 0 - 1;
+                while sym < 257 {
+                    if k.huff_panjang[sym] == len
+                            && k.huff_kode[sym] == kode {
+                        ketemu = sym;
+                        sym = 257;
+                    } else {
+                        sym = sym + 1;
+                    }
+                }
+                if ketemu == 256 {
+                    return HasilTeks {
+                        teks: "", posisi: akhir, galat: true
+                    };
+                }
+                if ketemu >= 0 {
+                    hasil.push(ketemu);
+                    kode = 0;
+                    len = 0;
+                }
+            }
+            bit_pos = bit_pos - 1;
+        }
+        pos = pos + 1;
+    }
+    // Sisa bit adalah padding: wajib < 8 bit dan semua 1
+    // (awalan EOS), kalau tidak string-nya rusak.
+    if len >= 8 || kode != pangkat2(len) - 1 {
+        return HasilTeks {
+            teks: "", posisi: akhir, galat: true
+        };
+    }
+    return HasilTeks {
+        teks: teks_dari_byte(&hasil, 0, panjang(&hasil)),
+        posisi: akhir,
+        galat: false
+    };
+}
+
+// --- HPACK: tabel statis (RFC 7541 Appendix A) -------------------------
+
+fn statis_nama() -> Vec<String> {
+    return [
+        ":authority", ":method", ":method", ":path", ":path",
+        ":scheme", ":scheme", ":status", ":status", ":status",
+        ":status", ":status", ":status", ":status",
+        "accept-charset", "accept-encoding", "accept-language",
+        "accept-ranges", "accept", "access-control-allow-origin",
+        "age", "allow", "authorization", "cache-control",
+        "content-disposition", "content-encoding",
+        "content-language", "content-length", "content-location",
+        "content-range", "content-type", "cookie", "date", "etag",
+        "expect", "expires", "from", "host", "if-match",
+        "if-modified-since", "if-none-match", "if-range",
+        "if-unmodified-since", "last-modified", "link", "location",
+        "max-forwards", "proxy-authenticate", "proxy-authorization",
+        "range", "referer", "refresh", "retry-after", "server",
+        "set-cookie", "strict-transport-security",
+        "transfer-encoding", "user-agent", "vary", "via",
+        "www-authenticate"
+    ];
+}
+
+fn statis_nilai() -> Vec<String> {
+    return [
+        "", "GET", "POST", "/", "/index.html", "http", "https",
+        "200", "204", "206", "304", "400", "404", "500", "",
+        "gzip, deflate", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", ""
+    ];
+}
+
+// --- HPACK: integer + string prefix ------------------------------------
+
+struct HasilInt {
+    nilai: i64,
+    posisi: i64,
+    galat: bool
+}
+
+// Integer HPACK dengan prefix sekian bit di byte posisi.
+fn hpack_baca_int(blok: &Vec<i64>, posisi: i64,
+        prefix: i64) -> HasilInt {
+    if posisi < 0 || posisi >= panjang(blok) {
+        return HasilInt { nilai: 0, posisi: posisi, galat: true };
+    }
+    let mask: i64 = pangkat2(prefix) - 1;
+    let awal: i64 = blok[posisi] % (mask + 1);
+    if awal < mask {
+        return HasilInt {
+            nilai: awal, posisi: posisi + 1, galat: false
+        };
+    }
+    let mut nilai: i64 = mask;
+    let mut pengali: i64 = 1;
+    let mut pos: i64 = posisi + 1;
+    let mut putaran: i64 = 0;
+    while pos < panjang(blok) && putaran < 8 {
+        let b: i64 = blok[pos];
+        nilai = nilai + (b % 128) * pengali;
+        if nilai > 2147483647 {
+            return HasilInt {
+                nilai: 0, posisi: pos, galat: true
+            };
+        }
+        pengali = pengali * 128;
+        pos = pos + 1;
+        putaran = putaran + 1;
+        if b < 128 {
+            return HasilInt {
+                nilai: nilai, posisi: pos, galat: false
+            };
+        }
+    }
+    return HasilInt { nilai: 0, posisi: pos, galat: true };
+}
+
+// String HPACK: bit H + panjang integer prefix 7 + byte
+// (mentah atau Huffman).
+fn hpack_baca_teks(k: &Koneksi, blok: &Vec<i64>,
+        posisi: i64) -> HasilTeks {
+    if posisi < 0 || posisi >= panjang(blok) {
+        return HasilTeks { teks: "", posisi: posisi, galat: true };
+    }
+    let huffman: bool = blok[posisi] >= 128;
+    let r: HasilInt = hpack_baca_int(blok, posisi, 7);
+    if r.galat || r.nilai > 1048576
+            || r.posisi + r.nilai > panjang(blok) {
+        return HasilTeks { teks: "", posisi: posisi, galat: true };
+    }
+    if huffman {
+        let h: HasilTeks = huffman_dekode(k, blok, r.posisi,
+            r.posisi + r.nilai);
+        if h.galat {
+            return h;
+        }
+        return HasilTeks {
+            teks: h.teks.clone(),
+            posisi: r.posisi + r.nilai,
+            galat: false
+        };
+    }
+    return HasilTeks {
+        teks: teks_dari_byte(blok, r.posisi, r.posisi + r.nilai),
+        posisi: r.posisi + r.nilai,
+        galat: false
+    };
+}
+
+fn hpack_tulis_int(hasil: &mut Vec<i64>, awalan: i64,
+        prefix: i64, nilai: i64) {
+    let mask: i64 = pangkat2(prefix) - 1;
+    if nilai < mask {
+        hasil.push(awalan + nilai);
+        return;
+    }
+    hasil.push(awalan + mask);
+    let mut sisa: i64 = nilai - mask;
+    while sisa >= 128 {
+        hasil.push(sisa % 128 + 128);
+        sisa = sisa / 128;
+    }
+    hasil.push(sisa);
+}
+
+// String HPACK tanpa Huffman (sah, diterima semua klien).
+fn hpack_tulis_teks(hasil: &mut Vec<i64>, teks: String) {
+    let byte: Vec<i64> = byte_teks(teks);
+    let total: i64 = panjang(&byte);
+    hpack_tulis_int(hasil, 0, 7, total);
+    let mut i: i64 = 0;
+    while i < total {
+        hasil.push(byte[i]);
+        i = i + 1;
+    }
+}
+
+// Indeks nama di tabel statis untuk encoder respons;
+// 0 = tulis nama literal.
+fn indeks_nama_statis(nama: String) -> i64 {
+    if nama == ":status" { return 8; }
+    if nama == "accept-ranges" { return 18; }
+    if nama == "access-control-allow-origin" { return 20; }
+    if nama == "age" { return 21; }
+    if nama == "allow" { return 22; }
+    if nama == "cache-control" { return 24; }
+    if nama == "content-disposition" { return 25; }
+    if nama == "content-encoding" { return 26; }
+    if nama == "content-language" { return 27; }
+    if nama == "content-length" { return 28; }
+    if nama == "content-location" { return 29; }
+    if nama == "content-range" { return 30; }
+    if nama == "content-type" { return 31; }
+    if nama == "date" { return 33; }
+    if nama == "etag" { return 34; }
+    if nama == "expires" { return 36; }
+    if nama == "last-modified" { return 44; }
+    if nama == "link" { return 45; }
+    if nama == "location" { return 46; }
+    if nama == "refresh" { return 52; }
+    if nama == "retry-after" { return 53; }
+    if nama == "server" { return 54; }
+    if nama == "set-cookie" { return 55; }
+    if nama == "strict-transport-security" { return 56; }
+    if nama == "vary" { return 59; }
+    if nama == "www-authenticate" { return 61; }
+    return 0;
+}
+
+// Satu field literal without indexing ke blok header.
+fn hpack_tulis_field(hasil: &mut Vec<i64>, nama: String,
+        nilai: String) {
+    let indeks: i64 = indeks_nama_statis(nama.clone());
+    hpack_tulis_int(hasil, 0, 4, indeks);
+    if indeks == 0 {
+        hpack_tulis_teks(hasil, nama);
+    }
+    hpack_tulis_teks(hasil, nilai);
+}
+
+// --- HPACK: tabel dinamis + dekode blok header -------------------------
+
+fn panjang_teks(v: &Vec<String>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn dinamis_eviksi(k: &mut Koneksi) {
+    while k.din_ukuran > k.din_maks
+            && panjang_teks(&k.din_nama) > 0 {
+        let akhir: i64 = panjang_teks(&k.din_nama) - 1;
+        let ukuran: i64 = strlen(k.din_nama[akhir].clone())
+            + strlen(k.din_nilai[akhir].clone()) + 32;
+        k.din_ukuran = k.din_ukuran - ukuran;
+        k.din_nama.pop();
+        k.din_nilai.pop();
+    }
+}
+
+// Sisipkan entri di depan tabel dinamis (indeks 62),
+// eviksi entri tertua sampai muat. Entri lebih besar dari
+// kapasitas mengosongkan tabel dan tidak disimpan.
+fn dinamis_sisip(k: &mut Koneksi, nama: String, nilai: String) {
+    let ukuran: i64 = strlen(nama.clone())
+        + strlen(nilai.clone()) + 32;
+    if ukuran > k.din_maks {
+        k.din_nama = Vec::new();
+        k.din_nilai = Vec::new();
+        k.din_ukuran = 0;
+        return;
+    }
+    let mut nama_baru: Vec<String> = Vec::new();
+    let mut nilai_baru: Vec<String> = Vec::new();
+    nama_baru.push(nama);
+    nilai_baru.push(nilai);
+    let mut i: i64 = 0;
+    while i < panjang_teks(&k.din_nama) {
+        nama_baru.push(k.din_nama[i].clone());
+        nilai_baru.push(k.din_nilai[i].clone());
+        i = i + 1;
+    }
+    k.din_nama = nama_baru;
+    k.din_nilai = nilai_baru;
+    k.din_ukuran = k.din_ukuran + ukuran;
+    dinamis_eviksi(k);
+}
+
+struct Kepala {
+    nama: Vec<String>,
+    nilai: Vec<String>,
+    galat: String
+}
+
+// Nama/nilai entri indeks HPACK (1..61 statis, >=62
+// dinamis); galat=true bila indeks di luar tabel.
+fn entri_tabel(k: &Koneksi, indeks: i64,
+        mau_nilai: bool) -> HasilTeks {
+    if indeks >= 1 && indeks <= 61 {
+        if mau_nilai {
+            let tabel: Vec<String> = statis_nilai();
+            return HasilTeks {
+                teks: tabel[indeks - 1].clone(),
+                posisi: 0, galat: false
+            };
+        }
+        let tabel: Vec<String> = statis_nama();
+        return HasilTeks {
+            teks: tabel[indeks - 1].clone(),
+            posisi: 0, galat: false
+        };
+    }
+    let dinamis: i64 = indeks - 62;
+    if dinamis >= 0 && dinamis < panjang_teks(&k.din_nama) {
+        if mau_nilai {
+            return HasilTeks {
+                teks: k.din_nilai[dinamis].clone(),
+                posisi: 0, galat: false
+            };
+        }
+        return HasilTeks {
+            teks: k.din_nama[dinamis].clone(),
+            posisi: 0, galat: false
+        };
+    }
+    return HasilTeks { teks: "", posisi: 0, galat: true };
+}
+
+// Dekode satu blok header HPACK utuh, memperbarui tabel
+// dinamis koneksi. galat tidak kosong = COMPRESSION_ERROR.
+fn hpack_dekode(k: &mut Koneksi, blok: &Vec<i64>) -> Kepala {
+    let mut nama: Vec<String> = Vec::new();
+    let mut nilai: Vec<String> = Vec::new();
+    let total: i64 = panjang(blok);
+    let mut pos: i64 = 0;
+    let mut awal: bool = true;
+    while pos < total {
+        let b: i64 = blok[pos];
+        if b >= 128 {
+            // Indexed field line (1xxxxxxx).
+            let r: HasilInt = hpack_baca_int(blok, pos, 7);
+            if r.galat || r.nilai == 0 {
+                return Kepala {
+                    nama: nama, nilai: nilai,
+                    galat: "indeks HPACK tidak sah"
+                };
+            }
+            let n: HasilTeks = entri_tabel(k, r.nilai, false);
+            let v: HasilTeks = entri_tabel(k, r.nilai, true);
+            if n.galat || v.galat {
+                return Kepala {
+                    nama: nama, nilai: nilai,
+                    galat: "indeks HPACK di luar tabel"
+                };
+            }
+            nama.push(n.teks.clone());
+            nilai.push(v.teks.clone());
+            pos = r.posisi;
+        } else if b >= 64 {
+            // Literal with incremental indexing (01xxxxxx).
+            let r: HasilInt = hpack_baca_int(blok, pos, 6);
+            if r.galat {
+                return Kepala {
+                    nama: nama, nilai: nilai,
+                    galat: "integer HPACK rusak"
+                };
+            }
+            pos = r.posisi;
+            let mut nama_field: String = "";
+            if r.nilai == 0 {
+                let t: HasilTeks = hpack_baca_teks(k, blok, pos);
+                if t.galat {
+                    return Kepala {
+                        nama: nama, nilai: nilai,
+                        galat: "nama header HPACK rusak"
+                    };
+                }
+                nama_field = t.teks.clone();
+                pos = t.posisi;
+            } else {
+                let n: HasilTeks = entri_tabel(k, r.nilai, false);
+                if n.galat {
+                    return Kepala {
+                        nama: nama, nilai: nilai,
+                        galat: "indeks nama HPACK di luar tabel"
+                    };
+                }
+                nama_field = n.teks.clone();
+            }
+            let t: HasilTeks = hpack_baca_teks(k, blok, pos);
+            if t.galat {
+                return Kepala {
+                    nama: nama, nilai: nilai,
+                    galat: "nilai header HPACK rusak"
+                };
+            }
+            pos = t.posisi;
+            dinamis_sisip(k, nama_field.clone(), t.teks.clone());
+            nama.push(nama_field);
+            nilai.push(t.teks.clone());
+        } else if b >= 32 {
+            // Dynamic table size update (001xxxxx); hanya
+            // sah di awal blok header.
+            if !awal {
+                return Kepala {
+                    nama: nama, nilai: nilai,
+                    galat: "pembaruan ukuran tabel dinamis "
+                        + "HPACK tidak di awal blok"
+                };
+            }
+            let r: HasilInt = hpack_baca_int(blok, pos, 5);
+            if r.galat || r.nilai > 4096 {
+                return Kepala {
+                    nama: nama, nilai: nilai,
+                    galat: "ukuran tabel dinamis HPACK "
+                        + "melebihi SETTINGS server"
+                };
+            }
+            k.din_maks = r.nilai;
+            dinamis_eviksi(k);
+            pos = r.posisi;
+            // Pembaruan berikutnya masih dianggap awal.
+            awal = true;
+            continue;
+        } else {
+            // Literal without indexing (0000xxxx) atau
+            // never indexed (0001xxxx); perlakuan sama.
+            let r: HasilInt = hpack_baca_int(blok, pos, 4);
+            if r.galat {
+                return Kepala {
+                    nama: nama, nilai: nilai,
+                    galat: "integer HPACK rusak"
+                };
+            }
+            pos = r.posisi;
+            let mut nama_field: String = "";
+            if r.nilai == 0 {
+                let t: HasilTeks = hpack_baca_teks(k, blok, pos);
+                if t.galat {
+                    return Kepala {
+                        nama: nama, nilai: nilai,
+                        galat: "nama header HPACK rusak"
+                    };
+                }
+                nama_field = t.teks.clone();
+                pos = t.posisi;
+            } else {
+                let n: HasilTeks = entri_tabel(k, r.nilai, false);
+                if n.galat {
+                    return Kepala {
+                        nama: nama, nilai: nilai,
+                        galat: "indeks nama HPACK di luar tabel"
+                    };
+                }
+                nama_field = n.teks.clone();
+            }
+            let t: HasilTeks = hpack_baca_teks(k, blok, pos);
+            if t.galat {
+                return Kepala {
+                    nama: nama, nilai: nilai,
+                    galat: "nilai header HPACK rusak"
+                };
+            }
+            pos = t.posisi;
+            nama.push(nama_field);
+            nilai.push(t.teks.clone());
+        }
+        awal = false;
+        if panjang_teks(&nama) > 512 {
+            return Kepala {
+                nama: nama, nilai: nilai,
+                galat: "terlalu banyak header HPACK"
+            };
+        }
+    }
+    return Kepala { nama: nama, nilai: nilai, galat: "" };
+}
+
+// --- Frame: kirim/baca --------------------------------------------------
+
+// Kirim semua byte; false bila koneksi putus.
+fn kirim_byte(fd: i32, byte: &Vec<i64>) -> bool {
+    let total: i64 = panjang(byte);
+    if total == 0 {
+        return true;
+    }
+    let mut env_send: Vec<i64> = [dlsym(null, "send"), 0];
+    if env_send[0] == 0 {
+        return false;
+    }
+    let send_fn: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_send[0], null, 0);
+    let mut buf: Vec<i64> = kata_dari_byte(byte);
+    let dasar: i64 = labs(&mut buf[0]);
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        // MSG_NOSIGNAL (16384): klien putus membuat send
+        // gagal, bukan membunuh proses dengan SIGPIPE.
+        let n: i64 = send_fn(fd, dasar + terkirim,
+            total - terkirim, 16384);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+// Baca tepat n byte; hasil lebih pendek bila koneksi
+// tutup/gagal/timeout.
+fn baca_tepat(fd: i32, n: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut terkumpul: i64 = 0;
+    while terkumpul < n {
+        let sisa: i64 = n - terkumpul;
+        let mut buf: Vec<i64> = Vec::new();
+        let mut i: i64 = 0;
+        while i * 8 < sisa + 8 {
+            buf.push(0);
+            i = i + 1;
+        }
+        let dapat: i64 = recv(fd, &mut buf[0], sisa, 0);
+        if dapat <= 0 {
+            return hasil;
+        }
+        let byte: Vec<i64> = byte_dari_kata(buf, dapat);
+        let mut j: i64 = 0;
+        while j < dapat {
+            hasil.push(byte[j]);
+            j = j + 1;
+        }
+        terkumpul = terkumpul + dapat;
+    }
+    return hasil;
+}
+
+fn dorong_u32(hasil: &mut Vec<i64>, nilai: i64) {
+    hasil.push(nilai / 16777216 % 256);
+    hasil.push(nilai / 65536 % 256);
+    hasil.push(nilai / 256 % 256);
+    hasil.push(nilai % 256);
+}
+
+fn baca_u32(byte: &Vec<i64>, pos: i64) -> i64 {
+    return byte[pos] * 16777216 + byte[pos + 1] * 65536
+        + byte[pos + 2] * 256 + byte[pos + 3];
+}
+
+// Satu frame utuh: header 9 byte + payload.
+fn kirim_frame(k: &Koneksi, tipe: i64, flags: i64,
+        stream: i64, payload: &Vec<i64>) -> bool {
+    let n: i64 = panjang(payload);
+    let mut frame: Vec<i64> = Vec::new();
+    frame.push(n / 65536 % 256);
+    frame.push(n / 256 % 256);
+    frame.push(n % 256);
+    frame.push(tipe);
+    frame.push(flags);
+    dorong_u32(&mut frame, stream);
+    let mut i: i64 = 0;
+    while i < n {
+        frame.push(payload[i]);
+        i = i + 1;
+    }
+    return kirim_byte(k.fd, &frame);
+}
+
+fn kirim_goaway(k: &Koneksi, kode: i64, pesan: String) {
+    let mut payload: Vec<i64> = Vec::new();
+    dorong_u32(&mut payload, k.terakhir_id);
+    dorong_u32(&mut payload, kode);
+    let debug: Vec<i64> = byte_teks(pesan);
+    let mut i: i64 = 0;
+    while i < panjang(&debug) && i < 256 {
+        payload.push(debug[i]);
+        i = i + 1;
+    }
+    kirim_frame(k, 7, 0, 0, &payload);
+}
+
+fn kirim_rst(k: &Koneksi, stream: i64, kode: i64) {
+    let mut payload: Vec<i64> = Vec::new();
+    dorong_u32(&mut payload, kode);
+    kirim_frame(k, 3, 0, stream, &payload);
+}
+
+fn kirim_window_update(k: &Koneksi, stream: i64,
+        tambah: i64) {
+    if tambah <= 0 {
+        return;
+    }
+    let mut payload: Vec<i64> = Vec::new();
+    dorong_u32(&mut payload, tambah);
+    kirim_frame(k, 8, 0, stream, &payload);
+}
+
+fn kirim_settings_server(k: &Koneksi) {
+    // HEADER_TABLE_SIZE 4096, ENABLE_PUSH 0,
+    // MAX_CONCURRENT_STREAMS 100, INITIAL_WINDOW_SIZE
+    // 1 MiB, MAX_FRAME_SIZE 16384, MAX_HEADER_LIST_SIZE
+    // 65536.
+    let pasangan: Vec<i64> = [
+        1, 4096, 2, 0, 3, 100, 4, 1048576, 5, 16384,
+        6, 65536
+    ];
+    let mut payload: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < panjang(&pasangan) {
+        payload.push(pasangan[i] / 256);
+        payload.push(pasangan[i] % 256);
+        dorong_u32(&mut payload, pasangan[i + 1]);
+        i = i + 2;
+    }
+    kirim_frame(k, 4, 0, 0, &payload);
+    // Jendela koneksi terima: 65535 bawaan dinaikkan ke
+    // 1 MiB, sama seperti INITIAL_WINDOW_SIZE stream.
+    kirim_window_update(k, 0, 1048576 - 65535);
+}
+
+// --- Respons ------------------------------------------------------------
+
+// Kirim DATA tertahan sejauh jendela flow control
+// (koneksi + stream) dan MAX_FRAME_SIZE klien mengizinkan.
+// Sisa tetap ditahan sampai WINDOW_UPDATE berikutnya.
+fn flush_pending(k: &mut Koneksi) {
+    let mut aktif: i64 = 0;
+    let mut i: i64 = 0;
+    while i < panjang(&k.p_id) {
+        if k.p_id[i] != 0 {
+            let stream: i64 = k.p_id[i];
+            let mulai: i64 = k.p_mulai[i];
+            let total: i64 = k.p_panjang[i];
+            let mut offset: i64 = k.p_offset[i];
+            let idx: i64 = cari_stream(k, stream);
+            let mut buang: bool = false;
+            if idx < 0 || k.s_keadaan[idx] == 3 {
+                buang = true;
+            }
+            while !buang && offset < total {
+                let potong: i64 = kecil(total - offset,
+                    kecil(k.jendela_koneksi,
+                        kecil(k.s_jendela[idx],
+                            k.set_frame_maks)));
+                if potong <= 0 {
+                    break;
+                }
+                let payload: Vec<i64> = potong_byte(
+                    &k.p_byte, mulai + offset,
+                    mulai + offset + potong);
+                let mut flags: i64 = 0;
+                if offset + potong == total {
+                    flags = 1;
+                }
+                if !kirim_frame(k, 0, flags, stream,
+                        &payload) {
+                    buang = true;
+                    break;
+                }
+                k.jendela_koneksi = k.jendela_koneksi - potong;
+                k.s_jendela[idx] = k.s_jendela[idx] - potong;
+                offset = offset + potong;
+            }
+            k.p_offset[i] = offset;
+            if buang || offset >= total {
+                k.p_id[i] = 0;
+            } else {
+                aktif = aktif + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if aktif == 0 {
+        k.p_id = Vec::new();
+        k.p_byte = Vec::new();
+        k.p_mulai = Vec::new();
+        k.p_panjang = Vec::new();
+        k.p_offset = Vec::new();
+    }
+}
+
+fn status_terindeks(status: i64) -> i64 {
+    if status == 200 { return 8; }
+    if status == 204 { return 9; }
+    if status == 206 { return 10; }
+    if status == 304 { return 11; }
+    if status == 400 { return 12; }
+    if status == 404 { return 13; }
+    if status == 500 { return 14; }
+    return 0;
+}
+
+// Kirim HEADERS respons (+DATA lewat antrean pending).
+// nama/nilai sudah huruf kecil dan tersaring; body kosong
+// atau HEAD menutup stream di HEADERS.
+fn kirim_respons(k: &mut Koneksi, stream: i64, status: i64,
+        nama: Vec<String>, nilai: Vec<String>, body: String,
+        tanpa_body: bool) {
+    let mut blok: Vec<i64> = Vec::new();
+    let terindeks: i64 = status_terindeks(status);
+    if terindeks > 0 {
+        hpack_tulis_int(&mut blok, 128, 7, terindeks);
+    } else {
+        hpack_tulis_field(&mut blok, ":status",
+            to_string(status));
+    }
+    let mut i: i64 = 0;
+    while i < panjang_teks(&nama) {
+        hpack_tulis_field(&mut blok, nama[i].clone(),
+            nilai[i].clone());
+        i = i + 1;
+    }
+    let ada_body: bool = body.clone() != "" && !tanpa_body;
+    let mut flags: i64 = 4;
+    if !ada_body {
+        flags = 5;
+    }
+    // Blok header bisa melebihi MAX_FRAME_SIZE klien:
+    // potong jadi HEADERS + CONTINUATION.
+    let total: i64 = panjang(&blok);
+    let mut pos: i64 = 0;
+    let mut pertama: bool = true;
+    while pos < total || pertama {
+        let potong: i64 = kecil(total - pos, k.set_frame_maks);
+        let mut payload: Vec<i64> = Vec::new();
+        let mut j: i64 = 0;
+        while j < potong {
+            payload.push(blok[pos + j]);
+            j = j + 1;
+        }
+        let akhir: bool = pos + potong >= total;
+        if pertama {
+            let mut f: i64 = 0;
+            if ada_body {
+                f = 0;
+            } else {
+                f = 1;
+            }
+            if akhir {
+                f = f + 4;
+            }
+            kirim_frame(k, 1, f, stream, &payload);
+            pertama = false;
+        } else {
+            let mut f: i64 = 0;
+            if akhir {
+                f = 4;
+            }
+            kirim_frame(k, 9, f, stream, &payload);
+        }
+        pos = pos + potong;
+        if akhir {
+            break;
+        }
+    }
+    if ada_body {
+        let byte_body: Vec<i64> = byte_teks(body);
+        k.p_id.push(stream);
+        k.p_mulai.push(panjang(&k.p_byte));
+        k.p_panjang.push(panjang(&byte_body));
+        k.p_offset.push(0);
+        let total_body: i64 = panjang(&byte_body);
+        let mut bi: i64 = 0;
+        while bi < total_body {
+            k.p_byte.push(byte_body[bi]);
+            bi = bi + 1;
+        }
+        flush_pending(k);
+    }
+}
+
+// Urai respons handler lalu kirim sebagai HEADERS+DATA.
+fn jawab_dari_handler(k: &mut Koneksi, idx: i64) {
+    let stream: i64 = k.s_id[idx];
+    let metode: String = k.s_metode[idx].clone();
+    let mut path: String = k.s_path[idx].clone();
+    if path.clone() == "" {
+        path = "/";
+    }
+    let mut request: String = metode.clone() + " " + path
+        + " HTTP/2\r\n";
+    if k.s_otoritas[idx].clone() != "" {
+        request.push_str("Host: " + k.s_otoritas[idx].clone()
+            + "\r\n");
+    }
+    request.push_str(k.s_kepala[idx].clone());
+    request.push_str("\r\n");
+    request.push_str(k.s_badan[idx].clone());
+    let handler: fn(String) -> String = k.handler;
+    let mut respons: String = handler(request);
+    if respons.clone() == ""
+            || !respons.starts_with("HTTP/") {
+        respons = "HTTP/1.1 500 Internal Server Error\r\n"
+            + "Content-Type: application/json\r\n\r\n"
+            + "{\"error\":\"handler mengembalikan respons "
+            + "kosong atau bukan HTTP\"}";
+    }
+    // Pisah kepala/body berbasis byte: body besar tidak
+    // boleh diurai karakter-per-karakter (kuadratik).
+    let byte_respons: Vec<i64> = byte_teks(respons.clone());
+    let total_respons: i64 = panjang(&byte_respons);
+    let mut batas: i64 = 0 - 1;
+    let mut lebar: i64 = 4;
+    let mut bp: i64 = 0;
+    while bp + 3 < total_respons && batas < 0 {
+        if byte_respons[bp] == 13 && byte_respons[bp + 1] == 10
+                && byte_respons[bp + 2] == 13
+                && byte_respons[bp + 3] == 10 {
+            batas = bp;
+        }
+        bp = bp + 1;
+    }
+    if batas < 0 {
+        lebar = 2;
+        bp = 0;
+        while bp + 1 < total_respons && batas < 0 {
+            if byte_respons[bp] == 10
+                    && byte_respons[bp + 1] == 10 {
+                batas = bp;
+            }
+            bp = bp + 1;
+        }
+    }
+    let mut kepala: String = respons.clone();
+    let mut body: String = "";
+    if batas >= 0 {
+        kepala = teks_dari_byte(&byte_respons, 0, batas);
+        body = teks_dari_byte(&byte_respons, batas + lebar,
+            total_respons);
+    }
+    let baris: Vec<String> = split(kepala, "\n");
+    let mut status: i64 = 500;
+    if panjang_teks(&baris) > 0 {
+        let bagian: Vec<String> =
+            split(trim(baris[0].clone()), " ");
+        if panjang_teks(&bagian) > 1 {
+            status = parse_i64(bagian[1].clone())
+                .unwrap_or(500);
+        }
+    }
+    if status < 200 || status > 599 {
+        status = 500;
+        body = "{\"error\":\"status respons handler "
+            + "tidak sah\"}";
+    }
+    let mut nama: Vec<String> = Vec::new();
+    let mut nilai: Vec<String> = Vec::new();
+    let mut ada_server: bool = false;
+    let mut ada_tipe: bool = false;
+    let mut i: i64 = 1;
+    while i < panjang_teks(&baris) {
+        let bersih: String = trim(baris[i].clone());
+        let titik: i64 = cari_teks(&bersih, ":", 0);
+        if bersih.clone() != "" && titik > 0 {
+            let n: String = lower(trim(potong_teks(&bersih,
+                0, titik)));
+            let v: String = trim(potong_teks(&bersih,
+                titik + 1, jumlah_karakter(&bersih)));
+            if n.clone() != "connection"
+                    && n.clone() != "keep-alive"
+                    && n.clone() != "transfer-encoding"
+                    && n.clone() != "content-length"
+                    && n.clone() != "trailer"
+                    && n.clone() != "upgrade"
+                    && n.clone() != "proxy-connection"
+                    && n.clone() != "te"
+                    && !n.starts_with(":") {
+                if n.clone() == "server" {
+                    ada_server = true;
+                }
+                if n.clone() == "content-type" {
+                    ada_tipe = true;
+                }
+                nama.push(n);
+                nilai.push(v);
+            }
+        }
+        i = i + 1;
+    }
+    if !ada_tipe && body.clone() != "" {
+        nama.push("content-type");
+        nilai.push("text/plain; charset=utf-8");
+    }
+    if !ada_server {
+        nama.push("server");
+        nilai.push("dzeck-http2");
+    }
+    let tanpa_body: bool = metode.clone() == "HEAD"
+        || status == 204 || status == 304;
+    if status != 204 && status != 304 {
+        nama.push("content-length");
+        nilai.push(to_string(strlen(body.clone())));
+    }
+    if tanpa_body {
+        body = "";
+    }
+    k.s_keadaan[idx] = 2;
+    kirim_respons(k, stream, status, nama, nilai, body,
+        metode.clone() == "HEAD");
+}
+
+// Jawab galat sederhana tanpa handler (mis. 413).
+fn jawab_galat(k: &mut Koneksi, idx: i64, status: i64,
+        pesan: String) {
+    let mut nama: Vec<String> = Vec::new();
+    let mut nilai: Vec<String> = Vec::new();
+    nama.push("content-type");
+    nilai.push("application/json");
+    nama.push("server");
+    nilai.push("dzeck-http2");
+    let body: String = "{\"error\":\"" + pesan + "\"}";
+    nama.push("content-length");
+    nilai.push(to_string(strlen(body.clone())));
+    k.s_keadaan[idx] = 2;
+    kirim_respons(k, k.s_id[idx], status, nama, nilai, body,
+        false);
+}
+
+// --- Stream + blok header ----------------------------------------------
+
+fn buat_stream(k: &mut Koneksi, id: i64) -> i64 {
+    k.s_id.push(id);
+    k.s_metode.push("");
+    k.s_path.push("");
+    k.s_skema.push("");
+    k.s_otoritas.push("");
+    k.s_kepala.push("");
+    k.s_badan.push("");
+    k.s_keadaan.push(1);
+    k.s_kepala_ada.push(0);
+    k.s_jendela.push(k.set_jendela_awal);
+    k.s_panjang_isi.push(0 - 1);
+    if id > k.terakhir_id {
+        k.terakhir_id = id;
+    }
+    return panjang(&k.s_id) - 1;
+}
+
+fn stream_terbuka(k: &Koneksi) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < panjang(&k.s_id) {
+        if k.s_keadaan[i] == 1 {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn huruf_besar_ada(s: String) -> bool {
+    let cs: Vec<char> = chars(s);
+    let besar: Vec<char> = chars("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let mut j: usize = 0;
+        while j < besar.len() {
+            if cs[i] == besar[j] {
+                return true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Selesaikan stream yang mencapai END_STREAM: validasi
+// pseudo-header wajib + content-length, lalu handler.
+// Mengembalikan false bila stream di-reset karena galat.
+fn selesaikan_stream(k: &mut Koneksi, idx: i64) -> bool {
+    if k.s_metode[idx].clone() == ""
+            || k.s_path[idx].clone() == ""
+            || k.s_skema[idx].clone() == "" {
+        k.s_keadaan[idx] = 3;
+        kirim_rst(k, k.s_id[idx], 1);
+        return false;
+    }
+    if k.s_panjang_isi[idx] >= 0
+            && strlen(k.s_badan[idx].clone())
+                != k.s_panjang_isi[idx] {
+        k.s_keadaan[idx] = 3;
+        kirim_rst(k, k.s_id[idx], 1);
+        return false;
+    }
+    jawab_dari_handler(k, idx);
+    return true;
+}
+
+// Proses blok header utuh untuk stream idx (kepala awal
+// atau trailer). Hasil: 0 = lanjut, 1 = galat koneksi
+// (GOAWAY sudah terkirim, tutup), 2 = stream di-reset.
+fn proses_blok_header(k: &mut Koneksi, idx: i64,
+        blok: &Vec<i64>, end_stream: bool) -> i64 {
+    let kepala: Kepala = hpack_dekode(k, blok);
+    if kepala.galat.clone() != "" {
+        kirim_goaway(k, 9, kepala.galat.clone());
+        return 1;
+    }
+    let trailer: bool = k.s_kepala_ada[idx] == 1;
+    if trailer && !end_stream {
+        k.s_keadaan[idx] = 3;
+        kirim_rst(k, k.s_id[idx], 1);
+        return 2;
+    }
+    let mut reguler_mulai: bool = false;
+    let mut expect100: bool = false;
+    let mut i: i64 = 0;
+    while i < panjang_teks(&kepala.nama) {
+        let n: String = kepala.nama[i].clone();
+        let v: String = kepala.nilai[i].clone();
+        if n.starts_with(":") {
+            if trailer || reguler_mulai {
+                k.s_keadaan[idx] = 3;
+                kirim_rst(k, k.s_id[idx], 1);
+                return 2;
+            }
+            if n.clone() == ":method" {
+                if k.s_metode[idx].clone() != "" {
+                    k.s_keadaan[idx] = 3;
+                    kirim_rst(k, k.s_id[idx], 1);
+                    return 2;
+                }
+                k.s_metode[idx] = v;
+            } else if n.clone() == ":path" {
+                if k.s_path[idx].clone() != "" {
+                    k.s_keadaan[idx] = 3;
+                    kirim_rst(k, k.s_id[idx], 1);
+                    return 2;
+                }
+                k.s_path[idx] = v;
+            } else if n.clone() == ":scheme" {
+                if k.s_skema[idx].clone() != "" {
+                    k.s_keadaan[idx] = 3;
+                    kirim_rst(k, k.s_id[idx], 1);
+                    return 2;
+                }
+                k.s_skema[idx] = v;
+            } else if n.clone() == ":authority" {
+                if k.s_otoritas[idx].clone() != "" {
+                    k.s_keadaan[idx] = 3;
+                    kirim_rst(k, k.s_id[idx], 1);
+                    return 2;
+                }
+                k.s_otoritas[idx] = v;
+            } else {
+                // Pseudo-header tak dikenal / :status dari
+                // klien adalah galat stream.
+                k.s_keadaan[idx] = 3;
+                kirim_rst(k, k.s_id[idx], 1);
+                return 2;
+            }
+        } else {
+            reguler_mulai = true;
+            if huruf_besar_ada(n.clone())
+                    || n.clone() == "connection"
+                    || n.clone() == "keep-alive"
+                    || n.clone() == "proxy-connection"
+                    || n.clone() == "transfer-encoding"
+                    || n.clone() == "upgrade"
+                    || (n.clone() == "te"
+                        && v.clone() != "trailers") {
+                k.s_keadaan[idx] = 3;
+                kirim_rst(k, k.s_id[idx], 1);
+                return 2;
+            }
+            if !trailer {
+                if n.clone() == "content-length" {
+                    k.s_panjang_isi[idx] =
+                        parse_i64(trim(v.clone()))
+                            .unwrap_or(0 - 2);
+                    if k.s_panjang_isi[idx] < 0 {
+                        k.s_keadaan[idx] = 3;
+                        kirim_rst(k, k.s_id[idx], 1);
+                        return 2;
+                    }
+                }
+                if n.clone() == "expect"
+                        && lower(v.clone())
+                            .contains("100-continue") {
+                    expect100 = true;
+                }
+                if n.clone() == "host"
+                        && k.s_otoritas[idx].clone() == "" {
+                    k.s_otoritas[idx] = v.clone();
+                } else {
+                    // Nilai dibersihkan dari CR/LF agar
+                    // tidak bisa menyuntik baris header
+                    // palsu ke teks permintaan handler.
+                    let mut bersih: String = "";
+                    let cs: Vec<char> = chars(v.clone());
+                    let mut j: usize = 0;
+                    while j < cs.len() {
+                        if cs[j] != '\r' && cs[j] != '\n' {
+                            bersih.push_str(
+                                to_string(cs[j]));
+                        }
+                        j = j + 1;
+                    }
+                    let mut teks: String =
+                        k.s_kepala[idx].clone();
+                    teks.push_str(n.clone() + ": " + bersih
+                        + "\r\n");
+                    k.s_kepala[idx] = teks;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if !trailer {
+        k.s_kepala_ada[idx] = 1;
+        if expect100 && !end_stream {
+            // HEADERS interim :status 100.
+            let mut interim: Vec<i64> = Vec::new();
+            hpack_tulis_field(&mut interim, ":status", "100");
+            kirim_frame(k, 1, 4, k.s_id[idx], &interim);
+        }
+    }
+    if end_stream {
+        selesaikan_stream(k, idx);
+    }
+    return 0;
+}
+
+// Rentang byte [mulai, akhir) di dalam payload frame.
+struct Rentang {
+    mulai: i64,
+    akhir: i64,
+    galat: bool
+}
+
+// Ekstrak fragmen blok header dari payload HEADERS
+// (buang padding + field prioritas 5 byte).
+fn fragmen_header(payload: &Vec<i64>, flags: i64) -> Rentang {
+    let total: i64 = panjang(payload);
+    let mut mulai: i64 = 0;
+    let mut akhir: i64 = total;
+    if ada_bit(flags, 8) {
+        if total < 1 {
+            return Rentang { mulai: 0, akhir: 0, galat: true };
+        }
+        let pad: i64 = payload[0];
+        mulai = 1;
+        akhir = total - pad;
+        if akhir < mulai {
+            return Rentang { mulai: 0, akhir: 0, galat: true };
+        }
+    }
+    if ada_bit(flags, 32) {
+        mulai = mulai + 5;
+        if mulai > akhir {
+            return Rentang { mulai: 0, akhir: 0, galat: true };
+        }
+    }
+    return Rentang { mulai: mulai, akhir: akhir, galat: false };
+}
+
+fn potong_byte(byte: &Vec<i64>, mulai: i64,
+        akhir: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let total: i64 = panjang(byte);
+    let mut i: i64 = mulai;
+    while i < akhir && i < total {
+        hasil.push(byte[i]);
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Loop koneksi -------------------------------------------------------
+
+fn layani_koneksi(k: &mut Koneksi) {
+    let mut batas_terima: Vec<i64> = [60, 0];
+    setsockopt(k.fd, 1, 20, &mut batas_terima[0], 16);
+    let mut batas_kirim: Vec<i64> = [30, 0];
+    setsockopt(k.fd, 1, 21, &mut batas_kirim[0], 16);
+    let mut satu: Vec<i64> = [1];
+    setsockopt(k.fd, 6, 1, &mut satu[0], 4);
+
+    // Preface klien 24 byte wajib persis.
+    let preface: Vec<i64> = baca_tepat(k.fd, 24);
+    if panjang(&preface) == 0 {
+        close(k.fd);
+        return;
+    }
+    let harap: Vec<i64> =
+        byte_teks("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    let mut cocok: bool = panjang(&preface) == 24;
+    let mut pi: i64 = 0;
+    while cocok && pi < 24 {
+        if preface[pi] != harap[pi] {
+            cocok = false;
+        }
+        pi = pi + 1;
+    }
+    if !cocok {
+        kirim_goaway(k, 1,
+            "preface HTTP/2 klien tidak sah");
+        close(k.fd);
+        return;
+    }
+    kirim_settings_server(k);
+
+    let mut settings_diterima: bool = false;
+    let mut cont_stream: i64 = 0;
+    let mut cont_idx: i64 = 0 - 1;
+    let mut cont_blok: Vec<i64> = Vec::new();
+    let mut cont_end: bool = false;
+    let mut tutup: bool = false;
+    while !tutup {
+        let kepala_frame: Vec<i64> = baca_tepat(k.fd, 9);
+        if panjang(&kepala_frame) < 9 {
+            break;
+        }
+        let ukuran: i64 = kepala_frame[0] * 65536
+            + kepala_frame[1] * 256 + kepala_frame[2];
+        let tipe: i64 = kepala_frame[3];
+        let flags: i64 = kepala_frame[4];
+        let mut stream: i64 = baca_u32(&kepala_frame, 5);
+        if stream >= 2147483648 {
+            stream = stream - 2147483648;
+        }
+        if ukuran > 16384 {
+            kirim_goaway(k, 6,
+                "frame melebihi MAX_FRAME_SIZE server");
+            break;
+        }
+        let payload: Vec<i64> = baca_tepat(k.fd, ukuran);
+        if panjang(&payload) < ukuran {
+            break;
+        }
+        if cont_stream != 0
+                && !(tipe == 9 && stream == cont_stream) {
+            kirim_goaway(k, 1,
+                "frame lain di tengah blok header "
+                + "terfragmentasi");
+            break;
+        }
+        if !settings_diterima && tipe != 4 {
+            kirim_goaway(k, 1,
+                "frame pertama klien wajib SETTINGS");
+            break;
+        }
+
+        if tipe == 4 {
+            // SETTINGS
+            if stream != 0 {
+                kirim_goaway(k, 1,
+                    "SETTINGS pada stream bukan nol");
+                tutup = true;
+            } else if ada_bit(flags, 1) {
+                if ukuran != 0 {
+                    kirim_goaway(k, 6,
+                        "SETTINGS ACK berpayload");
+                    tutup = true;
+                }
+            } else if ukuran % 6 != 0 {
+                kirim_goaway(k, 6,
+                    "panjang SETTINGS bukan kelipatan 6");
+                tutup = true;
+            } else {
+                settings_diterima = true;
+                let mut pos: i64 = 0;
+                while pos < ukuran && !tutup {
+                    let id: i64 = payload[pos] * 256
+                        + payload[pos + 1];
+                    let nilai: i64 = baca_u32(&payload, pos + 2);
+                    if id == 3 {
+                        // MAX_CONCURRENT_STREAMS klien:
+                        // tidak membatasi server ini
+                        // (tanpa push), abaikan.
+                    } else if id == 4 {
+                        if nilai > 2147483647 {
+                            kirim_goaway(k, 3,
+                                "INITIAL_WINDOW_SIZE klien "
+                                + "terlalu besar");
+                            tutup = true;
+                        } else {
+                            let delta: i64 = nilai
+                                - k.set_jendela_awal;
+                            k.set_jendela_awal = nilai;
+                            let mut si: i64 = 0;
+                            while si < panjang(&k.s_id) {
+                                if k.s_keadaan[si] == 1 {
+                                    k.s_jendela[si] =
+                                        k.s_jendela[si] + delta;
+                                }
+                                si = si + 1;
+                            }
+                        }
+                    } else if id == 5 {
+                        if nilai < 16384 || nilai > 16777215 {
+                            kirim_goaway(k, 1,
+                                "MAX_FRAME_SIZE klien "
+                                + "di luar rentang sah");
+                            tutup = true;
+                        } else {
+                            k.set_frame_maks = nilai;
+                        }
+                    } else if id == 2 {
+                        if nilai > 1 {
+                            kirim_goaway(k, 1,
+                                "ENABLE_PUSH klien tidak sah");
+                            tutup = true;
+                        }
+                    }
+                    // ID lain (termasuk tak dikenal)
+                    // diabaikan sesuai RFC.
+                    pos = pos + 6;
+                }
+                if !tutup {
+                    let kosong: Vec<i64> = Vec::new();
+                    kirim_frame(k, 4, 1, 0, &kosong);
+                    flush_pending(k);
+                }
+            }
+        } else if tipe == 6 {
+            // PING
+            if stream != 0 {
+                kirim_goaway(k, 1, "PING pada stream bukan nol");
+                tutup = true;
+            } else if ukuran != 8 {
+                kirim_goaway(k, 6, "panjang PING bukan 8");
+                tutup = true;
+            } else if !ada_bit(flags, 1) {
+                kirim_frame(k, 6, 1, 0, &payload);
+            }
+        } else if tipe == 7 {
+            // GOAWAY dari klien: tutup bersih.
+            tutup = true;
+        } else if tipe == 8 {
+            // WINDOW_UPDATE
+            if ukuran != 4 {
+                if stream == 0 {
+                    kirim_goaway(k, 6,
+                        "panjang WINDOW_UPDATE bukan 4");
+                    tutup = true;
+                } else {
+                    kirim_rst(k, stream, 6);
+                }
+            } else {
+                let mut tambah: i64 = baca_u32(&payload, 0);
+                if tambah >= 2147483648 {
+                    tambah = tambah - 2147483648;
+                }
+                if tambah == 0 {
+                    if stream == 0 {
+                        kirim_goaway(k, 1,
+                            "WINDOW_UPDATE koneksi nol");
+                        tutup = true;
+                    } else {
+                        kirim_rst(k, stream, 1);
+                    }
+                } else if stream == 0 {
+                    k.jendela_koneksi =
+                        k.jendela_koneksi + tambah;
+                    if k.jendela_koneksi > 2147483647 {
+                        kirim_goaway(k, 3,
+                            "jendela flow control koneksi "
+                            + "meluap");
+                        tutup = true;
+                    } else {
+                        flush_pending(k);
+                    }
+                } else {
+                    let idx: i64 = cari_stream(k, stream);
+                    if idx >= 0 && k.s_keadaan[idx] != 3 {
+                        k.s_jendela[idx] =
+                            k.s_jendela[idx] + tambah;
+                        if k.s_jendela[idx] > 2147483647 {
+                            k.s_keadaan[idx] = 3;
+                            kirim_rst(k, stream, 3);
+                        } else {
+                            flush_pending(k);
+                        }
+                    }
+                }
+            }
+        } else if tipe == 3 {
+            // RST_STREAM
+            if stream == 0 {
+                kirim_goaway(k, 1,
+                    "RST_STREAM pada stream nol");
+                tutup = true;
+            } else if ukuran != 4 {
+                kirim_goaway(k, 6,
+                    "panjang RST_STREAM bukan 4");
+                tutup = true;
+            } else {
+                let idx: i64 = cari_stream(k, stream);
+                if idx >= 0 {
+                    k.s_keadaan[idx] = 3;
+                }
+                flush_pending(k);
+            }
+        } else if tipe == 1 {
+            // HEADERS
+            if stream == 0 || stream % 2 == 0 {
+                kirim_goaway(k, 1,
+                    "HEADERS pada stream genap/nol");
+                tutup = true;
+            } else {
+                let mut idx: i64 = cari_stream(k, stream);
+                if idx >= 0 && k.s_keadaan[idx] != 1 {
+                    kirim_rst(k, stream, 5);
+                } else if idx < 0
+                        && stream <= k.terakhir_id {
+                    kirim_goaway(k, 1,
+                        "HEADERS pada stream idle lama");
+                    tutup = true;
+                } else if idx < 0
+                        && stream_terbuka(k) >= 100 {
+                    if stream > k.terakhir_id {
+                        k.terakhir_id = stream;
+                    }
+                    kirim_rst(k, stream, 7);
+                } else {
+                    if idx < 0 {
+                        idx = buat_stream(k, stream);
+                    }
+                    let rentang: Rentang =
+                        fragmen_header(&payload, flags);
+                    if rentang.galat {
+                        k.s_keadaan[idx] = 3;
+                        kirim_rst(k, stream, 1);
+                    } else {
+                        let blok: Vec<i64> = potong_byte(
+                            &payload, rentang.mulai,
+                            rentang.akhir);
+                        if ada_bit(flags, 4) {
+                            let hasil: i64 =
+                                proses_blok_header(k, idx,
+                                    &blok, ada_bit(flags, 1));
+                            if hasil == 1 {
+                                tutup = true;
+                            }
+                        } else {
+                            cont_stream = stream;
+                            cont_idx = idx;
+                            cont_blok = blok;
+                            cont_end = ada_bit(flags, 1);
+                        }
+                    }
+                }
+            }
+        } else if tipe == 9 {
+            // CONTINUATION
+            if cont_stream == 0 {
+                kirim_goaway(k, 1,
+                    "CONTINUATION tanpa HEADERS");
+                tutup = true;
+            } else {
+                let mut i: i64 = 0;
+                while i < ukuran {
+                    cont_blok.push(payload[i]);
+                    i = i + 1;
+                }
+                if panjang(&cont_blok) > 1048576 {
+                    kirim_goaway(k, 1,
+                        "blok header melebihi 1 MiB");
+                    tutup = true;
+                } else if ada_bit(flags, 4) {
+                    let idx: i64 = cont_idx;
+                    let end_stream: bool = cont_end;
+                    let blok: Vec<i64> = cont_blok;
+                    cont_stream = 0;
+                    cont_idx = 0 - 1;
+                    cont_blok = Vec::new();
+                    cont_end = false;
+                    let hasil: i64 = proses_blok_header(k,
+                        idx, &blok, end_stream);
+                    if hasil == 1 {
+                        tutup = true;
+                    }
+                }
+            }
+        } else if tipe == 0 {
+            // DATA
+            if stream == 0 {
+                kirim_goaway(k, 1, "DATA pada stream nol");
+                tutup = true;
+            } else {
+                let idx: i64 = cari_stream(k, stream);
+                if idx < 0 {
+                    if stream <= k.terakhir_id {
+                        kirim_rst(k, stream, 5);
+                    } else {
+                        kirim_goaway(k, 1,
+                            "DATA pada stream idle");
+                        tutup = true;
+                    }
+                } else if k.s_keadaan[idx] != 1
+                        || k.s_kepala_ada[idx] == 0 {
+                    kirim_rst(k, stream, 5);
+                } else {
+                    let mut mulai: i64 = 0;
+                    let mut akhir: i64 = ukuran;
+                    let mut rusak: bool = false;
+                    if ada_bit(flags, 8) {
+                        if ukuran < 1 {
+                            rusak = true;
+                        } else {
+                            mulai = 1;
+                            akhir = ukuran - payload[0];
+                            if akhir < mulai {
+                                rusak = true;
+                            }
+                        }
+                    }
+                    if rusak {
+                        kirim_goaway(k, 1,
+                            "padding DATA tidak sah");
+                        tutup = true;
+                    } else {
+                        let potongan: String =
+                            teks_dari_byte(&payload, mulai,
+                                akhir);
+                        let mut badan: String =
+                            k.s_badan[idx].clone();
+                        badan.push_str(potongan);
+                        k.s_badan[idx] = badan;
+                        // Isi ulang jendela terima sebesar
+                        // payload frame (termasuk padding).
+                        kirim_window_update(k, 0, ukuran);
+                        if !ada_bit(flags, 1) {
+                            kirim_window_update(k, stream,
+                                ukuran);
+                        }
+                        if strlen(k.s_badan[idx].clone())
+                                > 16777216 {
+                            jawab_galat(k, idx, 413,
+                                "body permintaan melebihi "
+                                + "batas 16 MiB");
+                        } else if ada_bit(flags, 1) {
+                            selesaikan_stream(k, idx);
+                        }
+                    }
+                }
+            }
+        } else if tipe == 2 {
+            // PRIORITY: diterima, diabaikan (tanpa
+            // penjadwalan prioritas).
+            if stream == 0 {
+                kirim_goaway(k, 1,
+                    "PRIORITY pada stream nol");
+                tutup = true;
+            } else if ukuran != 5 {
+                kirim_rst(k, stream, 6);
+            }
+        } else if tipe == 5 {
+            // PUSH_PROMISE hanya boleh dari server.
+            kirim_goaway(k, 1,
+                "PUSH_PROMISE dari klien tidak sah");
+            tutup = true;
+        } else {
+            // Frame tak dikenal diabaikan (RFC 9113 §4.1).
+        }
+    }
+    close(k.fd);
+}
+
+// --- Titik masuk ---------------------------------------------------------
+
+fn blok_baca(blok: i64, offset: i64) -> i64 {
+    let slot: *mut i64 = llabs(blok + offset);
+    return *slot;
+}
+
+fn blok_tulis(blok: i64, offset: i64, nilai: i64) {
+    let slot: *mut i64 = llabs(blok + offset);
+    *slot = nilai;
+}
+
+fn pekerja_koneksi(blok: i64) -> i64 {
+    let fd: i64 = blok_baca(blok, 0);
+    let handler: fn(String) -> String =
+        wcpncpy(blok_baca(blok, 8), "", 0);
+    free(llabs(blok));
+    let mut k: Koneksi = koneksi_baru(abs(fd), handler);
+    layani_koneksi(&mut k);
+    return 0;
+}
+
+// Layani HTTP/2 cleartext (h2c prior-knowledge) di port.
+// Handler fn(String) -> String sama seperti
+// stdlib::server::layani: menerima teks permintaan
+// "METHOD path HTTP/2" + header + body, mengembalikan
+// respons HTTP lengkap. Memblokir selamanya bila
+// berhasil; false + pesan galat Indonesia bila gagal
+// start (port tidak sah/sudah dipakai). Tiap koneksi
+// dilayani thread sendiri: handler wajib aman dipanggil
+// serentak antar-koneksi.
+pub fn layani(port: i64,
+        handler: fn(String) -> String) -> bool {
+    if port < 1 || port > 65535 {
+        println("error: port server HTTP/2 tidak sah: "
+            + to_string(port) + " (harus 1..65535)");
+        return false;
+    }
+    // SIGPIPE diabaikan: klien yang putus di tengah kirim
+    // membuat send gagal, bukan membunuh proses.
+    signal(13, 1);
+    let fd_dengar: i32 = socket(2, 1, 0);
+    if fd_dengar < 0 {
+        println("error: gagal membuat socket server HTTP/2");
+        return false;
+    }
+    let mut satu: Vec<i64> = [1];
+    setsockopt(fd_dengar, 1, 2, &mut satu[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [2 + port_be * 65536, 0];
+    if bind(fd_dengar, &mut alamat[0], 16) != 0 {
+        println("error: gagal bind port " + to_string(port)
+            + " (sudah dipakai proses lain?)");
+        close(fd_dengar);
+        return false;
+    }
+    if listen(fd_dengar, 128) != 0 {
+        println("error: gagal listen port " + to_string(port));
+        close(fd_dengar);
+        return false;
+    }
+    loop {
+        let mut alamat_klien: Vec<i64> = [0, 0];
+        let mut panjang_alamat: Vec<i64> = [16];
+        let fd: i32 = accept(fd_dengar, &mut alamat_klien[0],
+            &mut panjang_alamat[0]);
+        if fd < 0 {
+            sleep_ms(10);
+        } else {
+            let blok_ptr: *mut i64 = calloc(2, 8);
+            if blok_ptr == null {
+                close(fd);
+            } else {
+                let blok: i64 = labs(blok_ptr);
+                blok_tulis(blok, 0, fd);
+                blok_tulis(blok, 8, wcsncpy(handler, "", 0));
+                thread_spawn(pekerja_koneksi, blok);
+            }
+        }
+    }
+    return true;
+}

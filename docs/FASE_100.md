@@ -30,7 +30,7 @@ HTTP/ORM 75/75, situs komponen/i18n/cari/blog-ecommerce-
 chat 38/38) dan bukti perangkat Termux asli fase 64,
 dihitung ulang dari tabel di bawah dengan
 grep baris `| <no> | ... | <status> |`:
-90 selesai sebagian, 4 belum,
+93 selesai sebagian, 1 belum,
 6 butuh perangkat (total 100). Belum ada fase yang
 selesai penuh. Kenaikan dari 66/27/7 pada integrasi
 2.2.0 berasal dari batch bahasa (fase 9 makro dan 11
@@ -108,7 +108,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 41 | Template: pewarisan layout, komponen, auto-escape menyeluruh | `stdlib/komponen.dzeck` template komponen bernama/bersarang (prop `{{kunci}}` ter-escape, `{{{kunci}}}` mentah tepercaya, slot, `{{>komponen}}` maks 8 tingkat) + pembantu aksesibilitas ARIA/semantik (skip-link/landmark, aria-current, isian berlabel, role search/status/alert) + `periksa_html` heuristik, teruji `scripts/situs-test.sh` 38/38, panduan `docs/SITUS.md`; sisa: pewarisan layout gaya extends/block belum ada (komposisi lewat komponen/slot), auto-escape konteks atribut/URL/JS belum menyeluruh | selesai sebagian |
 | 42 | WebSocket pub/sub, room, reconnect klien | Server WS + klien WS murni DZECK `stdlib/ws_klien.dzeck` (RFC 6455: handshake 101 + Sec-WebSocket-Accept dihitung ulang, frame keluar bermask getrandom, fragmentasi dirangkai, ping dibalas pong otomatis, biner ber-NUL utuh, close berkode) teruji lawan mock + interop server DZECK `scripts/jaringan-web-test.sh` 75/75, panduan `docs/JARINGAN_WEB.md`; sisa: pub/sub/room bawaan, reconnect otomatis klien, `wss://` ditolak jelas (TLS belum dirangkai), ekstensi/subprotokol | selesai sebagian |
 | 43 | Unggah berkas biner utuh (tanpa potong NUL) + streaming | Tes unggah biner hash sama | selesai sebagian |
-| 44 | Server HTTP/2 (dan penilaian HTTP/3) | Klien HTTP/2 nyata lawan server DZECK | belum |
+| 44 | Server HTTP/2 (dan penilaian HTTP/3) | `stdlib/http2.dzeck` server h2c prior-knowledge murni DZECK: preface/SETTINGS/PING/GOAWAY/RST, HPACK decoder lengkap termasuk Huffman RFC 7541 + tabel dinamis, multiplexing, flow control, CONTINUATION; klien nyata curl/nghttp2 `--http2-prior-knowledge` + klien mentah Python, `scripts/http2-test.sh` 26/26, panduan `docs/HTTP2.md`; sisa: HTTP/2-over-TLS/ALPN (browser), upgrade h2c, server push, handler sekuensial per koneksi, HTTP/3 belum (perlu kripto TLS 1.3 + QUIC + QPACK, dinilai di docs) | selesai sebagian |
 | 45 | SSR streaming + hidrasi + routing sisi klien | Contoh SPA terhidrasi di browser | selesai sebagian |
 | 46 | Hot reload stateful + halaman galat dev server | Ubah kode, state bertahan, galat tampil | selesai sebagian |
 | 47 | Deploy satu binary: unit systemd, reverse proxy, TLS otomatis (ACME) | Deploy bersih dari nol terdokumentasi teruji | selesai sebagian |
@@ -133,7 +133,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 |----|--------------|---------------|--------|
 | 57 | SDL lengkap: tekstur, font, audio, gamepad | Contoh SDL semua subsistem (headless + nyata) | selesai sebagian |
 | 58 | Jendela native + widget GUI: tombol, input, layout | Aplikasi GUI contoh jalan | stdlib/gui.dzeck widget/layout/hit-test SDL headless gui-mobile 81/81; sisa widget majemuk/screen reader | selesai sebagian |
-| 59 | Binding GPU OpenGL/Vulkan + contoh render | Segitiga GPU ter-render | belum |
+| 59 | Binding GPU OpenGL/Vulkan + contoh render | `stdlib/gpu.dzeck` binding OpenGL via dlopen + konteks SDL_GL, shader/program/VAO/VBO/draw/readback; contoh `examples/gpu_segitiga.dzeck` segitiga ter-render piksel tengah tepat di Mesa llvmpipe Xvfb, `scripts/gpu-test.sh` 26/26, panduan `docs/GPU.md`; sisa: GPU fisik/layar asli (langkah uji di UJI_PERANGKAT), Vulkan baru deteksi loader 1.3.275 belum render | selesai sebagian |
 | 60 | Text shaping font + IME | Teks kompleks tampil benar | stdlib/bentuk_teks.dzeck bidi/Arab/ligatur/IME subset; bukan HarfBuzz | selesai sebagian |
 | 61 | Aksesibilitas: screen reader, navigasi keyboard penuh | Uji aksesibilitas tercatat | Fokus keyboard/pohon akses/kontras WCAG di gui.dzeck; belum AT-SPI/UIA/VoiceOver | selesai sebagian |
 | 62 | Game contoh lengkap 2D: aset, suara, level, skor | Game dapat dimainkan ujung-ke-ujung | selesai sebagian |
@@ -162,7 +162,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 75 | Backend RISC-V | Executable RISC-V jalan (emulator/perangkat) | target riscv-exe ELF RV64IM simulasi target-baru 17/17; belum CPU/qemu asli | selesai sebagian |
 | 76 | musl statis + paket Alpine | Binary statis jalan di Alpine | linux-musl-exe statis jalan + .apk Alpine; belum Alpine asli/tanda tangan | selesai sebagian |
 | 77 | FreeBSD/OpenBSD | Rantai jalan di BSD | freebsd/openbsd-exe struktur/syscall; belum OS asli, OpenBSD pinsyscalls | selesai sebagian |
-| 78 | Bare metal/embedded (Cortex-M) | Firmware contoh jalan di papan | belum |
+| 78 | Bare metal/embedded (Cortex-M) | Target `cortex-m`/`cortex-m-stm32` di `tools/target.dzeck`: firmware Thumb-2 subset DZECK nyata (fn/rekursi/loop/MMIO/semihosting), vektor SP/Reset, contoh `examples/bare_metal.dzeck`; bukti struktur+simulasi instruksi+disassembly `scripts/bare-metal-test.sh` 10/10, panduan `docs/BARE_METAL.md`; sisa: belum QEMU (tidak ada di VM) dan belum papan asli, tanpa interupsi/clock/FPU | selesai sebagian |
 | 79 | Backend bytecode JVM/.NET (bukan hanya jembatan) | Kelas/assembly hasil DZECK jalan | selesai sebagian |
 
 ## Ekosistem (80–87)
@@ -203,7 +203,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | No | Fase konkret | Bukti selesai | Status |
 |----|--------------|---------------|--------|
 | 98 | `CONTRIBUTING.md`, kode etik, template issue/PR, label | Berkas terbit di repo | CONTRIBUTING/CODE_OF_CONDUCT/template issue PR; label GitHub perlu dibuat pemilik | selesai sebagian |
-| 99 | Kanal komunitas pengguna + showcase proyek DZECK | Komunitas hidup, showcase terisi | belum |
+| 99 | Kanal komunitas pengguna + showcase proyek DZECK | Infrastruktur siap: `docs/KOMUNITAS.md` (kanal, aturan, moderasi, 6 langkah aktivasi pemilik), `docs/showcase.html` 5 proyek nyata repo, templat+contoh entri showcase, `.github/ISSUE_TEMPLATE/showcase.yml`, `scripts/komunitas-test.sh` 11/11; **belum** komunitas hidup: Discussions belum diaktifkan pemilik, belum ada pengguna/entri luar, jadi status tetap belum menurut bukti selesainya | belum |
 | 100 | Rilis berkala terjadwal + kebijakan LTS + roadmap publik diperbarui tiap rilis | Dua rilis berurutan sesuai jadwal | selesai sebagian |
 
 ## Cara membaca daftar ini
@@ -326,6 +326,17 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
   paritas 39/39. Belum bukti HP asli. Sisa belum:
   44 HTTP/2, 59 GPU, 78 bare metal, 99 komunitas.
   Hitungan 90/4/6.
+- Batch fase-belum terakhir + uji perangkat
+  (2026-12-23 dini hari): 44 HTTP/2 h2c 26/26 lawan
+  curl/nghttp2 nyata, 59 GPU OpenGL segitiga llvmpipe
+  26/26, 78 bare metal Cortex-M simulasi 10/10 —
+  ketiganya belum -> selesai sebagian. 99 komunitas:
+  infrastruktur+showcase siap 11/11 tetapi komunitas
+  belum hidup, status tetap belum. Panduan
+  `docs/UJI_PERANGKAT.md` memuat langkah uji persis
+  6 fase butuh perangkat (66/68/70/71/72/73) + APK 65,
+  Termux 64, GPU 59, bare metal 78 untuk pengguna.
+  Hitungan 93/1/6.
 - Fase berstatus *butuh perangkat* tidak boleh dinaikkan
   statusnya hanya dengan mock/simulasi; buktinya harus dari
   OS/perangkat/akun asli.

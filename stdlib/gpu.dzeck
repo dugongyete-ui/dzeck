@@ -1,0 +1,1021 @@
+// stdlib/gpu.dzeck — binding GPU OpenGL (fase 59) +
+// deteksi Vulkan, murni DZECK lewat dlopen+dlsym.
+//
+//     use stdlib::gpu;
+//
+//     let mut k: gpu::Konteks = gpu::buka("DZECK GPU", 640, 480);
+//     if k.galat != "" { println(k.galat); return; }
+//     gpu::bersihkan(&k, 16, 24, 40);
+//     gpu::gambar_segitiga(&mut k, 40, 200, 90);
+//     let tengah: gpu::Piksel =
+//         gpu::baca_piksel(&k, 320, 240);
+//     gpu::tampilkan(&k);
+//     gpu::tutup(&mut k);
+//
+// libGL/libSDL2/libvulkan TIDAK di-extern langsung:
+// linker DZECK menautkan BIND_NOW dengan DT_NEEDED tetap
+// (libc/libm/libpthread/libdl), jadi simbol GL/SDL/Vulkan
+// yang di-extern akan membuat program gagal muat sebelum
+// main bila pustakanya absen. Semua dimuat saat runtime:
+// libGL.so.1 lalu libOpenGL.so.0 lalu libGL.so untuk GL,
+// libSDL2-2.0.so.0 lalu libSDL2.so untuk jendela+konteks
+// (SDL_GL_CreateContext/SwapWindow/SetAttribute), dan
+// libvulkan.so.1 untuk deteksi Vulkan. Bila pustaka atau
+// simbol tidak ada, tersedia() false, simbol_hilang()
+// menyebut yang hilang, dan buka() mengembalikan galat
+// Indonesia — program tetap jalan tanpa GPU.
+//
+// Konteks yang diminta OpenGL 3.3 core (atribut SDL_GL);
+// bila driver menolak, buka() mencoba sekali lagi tanpa
+// atribut versi (konteks bawaan driver) sebelum menyerah.
+// Shader segitiga GLSL 330 core; pada konteks bawaan yang
+// lebih tua kompilasi bisa gagal dan galat_shader berisi
+// log driver apa adanya.
+//
+// Batas jujur:
+// - Satu jendela/konteks SDL per proses (tutup() memanggil
+//   SDL_Quit); jangan campur gpu::buka dengan sdl::buka
+//   dalam satu proses. Kejadian papan ketik/mouse tetap
+//   bisa dibaca lewat stdlib::sdl setelah gpu::buka.
+// - glClearColor menerima 4 GLfloat di register xmm0-xmm3
+//   (SysV x86-64), sedangkan panggilan nilai-fn DZECK
+//   hanya melewatkan argumen integer. Jalan keluarnya:
+//   bit f32 warna dikemas sebagai f64 denormal (bit f64 =
+//   bit f32), dimuat ke xmm0-xmm3 lewat extern fabs
+//   4-argumen (fabs glibc hanya menyentuh xmm0 dan
+//   mengembalikan |x| = x untuk x >= 0), lalu glClearColor
+//   dipanggil lewat penunjuk fungsi integer sebelum xmm
+//   berubah. Ini terverifikasi piksel latar di tes
+//   scripts/gpu-test.sh pada VM x86-64; di ABI lain warna
+//   latar bisa salah (segitiga tidak terpengaruh, warnanya
+//   lewat buffer vertex di memori).
+// - Vulkan baru deteksi: loader termuat, versi instance
+//   (vkEnumerateInstanceVersion) dan jumlah ekstensi
+//   instance terbaca. Render Vulkan penuh BELUM ada:
+//   instance/surface/swapchain/pipeline/SPIR-V belum
+//   dikerjakan (lihat docs/GPU.md), jangan klaim bisa.
+// - Renderer bisa perangkat lunak (Mesa llvmpipe di VM /
+//   LIBGL_ALWAYS_SOFTWARE=1); info_renderer() menyebut
+//   renderer sebenarnya dari driver, bukan klaim kami.
+
+extern "C" {
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn dlclose(handle: *mut i64) -> i32;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    // Cast alamat env closure [ptr_fungsi, 0] jadi nilai fn
+    // bertipe; tanda tangan sama persis dengan
+    // stdlib::sdl/http supaya bisa diimpor bersama.
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn stpncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(String, i64, i64, i64, i64, i64) -> i64;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+    // strncat(s, "", 0) mengembalikan alamat data String
+    // tanpa menulis apa pun (pola stdlib::bytes/server);
+    // dipakai untuk alamat sumber shader.
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+    // Cast 6/7 argumen: memfrob(dst, 0) mengembalikan dst
+    // tanpa mengubah byte apa pun; wcsncat(dst, "", 0)
+    // mengembalikan dst dan menulis terminator wide-NUL
+    // di akhir string wide di dst, yaitu di env[1] yang
+    // sudah 0 (env = [ptr, 0]), jadi tidak ada byte yang
+    // berubah. (wcscat TIDAK boleh: src "" dibaca sebagai
+    // wide string dan byte sesudah NUL pertamanya bisa
+    // ikut tersalin menimpa heap.) Nama ini belum dipakai
+    // modul stdlib lain, jadi tidak bentrok tanda tangan.
+    fn memfrob(dst: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64, i64, i64) -> i64;
+    fn wcsncat(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, i64, i64, i64, i64) -> i64;
+    // fabs asli 1 argumen; dinyatakan 4 argumen supaya
+    // pemanggil memuat xmm0-xmm3 (lihat catatan di atas).
+    fn fabs(x: f64, y: f64, z: f64, w: f64) -> f64;
+}
+
+// RTLD_NOW (2) | RTLD_GLOBAL (256), sama seperti sdl/http.
+fn muat_gl() -> *mut i64 {
+    let p: *mut i64 = dlopen("libGL.so.1", 258);
+    if p != null {
+        return p;
+    }
+    let q: *mut i64 = dlopen("libOpenGL.so.0", 258);
+    if q != null {
+        return q;
+    }
+    return dlopen("libGL.so", 258);
+}
+
+fn muat_sdl() -> *mut i64 {
+    let p: *mut i64 = dlopen("libSDL2-2.0.so.0", 258);
+    if p != null {
+        return p;
+    }
+    return dlopen("libSDL2.so", 258);
+}
+
+fn muat_vulkan() -> *mut i64 {
+    let p: *mut i64 = dlopen("libvulkan.so.1", 258);
+    if p != null {
+        return p;
+    }
+    return dlopen("libvulkan.so", 258);
+}
+
+fn simbol_gl() -> Vec<String> {
+    let mut daftar: Vec<String> = Vec::new();
+    daftar.push("glClearColor");
+    daftar.push("glClear");
+    daftar.push("glViewport");
+    daftar.push("glCreateShader");
+    daftar.push("glShaderSource");
+    daftar.push("glCompileShader");
+    daftar.push("glGetShaderiv");
+    daftar.push("glGetShaderInfoLog");
+    daftar.push("glCreateProgram");
+    daftar.push("glAttachShader");
+    daftar.push("glLinkProgram");
+    daftar.push("glGetProgramiv");
+    daftar.push("glGetProgramInfoLog");
+    daftar.push("glUseProgram");
+    daftar.push("glGenVertexArrays");
+    daftar.push("glBindVertexArray");
+    daftar.push("glGenBuffers");
+    daftar.push("glBindBuffer");
+    daftar.push("glBufferData");
+    daftar.push("glVertexAttribPointer");
+    daftar.push("glEnableVertexAttribArray");
+    daftar.push("glDrawArrays");
+    daftar.push("glGetString");
+    daftar.push("glGetError");
+    daftar.push("glReadPixels");
+    daftar.push("glGetBufferSubData");
+    daftar.push("glDeleteShader");
+    daftar.push("glDeleteProgram");
+    daftar.push("glDeleteBuffers");
+    daftar.push("glDeleteVertexArrays");
+    return daftar;
+}
+
+fn simbol_sdl() -> Vec<String> {
+    let mut daftar: Vec<String> = Vec::new();
+    daftar.push("SDL_Init");
+    daftar.push("SDL_CreateWindow");
+    daftar.push("SDL_DestroyWindow");
+    daftar.push("SDL_Quit");
+    daftar.push("SDL_GetError");
+    daftar.push("SDL_GL_SetAttribute");
+    daftar.push("SDL_GL_CreateContext");
+    daftar.push("SDL_GL_MakeCurrent");
+    daftar.push("SDL_GL_SwapWindow");
+    daftar.push("SDL_GL_DeleteContext");
+    return daftar;
+}
+
+// Nama simbol GL/SDL yang tidak ditemukan, dipisah koma;
+// "" berarti lengkap (atau pustakanya sendiri absen, yang
+// dilaporkan tersedia()/buka()).
+pub fn simbol_hilang() -> String {
+    let mut hasil: String = "";
+    let gl: *mut i64 = muat_gl();
+    if gl != null {
+        let daftar: Vec<String> = simbol_gl();
+        let mut i: usize = 0;
+        while i < daftar.len() {
+            if dlsym(gl, daftar[i].clone()) == 0 {
+                if hasil.clone() != "" {
+                    hasil.push_str(",");
+                }
+                hasil.push_str(daftar[i].clone());
+            }
+            i = i + 1;
+        }
+    }
+    let sdl: *mut i64 = muat_sdl();
+    if sdl != null {
+        let daftar: Vec<String> = simbol_sdl();
+        let mut i: usize = 0;
+        while i < daftar.len() {
+            if dlsym(sdl, daftar[i].clone()) == 0 {
+                if hasil.clone() != "" {
+                    hasil.push_str(",");
+                }
+                hasil.push_str(daftar[i].clone());
+            }
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+// true bila libGL + libSDL2 termuat dan semua simbol
+// inti ada. Belum menjamin konteks bisa dibuat (driver
+// video dummy SDL misalnya tidak punya OpenGL).
+pub fn tersedia() -> bool {
+    let gl: *mut i64 = muat_gl();
+    if gl == null {
+        return false;
+    }
+    let sdl: *mut i64 = muat_sdl();
+    if sdl == null {
+        return false;
+    }
+    return simbol_hilang().clone() == "";
+}
+
+fn teks_dari_ptr(p: i64) -> String {
+    if p == 0 {
+        return "";
+    }
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < 1024 {
+        let mut slot: Vec<i64> = [0];
+        memcpy(&mut slot[0], llabs(p + i), 1);
+        let b: i64 = slot[0] % 256;
+        if b == 0 {
+            break;
+        }
+        let mut satu: Vec<i64> = [b];
+        hasil.push_str(strndup(&mut satu[0], 1));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn galat_sdl() -> String {
+    let sdl: *mut i64 = muat_sdl();
+    if sdl == null {
+        return "";
+    }
+    let mut env: Vec<i64> = [dlsym(sdl, "SDL_GetError"), 0];
+    if env[0] == 0 {
+        return "";
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    return teks_dari_ptr(f(0, 0, 0, 0));
+}
+
+// Panggil simbol GL/SDL 4 argumen integer/penunjuk.
+// Simbol hilang -> 0 (tersedia()/simbol_hilang() yang
+// melaporkan; pemanggil di sini sudah memeriksa).
+fn panggil_gl(nama: String, a: i64, b: i64, c: i64,
+        d: i64) -> i64 {
+    let gl: *mut i64 = muat_gl();
+    if gl == null {
+        return 0;
+    }
+    let mut env: Vec<i64> = [dlsym(gl, nama), 0];
+    if env[0] == 0 {
+        return 0;
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    return f(a, b, c, d);
+}
+
+fn panggil_sdl(nama: String, a: i64, b: i64, c: i64,
+        d: i64) -> i64 {
+    let sdl: *mut i64 = muat_sdl();
+    if sdl == null {
+        return 0;
+    }
+    let mut env: Vec<i64> = [dlsym(sdl, nama), 0];
+    if env[0] == 0 {
+        return 0;
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    return f(a, b, c, d);
+}
+
+fn panggil_gl6(nama: String, a: i64, b: i64, c: i64,
+        d: i64, e: i64, g: i64) -> i64 {
+    let gl: *mut i64 = muat_gl();
+    if gl == null {
+        return 0;
+    }
+    let mut env: Vec<i64> = [dlsym(gl, nama), 0];
+    if env[0] == 0 {
+        return 0;
+    }
+    let f: fn(i64, i64, i64, i64, i64, i64) -> i64 =
+        memfrob(&mut env[0], 0);
+    return f(a, b, c, d, e, g);
+}
+
+fn panggil_gl7(nama: String, a: i64, b: i64, c: i64,
+        d: i64, e: i64, g: i64, h: i64) -> i64 {
+    let gl: *mut i64 = muat_gl();
+    if gl == null {
+        return 0;
+    }
+    let mut env: Vec<i64> = [dlsym(gl, nama), 0];
+    if env[0] == 0 {
+        return 0;
+    }
+    let f: fn(i64, i64, i64, i64, i64, i64, i64) -> i64 =
+        wcsncat(&mut env[0], "", 0);
+    return f(a, b, c, d, e, g, h);
+}
+
+// --- Warna ---------------------------------------------------------------
+
+fn jepit_warna(v: i64) -> i64 {
+    if v < 0 { return 0; }
+    if v > 255 { return 255; }
+    return v;
+}
+
+// Bit f32 dari komponen warna v/255 (v dijepit 0..255).
+// Murni, aritmetika integer: mantissa 24 bit dibulatkan,
+// eksponen dari pergeseran. Contoh: 0 -> 0,
+// 128 -> 0x3F008081, 255 -> 0x3F800000 (1.0f).
+pub fn bit_f32_warna(v: i64) -> i64 {
+    let w: i64 = jepit_warna(v);
+    if w == 0 {
+        return 0;
+    }
+    if w == 255 {
+        return 1065353216;
+    }
+    // Cari s terkecil >= 23 dengan mantissa >= 2^23.
+    let mut s: i64 = 23;
+    let mut mantissa: i64 = 0;
+    let mut cukup: bool = false;
+    while !cukup {
+        let mut pembilang: i64 = w;
+        let mut i: i64 = 0;
+        while i < s {
+            pembilang = pembilang * 2;
+            i = i + 1;
+        }
+        mantissa = (pembilang + 127) / 255;
+        if mantissa >= 8388608 {
+            cukup = true;
+        } else {
+            s = s + 1;
+        }
+    }
+    if mantissa >= 16777216 {
+        mantissa = mantissa / 2;
+        s = s - 1;
+    }
+    let eksponen: i64 = 150 - s;
+    return eksponen * 8388608 + (mantissa - 8388608);
+}
+
+// f64 denormal yang bitnya persis bit f32 yang diberikan
+// (bit < 2^32): nilai = bit * 2^-1074, pembagian 2 yang
+// berurutan eksak sampai denormal.
+fn denormal_dari_bit(bit: i64) -> f64 {
+    let mut x: f64 =
+        parse_f64(to_string(bit)).unwrap_or(0.0);
+    let mut i: i64 = 0;
+    while i < 1074 {
+        x = x / 2.0;
+        i = i + 1;
+    }
+    return x;
+}
+
+// glClearColor(r, g, b, 1) dengan komponen 0..255, lewat
+// xmm0-xmm3 yang dimuat fabs (lihat catatan kepala berkas).
+fn atur_warna_bersih(r: i64, g: i64, b: i64) {
+    // Penunjuk glClearColor diselesaikan DULU: dlopen/
+    // dlsym/memcpy di panggil_gl akan menimpa xmm0-xmm3
+    // bila dilakukan sesudah fabs memuatnya.
+    let gl: *mut i64 = muat_gl();
+    if gl == null {
+        return;
+    }
+    let mut env: Vec<i64> =
+        [dlsym(gl, "glClearColor"), 0];
+    if env[0] == 0 {
+        return;
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    let a: f64 = denormal_dari_bit(bit_f32_warna(r));
+    let c: f64 = denormal_dari_bit(bit_f32_warna(g));
+    let d: f64 = denormal_dari_bit(bit_f32_warna(b));
+    let e: f64 = denormal_dari_bit(1065353216);
+    let abaikan: f64 = fabs(a, c, d, e);
+    f(0, 0, 0, 0);
+    if abaikan < 0.0 - 1.0 {
+        println("gpu: tidak mungkin");
+    }
+}
+
+// --- Konteks -------------------------------------------------------------
+
+pub struct Konteks {
+    pub jendela: i64,
+    pub konteks: i64,
+    pub lebar: i64,
+    pub tinggi: i64,
+    pub program: i64,
+    pub vao: i64,
+    pub vbo: i64,
+    pub galat: String,
+    pub galat_terakhir: String
+}
+
+fn konteks_gagal(pesan: String) -> Konteks {
+    return Konteks {
+        jendela: 0,
+        konteks: 0,
+        lebar: 0,
+        tinggi: 0,
+        program: 0,
+        vao: 0,
+        vbo: 0,
+        galat: pesan.clone(),
+        galat_terakhir: pesan
+    };
+}
+
+// Buka jendela SDL berflag OpenGL + konteks GL (minta
+// 3.3 core, mundur ke konteks bawaan driver bila ditolak).
+// Ukuran dijepit 1..8192. Gagal -> galat terisi pesan
+// Indonesia dan handle 0.
+pub fn buka(judul: String, lebar: i64, tinggi: i64)
+        -> Konteks {
+    if muat_gl() == null {
+        return konteks_gagal(
+            "libGL tidak ditemukan "
+            + "(libGL.so.1/libOpenGL.so.0/libGL.so); "
+            + "pasang Mesa/OpenGL untuk GPU");
+    }
+    let sdl: *mut i64 = muat_sdl();
+    if sdl == null {
+        return konteks_gagal(
+            "libSDL2 tidak ditemukan "
+            + "(libSDL2-2.0.so.0/libSDL2.so); "
+            + "pasang SDL2 untuk jendela+konteks GL");
+    }
+    let hilang: String = simbol_hilang();
+    if hilang.clone() != "" {
+        return konteks_gagal(
+            "simbol GPU tidak lengkap: " + hilang.clone());
+    }
+    let mut w: i64 = lebar;
+    let mut h: i64 = tinggi;
+    if w < 1 { w = 1; }
+    if w > 8192 { w = 8192; }
+    if h < 1 { h = 1; }
+    if h > 8192 { h = 8192; }
+
+    // SDL_INIT_VIDEO = 0x20.
+    if panggil_sdl("SDL_Init", 32, 0, 0, 0) != 0 {
+        return konteks_gagal("SDL_Init gagal: "
+            + galat_sdl());
+    }
+    // Atribut SDL_GL: DOUBLEBUFFER=5, DEPTH_SIZE=6,
+    // CONTEXT_MAJOR_VERSION=17, MINOR=18,
+    // CONTEXT_PROFILE_MASK=21, profil core=1.
+    panggil_sdl("SDL_GL_SetAttribute", 5, 1, 0, 0);
+    panggil_sdl("SDL_GL_SetAttribute", 6, 24, 0, 0);
+    panggil_sdl("SDL_GL_SetAttribute", 17, 3, 0, 0);
+    panggil_sdl("SDL_GL_SetAttribute", 18, 3, 0, 0);
+    panggil_sdl("SDL_GL_SetAttribute", 21, 1, 0, 0);
+
+    let mut env_buat: Vec<i64> =
+        [dlsym(sdl, "SDL_CreateWindow"), 0];
+    let buat_jendela: fn(String, i64, i64, i64, i64, i64)
+        -> i64 = stpncpy(&mut env_buat[0], "", 0);
+    // Posisi CENTERED=0x2FFF0000, flag SHOWN=4 |
+    // OPENGL=2.
+    let jendela: i64 = buat_jendela(judul, 805240832,
+        805240832, w, h, 6);
+    if jendela == 0 {
+        let pesan: String = "SDL_CreateWindow (OpenGL) "
+            + "gagal: " + galat_sdl();
+        panggil_sdl("SDL_Quit", 0, 0, 0, 0);
+        return konteks_gagal(pesan);
+    }
+    let mut konteks: i64 = panggil_sdl(
+        "SDL_GL_CreateContext", jendela, 0, 0, 0);
+    if konteks == 0 {
+        // Mundur: hapus atribut versi, coba konteks
+        // bawaan driver sekali.
+        panggil_sdl("SDL_GL_ResetAttributes", 0, 0, 0, 0);
+        konteks = panggil_sdl("SDL_GL_CreateContext",
+            jendela, 0, 0, 0);
+    }
+    if konteks == 0 {
+        let pesan: String = "SDL_GL_CreateContext gagal "
+            + "(driver video mungkin tanpa OpenGL, mis. "
+            + "SDL_VIDEODRIVER=dummy; coba xvfb-run): "
+            + galat_sdl();
+        panggil_sdl("SDL_DestroyWindow", jendela, 0, 0, 0);
+        panggil_sdl("SDL_Quit", 0, 0, 0, 0);
+        return konteks_gagal(pesan);
+    }
+    panggil_sdl("SDL_GL_MakeCurrent", jendela, konteks,
+        0, 0);
+    panggil_gl("glViewport", 0, 0, w, h);
+    return Konteks {
+        jendela: jendela,
+        konteks: konteks,
+        lebar: w,
+        tinggi: h,
+        program: 0,
+        vao: 0,
+        vbo: 0,
+        galat: "",
+        galat_terakhir: ""
+    };
+}
+
+// Tutup program/buffer/konteks/jendela + SDL_Quit.
+// Idempoten.
+pub fn tutup(k: &mut Konteks) {
+    if k.jendela == 0 && k.konteks == 0 {
+        return;
+    }
+    if k.program != 0 {
+        panggil_gl("glDeleteProgram", k.program, 0, 0, 0);
+    }
+    if k.vbo != 0 {
+        let mut buf: Vec<i64> = [k.vbo];
+        panggil_gl("glDeleteBuffers", 1,
+            labs(&mut buf[0]), 0, 0);
+    }
+    if k.vao != 0 {
+        let mut buf: Vec<i64> = [k.vao];
+        panggil_gl("glDeleteVertexArrays", 1,
+            labs(&mut buf[0]), 0, 0);
+    }
+    if k.konteks != 0 {
+        panggil_sdl("SDL_GL_DeleteContext", k.konteks,
+            0, 0, 0);
+    }
+    if k.jendela != 0 {
+        panggil_sdl("SDL_DestroyWindow", k.jendela,
+            0, 0, 0);
+    }
+    panggil_sdl("SDL_Quit", 0, 0, 0, 0);
+    k.jendela = 0;
+    k.konteks = 0;
+    k.program = 0;
+    k.vao = 0;
+    k.vbo = 0;
+}
+
+// --- Info + galat GL -----------------------------------------------------
+
+// Nama galat glGetError. Murni.
+pub fn nama_galat_gl(kode: i64) -> String {
+    if kode == 0 { return "tidak ada galat"; }
+    if kode == 1280 { return "GL_INVALID_ENUM"; }
+    if kode == 1281 { return "GL_INVALID_VALUE"; }
+    if kode == 1282 { return "GL_INVALID_OPERATION"; }
+    if kode == 1283 { return "GL_STACK_OVERFLOW"; }
+    if kode == 1284 { return "GL_STACK_UNDERFLOW"; }
+    if kode == 1285 { return "GL_OUT_OF_MEMORY"; }
+    if kode == 1286 {
+        return "GL_INVALID_FRAMEBUFFER_OPERATION";
+    }
+    return "galat GL " + to_string(kode);
+}
+
+// Kode glGetError terakhir (0 = bersih). Memanggilnya
+// mengosongkan antrean galat driver.
+pub fn galat_gl(k: &Konteks) -> i64 {
+    if k.konteks == 0 {
+        return 0 - 1;
+    }
+    return panggil_gl("glGetError", 0, 0, 0, 0);
+}
+
+fn info_gl(k: &Konteks, nama: i64) -> String {
+    if k.konteks == 0 {
+        return "";
+    }
+    return teks_dari_ptr(
+        panggil_gl("glGetString", nama, 0, 0, 0));
+}
+
+// GL_RENDERER dari driver, mis. "llvmpipe ..." di VM
+// atau nama GPU asli di mesin pengguna. "" tanpa konteks.
+pub fn info_renderer(k: &Konteks) -> String {
+    return info_gl(k, 7937);
+}
+
+// GL_VERSION, mis. "3.3 (Core Profile) Mesa ...".
+pub fn info_versi(k: &Konteks) -> String {
+    return info_gl(k, 7938);
+}
+
+// GL_VENDOR, mis. "Mesa" / vendor GPU.
+pub fn info_vendor(k: &Konteks) -> String {
+    return info_gl(k, 7936);
+}
+
+// GL_SHADING_LANGUAGE_VERSION.
+pub fn info_glsl(k: &Konteks) -> String {
+    return info_gl(k, 35724);
+}
+
+// --- Menggambar ----------------------------------------------------------
+
+// Bersihkan bingkai dengan warna latar r/g/b (0..255):
+// glClearColor + glClear(COLOR|DEPTH).
+pub fn bersihkan(k: &Konteks, r: i64, g: i64, b: i64)
+        -> bool {
+    if k.konteks == 0 {
+        return false;
+    }
+    panggil_gl("glViewport", 0, 0, k.lebar, k.tinggi);
+    atur_warna_bersih(r, g, b);
+    panggil_gl("glClear", 16384 + 256, 0, 0, 0);
+    return true;
+}
+
+// Tampilkan bingkai ke jendela (SDL_GL_SwapWindow).
+// Baca piksel sebelum ini: sesudah swap isi back buffer
+// tidak ditentukan.
+pub fn tampilkan(k: &Konteks) -> bool {
+    if k.jendela == 0 {
+        return false;
+    }
+    panggil_sdl("SDL_GL_SwapWindow", k.jendela, 0, 0, 0);
+    return true;
+}
+
+fn sumber_vertex() -> String {
+    return "#version 330 core\n"
+        + "layout(location = 0) in vec2 posisi;\n"
+        + "layout(location = 1) in vec3 warna;\n"
+        + "out vec3 warna_keluar;\n"
+        + "void main() {\n"
+        + "    warna_keluar = warna;\n"
+        + "    gl_Position = vec4(posisi, 0.0, 1.0);\n"
+        + "}\n";
+}
+
+fn sumber_fragmen() -> String {
+    return "#version 330 core\n"
+        + "in vec3 warna_keluar;\n"
+        + "out vec4 warna_akhir;\n"
+        + "void main() {\n"
+        + "    warna_akhir = vec4(warna_keluar, 1.0);\n"
+        + "}\n";
+}
+
+fn log_shader(shader: i64) -> String {
+    let mut buf: Vec<i64> =
+        [0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0];
+    let mut panjang: Vec<i64> = [0];
+    panggil_gl("glGetShaderInfoLog", shader, 512,
+        labs(&mut panjang[0]), labs(&mut buf[0]));
+    return teks_dari_ptr(labs(&mut buf[0]));
+}
+
+fn log_program(program: i64) -> String {
+    let mut buf: Vec<i64> =
+        [0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0, 0, 0, 0];
+    let mut panjang: Vec<i64> = [0];
+    panggil_gl("glGetProgramInfoLog", program, 512,
+        labs(&mut panjang[0]), labs(&mut buf[0]));
+    return teks_dari_ptr(labs(&mut buf[0]));
+}
+
+// Kompilasi satu shader; 0 + galat_terakhir terisi bila
+// gagal (log driver disertakan).
+fn kompilasi_shader(k: &mut Konteks, jenis: i64,
+        sumber: String, nama: String) -> i64 {
+    // GL_VERTEX_SHADER=35633, GL_FRAGMENT_SHADER=35632.
+    let shader: i64 =
+        panggil_gl("glCreateShader", jenis, 0, 0, 0);
+    if shader == 0 {
+        k.galat_terakhir = "glCreateShader " + nama
+            + " gagal: " + nama_galat_gl(galat_gl(k));
+        return 0;
+    }
+    let salinan: String = sumber.clone();
+    let alamat_sumber: i64 = strncat(salinan, "", 0);
+    let mut penunjuk: Vec<i64> = [alamat_sumber];
+    panggil_gl("glShaderSource", shader, 1,
+        labs(&mut penunjuk[0]), 0);
+    panggil_gl("glCompileShader", shader, 0, 0, 0);
+    let mut status: Vec<i64> = [0];
+    // GL_COMPILE_STATUS=35713.
+    panggil_gl("glGetShaderiv", shader, 35713,
+        labs(&mut status[0]), 0);
+    if status[0] % 4294967296 == 0 {
+        k.galat_terakhir = "shader " + nama
+            + " gagal dikompilasi: " + log_shader(shader);
+        panggil_gl("glDeleteShader", shader, 0, 0, 0);
+        return 0;
+    }
+    return shader;
+}
+
+// Buat (sekali) program shader segitiga: kompilasi
+// vertex+fragmen, tautkan, simpan di k.program.
+// true bila program siap; galat_terakhir berisi log
+// driver bila gagal.
+pub fn buat_program(k: &mut Konteks) -> bool {
+    if k.konteks == 0 {
+        k.galat_terakhir =
+            "konteks GL belum dibuka (buka() gagal?)";
+        return false;
+    }
+    if k.program != 0 {
+        return true;
+    }
+    let vertex: i64 = kompilasi_shader(k, 35633,
+        sumber_vertex(), "vertex");
+    if vertex == 0 {
+        return false;
+    }
+    let fragmen: i64 = kompilasi_shader(k, 35632,
+        sumber_fragmen(), "fragmen");
+    if fragmen == 0 {
+        panggil_gl("glDeleteShader", vertex, 0, 0, 0);
+        return false;
+    }
+    let program: i64 =
+        panggil_gl("glCreateProgram", 0, 0, 0, 0);
+    if program == 0 {
+        k.galat_terakhir = "glCreateProgram gagal: "
+            + nama_galat_gl(galat_gl(k));
+        panggil_gl("glDeleteShader", vertex, 0, 0, 0);
+        panggil_gl("glDeleteShader", fragmen, 0, 0, 0);
+        return false;
+    }
+    panggil_gl("glAttachShader", program, vertex, 0, 0);
+    panggil_gl("glAttachShader", program, fragmen, 0, 0);
+    panggil_gl("glLinkProgram", program, 0, 0, 0);
+    let mut status: Vec<i64> = [0];
+    // GL_LINK_STATUS=35714.
+    panggil_gl("glGetProgramiv", program, 35714,
+        labs(&mut status[0]), 0);
+    panggil_gl("glDeleteShader", vertex, 0, 0, 0);
+    panggil_gl("glDeleteShader", fragmen, 0, 0, 0);
+    if status[0] % 4294967296 == 0 {
+        k.galat_terakhir = "program shader gagal "
+            + "ditautkan: " + log_program(program);
+        panggil_gl("glDeleteProgram", program, 0, 0, 0);
+        return false;
+    }
+    k.program = program;
+    k.galat_terakhir = "";
+    return true;
+}
+
+// Kemas dua bit f32 (u32) jadi satu slot i64
+// little-endian; luapan membungkus, bit tetap tepat.
+fn kemas_pasangan_f32(rendah: i64, tinggi: i64) -> i64 {
+    return rendah + tinggi * 4294967296;
+}
+
+// Data vertex segitiga: 3 vertex x (posisi vec2 + warna
+// vec3) f32, posisi (-0.5,-0.5) (0.5,-0.5) (0,0.5).
+// warna = 9 komponen 0..255 (r,g,b per vertex).
+fn data_segitiga(warna: &Vec<i64>) -> Vec<i64> {
+    // Bit f32: -0.5=0xBF000000, 0.5=0x3F000000, 0=0.
+    let neg_setengah: i64 = 3204448256;
+    let setengah: i64 = 1056964608;
+    let mut bit: Vec<i64> = Vec::new();
+    bit.push(neg_setengah);
+    bit.push(neg_setengah);
+    bit.push(bit_f32_warna(warna[0]));
+    bit.push(bit_f32_warna(warna[1]));
+    bit.push(bit_f32_warna(warna[2]));
+    bit.push(setengah);
+    bit.push(neg_setengah);
+    bit.push(bit_f32_warna(warna[3]));
+    bit.push(bit_f32_warna(warna[4]));
+    bit.push(bit_f32_warna(warna[5]));
+    bit.push(0);
+    bit.push(setengah);
+    bit.push(bit_f32_warna(warna[6]));
+    bit.push(bit_f32_warna(warna[7]));
+    bit.push(bit_f32_warna(warna[8]));
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < 14 {
+        hasil.push(kemas_pasangan_f32(bit[i], bit[i + 1]));
+        i = i + 2;
+    }
+    hasil.push(bit[14]);
+    return hasil;
+}
+
+fn gambar_dengan_warna(k: &mut Konteks,
+        warna: &Vec<i64>) -> bool {
+    if !buat_program(k) {
+        return false;
+    }
+    if k.vao == 0 {
+        let mut buf: Vec<i64> = [0];
+        panggil_gl("glGenVertexArrays", 1,
+            labs(&mut buf[0]), 0, 0);
+        k.vao = buf[0] % 4294967296;
+    }
+    if k.vbo == 0 {
+        let mut buf: Vec<i64> = [0];
+        panggil_gl("glGenBuffers", 1,
+            labs(&mut buf[0]), 0, 0);
+        k.vbo = buf[0] % 4294967296;
+    }
+    if k.vao == 0 || k.vbo == 0 {
+        k.galat_terakhir =
+            "glGenVertexArrays/glGenBuffers gagal: "
+            + nama_galat_gl(galat_gl(k));
+        return false;
+    }
+    panggil_gl("glBindVertexArray", k.vao, 0, 0, 0);
+    // GL_ARRAY_BUFFER=34962, GL_STATIC_DRAW=35044.
+    panggil_gl("glBindBuffer", 34962, k.vbo, 0, 0);
+    let mut data: Vec<i64> = data_segitiga(warna);
+    panggil_gl("glBufferData", 34962, 60,
+        labs(&mut data[0]), 35044);
+    // GL_FLOAT=5126, stride 5 f32=20 byte, offset warna 8.
+    panggil_gl6("glVertexAttribPointer", 0, 2, 5126, 0,
+        20, 0);
+    panggil_gl("glEnableVertexAttribArray", 0, 0, 0, 0);
+    panggil_gl6("glVertexAttribPointer", 1, 3, 5126, 0,
+        20, 8);
+    panggil_gl("glEnableVertexAttribArray", 1, 0, 0, 0);
+    panggil_gl("glUseProgram", k.program, 0, 0, 0);
+    // GL_TRIANGLES=4.
+    panggil_gl("glDrawArrays", 4, 0, 3, 0);
+    let kode: i64 = galat_gl(k);
+    if kode != 0 {
+        k.galat_terakhir = "menggambar segitiga gagal: "
+            + nama_galat_gl(kode);
+        return false;
+    }
+    k.galat_terakhir = "";
+    return true;
+}
+
+// Gambar segitiga satu warna r/g/b (0..255) di tengah
+// jendela. Program/VAO/VBO dibuat malas pada panggilan
+// pertama. Panggil bersihkan() dulu untuk latar.
+pub fn gambar_segitiga(k: &mut Konteks, r: i64, g: i64,
+        b: i64) -> bool {
+    let warna: Vec<i64> = [r, g, b, r, g, b, r, g, b];
+    return gambar_dengan_warna(k, &warna);
+}
+
+// Gambar segitiga warna-warni: sudut merah, hijau, biru
+// (interpolasi fragmen di antaranya).
+pub fn segitiga_warna(k: &mut Konteks) -> bool {
+    let warna: Vec<i64> =
+        [255, 0, 0, 0, 255, 0, 0, 0, 255];
+    return gambar_dengan_warna(k, &warna);
+}
+
+// --- Baca piksel ---------------------------------------------------------
+
+pub struct Piksel {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+    pub a: i64
+}
+
+// Baca satu piksel back buffer di (x, y) dengan y dari
+// ATAS jendela (seperti koordinat layar; dibalik ke
+// asal GL kiri-bawah di dalam). Koordinat dijepit.
+// Tanpa konteks -> semua -1. Baca sebelum tampilkan().
+pub fn baca_piksel(k: &Konteks, x: i64, y: i64)
+        -> Piksel {
+    if k.konteks == 0 {
+        return Piksel { r: 0 - 1, g: 0 - 1, b: 0 - 1,
+            a: 0 - 1 };
+    }
+    let mut px: i64 = x;
+    let mut py: i64 = y;
+    if px < 0 { px = 0; }
+    if px >= k.lebar { px = k.lebar - 1; }
+    if py < 0 { py = 0; }
+    if py >= k.tinggi { py = k.tinggi - 1; }
+    // glReadPixels 7 argumen: argumen ke-7 (penunjuk
+    // piksel) lewat stack, tetapi panggilan nilai-fn
+    // DZECK menaruh argumen ke-6 di slot stack pertama
+    // (terverifikasi probe fn7: penerima membaca
+    // argumen ke-6 sebagai ke-7). Jadi piksel dibaca ke
+    // pixel pack buffer (PBO) pada offset 5121 -- nilai
+    // GL_UNSIGNED_BYTE itu sendiri -- lalu disalin keluar
+    // dengan glGetBufferSubData 4 argumen. Argumen ke-7
+    // yang dilewatkan juga 5121, jadi jalur ini tetap
+    // benar bila konvensi stack compiler kelak diperbaiki
+    // ke SysV murni.
+    let mut pbo_buf: Vec<i64> = [0];
+    panggil_gl("glGenBuffers", 1, labs(&mut pbo_buf[0]),
+        0, 0);
+    let pbo: i64 = pbo_buf[0] % 4294967296;
+    if pbo == 0 {
+        return Piksel { r: 0 - 1, g: 0 - 1, b: 0 - 1,
+            a: 0 - 1 };
+    }
+    // GL_PIXEL_PACK_BUFFER=35051, GL_STREAM_READ=35041.
+    panggil_gl("glBindBuffer", 35051, pbo, 0, 0);
+    panggil_gl("glBufferData", 35051, 8192, 0, 35041);
+    // GL_RGBA=6408, GL_UNSIGNED_BYTE=5121 (=offset PBO).
+    panggil_gl7("glReadPixels", px, k.tinggi - 1 - py,
+        1, 1, 6408, 5121, 5121);
+    let mut buf: Vec<i64> = [0];
+    panggil_gl("glGetBufferSubData", 35051, 5121, 4,
+        labs(&mut buf[0]));
+    panggil_gl("glBindBuffer", 35051, 0, 0, 0);
+    let mut hapus: Vec<i64> = [pbo];
+    panggil_gl("glDeleteBuffers", 1, labs(&mut hapus[0]),
+        0, 0);
+    let v: i64 = buf[0];
+    return Piksel {
+        r: v % 256,
+        g: (v / 256) % 256,
+        b: (v / 65536) % 256,
+        a: (v / 16777216) % 256
+    };
+}
+
+// --- Vulkan: deteksi saja ------------------------------------------------
+
+// true bila libvulkan termuat dan
+// vkEnumerateInstanceVersion ada. Bukan berarti ada
+// GPU/ICD yang bisa render; lihat docs/GPU.md.
+pub fn vulkan_tersedia() -> bool {
+    let vk: *mut i64 = muat_vulkan();
+    if vk == null {
+        return false;
+    }
+    return dlsym(vk, "vkEnumerateInstanceVersion") != 0;
+}
+
+// Urai versi Vulkan terkemas (variant<<29 | major<<22 |
+// minor<<12 | patch) menjadi "major.minor.patch". Murni.
+pub fn urai_versi_vulkan(terkemas: i64) -> String {
+    let major: i64 = (terkemas / 4194304) % 128;
+    let minor: i64 = (terkemas / 4096) % 1024;
+    let patch: i64 = terkemas % 4096;
+    return to_string(major) + "." + to_string(minor)
+        + "." + to_string(patch);
+}
+
+// Versi Vulkan loader/instance (vkEnumerateInstance-
+// Version), "" bila libvulkan absen atau panggilan gagal.
+pub fn vulkan_versi() -> String {
+    let vk: *mut i64 = muat_vulkan();
+    if vk == null {
+        return "";
+    }
+    let mut env: Vec<i64> =
+        [dlsym(vk, "vkEnumerateInstanceVersion"), 0];
+    if env[0] == 0 {
+        return "";
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    let mut buf: Vec<i64> = [0];
+    // VkResult 0 = VK_SUCCESS.
+    if f(labs(&mut buf[0]), 0, 0, 0) != 0 {
+        return "";
+    }
+    return urai_versi_vulkan(buf[0] % 4294967296);
+}
+
+// Jumlah ekstensi instance Vulkan yang ditawarkan loader
+// (vkEnumerateInstanceExtensionProperties tanpa instance),
+// -1 bila libvulkan/simbol absen atau panggilan gagal.
+pub fn vulkan_jumlah_ekstensi() -> i64 {
+    let vk: *mut i64 = muat_vulkan();
+    if vk == null {
+        return 0 - 1;
+    }
+    let mut env: Vec<i64> = [dlsym(vk,
+        "vkEnumerateInstanceExtensionProperties"), 0];
+    if env[0] == 0 {
+        return 0 - 1;
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    let mut jumlah: Vec<i64> = [0];
+    if f(0, labs(&mut jumlah[0]), 0, 0) != 0 {
+        return 0 - 1;
+    }
+    return jumlah[0] % 4294967296;
+}

@@ -3,8 +3,8 @@
 // Pakai:
 //     target wasm|arm64|windows|macos <masukan.dzeck> <keluaran>
 //     target windows-exe|macos-exe|arm64-exe|android-so|
-//         riscv-exe|freebsd-exe|openbsd-exe|linux-musl-exe
-//         <masukan.dzeck> <keluaran>
+//         riscv-exe|freebsd-exe|openbsd-exe|linux-musl-exe|
+//         cortex-m|cortex-m-stm32 <masukan.dzeck> <keluaran>
 //
 // Mode *-exe menulis executable native langsung dari kode DZECK
 // ini (encoder x86-64/AArch64/RISC-V + penulis format PE32+/
@@ -48,6 +48,19 @@
 // - linux-musl-exe: ELF64 x86-64 statis OSABI System V,
 //   syscall Linux langsung (write=1/exit=60), tanpa libc
 //   sama sekali sehingga jalan di Alpine/musl maupun glibc.
+// - cortex-m/cortex-m-stm32: firmware bare metal ARM
+//   Thumb-2 (Cortex-M3/M4) mentah .bin, tabel vektor +
+//   Reset + semihosting BKPT 0xAB, tanpa libc/OS. cortex-m
+//   flash 0x00000000/SP 0x20010000 (QEMU lm3s6965evb,
+//   mps2-an385); cortex-m-stm32 flash 0x08000000/SP
+//   0x20020000 (STM32F407). Subset lebih sempit: i64
+//   dipotong i32, maks 4 parameter, maks 31 slot lokal,
+//   tanpa struct/array/String/Vec; builtin mmio_tulis/
+//   mmio_baca/tidur_putaran. BELUM dijalankan di papan
+//   asli maupun qemu-system-arm (tidak ada di VM ini);
+//   buktinya simulasi instruksi Thumb subset encoder +
+//   disassembly llvm-objdump (scripts/bare-metal-test.sh).
+//   Lihat docs/BARE_METAL.md.
 // BELUM dijalankan di Windows/macOS/ARM/Android/RISC-V/BSD asli
 // (tidak ada OS/CPU itu di sini; linux-musl-exe memang jalan
 // di Linux x86-64 ini); buktinya struktur header/impor +
@@ -1666,7 +1679,9 @@ fn daftar_argumen(p: &Par, node_call: i64) -> Vec<i64> {
 
 // mode: 0 wasm, 1 arm64, 2 windows, 3 macos, 4 windows-exe,
 // 5 macos-exe, 6 arm64-exe/android-so, 7 riscv-exe,
-// 8 freebsd-exe, 9 openbsd-exe, 10 linux-musl-exe. Flag
+// 8 freebsd-exe, 9 openbsd-exe, 10 linux-musl-exe,
+// 11 cortex-m, 12 cortex-m-stm32 (backend cm_* terpisah di
+// bawah, tidak lewat codegen native bersama). Flag
 // android membedakan android-so (ET_DYN + ekspor JNI) dari
 // arm64-exe (ET_EXEC + _start) di dalam mode 6 yang sama.
 struct Gen {
@@ -6790,6 +6805,932 @@ fn emisi_native(p: &Par, g: &mut Gen) -> Vec<i64> {
     return tulis_elf_statis(g, 62, 0, false);
 }
 
+// --- Cortex-M bare metal (mode 11 cortex-m, 12 cortex-m-stm32) ---
+// Firmware ARM Thumb-2 (Cortex-M3/M4) mentah (.bin) tanpa
+// libc/OS: tabel vektor 16 kata di awal berkas (SP awal,
+// Reset, handler bawaan untuk NMI/HardFault/dll.), lalu kode
+// Reset yang memanggil fn main dan keluar lewat semihosting
+// SYS_EXIT (BKPT 0xAB). print/println memakai semihosting
+// SYS_WRITE0 (r0=4, r1=penunjuk teks NUL) sehingga keluaran
+// terlihat di QEMU -semihosting; di papan asli tanpa debugger
+// BKPT memicu HardFault (lihat docs/BARE_METAL.md).
+// - mode 11 cortex-m: flash basis 0x00000000, SP awal
+//   0x20010000 (SRAM 64KiB): QEMU lm3s6965evb (Cortex-M3)
+//   dan mps2-an385 (Cortex-M3, SRAM di 0x20000000).
+// - mode 12 cortex-m-stm32: flash basis 0x08000000, SP awal
+//   0x20020000 (SRAM 128KiB): STM32F407 dan sekelasnya.
+// Semua nilai i64 subset dipotong menjadi i32 (wrap modulo
+// 2^32); literal di luar i32 ikut terpotong. Maks 4 parameter
+// (r0-r3, AAPCS), maks 31 slot lokal per fungsi (offset
+// ldr/str [r7,#imm] 5 bit), frame maks 124 byte. Builtin
+// khusus bare metal (nama dicadangkan di mode ini):
+//   mmio_tulis(alamat, nilai)  str nilai ke alamat MMIO
+//   mmio_baca(alamat) -> i64   ldr dari alamat MMIO
+//   tidur_putaran(n)           putaran sibuk n kali (delay
+//                              kasar, bukan pewaktu presisi)
+// Struct/array tetap/String/Vec/indeks dinamis/builtin
+// Termux ditolak jelas di mode ini. Pembagian nol trap
+// eksplisit BKPT #0; INT32_MIN / -1 meluap ke INT32_MIN
+// (perilaku SDIV Cortex-M), bukan trap.
+
+fn cm_hw(g: &mut Gen, hw: i64) {
+    nb(g, hw);
+    nb(g, hw / 256);
+}
+
+fn cm_fix(g: &mut Gen, jenis: i64, base: i64, nama: String,
+        ukuran: i64) {
+    g.fix_pos.push(ulen(g.code.len()));
+    g.fix_jenis.push(jenis);
+    g.fix_base.push(base);
+    g.fix_nama.push(nama);
+    let mut i: i64 = 0;
+    while i < ukuran {
+        nb(g, 0);
+        i = i + 1;
+    }
+}
+
+// Kode kondisi Thumb: eq 0, ne 1, ge 10, lt 11, gt 12, le 13.
+fn cm_cond(kondisi: String) -> i64 {
+    if kondisi == "eq" { return 0; }
+    if kondisi == "ne" { return 1; }
+    if kondisi == "ge" { return 10; }
+    if kondisi == "lt" { return 11; }
+    if kondisi == "gt" { return 12; }
+    return 13;
+}
+
+// b.w label (fixup jenis 22, jangkauan +-16MiB).
+fn cm_b(g: &mut Gen, nama: String) {
+    cm_fix(g, 22, 0, nama, 4);
+}
+
+// b<cond>.w label (fixup jenis 21, jangkauan +-1MiB).
+fn cm_bcond(g: &mut Gen, kondisi: String, nama: String) {
+    cm_fix(g, 21, cm_cond(kondisi), nama, 4);
+}
+
+// bl label (fixup jenis 20, jangkauan +-16MiB).
+fn cm_bl(g: &mut Gen, nama: String) {
+    cm_fix(g, 20, 0, nama, 4);
+}
+
+// movw+movt rd, alamat label (fixup jenis 23, 8 byte).
+fn cm_alamat_label(g: &mut Gen, rd: i64, nama: String) {
+    cm_fix(g, 23, rd, nama, 8);
+}
+
+fn cm_movw(g: &mut Gen, rd: i64, imm16: i64, atas: bool) {
+    let imm4: i64 = imm16 / 4096;
+    let i_bit: i64 = (imm16 / 2048) % 2;
+    let imm3: i64 = (imm16 / 256) % 8;
+    let imm8: i64 = imm16 % 256;
+    let basis_hw: i64 = if atas { 0xf2c0 } else { 0xf240 };
+    cm_hw(g, basis_hw + i_bit * 1024 + imm4);
+    cm_hw(g, imm3 * 4096 + rd * 256 + imm8);
+}
+
+// mov rd, nilai 32 bit (nilai dipotong modulo 2^32).
+fn cm_mov_imm32(g: &mut Gen, rd: i64, nilai: i64) {
+    let v: i64 = ((nilai % 4294967296) + 4294967296)
+        % 4294967296;
+    if v <= 255 {
+        cm_hw(g, 0x2000 + rd * 256 + v);
+        return;
+    }
+    cm_movw(g, rd, v % 65536, false);
+    if v / 65536 != 0 {
+        cm_movw(g, rd, v / 65536, true);
+    }
+}
+
+fn cm_ldr_slot(g: &mut Gen, rd: i64, slot: i64) {
+    cm_hw(g, 0x6800 + slot * 64 + 7 * 8 + rd);
+}
+
+fn cm_str_slot(g: &mut Gen, rd: i64, slot: i64) {
+    cm_hw(g, 0x6000 + slot * 64 + 7 * 8 + rd);
+}
+
+fn cm_push_r0(g: &mut Gen) {
+    cm_hw(g, 0xb401);
+}
+
+fn cm_pop_r1(g: &mut Gen) {
+    cm_hw(g, 0xbc02);
+}
+
+// cmp r0, #0
+fn cm_cmp_r0_nol(g: &mut Gen) {
+    cm_hw(g, 0x2800);
+}
+
+
+fn cm_cetak(p: &Par, g: &mut Gen, node: i64, nama: String,
+        sebagai_nilai: bool) {
+    if sebagai_nilai {
+        gagal("'" + nama.clone()
+            + "' tidak menghasilkan nilai di target cortex-m");
+    }
+    let argumen: Vec<i64> = daftar_argumen(p, node);
+    if argumen.len() != 1 {
+        gagal("'" + nama.clone()
+            + "' target cortex-m hanya satu argumen");
+    }
+    let arg: i64 = argumen[0];
+    if adalah_bool_expr(p, g, arg) || adalah_char_expr(p, g, arg) {
+        gagal("print/println target cortex-m hanya i64 (i32) "
+            + "atau literal String; bool/char ditolak agar tidak "
+            + "tercetak sebagai angka");
+    }
+    if p.node_jenis[arg] == k_str() {
+        let s: String = p.node_teks[arg].clone();
+        let idx: i64 = indeks_string(g, s.clone());
+        cm_alamat_label(g, 0, "str" + to_string(idx));
+        cm_bl(g, "rt_cm_teks".clone());
+    } else if adalah_string_expr(p, g, arg)
+            || adalah_vec_expr(p, g, arg) {
+        gagal("print/println target cortex-m hanya i64 (i32) "
+            + "atau literal String langsung; String/Vec sebagai "
+            + "nilai belum didukung bare metal");
+    } else {
+        cm_expr(p, g, arg);
+        cm_bl(g, "rt_cm_i32".clone());
+    }
+    if nama == "println" {
+        cm_alamat_label(g, 0, "str_nl".clone());
+        cm_bl(g, "rt_cm_teks".clone());
+    }
+}
+
+fn cm_panggil(p: &Par, g: &mut Gen, node: i64,
+        sebagai_nilai: bool) {
+    let nama: String = p.node_teks[node].clone();
+    if nama == "print" || nama == "println" {
+        cm_cetak(p, g, node, nama.clone(), sebagai_nilai);
+        return;
+    }
+    let argumen: Vec<i64> = daftar_argumen(p, node);
+    let n: i64 = ulen(argumen.len());
+    if nama == "mmio_tulis" || nama == "mmio_baca"
+            || nama == "tidur_putaran" {
+        let butuh: i64 = if nama == "mmio_tulis" { 2 } else { 1 };
+        if n != butuh {
+            gagal("builtin bare metal '" + nama.clone()
+                + "' butuh " + to_string(butuh)
+                + " argumen, diberi " + to_string(n));
+        }
+        let mut cek: i64 = 0;
+        while cek < n {
+            if adalah_string_expr(p, g, argumen[cek])
+                    || adalah_vec_expr(p, g, argumen[cek]) {
+                gagal("builtin bare metal '" + nama.clone()
+                    + "' hanya menerima i64 (i32)");
+            }
+            cek = cek + 1;
+        }
+        if nama == "mmio_tulis" {
+            cm_expr(p, g, argumen[0]);
+            cm_push_r0(g);
+            cm_expr(p, g, argumen[1]);
+            cm_pop_r1(g);
+            // str r0, [r1, #0]
+            cm_hw(g, 0x6008);
+            cm_hw(g, 0x2000);
+            return;
+        }
+        cm_expr(p, g, argumen[0]);
+        if nama == "mmio_baca" {
+            // ldr r0, [r0, #0]
+            cm_hw(g, 0x6800);
+            return;
+        }
+        // tidur_putaran: while r0 > 0 { r0 -= 1 }
+        let lloop: String = label_baru(g, "tidur".clone());
+        let lend: String = label_baru(g, "tidurend".clone());
+        nlabel(g, lloop.clone());
+        cm_cmp_r0_nol(g);
+        cm_bcond(g, "le".clone(), lend.clone());
+        cm_hw(g, 0x3801);
+        cm_b(g, lloop.clone());
+        nlabel(g, lend.clone());
+        cm_hw(g, 0x2000);
+        return;
+    }
+    if jumlah_arg_builtin(nama.clone()) >= 0 {
+        gagal("builtin '" + nama.clone()
+            + "' hanya didukung target arm64-exe/android-so "
+            + "(Termux/Android), bukan cortex-m bare metal");
+    }
+    if nama == "to_string" {
+        gagal("to_string belum didukung target cortex-m; "
+            + "cetak i64/literal String langsung");
+    }
+    let idx: i64 = cari_fungsi(p, nama.clone());
+    if idx < 0 {
+        gagal("fungsi '" + nama.clone()
+            + "' tidak dikenal di target cortex-m");
+    }
+    if n != p.fn_param_jumlah[idx] {
+        gagal("fungsi '" + nama.clone() + "' butuh "
+            + to_string(p.fn_param_jumlah[idx])
+            + " argumen, diberi " + to_string(n));
+    }
+    if sebagai_nilai && p.fn_ret[idx] == 0 {
+        gagal("fungsi void '" + nama.clone()
+            + "' dipakai sebagai nilai di target cortex-m");
+    }
+    let mut cek_arg: i64 = 0;
+    while cek_arg < n {
+        if adalah_string_expr(p, g, argumen[cek_arg])
+                || adalah_vec_expr(p, g, argumen[cek_arg]) {
+            gagal("parameter String/Vec belum didukung target "
+                + "cortex-m; hanya i64 (i32)");
+        }
+        cek_arg = cek_arg + 1;
+    }
+    let mut i: i64 = n - 1;
+    while i >= 0 {
+        cm_expr(p, g, argumen[i]);
+        cm_push_r0(g);
+        i = i - 1;
+    }
+    if n > 0 {
+        // pop {r0..r(n-1)}: alamat terendah = argumen pertama.
+        let mut mask: i64 = 0;
+        let mut j: i64 = 0;
+        while j < n {
+            mask = mask + if j == 0 { 1 } else if j == 1 { 2 }
+                else if j == 2 { 4 } else { 8 };
+            j = j + 1;
+        }
+        cm_hw(g, 0xbc00 + mask);
+    }
+    cm_bl(g, "fn_" + nama.clone());
+}
+
+fn cm_hubungsingkat(p: &Par, g: &mut Gen, node: i64,
+        op: String) {
+    let lshort: String = label_baru(g, "cmshort".clone());
+    let lend: String = label_baru(g, "cmshortend".clone());
+    cm_expr(p, g, p.node_a[node]);
+    cm_cmp_r0_nol(g);
+    if op == "&&" {
+        cm_bcond(g, "eq".clone(), lshort.clone());
+    } else {
+        cm_bcond(g, "ne".clone(), lshort.clone());
+    }
+    cm_expr(p, g, p.node_b[node]);
+    cm_cmp_r0_nol(g);
+    if op == "&&" {
+        cm_bcond(g, "eq".clone(), lshort.clone());
+    } else {
+        cm_bcond(g, "ne".clone(), lshort.clone());
+    }
+    cm_hw(g, 0x2000
+        + if op == "&&" { 1 } else { 0 });
+    cm_b(g, lend.clone());
+    nlabel(g, lshort.clone());
+    cm_hw(g, 0x2000
+        + if op == "&&" { 0 } else { 1 });
+    nlabel(g, lend.clone());
+}
+
+fn cm_if(p: &Par, g: &mut Gen, node: i64, nilai: bool) {
+    let lelse: String = label_baru(g, "cmelse".clone());
+    let lend: String = label_baru(g, "cmendif".clone());
+    cm_expr(p, g, p.node_a[node]);
+    cm_cmp_r0_nol(g);
+    cm_bcond(g, "eq".clone(), lelse.clone());
+    cm_blok(p, g, p.node_b[node], nilai);
+    cm_b(g, lend.clone());
+    nlabel(g, lelse.clone());
+    if p.node_c[node] >= 0 {
+        if p.node_jenis[p.node_c[node]] == k_if() {
+            cm_if(p, g, p.node_c[node], nilai);
+        } else {
+            cm_blok(p, g, p.node_c[node], nilai);
+        }
+    } else if nilai {
+        cm_hw(g, 0x2000);
+    }
+    nlabel(g, lend.clone());
+}
+
+fn cm_expr(p: &Par, g: &mut Gen, node: i64) {
+    let jenis: i64 = p.node_jenis[node];
+    if jenis == k_int() || jenis == k_bool()
+            || jenis == k_char() {
+        cm_mov_imm32(g, 0, p.node_a[node]);
+        return;
+    }
+    if jenis == k_var() {
+        let tipe: String = tipe_scope(g,
+            p.node_teks[node].clone());
+        if tipe.starts_with("struct:")
+                || tipe.starts_with("array:")
+                || tipe == "String" || tipe == "Vec" {
+            gagal("'" + p.node_teks[node].clone()
+                + "' struct/array/String/Vec belum didukung "
+                + "target cortex-m; hanya i64 (i32)");
+        }
+        cm_ldr_slot(g, 0,
+            cari_slot(g, p.node_teks[node].clone()));
+        return;
+    }
+    if jenis == k_assign() {
+        if p.node_b[node] != 0 - 1 {
+            gagal("penugasan elemen array/field struct belum "
+                + "didukung target cortex-m; hanya variabel "
+                + "i64 (i32)");
+        }
+        let nama: String = p.node_teks[node].clone();
+        let tipe: String = tipe_scope(g, nama.clone());
+        if tipe.starts_with("struct:")
+                || tipe.starts_with("array:")
+                || tipe == "String" || tipe == "Vec" {
+            gagal("penugasan ke '" + nama.clone()
+                + "' belum didukung target cortex-m; hanya "
+                + "variabel i64 (i32)");
+        }
+        let slot: i64 = cari_slot(g, nama.clone());
+        cm_expr(p, g, p.node_a[node]);
+        cm_str_slot(g, 0, slot);
+        return;
+    }
+    if jenis == k_call() {
+        cm_panggil(p, g, node, true);
+        return;
+    }
+    if jenis == k_un() {
+        let op: String = p.node_teks[node].clone();
+        cm_expr(p, g, p.node_a[node]);
+        if op == "-" {
+            // negs r0, r0
+            cm_hw(g, 0x4240);
+        } else if op == "!" {
+            let lbenar: String = label_baru(g, "cmnot".clone());
+            let lend: String = label_baru(g, "cmnotend".clone());
+            cm_cmp_r0_nol(g);
+            cm_bcond(g, "eq".clone(), lbenar.clone());
+            cm_hw(g, 0x2000);
+            cm_b(g, lend.clone());
+            nlabel(g, lbenar.clone());
+            cm_hw(g, 0x2001);
+            nlabel(g, lend.clone());
+        } else {
+            gagal("operator unary '" + op.clone()
+                + "' belum didukung target cortex-m");
+        }
+        return;
+    }
+    if jenis == k_bin() {
+        let op: String = p.node_teks[node].clone();
+        if op == "&&" || op == "||" {
+            cm_hubungsingkat(p, g, node, op.clone());
+            return;
+        }
+        if adalah_string_expr(p, g, p.node_a[node])
+                || adalah_string_expr(p, g, p.node_b[node])
+                || adalah_vec_expr(p, g, p.node_a[node])
+                || adalah_vec_expr(p, g, p.node_b[node]) {
+            gagal("operator '" + op.clone()
+                + "' String/Vec belum didukung target cortex-m; "
+                + "hanya i64 (i32)");
+        }
+        cm_expr(p, g, p.node_a[node]);
+        cm_push_r0(g);
+        cm_expr(p, g, p.node_b[node]);
+        cm_pop_r1(g);
+        // r1 = kiri, r0 = kanan.
+        if op == "+" {
+            cm_hw(g, 0x1808);
+        } else if op == "-" {
+            cm_hw(g, 0x1a08);
+        } else if op == "*" {
+            cm_hw(g, 0x4348);
+        } else if op == "/" || op == "%" {
+            cm_cmp_r0_nol(g);
+            cm_bcond(g, "eq".clone(), "cm_trap".clone());
+            if op == "/" {
+                // sdiv r0, r1, r0
+                cm_hw(g, 0xfb91);
+                cm_hw(g, 0xf0f0);
+            } else {
+                // sdiv r2, r1, r0; muls r2, r0, r2;
+                // subs r0, r1, r2
+                cm_hw(g, 0xfb91);
+                cm_hw(g, 0xf2f0);
+                cm_hw(g, 0x4342);
+                cm_hw(g, 0x1a88);
+            }
+        } else if op == "==" || op == "!=" || op == "<"
+                || op == ">" || op == "<=" || op == ">=" {
+            // cmp r1, r0
+            cm_hw(g, 0x4281);
+            let mut kondisi: String = "ge";
+            if op == "==" { kondisi = "eq"; }
+            else if op == "!=" { kondisi = "ne"; }
+            else if op == "<" { kondisi = "lt"; }
+            else if op == ">" { kondisi = "gt"; }
+            else if op == "<=" { kondisi = "le"; }
+            let lbenar: String = label_baru(g, "cmcmp".clone());
+            let lend: String = label_baru(g, "cmcmpend".clone());
+            cm_bcond(g, kondisi.clone(), lbenar.clone());
+            cm_hw(g, 0x2000);
+            cm_b(g, lend.clone());
+            nlabel(g, lbenar.clone());
+            cm_hw(g, 0x2001);
+            nlabel(g, lend.clone());
+        } else {
+            gagal("operator '" + op.clone()
+                + "' belum didukung target cortex-m");
+        }
+        return;
+    }
+    if jenis == k_if() {
+        cm_if(p, g, node, true);
+        return;
+    }
+    if jenis == k_block() {
+        cm_blok(p, g, node, true);
+        return;
+    }
+    gagal("ekspresi jenis ini belum didukung target cortex-m "
+        + "(struct/array/String/Vec/metode/indeks di luar "
+        + "subset bare metal i32)");
+}
+
+fn cm_blok(p: &Par, g: &mut Gen, node: i64, nilai: bool) {
+    let tinggi: i64 = ulen(g.scope_nama.len());
+    let mut seq: i64 = p.node_a[node];
+    while seq >= 0 {
+        cm_pernyataan(p, g, p.node_a[seq]);
+        seq = p.node_b[seq];
+    }
+    let ekor: i64 = p.node_b[node];
+    if nilai {
+        if ekor >= 0 {
+            cm_expr(p, g, ekor);
+        } else {
+            cm_hw(g, 0x2000);
+        }
+    } else if ekor >= 0 {
+        cm_expr_pernyataan(p, g, ekor);
+    }
+    while ulen(g.scope_nama.len()) > tinggi {
+        g.scope_nama.pop();
+        g.scope_slot.pop();
+        g.scope_tipe.pop();
+    }
+}
+
+fn cm_expr_pernyataan(p: &Par, g: &mut Gen, node: i64) {
+    if p.node_jenis[node] == k_call() {
+        cm_panggil(p, g, node, false);
+    } else if p.node_jenis[node] == k_if() {
+        cm_if(p, g, node, false);
+    } else if p.node_jenis[node] == k_block() {
+        cm_blok(p, g, node, false);
+    } else {
+        cm_expr(p, g, node);
+    }
+}
+
+fn cm_pernyataan(p: &Par, g: &mut Gen, node: i64) {
+    let jenis: i64 = p.node_jenis[node];
+    if jenis == k_let() {
+        if p.node_b[node] == 1 || p.node_b[node] == 2 {
+            gagal("variabel String/Vec belum didukung target "
+                + "cortex-m; hanya i64 (i32)");
+        }
+        if p.node_a[node] >= 0
+                && (p.node_jenis[p.node_a[node]]
+                        == k_structlit()
+                    || p.node_jenis[p.node_a[node]]
+                        == k_arraylit()
+                    || adalah_string_expr(p, g, p.node_a[node])
+                    || adalah_vec_expr(p, g, p.node_a[node])) {
+            gagal("init struct/array/String/Vec belum didukung "
+                + "target cortex-m; hanya i64 (i32)");
+        }
+        if p.node_a[node] >= 0 {
+            cm_expr(p, g, p.node_a[node]);
+        } else {
+            cm_hw(g, 0x2000);
+        }
+        let slot: i64 = g.next_slot;
+        g.next_slot = g.next_slot + 1;
+        if slot > 30 {
+            gagal("terlalu banyak variabel lokal untuk target "
+                + "cortex-m (maks 31 slot i32 per fungsi)");
+        }
+        cm_str_slot(g, 0, slot);
+        g.scope_nama.push(p.node_teks[node].clone());
+        g.scope_slot.push(slot);
+        let mut tipe_var: String = "i64";
+        if p.node_a[node] >= 0 {
+            if adalah_bool_expr(p, g, p.node_a[node]) {
+                tipe_var = "bool";
+            } else if p.node_jenis[p.node_a[node]] == k_char() {
+                tipe_var = "char";
+            }
+        }
+        g.scope_tipe.push(tipe_var.clone());
+        return;
+    }
+    if jenis == k_exprstmt() {
+        cm_expr_pernyataan(p, g, p.node_a[node]);
+        return;
+    }
+    if jenis == k_return() {
+        if p.node_a[node] >= 0 {
+            if g.ret == 0 {
+                gagal("return bernilai di fungsi void target "
+                    + "cortex-m");
+            }
+            if adalah_string_expr(p, g, p.node_a[node])
+                    || adalah_vec_expr(p, g, p.node_a[node]) {
+                gagal("kembalian String/Vec belum didukung "
+                    + "target cortex-m; hanya i64 (i32)");
+            }
+            cm_expr(p, g, p.node_a[node]);
+        } else {
+            cm_hw(g, 0x2000);
+        }
+        cm_b(g, g.epilog.clone());
+        return;
+    }
+    if jenis == k_break() || jenis == k_continue() {
+        if g.loop_break.len() == 0 {
+            gagal("'" + if jenis == k_break() {
+                "break"
+            } else {
+                "continue"
+            } + "' di luar perulangan di target cortex-m");
+        }
+        let tujuan: String = if jenis == k_break() {
+            g.loop_break[ulen(g.loop_break.len()) - 1].clone()
+        } else {
+            g.loop_cont[ulen(g.loop_cont.len()) - 1].clone()
+        };
+        cm_b(g, tujuan.clone());
+        return;
+    }
+    if jenis == k_while() || jenis == k_loop() {
+        let lloop: String = label_baru(g, "cmloop".clone());
+        let lend: String = label_baru(g, "cmendloop".clone());
+        nlabel(g, lloop.clone());
+        if jenis == k_while() {
+            cm_expr(p, g, p.node_a[node]);
+            cm_cmp_r0_nol(g);
+            cm_bcond(g, "eq".clone(), lend.clone());
+        }
+        g.loop_break.push(lend.clone());
+        g.loop_cont.push(lloop.clone());
+        if jenis == k_while() {
+            cm_blok(p, g, p.node_b[node], false);
+        } else {
+            cm_blok(p, g, p.node_a[node], false);
+        }
+        g.loop_break.pop();
+        g.loop_cont.pop();
+        cm_b(g, lloop.clone());
+        nlabel(g, lend.clone());
+        return;
+    }
+    if jenis == k_for() {
+        let slot_var: i64 = g.next_slot;
+        let slot_akhir: i64 = g.next_slot + 1;
+        g.next_slot = g.next_slot + 2;
+        if slot_akhir > 30 {
+            gagal("terlalu banyak variabel lokal untuk target "
+                + "cortex-m (maks 31 slot i32 per fungsi)");
+        }
+        cm_expr(p, g, p.node_a[node]);
+        cm_str_slot(g, 0, slot_var);
+        cm_expr(p, g, p.node_b[node]);
+        cm_str_slot(g, 0, slot_akhir);
+        g.scope_nama.push(p.node_teks[node].clone());
+        g.scope_slot.push(slot_var);
+        g.scope_tipe.push("i64".clone());
+        let inklusif: bool = p.node_c[node] == 1;
+        let lloop: String = label_baru(g, "cmfor".clone());
+        let lcont: String = label_baru(g, "cmforcont".clone());
+        let lend: String = label_baru(g, "cmendfor".clone());
+        nlabel(g, lloop.clone());
+        cm_ldr_slot(g, 0, slot_var);
+        cm_ldr_slot(g, 1, slot_akhir);
+        // cmp r0, r1
+        cm_hw(g, 0x4288);
+        cm_bcond(g,
+            if inklusif { "gt".clone() } else { "ge".clone() },
+            lend.clone());
+        g.loop_break.push(lend.clone());
+        g.loop_cont.push(lcont.clone());
+        cm_blok(p, g, p.node_d[node], false);
+        g.loop_break.pop();
+        g.loop_cont.pop();
+        nlabel(g, lcont.clone());
+        cm_ldr_slot(g, 0, slot_var);
+        cm_hw(g, 0x3001);
+        cm_str_slot(g, 0, slot_var);
+        cm_b(g, lloop.clone());
+        nlabel(g, lend.clone());
+        g.scope_nama.pop();
+        g.scope_slot.pop();
+        g.scope_tipe.pop();
+        return;
+    }
+    gagal("pernyataan jenis ini belum didukung target cortex-m");
+}
+
+fn cm_pos_label(g: &Gen, nama: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < ulen(g.lab_nama.len()) {
+        if g.lab_nama[i] == nama {
+            return g.lab_pos[i];
+        }
+        i = i + 1;
+    }
+    gagal("label cortex-m tidak dikenal: " + nama.clone());
+    return 0 - 1;
+}
+
+fn cm_tulis_hw(g: &mut Gen, pos: i64, hw: i64) {
+    g.code[pos] = ((hw % 256) + 256) % 256;
+    g.code[pos + 1] = (((hw / 256) % 256) + 256) % 256;
+}
+
+fn cm_selesaikan_fixup(g: &mut Gen, basis: i64) {
+    let mut f: i64 = 0;
+    while f < ulen(g.fix_pos.len()) {
+        let nama: String = g.fix_nama[f].clone();
+        let target: i64 = basis + cm_pos_label(g, nama.clone());
+        let pos: i64 = g.fix_pos[f];
+        let jenis: i64 = g.fix_jenis[f];
+        if jenis == 23 {
+            // movw rd, #lo16 ; movt rd, #hi16 alamat label.
+            let rd: i64 = g.fix_base[f];
+            let lo: i64 = target % 65536;
+            let hi: i64 = target / 65536;
+            cm_tulis_hw(g, pos, 0xf240 + (lo / 2048) % 2 * 1024
+                + lo / 4096);
+            cm_tulis_hw(g, pos + 2, (lo / 256) % 8 * 4096
+                + rd * 256 + lo % 256);
+            cm_tulis_hw(g, pos + 4, 0xf2c0
+                + (hi / 2048) % 2 * 1024 + hi / 4096);
+            cm_tulis_hw(g, pos + 6, (hi / 256) % 8 * 4096
+                + rd * 256 + hi % 256);
+        } else if jenis == 21 {
+            let selisih: i64 = target - (basis + pos + 4);
+            if selisih % 2 != 0 || selisih < 0 - 1048576
+                    || selisih > 1048574 {
+                gagal("lompatan bersyarat cortex-m di luar "
+                    + "jangkauan b<cond>.w +-1MiB: "
+                    + nama.clone());
+            }
+            let medan: i64 = ((selisih % 2097152) + 2097152)
+                % 2097152;
+            let s_bit: i64 = medan / 1048576;
+            let j2: i64 = (medan / 524288) % 2;
+            let j1: i64 = (medan / 262144) % 2;
+            let imm6: i64 = (medan / 4096) % 64;
+            let imm11: i64 = (medan / 2) % 2048;
+            cm_tulis_hw(g, pos, 0xf000 + s_bit * 1024
+                + g.fix_base[f] * 64 + imm6);
+            cm_tulis_hw(g, pos + 2, 0x8000 + j1 * 8192
+                + j2 * 2048 + imm11);
+        } else {
+            let selisih: i64 = target - (basis + pos + 4);
+            if selisih % 2 != 0 || selisih < 0 - 16777216
+                    || selisih > 16777214 {
+                gagal("lompatan cortex-m di luar jangkauan "
+                    + "b.w/bl +-16MiB: " + nama.clone());
+            }
+            let medan: i64 = ((selisih % 33554432) + 33554432)
+                % 33554432;
+            let s_bit: i64 = medan / 16777216;
+            let i1: i64 = (medan / 8388608) % 2;
+            let i2: i64 = (medan / 4194304) % 2;
+            let imm10: i64 = (medan / 4096) % 1024;
+            let imm11: i64 = (medan / 2) % 2048;
+            let j1: i64 = if i1 == s_bit { 1 } else { 0 };
+            let j2: i64 = if i2 == s_bit { 1 } else { 0 };
+            cm_tulis_hw(g, pos, 0xf000 + s_bit * 1024 + imm10);
+            let basis_hw2: i64 = if jenis == 20 {
+                0xd000
+            } else {
+                0x9000
+            };
+            cm_tulis_hw(g, pos + 2, basis_hw2 + j1 * 8192
+                + j2 * 2048 + imm11);
+        }
+        f = f + 1;
+    }
+}
+
+fn emisi_cortex_m(p: &Par, g: &mut Gen) -> Vec<i64> {
+    let basis: i64 = if g.mode == 12 { 0x08000000 } else { 0 };
+    let sp_awal: i64 = if g.mode == 12 {
+        0x20020000
+    } else {
+        0x20010000
+    };
+    if ulen(p.st_nama.len()) > 0 {
+        gagal("struct belum didukung target cortex-m; "
+            + "hanya fn i64 (i32) bare metal");
+    }
+    let mut cek_fn: i64 = 0;
+    while cek_fn < ulen(p.fn_nama.len()) {
+        let nama_fn: String = p.fn_nama[cek_fn].clone();
+        if nama_fn == "mmio_tulis" || nama_fn == "mmio_baca"
+                || nama_fn == "tidur_putaran" {
+            gagal("nama fungsi '" + nama_fn.clone()
+                + "' dicadangkan untuk builtin bare metal "
+                + "target cortex-m");
+        }
+        cek_fn = cek_fn + 1;
+    }
+    // Tabel vektor 16 kata, diisi di akhir sesudah alamat
+    // Reset/handler diketahui.
+    let mut v: i64 = 0;
+    while v < 64 {
+        nb(g, 0);
+        v = v + 1;
+    }
+    nlabel(g, "cm_handler_default".clone());
+    cm_hw(g, 0xe7fe);
+    nlabel(g, "cm_reset".clone());
+    cm_bl(g, "fn_main".clone());
+    // Semihosting SYS_EXIT: r0=0x18,
+    // r1=ADP_Stopped_ApplicationExit (0x20026).
+    cm_hw(g, 0x2018);
+    cm_mov_imm32(g, 1, 0x20026);
+    cm_hw(g, 0xbeab);
+    nlabel(g, "cm_berhenti".clone());
+    cm_b(g, "cm_berhenti".clone());
+
+    let mut idx: i64 = 0;
+    while idx < ulen(p.fn_nama.len()) {
+        let nama: String = p.fn_nama[idx].clone();
+        let total: i64 = total_slot(p, idx);
+        if total > 31 {
+            gagal("terlalu banyak variabel lokal untuk target "
+                + "cortex-m di fungsi '" + nama.clone()
+                + "' (maks 31 slot i32)");
+        }
+        gen_siap_fungsi(p, g, idx);
+        nlabel(g, "fn_" + nama.clone());
+        let frame: i64 = ((total * 4 + 7) / 8) * 8;
+        // push {r7, lr}; sub sp, #frame; add r7, sp, #0
+        cm_hw(g, 0xb580);
+        if frame > 0 {
+            cm_hw(g, 0xb080 + frame / 4);
+        }
+        cm_hw(g, 0xaf00);
+        let mut i: i64 = 0;
+        while i < p.fn_param_jumlah[idx] {
+            cm_str_slot(g, i, i);
+            i = i + 1;
+        }
+        cm_blok(p, g, p.fn_badan[idx], p.fn_ret[idx] == 1);
+        if nama == "main" {
+            cm_hw(g, 0x2000);
+        }
+        nlabel(g, g.epilog.clone());
+        // mov sp, r7; add sp, #frame; pop {r7, pc}
+        cm_hw(g, 0x46bd);
+        if frame > 0 {
+            cm_hw(g, 0xb000 + frame / 4);
+        }
+        cm_hw(g, 0xbd80);
+        idx = idx + 1;
+    }
+
+    // Runtime semihosting.
+    // rt_cm_teks: r0 = penunjuk teks NUL.
+    nlabel(g, "rt_cm_teks".clone());
+    cm_hw(g, 0x4601);
+    cm_hw(g, 0x2004);
+    cm_hw(g, 0xbeab);
+    cm_hw(g, 0x4770);
+    // rt_cm_i32: r0 = nilai i32 bertanda. Buffer digit 16
+    // byte di tumpukan, ditulis mundur, lalu SYS_WRITE0.
+    nlabel(g, "rt_cm_i32".clone());
+    cm_hw(g, 0xb570);
+    cm_hw(g, 0xb084);
+    cm_hw(g, 0x4604);
+    cm_hw(g, 0x2500);
+    cm_hw(g, 0x2c00);
+    let lpos: String = label_baru(g, "cmi32pos".clone());
+    let ldigit: String = label_baru(g, "cmi32digit".clone());
+    let ltulis: String = label_baru(g, "cmi32tulis".clone());
+    cm_bcond(g, "ge".clone(), lpos.clone());
+    cm_hw(g, 0x2501);
+    cm_hw(g, 0x4264);
+    nlabel(g, lpos.clone());
+    // add r6, sp, #16; subs r6, #1; movs r2, #0;
+    // strb r2, [r6, #0]
+    cm_hw(g, 0xae04);
+    cm_hw(g, 0x3e01);
+    cm_hw(g, 0x2200);
+    cm_hw(g, 0x7032);
+    nlabel(g, ldigit.clone());
+    cm_hw(g, 0x210a);
+    // udiv r2, r4, r1
+    cm_hw(g, 0xfbb4);
+    cm_hw(g, 0xf2f1);
+    // mov r3, r2; muls r3, r1, r3; subs r3, r4, r3;
+    // adds r3, #48; subs r6, #1; strb r3, [r6, #0];
+    // mov r4, r2; cmp r4, #0; bne digit
+    cm_hw(g, 0x4613);
+    cm_hw(g, 0x434b);
+    cm_hw(g, 0x1ae3);
+    cm_hw(g, 0x3330);
+    cm_hw(g, 0x3e01);
+    cm_hw(g, 0x7033);
+    cm_hw(g, 0x4614);
+    cm_hw(g, 0x2c00);
+    cm_bcond(g, "ne".clone(), ldigit.clone());
+    cm_hw(g, 0x2d00);
+    cm_bcond(g, "eq".clone(), ltulis.clone());
+    cm_hw(g, 0x3e01);
+    cm_hw(g, 0x232d);
+    cm_hw(g, 0x7033);
+    nlabel(g, ltulis.clone());
+    cm_hw(g, 0x4631);
+    cm_hw(g, 0x2004);
+    cm_hw(g, 0xbeab);
+    cm_hw(g, 0xb004);
+    cm_hw(g, 0xbd70);
+    // Trap pembagian nol: BKPT #0 lalu berhenti di tempat.
+    nlabel(g, "cm_trap".clone());
+    cm_hw(g, 0xbe00);
+    cm_b(g, "cm_trap".clone());
+
+    while ulen(g.code.len()) % 4 != 0 {
+        nb(g, 0);
+    }
+    let mut si: i64 = 0;
+    while si < ulen(g.strings.len()) {
+        nlabel(g, "str" + to_string(si));
+        let cs: Vec<char> = chars(g.strings[si].clone());
+        let mut ci: usize = 0;
+        while ci < cs.len() {
+            let kode: i64 = kode_ascii(cs[ci]);
+            if kode < 0 {
+                gagal("literal String target cortex-m hanya "
+                    + "ASCII tercetak + \\n/\\t/\\r");
+            }
+            nb(g, kode);
+            ci = ci + 1;
+        }
+        nb(g, 0);
+        si = si + 1;
+    }
+    nlabel(g, "str_nl".clone());
+    nb(g, 10);
+    nb(g, 0);
+    while ulen(g.code.len()) % 4 != 0 {
+        nb(g, 0);
+    }
+    let batas_flash: i64 = if g.mode == 12 {
+        1048576
+    } else {
+        262144
+    };
+    if ulen(g.code.len()) > batas_flash {
+        gagal("firmware cortex-m melebihi flash target ("
+            + to_string(batas_flash) + " byte)");
+    }
+    cm_selesaikan_fixup(g, basis);
+    let reset: i64 = basis
+        + cm_pos_label(g, "cm_reset".clone()) + 1;
+    let handler: i64 = basis
+        + cm_pos_label(g, "cm_handler_default".clone()) + 1;
+    let mut kata: i64 = 0;
+    while kata < 16 {
+        let nilai: i64 = if kata == 0 {
+            sp_awal
+        } else if kata == 1 {
+            reset
+        } else {
+            handler
+        };
+        let mut sisa: i64 = nilai;
+        let mut b: i64 = 0;
+        while b < 4 {
+            g.code[kata * 4 + b] = sisa % 256;
+            sisa = sisa / 256;
+            b = b + 1;
+        }
+        kata = kata + 1;
+    }
+    return g.code.clone();
+}
+
 // --- wasm module ---
 
 fn wasm_section(g: &mut Gen, id: i64, isi: &Vec<i64>) {
@@ -7058,8 +7999,8 @@ fn main() {
     if a.len() != 4 {
         println("pakai: target wasm|arm64|windows|macos|windows-exe"
             + "|macos-exe|arm64-exe|android-so|riscv-exe"
-            + "|freebsd-exe|openbsd-exe|linux-musl-exe"
-            + " <masukan.dzeck> <keluaran>");
+            + "|freebsd-exe|openbsd-exe|linux-musl-exe|cortex-m"
+            + "|cortex-m-stm32 <masukan.dzeck> <keluaran>");
         exit(2);
     }
     let target: String = a[1].clone();
@@ -7090,11 +8031,16 @@ fn main() {
         mode = 9;
     } else if target == "linux-musl-exe" {
         mode = 10;
+    } else if target == "cortex-m" {
+        mode = 11;
+    } else if target == "cortex-m-stm32" {
+        mode = 12;
     } else {
         println("error: target: target tidak dikenal: " + target.clone()
             + " (pilih wasm, arm64, windows, macos, windows-exe, "
             + "macos-exe, arm64-exe, android-so, riscv-exe, "
-            + "freebsd-exe, openbsd-exe, atau linux-musl-exe)");
+            + "freebsd-exe, openbsd-exe, linux-musl-exe, "
+            + "cortex-m, atau cortex-m-stm32)");
         exit(2);
     }
     let src: String = baca_berkas(a[2].clone());
@@ -7131,8 +8077,9 @@ fn main() {
         gagal("fn main target subset tanpa parameter dan tanpa "
             + "nilai kembalian");
     }
-    let maks_param: i64 = if mode == 1 || mode == 6
-        || mode == 7 { 8 } else { 12 };
+    let maks_param: i64 = if mode >= 11 { 4 }
+        else if mode == 1 || mode == 6 || mode == 7 { 8 }
+        else { 12 };
     let mut idx: i64 = 0;
     while idx < ulen(p.fn_nama.len()) {
         if p.fn_param_jumlah[idx] > maks_param {
@@ -7175,6 +8122,9 @@ fn main() {
     };
     if mode == 0 {
         let bytes: Vec<i64> = emisi_wasm(&p, &mut g);
+        tulis_biner(a[3].clone(), &bytes);
+    } else if mode >= 11 {
+        let bytes: Vec<i64> = emisi_cortex_m(&p, &mut g);
         tulis_biner(a[3].clone(), &bytes);
     } else if mode >= 4 {
         let bytes: Vec<i64> = emisi_native(&p, &mut g);
