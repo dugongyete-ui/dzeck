@@ -4,6 +4,8 @@
 
 [![CI DZECK](https://github.com/dugongyete-ui/dzeck/actions/workflows/ci.yml/badge.svg)](https://github.com/dugongyete-ui/dzeck/actions/workflows/ci.yml)
 [![Situs resmi](https://img.shields.io/badge/situs-dzeck-6c5cff)](https://dugongyete-ui.github.io/dzeck/)
+[![Registry paket](https://img.shields.io/badge/registry-paket-6c5cff)](https://dzeck-registry-iqw13u.hostkb.com)
+[![Playground](https://img.shields.io/badge/playground-coba%20langsung-6c5cff)](https://dzeck-playground-z0lq45.hostkb.com)
 
 **ONE LANGUAGE. EVERY PLATFORM. EVERY POSSIBILITY.**
 
@@ -82,6 +84,33 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > dan registry paket online sudah ada dan teruji
 > (backend 12/12, backend2 15/15, kerangka 19/19,
 > registry 15/15, target 20/20).
+
+## Online publik
+
+Sudah hidup dan terverifikasi pada 2026-12-22:
+
+- **Situs resmi:** <https://dugongyete-ui.github.io/dzeck/>
+- **Registry paket:** <https://dzeck-registry-iqw13u.hostkb.com>
+  — paket pertama `dugongyete-ui/hitung` versi `0.1.0` sudah
+  terbit, dan login GitHub nyata (`pkg login-github`) sudah
+  berhasil.
+- **Playground:** <https://dzeck-playground-z0lq45.hostkb.com>
+  — coba DZECK langsung di browser tanpa install.
+
+Login dan pasang paket dari registry publik:
+
+```sh
+pkg login-github https://dzeck-registry-iqw13u.hostkb.com
+# buka https://github.com/login/device, masukkan kode yang tampil
+pkg install dugongyete-ui/hitung "0.1.0" https://dzeck-registry-iqw13u.hostkb.com
+```
+
+Catatan jujur: registry publik saat ini di-host di HostKB dan
+persistensi basis datanya saat redeploy/restart **belum
+terbukti**; paket yang terbit bisa hilang bila container
+dibangun ulang tanpa volume persisten. Detail ekosistem:
+[docs/EKOSISTEM.md](docs/EKOSISTEM.md); login GitHub:
+[docs/OAUTH_GITHUB.md](docs/OAUTH_GITHUB.md).
 
 ## Contoh kode
 

@@ -22,9 +22,17 @@ footer{color:#7d86a8;margin-top:40px;font-size:14px}
 <h1>DZECK<span>.</span></h1>
 <p class="tag">Bahasa pemrograman universal menuju 100% murni DZECK, terhubung ke semua bahasa.
 Compiler native, ownership, closure, async, server HTTP, dan database bawaan.</p>
-<p><a class="btn" href="https://github.com/dugongyete-ui/dzeck">GitHub</a>
+<p><a class="btn" href="https://dzeck-playground-z0lq45.hostkb.com">Coba di Playground</a>
+<a class="btn alt" href="https://dzeck-registry-iqw13u.hostkb.com">Registry Paket</a>
+<a class="btn alt" href="https://github.com/dugongyete-ui/dzeck">GitHub</a>
 <a class="btn alt" href="TUTORIAL.md">Tutorial</a>
 <a class="btn alt" href="llms.txt">Panduan AI</a></p>
+<p class="tag">Situs ini: <a href="https://dugongyete-ui.github.io/dzeck/">dugongyete-ui.github.io/dzeck</a> ·
+Registry publik dan playground di atas sudah hidup dan terverifikasi pada 2026-12-22;
+paket pertama <code>dugongyete-ui/hitung</code> 0.1.0 sudah terbit dan login GitHub nyata berhasil.
+Catatan jujur: persistensi basis data registry di HostKB saat redeploy belum terbukti.</p>
+<pre><code>pkg login-github https://dzeck-registry-iqw13u.hostkb.com
+pkg install dugongyete-ui/hitung "0.1.0" https://dzeck-registry-iqw13u.hostkb.com</code></pre>
 <pre><code>// Website 100% DZECK
 fn handler(request: String) -> String {
     return http_response(200, "text/html", "&lt;h1&gt;Halo dari DZECK&lt;/h1&gt;");
@@ -36,7 +44,7 @@ fn main() {
 <div class="card"><h3>Native &amp; cepat</h3><p>Backend x86-64, assembler, dan linker ELF milik DZECK sendiri. Rantai kompilasi tanpa cc, satu binary, tanpa runtime tambahan.</p></div>
 <div class="card"><h3>Aman</h3><p>Ownership dan borrowing seperti Rust, diagnostik jelas berbahasa Indonesia.</p></div>
 <div class="card"><h3>Universal</h3><p>FFI C, jembatan Python/JavaScript/JVM/.NET, frontend Python/JS/C, target WebAssembly, ARM64, Windows, macOS.</p></div>
-<div class="card"><h3>Web bawaan</h3><p>HTTP terstruktur, JSON, HTTPS, WebSocket, SQLite, framework routing berbasis berkas + SSR + hot reload, registry paket online.</p></div>
+<div class="card"><h3>Web bawaan</h3><p>HTTP terstruktur, JSON, HTTPS, WebSocket, SQLite, framework routing berbasis berkas + SSR + hot reload, <a href="https://dzeck-registry-iqw13u.hostkb.com">registry paket online</a>, dan <a href="https://dzeck-playground-z0lq45.hostkb.com">playground browser</a>.</p></div>
 <div class="card"><h3>Vibe coding</h3><p>Berkas llms.txt membuat AI langsung bisa menulis DZECK yang benar.</p></div>
 <div class="card"><h3>Self-hosting paritas inti</h3><p>Compiler, assembler, linker, stdlib, dan tools ditulis dalam DZECK; rantai tanpa cc/Rust mengompilasi semua contoh resmi dan membangun dirinya lagi identik byte-per-byte. Bibit binary awal terlampir di bootstrap/. Frontend/bindgen/target kini tools DZECK subset teruji (Wasm jalan di Node; ARM64/Windows/macOS terakit, belum jalan di CPU/OS asli). Bootstrap Rust sudah dihapus: seluruh kode proyek 100% DZECK + bibit binary bootstrap/ (Rust adalah bootstrap awal Fase 1-11 yang dibuang sesudah paritas terbukti).</p></div>
 </div>

@@ -4,6 +4,30 @@ Registry paket DZECK v2 + package manager `pkg` v2 + dokumentasi
 otomatis + installer satu perintah. Semuanya kode DZECK di atas
 rantai compiler/assembler/linker DZECK sendiri.
 
+## Registry publik
+
+Sudah hidup dan terverifikasi pada 2026-12-22:
+
+- **Registry:** <https://dzeck-registry-iqw13u.hostkb.com>
+- **Playground:** <https://dzeck-playground-z0lq45.hostkb.com>
+- **Situs resmi:** <https://dugongyete-ui.github.io/dzeck/>
+
+Paket pertama `dugongyete-ui/hitung` versi `0.1.0` sudah terbit
+di registry publik, dan login GitHub nyata sudah berhasil.
+Contoh memakai registry publik:
+
+```sh
+pkg login-github https://dzeck-registry-iqw13u.hostkb.com
+# buka https://github.com/login/device, masukkan kode yang tampil
+pkg search hitung https://dzeck-registry-iqw13u.hostkb.com
+pkg install dugongyete-ui/hitung "0.1.0" https://dzeck-registry-iqw13u.hostkb.com
+```
+
+Catatan jujur: registry publik di-host di HostKB dan
+persistensi basis datanya saat redeploy/restart **belum
+terbukti**; tanpa volume persisten yang terkonfirmasi, paket
+yang terbit bisa hilang saat container dibangun ulang.
+
 ## Pasang DZECK
 
 ```sh
@@ -18,7 +42,7 @@ dzeckc contoh.dzeck -o contoh && ./contoh
 Binary bootstrap Linux x86-64 glibc; hash diverifikasi dari
 `bootstrap/SHA256SUMS`.
 
-## Jalankan registry
+## Jalankan registry sendiri (lokal)
 
 ```sh
 # bangun examples/registry.dzeck dengan rantai DZECK, lalu:
@@ -106,9 +130,14 @@ doc src/lib.dzeck
 
 ## Batas jujur
 
-- Auth akun lokal nama+token saja: **belum OAuth GitHub**, belum
-  verifikasi email, reset token, atau rate-limit. Siapa pun bisa
-  mendaftarkan nama yang belum dipakai.
+- Auth: akun lokal nama+token dan login GitHub OAuth device
+  flow (`pkg login-github`, lihat
+  [OAUTH_GITHUB.md](OAUTH_GITHUB.md); login nyata ke registry
+  publik terverifikasi 2026-12-22). Belum verifikasi email,
+  reset token, atau rate-limit. Siapa pun bisa mendaftarkan
+  nama lokal yang belum dipakai.
+- Persistensi basis data registry publik di HostKB saat
+  redeploy/restart belum terbukti (lihat "Registry publik").
 - Paket lama tanpa namespace masih bisa diterbitkan tanpa token
   (kompatibilitas v1) dan tidak dimiliki siapa pun.
 - Nama modul adalah nama paket saja: dua pemilik dengan nama

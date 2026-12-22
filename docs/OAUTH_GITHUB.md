@@ -22,22 +22,41 @@ secret. Alurnya device flow resmi GitHub:
 Tidak ada scope yang diminta: token GitHub hanya bisa membaca
 profil publik, cukup untuk membuktikan username.
 
-## Yang harus dilakukan dzeck sekali: daftarkan OAuth App
+Registry publik DZECK: <https://dzeck-registry-iqw13u.hostkb.com>
+(playground: <https://dzeck-playground-z0lq45.hostkb.com>,
+situs: <https://dugongyete-ui.github.io/dzeck/>). Ketiganya
+hidup dan terverifikasi pada 2026-12-22; login GitHub nyata ke
+registry publik sudah berhasil dan paket pertama
+`dugongyete-ui/hitung` 0.1.0 sudah terbit. Catatan jujur:
+persistensi basis data registry di HostKB saat redeploy belum
+terbukti.
 
-Alur nyata belum bisa jalan sebelum langkah ini, karena
-client id-nya milik akun GitHub dzeck. Persisnya:
+```sh
+pkg login-github https://dzeck-registry-iqw13u.hostkb.com
+# buka https://github.com/login/device, masukkan kode yang tampil
+pkg install dugongyete-ui/hitung "0.1.0" https://dzeck-registry-iqw13u.hostkb.com
+```
+
+## OAuth App resmi (sudah terdaftar)
+
+OAuth App **DZECK Registry** sudah didaftarkan dzeck pada
+2026-12-22 dengan Device Flow aktif, dan Client ID resminya
+sudah tertanam di `pkg`. Langkah pendaftaran di bawah ini
+disimpan sebagai catatan/referensi bila suatu saat perlu
+mendaftarkan ulang:
 
 1. Login GitHub sebagai **dugongyete-ui**, buka
    <https://github.com/settings/developers>.
 2. Tab **OAuth Apps** → tombol **New OAuth App**.
 3. Isi formulir:
    - **Application name**: `DZECK Registry`
-   - **Homepage URL**: `https://github.com/dugongyete-ui/dzeck`
-     (atau alamat registry publik bila sudah ada)
+   - **Homepage URL**: `https://dugongyete-ui.github.io/dzeck/`
+     (situs resmi; registry publik di
+     `https://dzeck-registry-iqw13u.hostkb.com`)
    - **Application description** (opsional):
      `Login registry paket DZECK dengan akun GitHub`
    - **Authorization callback URL**:
-     `https://github.com/dugongyete-ui/dzeck`
+     `https://dugongyete-ui.github.io/dzeck/`
      Device flow tidak memakai callback, tapi GitHub mewajibkan
      kolom ini terisi URL yang sah; isi sama dengan Homepage.
    - **Enable Device Flow**: **centang**. Ini wajib — tanpa
@@ -51,15 +70,16 @@ client id-nya milik akun GitHub dzeck. Persisnya:
    tidak membutuhkannya, dan secret tidak boleh masuk ke
    `pkg`, env pengguna, atau repo.
 
-Sesudah itu pengguna cukup:
+Pengguna cukup:
 
 ```sh
 # Client ID resmi sudah tertanam di pkg; env ini hanya untuk menimpa
-export DZECK_GITHUB_CLIENT_ID=Ov23li2bhMIXkNUsZrxY
-pkg login-github https://registry.contoh.id
+# export DZECK_GITHUB_CLIENT_ID=<client-id-lain>
+pkg login-github https://dzeck-registry-iqw13u.hostkb.com
 # Buka https://github.com/login/device lalu masukkan kode: XXXX-XXXX
-# OK: login GitHub sebagai dugongyete-ui di https://registry.contoh.id
-pkg publish ./paketku https://registry.contoh.id
+# OK: login GitHub sebagai dugongyete-ui di https://dzeck-registry-iqw13u.hostkb.com
+pkg publish ./paketku https://dzeck-registry-iqw13u.hostkb.com
+pkg install dugongyete-ui/hitung "0.1.0" https://dzeck-registry-iqw13u.hostkb.com
 ```
 
 Namespace paket harus sama dengan username GitHub huruf kecil
@@ -69,7 +89,7 @@ Namespace paket harus sama dengan username GitHub huruf kecil
 
 | Env | Di mana | Bawaan | Keterangan |
 |---|---|---|---|
-| `DZECK_GITHUB_CLIENT_ID` | mesin pengguna `pkg` | — (wajib) | Client ID OAuth App di atas |
+| `DZECK_GITHUB_CLIENT_ID` | mesin pengguna `pkg` | Client ID resmi DZECK Registry (tertanam) | Timpa hanya bila memakai OAuth App lain |
 | `DZECK_GITHUB_OAUTH_BASE` | mesin pengguna `pkg` | `https://github.com` | Basis OAuth; ganti hanya untuk GitHub Enterprise atau mock tes |
 | `DZECK_GITHUB_API_BASE` | server registry | `https://api.github.com` | Basis API untuk verifikasi `GET /user`; ganti hanya untuk GitHub Enterprise atau mock tes |
 
@@ -118,16 +138,19 @@ kecil, publish namespace hasil login `201`, token GitHub
 salah `401`, token berisi CRLF `400`, namespace lokal `409`,
 dan putaran token saat login ulang.
 
-**Belum terbukti**: alur nyata ke `github.com` /
-`api.github.com`, karena belum ada client id OAuth App
-dzeck. Kode memakai endpoint dan bentuk respons resmi
-device flow GitHub, dan jalur HTTPS-nya memakai verifikasi
-sertifikat + nama host yang sama dengan `stdlib::https_get`,
-tetapi klaim "login GitHub nyata bekerja" baru sah sesudah
-dzeck mendaftarkan OAuth App di atas dan satu login nyata
-berhasil. Bila GitHub mengubah bentuk respons atau menolak
-sesuatu, pesan error `pkg`/registry menampilkan status dan
-isi respons GitHub apa adanya untuk didiagnosis.
+**Terbukti nyata (2026-12-22)**: OAuth App DZECK Registry
+terdaftar dengan Device Flow aktif, dan
+`pkg login-github https://dzeck-registry-iqw13u.hostkb.com`
+berhasil login sebagai `dugongyete-ui` lewat
+`https://github.com/login/device`; paket pertama
+`dugongyete-ui/hitung` 0.1.0 terbit di registry publik.
+Jalur HTTPS-nya memakai verifikasi sertifikat + nama host
+yang sama dengan `stdlib::https_get` (termasuk dukungan
+proxy CONNECT dari env). Bila GitHub mengubah bentuk respons
+atau menolak sesuatu, pesan error `pkg`/registry menampilkan
+status dan isi respons GitHub apa adanya untuk didiagnosis.
+Catatan jujur: persistensi basis data registry publik di
+HostKB saat redeploy/restart belum terbukti.
 
 Batas lain: belum ada pencabutan token registry dari sisi
 pengguna (login ulang adalah cara memutarnya), belum
