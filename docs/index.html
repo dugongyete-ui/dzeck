@@ -38,7 +38,7 @@ fn main() {
 <div class="card"><h3>Universal</h3><p>FFI C, jembatan Python/JavaScript/JVM/.NET, frontend Python/JS/C, target WebAssembly, ARM64, Windows, macOS.</p></div>
 <div class="card"><h3>Web bawaan</h3><p>HTTP terstruktur, JSON, HTTPS, WebSocket, SQLite, framework routing berbasis berkas + SSR + hot reload, registry paket online.</p></div>
 <div class="card"><h3>Vibe coding</h3><p>Berkas llms.txt membuat AI langsung bisa menulis DZECK yang benar.</p></div>
-<div class="card"><h3>Self-hosting paritas inti</h3><p>Compiler, assembler, linker, stdlib, dan tools ditulis dalam DZECK; rantai tanpa cc/Rust mengompilasi semua contoh resmi dan membangun dirinya lagi identik byte-per-byte. Bibit binary awal terlampir di bootstrap/. Frontend/bindgen/target kini tools DZECK subset teruji (Wasm jalan di Node; ARM64/Windows/macOS terakit, belum jalan di CPU/OS asli). Bootstrap Rust belum dihapus, jadi proyek belum 100% murni DZECK.</p></div>
+<div class="card"><h3>Self-hosting paritas inti</h3><p>Compiler, assembler, linker, stdlib, dan tools ditulis dalam DZECK; rantai tanpa cc/Rust mengompilasi semua contoh resmi dan membangun dirinya lagi identik byte-per-byte. Bibit binary awal terlampir di bootstrap/. Frontend/bindgen/target kini tools DZECK subset teruji (Wasm jalan di Node; ARM64/Windows/macOS terakit, belum jalan di CPU/OS asli). Bootstrap Rust sudah dihapus: seluruh kode proyek 100% DZECK + bibit binary bootstrap/ (Rust adalah bootstrap awal Fase 1-11 yang dibuang sesudah paritas terbukti).</p></div>
 </div>
 <pre><code>fn main() {
     let basis: i64 = 100;

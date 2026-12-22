@@ -41,7 +41,9 @@ Generasi pertama rantai itu sendiri awalnya dibibit sekali
 dari compiler bootstrap Rust (`target/release/dzeckc`);
 sesudahnya rantai DZECK membangun dirinya lagi dan hasilnya
 identik byte-per-byte (dibuktikan `scripts/paritas-test.sh`
-generasi kedua dan `scripts/bootstrap-test.sh` stage2=stage3).
+generasi kedua dan `scripts/bootstrap-test.sh` gen1=gen2).
+Bootstrap Rust itu sendiri sudah dihapus dari proyek
+(2026-12-22); bibit di sini adalah satu-satunya binary awal.
 Jadi tidak ada kode Rust di dalam ketiga binary ini; Rust
 hanya pernah menjadi tangga pertama.
 

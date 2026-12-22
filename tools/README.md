@@ -4,9 +4,10 @@ Perkakas yang ditulis dalam DZECK sendiri. Kompilasi dengan
 compiler DZECK (stage2), misalnya:
 
 ```sh
-./target/release/dzeckc selfhost/dzeckc.dzeck -o /tmp/stage2
-/tmp/stage2 tools/fmt.dzeck /tmp/fmt.s
-cc /tmp/fmt.s -o /tmp/fmt -lm -lpthread -ldl
+# bootstrap Rust sudah dihapus; pakai bibit bootstrap/ + rantai DZECK
+DZECKC_DZECK=bootstrap/dzeckc-dzeck ASM_DZECK=bootstrap/asm-dzeck \
+LINK_DZECK=bootstrap/link-dzeck \
+sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
 ```
 
 - `fmt.dzeck` — formatter sederhana: indentasi 4 spasi per
@@ -15,8 +16,7 @@ cc /tmp/fmt.s -o /tmp/fmt -lm -lpthread -ldl
   `fmt <berkas.dzeck> [keluaran.dzeck]`; tanpa keluaran, hasil
   ke stdout.
 - `pkg.dzeck` — package manager: `pkg new <nama>` membuat
-  `<nama>/dzeck.toml` + `<nama>/src/main.dzeck` (format sama
-  dengan pkg compiler Rust), `pkg add <nama> <versi>` menambah
+  `<nama>/dzeck.toml` + `<nama>/src/main.dzeck` (format dzeck.toml), `pkg add <nama> <versi>` menambah
   dependensi ke `./dzeck.toml`, `pkg list` mendaftarnya.
   Direktori dibuat lewat builtin `run_command` (`mkdir -p`).
 - `lsp.dzeck` — server LSP stdio dasar: header
@@ -34,6 +34,16 @@ cc /tmp/fmt.s -o /tmp/fmt -lm -lpthread -ldl
 - `frontend.dzeck` — `python|js|c <in> <out.dzeck>` subset.
 - `bindgen.dzeck` — `<header.h> <out.dzeck>` dan
   `--emit-header <in.dzeck> <out.h>`.
-- `pkg.dzeck` juga `publish <dir> <url-registry>` dan
-  `install <nama> <versi> <url-registry>` (registry online;
-  server contoh `examples/registry.dzeck`).
+- `pkg.dzeck` v2 (ala mooncakes.io): `login`, `publish`,
+  `install <pemilik/nama> <syarat> <url>` (resolver MVS
+  transitif + `dzeck.lock` + verifikasi checksum SHA256),
+  `update`, `remove`, `search`, `view`, `tree`, `deprecate`.
+  Server registry `examples/registry.dzeck` (akun/token hash,
+  namespace, semver wajib naik, homepage, docs). Panduan:
+  `docs/EKOSISTEM.md`, tes `scripts/ekosistem-test.sh`.
+- `doc.dzeck` — dokumentasi HTML dari `///` + item `pub`:
+  `doc <dir-paket|berkas.dzeck> [keluaran.html]`.
+- `debug.dzeck` — debugger DZECK: `debug <berkas.dzeck>
+  [--jejak] [--break <baris>]...` kompilasi rantai DZECK,
+  jalankan, laporan exit/panic(101)/sinyal; jejak/breakpoint
+  lewat instrumentasi sumber (bukan ptrace/inspect variabel).

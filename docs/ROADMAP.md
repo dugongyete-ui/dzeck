@@ -4,8 +4,8 @@ Disusun ulang 2026-12-21 mengikuti visi pemilik proyek:
 
 1. **Murni** — inti DZECK (compiler, standard library, tools) pada
    akhirnya 100% ditulis dalam DZECK sendiri melalui self-hosting.
-   Bahasa bootstrap (saat ini Rust) hanyalah tangga sementara dan
-   dibuang setelah self-hosting terbukti.
+   Bahasa bootstrap (Rust pada awalnya) hanyalah tangga sementara
+   dan sudah dibuang pada 2026-12-22 setelah self-hosting terbukti.
 2. **Universal** — DZECK mendukung dan berinteroperasi dengan semua
    bahasa dan teknologi lain dalam
    [Katalog Kompatibilitas](KATALOG_KOMPATIBILITAS.md) (280 entri,
@@ -48,14 +48,14 @@ kompilasi berjalan tanpa `cc` dan tanpa Rust, dibuktikan
 tes negatif, stdlib, tools, generasi kedua identik
 byte-per-byte). Ayam-telur: satu bibit binary awal tetap perlu
 dan terlampir di `bootstrap/` dengan hash serta bangun ulang
-identik; CI memakainya tanpa Rust. Yang **belum**: bootstrap
-Rust di `compiler/` belum dihapus karena masih menyimpan
-fitur CLI yang belum ada di compiler DZECK (frontend
-Python/JS/C, bindgen, target Wasm/ARM/Windows/macOS,
-debugger); builtin inti stdlib masih runtime assembly;
-assembler/linker hanya subset Linux x86-64. Penghapusan Rust
-menunggu pemindahan fitur itu, lalu Tahap 3-5 (backend,
-framework, jangkauan platform) berjalan di atas rantai murni.
+identik; CI memakainya tanpa Rust. Sesudah Tahap 3-5 dan
+pemindahan fitur sisa ke tools DZECK (frontend Python/JS/C,
+bindgen, target Wasm/ARM/Windows/macOS subset, debugger),
+bootstrap Rust (`compiler/`, Cargo) **DIHAPUS** pada
+2026-12-22: seluruh kode proyek kini 100% DZECK + bibit
+binary `bootstrap/`. Yang masih terbatas jujur: builtin inti
+stdlib masih runtime assembly; assembler/linker hanya subset
+Linux x86-64.
 
 ## Catatan kejujuran status
 
@@ -88,5 +88,6 @@ framework, jangkauan platform) berjalan di atas rantai murni.
    di Node; ARM64/Windows/macOS subset terakit clang menjadi
    objek, belum dijalankan di CPU/OS asli; Termux belum
    terbukti di perangkat (docs/TERMUX_ARM64.md); rilis 2.0.0.
-   Penghapusan bootstrap Rust menunggu keputusan sesudah
-   bukti ini; debugger interaktif belum dipindahkan.
+   Bootstrap Rust kemudian DIHAPUS (2026-12-22) sesudah
+   debugger dipindahkan ke `tools/debug.dzeck`; proyek kini
+   100% kode DZECK + bibit binary bootstrap/.

@@ -20,7 +20,7 @@ Compiler: **dzeckc** · CLI: **dzeck** · Berkas sumber: **.dzeck**
 
 DZECK dibangun bertahap menuju dua tujuan: **inti 100% murni**
 (compiler, standard library, dan tools ditulis dalam DZECK sendiri
-melalui self-hosting; Rust saat ini hanya bootstrap sementara) dan
+melalui self-hosting; bootstrap Rust awal sudah dihapus) dan
 **universal** (interoperabilitas dengan semua bahasa dalam
 [Katalog Kompatibilitas](docs/KATALOG_KOMPATIBILITAS.md)).
 Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -56,14 +56,17 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > bibitnya terlampir di [`bootstrap/`](bootstrap/README.md)
 > (Linux x86-64, dibangun rantai DZECK sendiri, hash tercatat,
 > bangun ulang identik byte-per-byte) dan CI memakainya tanpa
-> Rust. Rust di `compiler/` **belum dihapus**: ia tinggal
-> bootstrap awal sekaligus penyimpan fitur CLI yang belum ada
-> di compiler DZECK. Frontend Python/JS/C, bindgen, dan target
-> Wasm/ARM/Windows/macOS kini sudah dipindahkan ke tools DZECK
-> (subset teruji, lihat di bawah); debugger interaktif belum.
-> Jadi bahasa inti sudah
-> paritas dan murni, tetapi proyek **belum 100% murni DZECK**
-> selama `compiler/` Rust masih ada. Batas lain yang jujur:
+> Rust. Bootstrap Rust (`compiler/`, Cargo) sudah **DIHAPUS**
+> pada 2026-12-22 sesudah paritas terbukti di CI dan fitur
+> sisanya dipindahkan ke tools DZECK (frontend Python/JS/C,
+> bindgen, target Wasm/ARM/Windows/macOS subset teruji,
+> debugger `tools/debug.dzeck`). Sejarah jujurnya: proyek ini
+> dimulai dari bootstrap compiler Rust (Fase 1-11, 0.1.0-1.3.0)
+> yang dipakai membangun compiler DZECK sampai paritas, lalu
+> dibuang. Sekarang seluruh kode proyek adalah **100% DZECK**,
+> ditambah satu bibit binary awal di `bootstrap/` (ayam-telur
+> self-hosting: binary hasil rantai DZECK sendiri, hash
+> tercatat, bangun ulang identik byte-per-byte). Batas lain yang jujur:
 > assembler hanya subset assembly keluaran backend DZECK
 > (relokasi PC32/PLT32/GOTPCREL di `.text`); linker hanya satu
 > berkas `.o`, non-PIE Linux x86-64 glibc, DT_NEEDED selalu
@@ -107,19 +110,6 @@ Grammar lengkap: [docs/GRAMMAR.md](docs/GRAMMAR.md).
 
 ```
 DZECK/
-├── compiler/               # crate dzeckc — compiler
-│   ├── src/
-│   │   ├── token.rs        # sistem token + Span
-│   │   ├── lexer.rs        # pemindai karakter -> token
-│   │   ├── ast.rs          # AST + pretty-printer
-│   │   ├── parser.rs       # recursive descent: token -> AST
-│   │   ├── semantic.rs     # semantic analyzer + type checker (Fase 2)
-│   │   ├── ir.rs           # DZECK IR + lowering (Fase 3)
-│   │   ├── codegen.rs      # backend native x86-64 + runtime (Fase 3)
-│   │   ├── diagnostics.rs  # mesin diagnostik gaya rustc
-│   │   ├── lib.rs          # pipeline fase 1-3
-│   │   └── main.rs         # CLI dzeckc
-│   └── tests/              # pengujian integrasi
 ├── selfhost/               # compiler DZECK (dzeckc.dzeck)
 ├── tools/                  # assembler, linker, fmt, pkg, lsp (.dzeck)
 ├── stdlib/                 # standard library kode .dzeck
@@ -127,7 +117,6 @@ DZECK/
 ├── scripts/                # rantai-dzeck.sh, paritas-test.sh, bootstrap-test.sh
 ├── examples/               # contoh program .dzeck
 ├── docs/                   # dokumentasi resmi
-├── Cargo.toml              # workspace bootstrap Rust (akan dihapus)
 ├── CHANGELOG.md
 ├── LICENSE                 # MIT
 └── README.md
@@ -138,8 +127,7 @@ DZECK/
 - Untuk rantai DZECK murni: Linux x86-64 glibc saja. Bibit
   binary di `bootstrap/` menjalankan compiler+assembler+linker
   DZECK; tidak perlu Rust dan tidak perlu `cc`.
-- Untuk bootstrap Rust lama (`compiler/`): Rust stabil
-  (≥ 1.70) + Cargo dan `cc` sebagai linker libc-nya.
+- Tidak perlu Rust/Cargo: bootstrap Rust sudah dihapus.
 
 ## Build dan pengujian
 
@@ -152,9 +140,8 @@ DZECKC_DZECK=bootstrap/dzeckc-dzeck ASM_DZECK=bootstrap/asm-dzeck \
 LINK_DZECK=bootstrap/link-dzeck \
 sh scripts/rantai-dzeck.sh examples/hello.dzeck hello && ./hello
 
-# bootstrap Rust lama (masih ada, akan dihapus)
-cargo build --release
-cargo test
+# bukti self-hosting gen1=gen2 dari bibit bootstrap/
+sh scripts/bootstrap-test.sh
 ```
 
 ## Penggunaan dzeckc

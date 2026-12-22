@@ -4,6 +4,20 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — 2026-12-22
+
+### Dihapus
+
+- Bootstrap Rust (`compiler/`, `Cargo.toml`, `Cargo.lock`)
+  DIHAPUS sesudah paritas self-hosting terbukti di CI dan
+  fitur sisanya dipindahkan ke tools DZECK (frontend,
+  bindgen, target, debugger). Proyek kini 100% kode DZECK
+  ditambah bibit binary awal di `bootstrap/`. Sejarah:
+  Rust adalah bootstrap awal Fase 1-11 (0.1.0-1.3.0) yang
+  membangun compiler DZECK sampai paritas, lalu dibuang.
+  Semua tes (paritas/backend/backend2/kerangka/registry/
+  target/ekosistem) hijau tanpa Rust/Cargo.
+
 ## [2.0.0] — 2026-12-22
 
 ### Ditambahkan
@@ -30,8 +44,8 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
 ### Batas yang diketahui
 
-- `compiler/` Rust belum dihapus (keputusan sesudah bukti
-  2.0.0); proyek belum 100% murni selama Rust masih ada.
+- Saat 2.0.0 dirilis `compiler/` Rust belum dihapus;
+  penghapusan menyusul sesudah bukti itu (lihat entri di atas).
 - Bibit bootstrap hanya Linux x86-64 glibc; ARM64/Termux
   belum terbukti di perangkat.
 - Registry tanpa auth/tanda tangan; versi persis saja.

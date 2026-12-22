@@ -3,12 +3,10 @@
 # mengompilasi semua contoh resmi, website, tes negatif, stdlib,
 # tools, dan membangun dirinya lagi (generasi kedua).
 #
-# Ayam-telur bootstrap, jujur: rantai DZECK butuh satu bibit awal.
-#   PARITAS_AWAL=rust      bibit dari binary dzeckc Rust yang sudah ada
-#                          (dipakai SEKALI di awal, sesudah itu murni DZECK)
-#   PARITAS_AWAL=bootstrap bibit dari binary terlampir di bootstrap/
-#   PARITAS_AWAL=auto      rust bila target/release/dzeckc ada,
-#                          selain itu bootstrap/ (bawaan)
+# Ayam-telur bootstrap, jujur: rantai DZECK butuh satu bibit awal,
+# yaitu binary terlampir di bootstrap/ (PARITAS_AWAL=bootstrap,
+# juga bawaan auto). Bootstrap Rust sudah DIHAPUS dari proyek;
+# tidak ada jalur Rust lagi.
 # Sesudah bibit, TIDAK ada cc dan TIDAK ada Rust yang dipakai:
 # semua kompilasi lewat scripts/rantai-dzeck.sh
 # (dzeckc-dzeck -> asm-dzeck -> link-dzeck).
@@ -42,9 +40,7 @@ mkdir -p "$GEN1" "$GEN2" "$TMP/run" "$TMP/neg"
 # --- 1. Bibit awal ---------------------------------------------------
 AWAL="${PARITAS_AWAL:-auto}"
 if [ "$AWAL" = "auto" ]; then
-    if [ -x "./target/release/dzeckc" ]; then
-        AWAL="rust"
-    elif [ -x "./bootstrap/dzeckc-dzeck" ]; then
+    if [ -x "./bootstrap/dzeckc-dzeck" ]; then
         AWAL="bootstrap"
     else
         AWAL="tidak-ada"
@@ -52,13 +48,6 @@ if [ "$AWAL" = "auto" ]; then
 fi
 
 case "$AWAL" in
-    rust)
-        echo "Bibit awal: binary dzeckc Rust (./target/release/dzeckc), dipakai sekali"
-        ./target/release/dzeckc selfhost/dzeckc.dzeck -o "$GEN1/dzeckc-dzeck" >"$TMP/bibit.log" 2>&1 &&
-        ./target/release/dzeckc tools/asm.dzeck -o "$GEN1/asm-dzeck" >>"$TMP/bibit.log" 2>&1 &&
-        ./target/release/dzeckc tools/link.dzeck -o "$GEN1/link-dzeck" >>"$TMP/bibit.log" 2>&1
-        catat "bibit awal dari Rust: dzeckc-dzeck+asm+link terbangun" $?
-        ;;
     bootstrap)
         echo "Bibit awal: binary terlampir di bootstrap/ (tanpa Rust, tanpa cc)"
         if [ -f bootstrap/SHA256SUMS ]; then
@@ -70,7 +59,7 @@ case "$AWAL" in
         catat "bibit awal dari bootstrap/: dzeckc-dzeck+asm+link tersalin" $?
         ;;
     *)
-        echo "GAGAL: tidak ada bibit awal (target/release/dzeckc maupun bootstrap/)" >&2
+        echo "GAGAL: tidak ada bibit awal di bootstrap/" >&2
         catat "bibit awal tersedia" 1
         echo "RINGKASAN PARITAS: $LULUS/$TOTAL lulus"
         exit 1

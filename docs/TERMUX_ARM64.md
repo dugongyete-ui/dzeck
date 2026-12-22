@@ -20,20 +20,17 @@ internet untuk paket.
 
 ```bash
 pkg update
-pkg install git rust clang binutils sqlite
+pkg install git clang binutils sqlite
 git clone https://github.com/dugongyete-ui/dzeck.git
 cd dzeck
 ```
 
-1. Bangun bootstrap Rust sekali (hanya sebagai tangga awal):
-
-   ```bash
-   cargo build --release
-   ```
-
-   Catatan: backend Rust menargetkan Linux x86-64. Di ARM64
-   langkah ini hanya membuktikan compiler Rust-nya terakit;
-   executable hasil codegen x86-64 tidak jalan di ARM64.
+1. Bootstrap Rust sudah dihapus dari proyek (2026-12-22);
+   tidak ada lagi langkah cargo. Rantai DZECK saat ini
+   menargetkan Linux x86-64, jadi di ARM64 belum ada bibit
+   binary yang jalan; jalur yang terbukti adalah menghasilkan
+   assembly AArch64 subset di mesin x86-64 lalu merakitnya
+   di Termux (langkah 2).
 
 2. Hasilkan assembly AArch64 dari program DZECK subset dengan
    alat target (dibangun di x86-64 atau di Termux bila rantai
