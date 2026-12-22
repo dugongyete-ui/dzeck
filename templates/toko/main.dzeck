@@ -1,0 +1,296 @@
+// Template TOKO DZECK — daftar produk + keranjang belanja
+// sederhana (cookie) + API JSON, siap disalin dan diisi
+// produk Anda sendiri. Produk disimpan di kode (fungsi
+// produk()); keranjang disimpan di cookie browser pengunjung
+// berbentuk "id:jumlah,id:jumlah". Belum ada pembayaran —
+// untuk toko sungguhan lihat examples/toko/ (SQLite, stok,
+// pesanan) dan examples/situs_lengkap/.
+//
+// Rute:
+//   GET  /                  daftar produk + tombol tambah
+//   POST /keranjang         form id -> tambah, alih ke /keranjang
+//   GET  /keranjang         isi keranjang + total + kosongkan
+//   POST /keranjang/kosong  hapus keranjang, alih ke /
+//   GET  /api/produk        daftar produk sebagai JSON
+//
+// Bangun & jalankan (dari akar repo DZECK, lihat README.md):
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   DZECK_STDLIB=$PWD/stdlib \
+//       sh scripts/rantai-dzeck.sh templates/toko/main.dzeck toko
+//   ./toko 8080         # buka http://127.0.0.1:8080/
+//
+// Yang diubah: daftar produk di fungsi produk(). id harus
+// unik dan tidak berubah-ubah (cookie keranjang menyimpannya).
+
+use stdlib::kerangka;
+
+struct Produk {
+    id: i64,
+    nama: String,
+    harga: i64,
+    deskripsi: String
+}
+
+// === PRODUK ANDA DI SINI ======================================
+// Tambah produk = tambah satu blok Produk { ... }.
+// harga dalam rupiah penuh, tanpa titik/koma: 15000 = Rp15.000.
+fn produk() -> Vec<Produk> {
+    return [
+        Produk { id: 1, nama: "Kopi Tubruk", harga: 15000,
+            deskripsi: "Kopi robusta, disangrai gelap." },
+        Produk { id: 2, nama: "Teh Manis", harga: 8000,
+            deskripsi: "Teh melati manis, disajikan dingin." },
+        Produk { id: 3, nama: "Kaos DZECK", harga: 99000,
+            deskripsi: "Kaos hitam logo DZECK, katun combed." }
+    ];
+}
+// ==============================================================
+
+// 15000 -> "Rp15.000" (titik tiap tiga digit).
+fn rupiah(nilai: i64) -> String {
+    let angka: String = to_string(nilai);
+    let cs: Vec<char> = chars(angka.clone());
+    let mut hasil: String = "Rp";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let sisa: i64 = jumlah_digit(&angka) - to_i64(i);
+        if i > 0 && sisa % 3 == 0 {
+            hasil.push_str(".");
+        }
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn jumlah_digit(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn to_i64(u: usize) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < u {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn halaman(judul: String, isi: String) -> String {
+    let body: String = "<!doctype html><html lang=\"id\">"
+        + "<head><meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>" + kerangka::escape_html(judul) + "</title>"
+        + "<style>body{font-family:sans-serif;max-width:42rem;"
+        + "margin:2rem auto;padding:0 1rem;line-height:1.5}"
+        + "nav a{margin-right:1rem}.harga{font-weight:bold}</style>"
+        + "</head><body>"
+        + "<nav><a href=\"/\">Toko Saya</a>"
+        + "<a href=\"/keranjang\">Keranjang</a></nav>"
+        + "<main>" + isi + "</main>"
+        + "<footer><p>Dibuat dengan DZECK.</p></footer>"
+        + "</body></html>";
+    return kerangka::html(200, body);
+}
+
+// GET / — daftar produk; tiap produk satu form POST berisi
+// id tersembunyi + token CSRF.
+fn beranda(ctx: kerangka::Konteks) -> String {
+    let token: String = kerangka::csrf_token(&ctx);
+    let daftar: Vec<Produk> = produk();
+    let mut isi: String = "<h1>Toko Saya</h1>";
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        isi.push_str("<article><h2>"
+            + kerangka::escape_html(daftar[i].nama.clone())
+            + "</h2><p class=\"harga\">"
+            + rupiah(daftar[i].harga) + "</p><p>"
+            + kerangka::escape_html(daftar[i].deskripsi.clone())
+            + "</p><form method=\"post\" action=\"/keranjang\">"
+            + kerangka::csrf_field(token.clone())
+            + "<input type=\"hidden\" name=\"id\" value=\""
+            + to_string(daftar[i].id) + "\">"
+            + "<button type=\"submit\">Tambah ke keranjang</button>"
+            + "</form></article>");
+        i = i + 1;
+    }
+    return halaman("Toko Saya", isi);
+}
+
+// Cookie keranjang "1:2,3:1" -> daftar pasangan "id:jumlah".
+fn pasangan_keranjang(ctx: &kerangka::Konteks) -> Vec<String> {
+    let mentah: String = kerangka::cookie(ctx, "keranjang");
+    let mut hasil: Vec<String> = Vec::new();
+    if mentah.clone() == "" {
+        return hasil;
+    }
+    let bagian: Vec<String> = split(mentah, ",");
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        if trim(bagian[i].clone()) != "" {
+            hasil.push(trim(bagian[i].clone()));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn cari_produk(id: i64) -> i64 {
+    // Indeks di produk(), atau -1 bila tidak ada.
+    let daftar: Vec<Produk> = produk();
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if daftar[i].id == id {
+            return to_i64(i);
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// POST /keranjang — tambah satu produk ke cookie, lalu
+// alihkan (302) ke halaman keranjang.
+fn tambah(ctx: kerangka::Konteks) -> String {
+    let id: i64 = parse_i64(kerangka::form(&ctx, "id"))
+        .unwrap_or(0);
+    if cari_produk(id) < 0 {
+        return kerangka::html(404,
+            "<h1>404</h1><p>Produk tidak ditemukan.</p>"
+            + "<p><a href=\"/\">Kembali</a></p>");
+    }
+    let lama: Vec<String> = pasangan_keranjang(&ctx);
+    let mut baru: Vec<String> = Vec::new();
+    let mut ketemu: bool = false;
+    let mut i: usize = 0;
+    while i < lama.len() {
+        let bagian: Vec<String> = split(lama[i].clone(), ":");
+        if bagian.len() >= 2
+                && parse_i64(bagian[0].clone()).unwrap_or(0) == id {
+            let jumlah: i64 =
+                parse_i64(bagian[1].clone()).unwrap_or(0) + 1;
+            baru.push(to_string(id) + ":" + to_string(jumlah));
+            ketemu = true;
+        } else {
+            baru.push(lama[i].clone());
+        }
+        i = i + 1;
+    }
+    if !ketemu {
+        baru.push(to_string(id) + ":1");
+    }
+    let mut respons: String = kerangka::alih("/keranjang");
+    respons = kerangka::tambah_header(respons,
+        "Set-Cookie: keranjang=" + join(baru, ",")
+        + "; Path=/; SameSite=Lax; HttpOnly");
+    return respons;
+}
+
+// GET /keranjang — rincian + total dari cookie.
+fn keranjang(ctx: kerangka::Konteks) -> String {
+    let token: String = kerangka::csrf_token(&ctx);
+    let daftar: Vec<Produk> = produk();
+    let pasangan: Vec<String> = pasangan_keranjang(&ctx);
+    let mut isi: String = "<h1>Keranjang</h1>";
+    let mut total: i64 = 0;
+    let mut ada: bool = false;
+    let mut i: usize = 0;
+    while i < pasangan.len() {
+        let bagian: Vec<String> = split(pasangan[i].clone(), ":");
+        if bagian.len() >= 2 {
+            let id: i64 = parse_i64(bagian[0].clone()).unwrap_or(0);
+            let jumlah: i64 =
+                parse_i64(bagian[1].clone()).unwrap_or(0);
+            let indeks: i64 = cari_produk(id);
+            if indeks >= 0 && jumlah > 0 {
+                total = total + daftar[indeks].harga * jumlah;
+                ada = true;
+                isi.push_str("<p>"
+                    + kerangka::escape_html(
+                        daftar[indeks].nama.clone())
+                    + " x " + to_string(jumlah) + " = "
+                    + rupiah(daftar[indeks].harga * jumlah)
+                    + "</p>");
+            }
+        }
+        i = i + 1;
+    }
+    if !ada {
+        isi.push_str("<p>Keranjang kosong.</p>"
+            + "<p><a href=\"/\">Lihat produk</a></p>");
+    } else {
+        isi.push_str("<p><strong>Total: " + rupiah(total)
+            + "</strong></p>"
+            + "<form method=\"post\" action=\"/keranjang/kosong\">"
+            + kerangka::csrf_field(token)
+            + "<button type=\"submit\">Kosongkan keranjang</button>"
+            + "</form>"
+            + "<p><a href=\"/\">Belanja lagi</a></p>");
+    }
+    return halaman("Keranjang", isi);
+}
+
+// POST /keranjang/kosong — hapus cookie keranjang.
+fn kosongkan(ctx: kerangka::Konteks) -> String {
+    let mut respons: String = kerangka::alih("/");
+    respons = kerangka::tambah_header(respons,
+        "Set-Cookie: keranjang=; Path=/; Max-Age=0; "
+        + "SameSite=Lax; HttpOnly");
+    return respons;
+}
+
+// GET /api/produk — daftar produk sebagai JSON.
+fn api_produk(ctx: kerangka::Konteks) -> String {
+    let daftar: Vec<Produk> = produk();
+    let mut hasil: String = "[";
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if i > 0 {
+            hasil.push_str(",");
+        }
+        hasil.push_str("{\"id\":" + to_string(daftar[i].id)
+            + ",\"nama\":\""
+            + json_escape(daftar[i].nama.clone())
+            + "\",\"harga\":" + to_string(daftar[i].harga) + "}");
+        i = i + 1;
+    }
+    hasil.push_str("]");
+    return kerangka::json(200, hasil);
+}
+
+fn handler(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.pakai_csrf();
+    app.pakai_header_keamanan();
+    app.get("/", beranda);
+    app.post("/keranjang", tambah);
+    app.get("/keranjang", keranjang);
+    app.post("/keranjang/kosong", kosongkan);
+    app.get("/api/produk", api_produk);
+    return app.tangani(request);
+}
+
+fn main() {
+    // Port: argumen pertama, else env PORT, else 8080.
+    let mut port: i64 = 8080;
+    let port_env: Option<String> = env_var("PORT");
+    if port_env.is_some() {
+        port = parse_i64(port_env.unwrap_or("")).unwrap_or(8080);
+    }
+    let argumen: Vec<String> = args();
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(port);
+    }
+    println("Toko DZECK di http://127.0.0.1:"
+        + to_string(port) + "/ (Ctrl+C untuk berhenti)");
+    http_serve(port, handler);
+}

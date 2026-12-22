@@ -2,6 +2,11 @@
 
 ## Status jujur
 
+> Pembaruan 2.2.0: paket Termux aarch64 nyata berisi
+> program subset ARM64 (halo/website/ular/interpreter)
+> sudah ada — lihat [TERMUX.md](TERMUX.md). Dokumen ini
+> membahas compiler penuh ARM64 yang masih belum ada.
+
 - Bibit binary rantai DZECK yang terlampir di `bootstrap/` hanya
   **Linux x86-64 glibc**. Binary itu tidak jalan di Android/ARM64.
 - Di mesin pengembangan x86-64, assembly AArch64 hasil

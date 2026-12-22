@@ -1,0 +1,405 @@
+// Template GAME ULAR DZECK — game terminal (TUI) di atas
+// stdlib::tui, siap disalin dan diubah jadi game Anda.
+// Logika permainan (struct Ular) terpisah dari gambar/input,
+// jadi gampang diuji tanpa terminal.
+//
+//   ./game-ular            main: panah/WASD bergerak, q keluar
+//   ./game-ular --demo     demo otomatis (tanpa terminal)
+//   ./game-ular --uji      uji logika, exit non-nol bila gagal
+//   ./game-ular --bantuan  bantuan
+//
+// Bangun (dari akar repo DZECK, lihat README.md):
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   DZECK_STDLIB=$PWD/stdlib \
+//       sh scripts/rantai-dzeck.sh templates/game-ular/main.dzeck game-ular
+//
+// Aturan: makan "*" skor +10 dan badan +1; tabrak dinding
+// atau badan sendiri = mati; berbalik arah ditolak.
+// Yang diubah: kecepatan (150 ms di main_interaktif),
+// skor per makanan (10 di melangkah), ukuran papan, warna
+// di gambar(). Versi contoh lengkap: examples/ular.dzeck.
+
+use stdlib::tui;
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+// --- Logika murni (tidak mencetak, tidak baca terminal) -------
+
+struct Ular {
+    lebar: i64,
+    tinggi: i64,
+    // badan_x/badan_y sejajar: indeks 0 ekor, terakhir kepala.
+    badan_x: Vec<i64>,
+    badan_y: Vec<i64>,
+    arah_x: i64,
+    arah_y: i64,
+    makanan_x: i64,
+    makanan_y: i64,
+    skor: i64,
+    hidup: bool,
+    langkah: i64,
+    benih: i64
+}
+
+fn ular_baru(lebar: i64, tinggi: i64, benih: i64) -> Ular {
+    let mut w: i64 = lebar;
+    let mut h: i64 = tinggi;
+    if w < 4 { w = 4; }
+    if h < 3 { h = 3; }
+    let kepala_x: i64 = w / 2;
+    let kepala_y: i64 = h / 2;
+    let mut u: Ular = Ular {
+        lebar: w, tinggi: h,
+        badan_x: [kepala_x - 2, kepala_x - 1, kepala_x],
+        badan_y: [kepala_y, kepala_y, kepala_y],
+        arah_x: 1, arah_y: 0,
+        makanan_x: 0 - 1, makanan_y: 0 - 1,
+        skor: 0, hidup: true, langkah: 0, benih: benih
+    };
+    u.taruh_makanan();
+    return u;
+}
+
+impl Ular {
+    fn panjang(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.badan_x.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn kepala_x(&self) -> i64 {
+        return self.badan_x[self.panjang() - 1];
+    }
+
+    fn kepala_y(&self) -> i64 {
+        return self.badan_y[self.panjang() - 1];
+    }
+
+    fn di_badan(&self, x: i64, y: i64) -> bool {
+        let mut i: i64 = 0;
+        while i < self.panjang() {
+            if self.badan_x[i] == x && self.badan_y[i] == y {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // Acak sederhana (LCG); benih sama = urutan sama, jadi
+    // --demo dan --uji selalu menghasilkan hasil yang sama.
+    fn acak(&mut self) -> i64 {
+        let mut s: i64 = self.benih % 2147483648;
+        if s < 0 { s = s + 2147483648; }
+        s = (s * 1103515245 + 12345) % 2147483648;
+        self.benih = s;
+        return s;
+    }
+
+    // Makanan di sel kosong acak; papan penuh -> (-1, -1).
+    fn taruh_makanan(&mut self) {
+        let mut coba: i64 = 0;
+        while coba < 100 {
+            let x: i64 = self.acak() % self.lebar;
+            let y: i64 = self.acak() % self.tinggi;
+            if !self.di_badan(x, y) {
+                self.makanan_x = x;
+                self.makanan_y = y;
+                return;
+            }
+            coba = coba + 1;
+        }
+        let mut y: i64 = 0;
+        while y < self.tinggi {
+            let mut x: i64 = 0;
+            while x < self.lebar {
+                if !self.di_badan(x, y) {
+                    self.makanan_x = x;
+                    self.makanan_y = y;
+                    return;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        self.makanan_x = 0 - 1;
+        self.makanan_y = 0 - 1;
+    }
+
+    // Belok; berbalik arah persis ditolak.
+    fn belok(&mut self, dx: i64, dy: i64) -> bool {
+        if self.panjang() > 1
+            && dx == 0 - self.arah_x
+            && dy == 0 - self.arah_y {
+            return false;
+        }
+        self.arah_x = dx;
+        self.arah_y = dy;
+        return true;
+    }
+
+    // Satu langkah. Tabrakan = mati, kepala tidak bergerak.
+    fn melangkah(&mut self) -> bool {
+        if !self.hidup {
+            return false;
+        }
+        self.langkah = self.langkah + 1;
+        let nx: i64 = self.kepala_x() + self.arah_x;
+        let ny: i64 = self.kepala_y() + self.arah_y;
+        if nx < 0 || nx >= self.lebar
+            || ny < 0 || ny >= self.tinggi {
+            self.hidup = false;
+            return false;
+        }
+        let makan: bool = nx == self.makanan_x
+            && ny == self.makanan_y;
+        // Sel ekor kosong pada langkah yang sama bila tidak
+        // makan, jadi mengejar ekor sendiri itu sah.
+        let mut mulai: i64 = 0;
+        if !makan { mulai = 1; }
+        let mut i: i64 = mulai;
+        while i < self.panjang() {
+            if self.badan_x[i] == nx && self.badan_y[i] == ny {
+                self.hidup = false;
+                return false;
+            }
+            i = i + 1;
+        }
+        self.badan_x.push(nx);
+        self.badan_y.push(ny);
+        if makan {
+            self.skor = self.skor + 10;
+            self.taruh_makanan();
+        } else {
+            let mut j: i64 = 0;
+            while j + 1 < self.panjang() {
+                self.badan_x[j] = self.badan_x[j + 1];
+                self.badan_y[j] = self.badan_y[j + 1];
+                j = j + 1;
+            }
+            self.badan_x.pop();
+            self.badan_y.pop();
+        }
+        return true;
+    }
+}
+
+// --- Gambar ke layar terminal ----------------------------------
+// Baris skor, kotak dinding, '@' kepala, 'o' badan, '*'
+// makanan. Ukuran layar = (lebar+2) x (tinggi+3).
+fn gambar(u: &Ular, layar: &mut tui::Layar) {
+    layar.bersihkan();
+    let mut status: String = "Skor: " + to_string(u.skor)
+        + "  Panjang: " + to_string(u.panjang());
+    if !u.hidup {
+        status = status + "  MATI";
+        if layar.lebar < 27 {
+            status = "Skor: " + to_string(u.skor) + "  MATI";
+        }
+    }
+    layar.taruh_warna(0, 0, status, "1");
+    layar.kotak(0, 1, u.lebar + 2, u.tinggi + 2);
+    if u.makanan_x >= 0 {
+        layar.taruh_warna(u.makanan_x + 1, u.makanan_y + 2,
+            "*", "1;31");
+    }
+    let mut i: i64 = 0;
+    while i < u.panjang() {
+        if i == u.panjang() - 1 {
+            layar.taruh_warna(u.badan_x[i] + 1,
+                u.badan_y[i] + 2, "@", "1;32");
+        } else {
+            layar.taruh_warna(u.badan_x[i] + 1,
+                u.badan_y[i] + 2, "o", "32");
+        }
+        i = i + 1;
+    }
+}
+
+fn bingkai_teks(u: &Ular) -> String {
+    let mut layar: tui::Layar =
+        tui::layar_baru(u.lebar + 2, u.tinggi + 3);
+    gambar(u, &mut layar);
+    return layar.teks();
+}
+
+// --- Mode demo: jalan sendiri, hasil selalu sama ---------------
+fn demo() {
+    let mut u: Ular = ular_baru(20, 8, 42);
+    // Makanan ditaruh sejalur kepala: termakan di langkah ke-3.
+    u.makanan_x = u.kepala_x() + 3;
+    u.makanan_y = u.kepala_y();
+    println("=== awal ===");
+    println(bingkai_teks(&u));
+    let mut i: i64 = 0;
+    while i < 3 {
+        u.melangkah();
+        i = i + 1;
+    }
+    println("=== sesudah makan ===");
+    println(bingkai_teks(&u));
+    u.belok(0, 0 - 1);
+    while u.hidup {
+        u.melangkah();
+    }
+    println("=== tabrak dinding ===");
+    println(bingkai_teks(&u));
+    println("demo: skor=" + to_string(u.skor)
+        + " panjang=" + to_string(u.panjang())
+        + " langkah=" + to_string(u.langkah)
+        + " hidup=" + to_string(u.hidup));
+}
+
+// --- Mode uji logika --------------------------------------------
+fn catat_uji(nama: String, ok: bool, gagal: &mut i64) {
+    println("uji." + nama + "=" + to_string(ok));
+    if !ok {
+        *gagal = *gagal + 1;
+    }
+}
+
+fn uji() {
+    let mut gagal: i64 = 0;
+
+    let mut a: Ular = ular_baru(10, 6, 7);
+    a.makanan_x = 0;
+    a.makanan_y = 0;
+    catat_uji("gerak", a.melangkah()
+        && a.kepala_x() == 6 && a.kepala_y() == 3
+        && a.panjang() == 3 && a.skor == 0, &mut gagal);
+
+    let mut b: Ular = ular_baru(10, 6, 7);
+    b.makanan_x = b.kepala_x() + 1;
+    b.makanan_y = b.kepala_y();
+    b.melangkah();
+    catat_uji("makan", b.skor == 10 && b.panjang() == 4
+        && !b.di_badan(b.makanan_x, b.makanan_y), &mut gagal);
+
+    let mut c: Ular = ular_baru(10, 6, 7);
+    catat_uji("belok", !c.belok(0 - 1, 0)
+        && c.belok(0, 0 - 1) && !c.belok(0, 1), &mut gagal);
+
+    let mut d: Ular = ular_baru(6, 4, 7);
+    d.makanan_x = 0;
+    d.makanan_y = 0;
+    while d.hidup {
+        d.melangkah();
+    }
+    catat_uji("tabrak-dinding", !d.hidup
+        && d.kepala_x() == d.lebar - 1, &mut gagal);
+
+    println("uji.gagal=" + to_string(gagal));
+    if gagal > 0 {
+        exit(1);
+    }
+}
+
+// --- Mode interaktif ---------------------------------------------
+fn main_interaktif() {
+    if !tui::stdin_tty() || !tui::stdout_tty() {
+        let pesan: String =
+            "game-ular: mode interaktif perlu terminal; "
+            + "coba './game-ular --demo'\n";
+        write(2, pesan.clone(), pesan.len());
+        exit(2);
+    }
+    let ukuran: tui::Ukuran = tui::ukuran_terminal();
+    let mut lebar: i64 = ukuran.lebar - 2;
+    let mut tinggi: i64 = ukuran.tinggi - 4;
+    if lebar > 40 { lebar = 40; }
+    if tinggi > 20 { tinggi = 20; }
+    if lebar < 18 || tinggi < 6 {
+        let pesan: String =
+            "game-ular: terminal terlalu kecil (perlu 20x10)\n";
+        write(2, pesan.clone(), pesan.len());
+        exit(2);
+    }
+    let mut mentah: tui::ModeMentah = tui::mode_mentah_mulai();
+    if !mentah.aktif {
+        let pesan: String =
+            "game-ular: tidak bisa mode mentah terminal\n";
+        write(2, pesan.clone(), pesan.len());
+        exit(2);
+    }
+    let mut u: Ular = ular_baru(lebar, tinggi, time_ms());
+    let mut layar: tui::Layar =
+        tui::layar_baru(lebar + 2, tinggi + 4);
+    tui::mulai();
+    gambar(&u, &mut layar);
+    layar.taruh(0, tinggi + 3, "panah/WASD bergerak, q keluar");
+    layar.tampilkan();
+    // Satu langkah tiap 150 ms; kecilkan = ular lebih cepat.
+    let mut terakhir: i64 = time_ms();
+    let mut keluar: bool = false;
+    while !keluar {
+        let tombol: i64 = tui::baca_tombol();
+        if tombol == tui::tombol_keluar() {
+            keluar = true;
+        } else if tombol == tui::tombol_atas() {
+            u.belok(0, 0 - 1);
+        } else if tombol == tui::tombol_bawah() {
+            u.belok(0, 1);
+        } else if tombol == tui::tombol_kiri() {
+            u.belok(0 - 1, 0);
+        } else if tombol == tui::tombol_kanan() {
+            u.belok(1, 0);
+        }
+        if u.hidup && time_ms() - terakhir >= 150 {
+            terakhir = time_ms();
+            u.melangkah();
+            gambar(&u, &mut layar);
+            if u.hidup {
+                layar.taruh(0, tinggi + 3,
+                    "panah/WASD bergerak, q keluar");
+            } else {
+                layar.taruh_warna(0, tinggi + 3,
+                    "Permainan selesai. Tekan q.", "1;31");
+            }
+            layar.tampilkan();
+        }
+    }
+    tui::selesai();
+    mentah.pulihkan();
+    println("Skor akhir: " + to_string(u.skor)
+        + " (panjang " + to_string(u.panjang())
+        + ", " + to_string(u.langkah) + " langkah)");
+}
+
+fn bantuan() {
+    println("Penggunaan: game-ular [--demo|--uji|--bantuan]");
+    println("  (tanpa argumen)  main di terminal, q keluar");
+    println("  --demo           demo otomatis tanpa terminal");
+    println("  --uji            uji logika permainan");
+    println("  --bantuan        bantuan ini");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() < 2 {
+        main_interaktif();
+        return;
+    }
+    let mode: String = argumen[1].clone();
+    if mode == "--demo" {
+        demo();
+    } else if mode == "--uji" {
+        uji();
+    } else if mode == "--bantuan" || mode == "--help"
+        || mode == "-h" {
+        bantuan();
+    } else {
+        let pesan: String =
+            "game-ular: argumen tidak dikenal: " + mode + "\n";
+        write(2, pesan.clone(), pesan.len());
+        bantuan();
+        exit(2);
+    }
+}

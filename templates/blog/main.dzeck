@@ -1,0 +1,165 @@
+// Template BLOG DZECK — daftar artikel + halaman detail
+// per artikel + API JSON, siap disalin dan diisi tulisan
+// Anda sendiri. Artikel disimpan di kode (fungsi artikel())
+// supaya template ini jalan tanpa database; untuk blog
+// sungguhan pindahkan ke SQLite (lihat examples/situs_lengkap/).
+//
+// Rute:
+//   GET /                  daftar artikel
+//   GET /artikel/[slug]    isi satu artikel (404 bila tak ada)
+//   GET /api/artikel       daftar artikel sebagai JSON
+//
+// Bangun & jalankan (dari akar repo DZECK, lihat README.md):
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   DZECK_STDLIB=$PWD/stdlib \
+//       sh scripts/rantai-dzeck.sh templates/blog/main.dzeck blog
+//   ./blog 8080         # buka http://127.0.0.1:8080/
+//
+// Yang diubah: tambah/ubah artikel di fungsi artikel().
+// slug adalah alamat artikel: /artikel/<slug>, huruf kecil
+// dan tanda hubung saja, jangan ada spasi.
+
+use stdlib::kerangka;
+
+struct Artikel {
+    slug: String,
+    judul: String,
+    tanggal: String,
+    ringkasan: String,
+    isi: String
+}
+
+// === TULISAN ANDA DI SINI =====================================
+// Tambah artikel = tambah satu blok Artikel { ... } di daftar
+// ini. Urutan tampil = urutan di daftar (terbaru di atas).
+fn artikel() -> Vec<Artikel> {
+    return [
+        Artikel {
+            slug: "halo-dunia",
+            judul: "Halo, Dunia!",
+            tanggal: "2026-12-22",
+            ringkasan: "Artikel pertama di blog DZECK saya.",
+            isi: "Ini artikel pertama saya. Blog ini ditulis "
+                + "dalam DZECK dan dikompilasi menjadi satu "
+                + "executable, tanpa framework luar."
+        },
+        Artikel {
+            slug: "kenapa-dzeck",
+            judul: "Kenapa Saya Pakai DZECK",
+            tanggal: "2026-12-21",
+            ringkasan: "Satu bahasa untuk website, API, dan game.",
+            isi: "Dengan DZECK saya bisa membuat website, API, "
+                + "sampai game terminal dari bahasa yang sama. "
+                + "Template ini buktinya: daftar artikel, "
+                + "halaman detail, dan API JSON dalam satu berkas."
+        }
+    ];
+}
+// ==============================================================
+
+fn halaman(judul: String, isi: String) -> String {
+    let body: String = "<!doctype html><html lang=\"id\">"
+        + "<head><meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>" + kerangka::escape_html(judul) + "</title>"
+        + "<style>body{font-family:sans-serif;max-width:42rem;"
+        + "margin:2rem auto;padding:0 1rem;line-height:1.5}"
+        + ".tanggal{color:#666}</style></head><body>"
+        + "<nav><a href=\"/\">Blog Saya</a></nav>"
+        + "<main>" + isi + "</main>"
+        + "<footer><p>Dibuat dengan DZECK.</p></footer>"
+        + "</body></html>";
+    return kerangka::html(200, body);
+}
+
+// GET / — daftar semua artikel.
+fn beranda(ctx: kerangka::Konteks) -> String {
+    let daftar: Vec<Artikel> = artikel();
+    let mut isi: String = "<h1>Blog Saya</h1>";
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        isi.push_str("<article><h2><a href=\"/artikel/"
+            + kerangka::escape_html(daftar[i].slug.clone())
+            + "\">" + kerangka::escape_html(daftar[i].judul.clone())
+            + "</a></h2><p class=\"tanggal\">"
+            + kerangka::escape_html(daftar[i].tanggal.clone())
+            + "</p><p>"
+            + kerangka::escape_html(daftar[i].ringkasan.clone())
+            + "</p></article>");
+        i = i + 1;
+    }
+    return halaman("Blog Saya", isi);
+}
+
+// GET /artikel/[slug] — kerangka mengisi param "slug" dari
+// alamat; cari artikelnya, 404 bila tidak ketemu.
+fn detail(ctx: kerangka::Konteks) -> String {
+    let slug: String = kerangka::param(&ctx, "slug");
+    let daftar: Vec<Artikel> = artikel();
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if daftar[i].slug.clone() == slug.clone() {
+            let isi: String = "<article><h1>"
+                + kerangka::escape_html(daftar[i].judul.clone())
+                + "</h1><p class=\"tanggal\">"
+                + kerangka::escape_html(daftar[i].tanggal.clone())
+                + "</p><p>"
+                + kerangka::escape_html(daftar[i].isi.clone())
+                + "</p></article>"
+                + "<p><a href=\"/\">&larr; Semua artikel</a></p>";
+            return halaman(daftar[i].judul.clone(), isi);
+        }
+        i = i + 1;
+    }
+    return kerangka::html(404,
+        "<h1>404</h1><p>Artikel tidak ditemukan.</p>"
+        + "<p><a href=\"/\">Kembali ke daftar</a></p>");
+}
+
+// GET /api/artikel — daftar artikel sebagai JSON.
+fn api_artikel(ctx: kerangka::Konteks) -> String {
+    let daftar: Vec<Artikel> = artikel();
+    let mut hasil: String = "[";
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if i > 0 {
+            hasil.push_str(",");
+        }
+        hasil.push_str("{\"slug\":\""
+            + json_escape(daftar[i].slug.clone())
+            + "\",\"judul\":\""
+            + json_escape(daftar[i].judul.clone())
+            + "\",\"tanggal\":\""
+            + json_escape(daftar[i].tanggal.clone()) + "\"}");
+        i = i + 1;
+    }
+    hasil.push_str("]");
+    return kerangka::json(200, hasil);
+}
+
+fn handler(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.pakai_header_keamanan();
+    app.get("/", beranda);
+    app.get("/artikel/[slug]", detail);
+    app.get("/api/artikel", api_artikel);
+    return app.tangani(request);
+}
+
+fn main() {
+    // Port: argumen pertama, else env PORT, else 8080.
+    let mut port: i64 = 8080;
+    let port_env: Option<String> = env_var("PORT");
+    if port_env.is_some() {
+        port = parse_i64(port_env.unwrap_or("")).unwrap_or(8080);
+    }
+    let argumen: Vec<String> = args();
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(port);
+    }
+    println("Blog DZECK di http://127.0.0.1:"
+        + to_string(port) + "/ (Ctrl+C untuk berhenti)");
+    http_serve(port, handler);
+}

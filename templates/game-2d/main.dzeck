@@ -1,0 +1,368 @@
+// Template GAME 2D DZECK — paddle + bola memantul di
+// jendela SDL2 (canvas), siap disalin dan diubah jadi game
+// Anda. Logika (struct Permainan) terpisah dari gambar SDL,
+// jadi bisa diuji tanpa jendela.
+//
+//   ./game-2d            main: panah atas/bawah gerakkan
+//                        paddle, q/Esc keluar. Pantulkan
+//                        bola dengan paddle = skor +1;
+//                        bola lewat paddle = gagal +1.
+//   ./game-2d --demo     demo otomatis 240 bingkai (paddle
+//                        bergerak sendiri); jalan headless:
+//                        SDL_VIDEODRIVER=dummy ./game-2d --demo
+//   ./game-2d --uji      uji logika, exit non-nol bila gagal
+//   ./game-2d --bantuan  bantuan
+//
+// Syarat jendela: libSDL2 terpasang (Ubuntu/Debian:
+// sudo apt install libsdl2-2.0-0). Tanpa SDL2, --demo tetap
+// menjalankan logikanya dan mencetak peringatan; mode main
+// berhenti dengan pesan galat. --uji tidak perlu SDL2.
+//
+// Bangun (dari akar repo DZECK, lihat README.md):
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   DZECK_STDLIB=$PWD/stdlib \
+//       sh scripts/rantai-dzeck.sh templates/game-2d/main.dzeck game-2d
+//
+// Yang diubah: ukuran jendela/paddle/bola dan kecepatan di
+// permainan_baru(), warna di gambar(), aturan skor di
+// langkah(). Contoh jendela dasar: examples/jendela_sdl.dzeck.
+
+use stdlib::sdl;
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+// --- Logika murni ------------------------------------------------
+
+struct Permainan {
+    lebar: i64,
+    tinggi: i64,
+    paddle_x: i64,
+    paddle_y: i64,
+    paddle_lebar: i64,
+    paddle_tinggi: i64,
+    bola_x: i64,
+    bola_y: i64,
+    bola_ukuran: i64,
+    kecepatan_x: i64,
+    kecepatan_y: i64,
+    skor: i64,
+    gagal: i64,
+    bingkai: i64
+}
+
+fn permainan_baru() -> Permainan {
+    return Permainan {
+        lebar: 640, tinggi: 480,
+        paddle_x: 24, paddle_y: 195,
+        paddle_lebar: 14, paddle_tinggi: 90,
+        bola_x: 320, bola_y: 240, bola_ukuran: 16,
+        kecepatan_x: 5, kecepatan_y: 3,
+        skor: 0, gagal: 0, bingkai: 0
+    };
+}
+
+impl Permainan {
+    // Gerakkan paddle sejauh dy, dijepit di dalam jendela.
+    fn gerak_paddle(&mut self, dy: i64) {
+        self.paddle_y = self.paddle_y + dy;
+        if self.paddle_y < 0 {
+            self.paddle_y = 0;
+        }
+        if self.paddle_y > self.tinggi - self.paddle_tinggi {
+            self.paddle_y = self.tinggi - self.paddle_tinggi;
+        }
+    }
+
+    // Bola kembali ke tengah sesudah gagal; arah ke kanan
+    // supaya pemain punya waktu bersiap.
+    fn reset_bola(&mut self) {
+        self.bola_x = self.lebar / 2;
+        self.bola_y = self.tinggi / 2;
+        if self.kecepatan_x < 0 {
+            self.kecepatan_x = 0 - self.kecepatan_x;
+        }
+    }
+
+    // Satu bingkai: bola bergerak, memantul di dinding
+    // atas/bawah/kanan dan di paddle (skor +1), atau lewat
+    // paddle di kiri (gagal +1 lalu reset).
+    fn langkah(&mut self) {
+        self.bingkai = self.bingkai + 1;
+        self.bola_x = self.bola_x + self.kecepatan_x;
+        self.bola_y = self.bola_y + self.kecepatan_y;
+        if self.bola_y <= 0 {
+            self.bola_y = 0;
+            self.kecepatan_y = 0 - self.kecepatan_y;
+        }
+        if self.bola_y >= self.tinggi - self.bola_ukuran {
+            self.bola_y = self.tinggi - self.bola_ukuran;
+            self.kecepatan_y = 0 - self.kecepatan_y;
+        }
+        if self.bola_x >= self.lebar - self.bola_ukuran {
+            self.bola_x = self.lebar - self.bola_ukuran;
+            self.kecepatan_x = 0 - self.kecepatan_x;
+        }
+        // Kena paddle: bola bergerak ke kiri dan tumpang
+        // tindih dengan kotak paddle.
+        let kena_paddle: bool = self.kecepatan_x < 0
+            && self.bola_x <= self.paddle_x + self.paddle_lebar
+            && self.bola_x + self.bola_ukuran >= self.paddle_x
+            && self.bola_y + self.bola_ukuran >= self.paddle_y
+            && self.bola_y <= self.paddle_y + self.paddle_tinggi;
+        if kena_paddle {
+            self.bola_x = self.paddle_x + self.paddle_lebar;
+            self.kecepatan_x = 0 - self.kecepatan_x;
+            self.skor = self.skor + 1;
+        } else if self.bola_x < 0 {
+            self.gagal = self.gagal + 1;
+            self.reset_bola();
+        }
+    }
+
+    // Paddle otomatis untuk --demo: kejar posisi bola,
+    // paling cepat 6 piksel per bingkai (sengaja tidak
+    // sempurna, bola kadang tetap lewat).
+    fn paddle_otomatis(&mut self) {
+        let tengah_paddle: i64 =
+            self.paddle_y + self.paddle_tinggi / 2;
+        let tengah_bola: i64 =
+            self.bola_y + self.bola_ukuran / 2;
+        if tengah_bola > tengah_paddle + 4 {
+            self.gerak_paddle(6);
+        } else if tengah_bola < tengah_paddle - 4 {
+            self.gerak_paddle(0 - 6);
+        }
+    }
+}
+
+// --- Gambar ke jendela SDL ---------------------------------------
+// Latar gelap, garis tengah, paddle hijau, bola kuning, dan
+// skor sebagai deretan kotak kecil di atas (satu kotak per
+// poin, maks 20) karena stdlib::sdl belum punya teks.
+fn gambar(j: &sdl::Jendela, p: &Permainan) -> bool {
+    let mut ok: bool = sdl::atur_warna(j, 16, 24, 40);
+    ok = sdl::bersihkan(j) && ok;
+    ok = sdl::garis(j, p.lebar / 2, 0, p.lebar / 2,
+        p.tinggi - 1, 90, 110, 140) && ok;
+    ok = sdl::kotak(j, p.paddle_x, p.paddle_y,
+        p.paddle_lebar, p.paddle_tinggi, 40, 200, 90) && ok;
+    ok = sdl::kotak(j, p.bola_x, p.bola_y,
+        p.bola_ukuran, p.bola_ukuran, 255, 200, 0) && ok;
+    let mut i: i64 = 0;
+    while i < p.skor && i < 20 {
+        ok = sdl::kotak(j, 16 + i * 18, 12, 12, 12,
+            255, 255, 255) && ok;
+        i = i + 1;
+    }
+    ok = sdl::tampilkan(j) && ok;
+    return ok;
+}
+
+// --- Mode demo -----------------------------------------------------
+fn demo() {
+    println("sdl.tersedia=" + to_string(sdl::tersedia()));
+    println("sdl.versi=" + sdl::versi());
+    let mut p: Permainan = permainan_baru();
+    let mut j: sdl::Jendela = sdl::buka("DZECK Game 2D demo",
+        p.lebar, p.tinggi);
+    let ada_jendela: bool = j.galat.clone() == "";
+    if !ada_jendela {
+        // Tanpa SDL2 demo tetap membuktikan logikanya.
+        println("demo: tanpa jendela (" + j.galat + ")");
+    }
+    let mut semua_ok: bool = true;
+    let mut n: i64 = 0;
+    while n < 240 {
+        p.paddle_otomatis();
+        p.langkah();
+        if ada_jendela {
+            if !gambar(&j, &p) {
+                semua_ok = false;
+            }
+            // Kuras kejadian; demo tidak menunggu masukan.
+            let mut k: sdl::Kejadian =
+                sdl::kejadian_berikutnya();
+            while k.jenis != sdl::kejadian_tidak_ada() {
+                k = sdl::kejadian_berikutnya();
+            }
+            sdl::tunda(1);
+        }
+        n = n + 1;
+    }
+    println("demo: bingkai=" + to_string(p.bingkai)
+        + " skor=" + to_string(p.skor)
+        + " gagal=" + to_string(p.gagal)
+        + " gambar-ok=" + to_string(semua_ok && ada_jendela)
+        + " jendela=" + to_string(p.lebar) + "x"
+        + to_string(p.tinggi));
+    if ada_jendela {
+        sdl::tutup(&mut j);
+        if !semua_ok {
+            exit(1);
+        }
+    }
+}
+
+// --- Mode uji logika ------------------------------------------------
+fn catat_uji(nama: String, ok: bool, gagal: &mut i64) {
+    println("uji." + nama + "=" + to_string(ok));
+    if !ok {
+        *gagal = *gagal + 1;
+    }
+}
+
+fn uji() {
+    let mut gagal: i64 = 0;
+
+    // Gerak + pantul dinding kanan.
+    let mut a: Permainan = permainan_baru();
+    a.bola_x = a.lebar - a.bola_ukuran - 2;
+    a.kecepatan_x = 5;
+    a.langkah();
+    catat_uji("pantul-kanan", a.kecepatan_x == 0 - 5
+        && a.bola_x == a.lebar - a.bola_ukuran, &mut gagal);
+
+    // Pantul atas/bawah.
+    let mut b: Permainan = permainan_baru();
+    b.bola_y = 1;
+    b.kecepatan_y = 0 - 3;
+    b.langkah();
+    catat_uji("pantul-atas", b.kecepatan_y == 3
+        && b.bola_y == 0, &mut gagal);
+
+    // Kena paddle: skor +1, arah berbalik ke kanan.
+    let mut c: Permainan = permainan_baru();
+    c.bola_x = c.paddle_x + c.paddle_lebar + 2;
+    c.bola_y = c.paddle_y + 10;
+    c.kecepatan_x = 0 - 5;
+    c.langkah();
+    catat_uji("kena-paddle-skor", c.skor == 1
+        && c.kecepatan_x == 5 && c.gagal == 0, &mut gagal);
+
+    // Lewat paddle: gagal +1, bola reset ke tengah.
+    let mut d: Permainan = permainan_baru();
+    d.bola_x = 2;
+    d.bola_y = 0;
+    d.paddle_y = d.tinggi - d.paddle_tinggi;
+    d.kecepatan_x = 0 - 5;
+    d.langkah();
+    catat_uji("lewat-paddle-gagal", d.gagal == 1
+        && d.bola_x == d.lebar / 2
+        && d.kecepatan_x == 5, &mut gagal);
+
+    // Paddle dijepit di tepi jendela.
+    let mut e: Permainan = permainan_baru();
+    e.gerak_paddle(0 - 1000);
+    let atas: bool = e.paddle_y == 0;
+    e.gerak_paddle(1000);
+    catat_uji("paddle-dijepit", atas
+        && e.paddle_y == e.tinggi - e.paddle_tinggi,
+        &mut gagal);
+
+    // Demo logika 240 bingkai deterministik: bola terpantul
+    // paddle otomatis sekurang-kurangnya sekali.
+    let mut f: Permainan = permainan_baru();
+    let mut n: i64 = 0;
+    while n < 240 {
+        f.paddle_otomatis();
+        f.langkah();
+        n = n + 1;
+    }
+    catat_uji("demo-240-bingkai", f.bingkai == 240
+        && f.skor >= 1, &mut gagal);
+
+    println("uji.gagal=" + to_string(gagal));
+    if gagal > 0 {
+        exit(1);
+    }
+}
+
+// --- Mode interaktif --------------------------------------------------
+fn interaktif() {
+    let mut p: Permainan = permainan_baru();
+    let mut j: sdl::Jendela = sdl::buka("DZECK Game 2D",
+        p.lebar, p.tinggi);
+    if j.galat != "" {
+        let pesan: String = "game-2d: " + j.galat + "\n";
+        write(2, pesan.clone(), pesan.len());
+        exit(1);
+    }
+    println("Panah atas/bawah: gerakkan paddle. q/Esc: keluar.");
+    let mut atas: bool = false;
+    let mut bawah: bool = false;
+    let mut keluar: bool = false;
+    while !keluar {
+        let mut k: sdl::Kejadian = sdl::kejadian_berikutnya();
+        while k.jenis != sdl::kejadian_tidak_ada() {
+            if k.jenis == sdl::kejadian_keluar() {
+                keluar = true;
+            }
+            if k.jenis == sdl::kejadian_tombol_turun() {
+                if k.tombol == sdl::tombol_q()
+                    || k.tombol == sdl::tombol_escape() {
+                    keluar = true;
+                } else if k.tombol == sdl::tombol_atas() {
+                    atas = true;
+                } else if k.tombol == sdl::tombol_bawah() {
+                    bawah = true;
+                }
+            }
+            if k.jenis == sdl::kejadian_tombol_naik() {
+                if k.tombol == sdl::tombol_atas() {
+                    atas = false;
+                } else if k.tombol == sdl::tombol_bawah() {
+                    bawah = false;
+                }
+            }
+            k = sdl::kejadian_berikutnya();
+        }
+        if atas {
+            p.gerak_paddle(0 - 8);
+        }
+        if bawah {
+            p.gerak_paddle(8);
+        }
+        p.langkah();
+        gambar(&j, &p);
+        sdl::tunda(16);
+    }
+    sdl::tutup(&mut j);
+    println("Skor akhir: " + to_string(p.skor)
+        + " (gagal " + to_string(p.gagal) + " kali)");
+}
+
+fn bantuan() {
+    println("Penggunaan: game-2d [--demo|--uji|--bantuan]");
+    println("  (tanpa argumen)  main di jendela SDL, q keluar");
+    println("  --demo           240 bingkai otomatis "
+        + "(headless: SDL_VIDEODRIVER=dummy)");
+    println("  --uji            uji logika permainan");
+    println("  --bantuan        bantuan ini");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() < 2 {
+        interaktif();
+        return;
+    }
+    let mode: String = argumen[1].clone();
+    if mode == "--demo" {
+        demo();
+    } else if mode == "--uji" {
+        uji();
+    } else if mode == "--bantuan" || mode == "--help"
+        || mode == "-h" {
+        bantuan();
+    } else {
+        let pesan: String =
+            "game-2d: argumen tidak dikenal: " + mode + "\n";
+        write(2, pesan.clone(), pesan.len());
+        bantuan();
+        exit(2);
+    }
+}

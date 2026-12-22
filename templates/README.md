@@ -1,0 +1,32 @@
+# Template DZECK siap pakai
+
+Salin satu folder, ubah isinya, bangun, jalankan. Semua
+template 100% kode DZECK, dibangun rantai DZECK tanpa cc,
+dan dibuktikan jalan oleh `scripts/template-test.sh`.
+
+| Template | Isi | Jalankan |
+|---|---|---|
+| [`website/`](website/) | halaman + API JSON + form (CSRF) | `./website 8080` lalu buka http://127.0.0.1:8080/ |
+| [`blog/`](blog/) | daftar artikel + detail `/artikel/[slug]` + API | `./blog 8080` |
+| [`toko/`](toko/) | produk + keranjang cookie + total + API | `./toko 8080` |
+| [`game-ular/`](game-ular/) | game ular terminal (TUI) | `./game-ular` (`--demo`/`--uji` tanpa terminal) |
+| [`game-2d/`](game-2d/) | paddle + bola + skor di jendela SDL2 | `./game-2d` (`--demo` headless, `--uji` tanpa SDL) |
+
+Panduan orang awam dari nol (install, website pertama, game
+pertama): [`docs/MULAI.md`](../docs/MULAI.md).
+
+Cara bangun yang sama untuk semua template, dari akar repo:
+
+```sh
+DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+ASM_DZECK=bootstrap/asm-dzeck \
+LINK_DZECK=bootstrap/link-dzeck \
+DZECK_STDLIB=$PWD/stdlib \
+    sh scripts/rantai-dzeck.sh templates/website/main.dzeck website
+./website 8080
+```
+
+Ganti `website` dengan nama template lain. Bila folder
+template sudah disalin keluar repo dan DZECK sudah terpasang
+(`sh install.sh`), cukup `dzeckc main.dzeck -o website`.
+Rincian per template ada di README masing-masing.

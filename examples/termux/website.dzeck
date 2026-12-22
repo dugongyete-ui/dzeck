@@ -1,0 +1,104 @@
+// Website DZECK sederhana untuk Termux aarch64.
+// Binary ELF ARM64 statis (dzeck-website): syscall
+// socket/bind/listen/accept/read/write/close langsung
+// lewat builtin arm64-exe, tanpa libc.
+//
+//   dzeck-website          port 8080
+//   dzeck-website 3000     port pilihan
+// Lalu buka http://localhost:8080 di browser HP.
+// Berhenti dengan Ctrl+C.
+//
+// Jujur subset: HTTP/1.1 satu permintaan per koneksi,
+// permintaan dibaca sekali (maks 4096 byte), rute persis
+// "/", "/tentang", "/api/halo", selain itu 404. Bukan
+// server produksi (tanpa TLS/keep-alive/berkas statis).
+
+fn port_dari_arg() -> i64 {
+    if arg_jumlah() < 2 { return 8080; }
+    let mut nilai: i64 = 0;
+    let mut i: i64 = 0;
+    let panjang: i64 = arg_panjang(1);
+    while i < panjang {
+        let b: i64 = arg_byte(1, i);
+        if b < 48 || b > 57 { return 8080; }
+        nilai = nilai * 10 + (b - 48);
+        i = i + 1;
+    }
+    if nilai < 1 || nilai > 65535 { return 8080; }
+    return nilai;
+}
+
+// Bandingkan byte buffer mulai posisi `awal` dengan teks
+// rute yang dikodekan sebagai byte di pemanggil lewat
+// panjang + pemeriksaan satu-satu tidak praktis; sebagai
+// gantinya rute dikenali dari awalan path permintaan:
+// byte_buf(4..) sesudah "GET ".
+fn rute() -> i64 {
+    // 1 = "/", 2 = "/tentang", 3 = "/api/halo", 0 = lain.
+    if byte_buf(4) != 47 { return 0; }
+    let b5: i64 = byte_buf(5);
+    if b5 == 32 { return 1; }
+    if b5 == 116 {
+        // "/tentang" lalu spasi
+        if byte_buf(6) == 101 && byte_buf(7) == 110
+                && byte_buf(8) == 116 && byte_buf(9) == 97
+                && byte_buf(10) == 110 && byte_buf(11) == 103
+                && byte_buf(12) == 32 {
+            return 2;
+        }
+        return 0;
+    }
+    if b5 == 97 {
+        // "/api/halo" lalu spasi
+        if byte_buf(6) == 112 && byte_buf(7) == 105
+                && byte_buf(8) == 47 && byte_buf(9) == 104
+                && byte_buf(10) == 97 && byte_buf(11) == 108
+                && byte_buf(12) == 111 && byte_buf(13) == 32 {
+            return 3;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+fn kirim(klien: i64, r: i64) {
+    if r == 1 {
+        tulis_teks(klien, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 378\r\nConnection: close\r\n\r\n");
+        tulis_teks(klien, "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>DZECK di Termux</title></head><body><h1>Halo dari DZECK di Termux aarch64</h1><p>Website ini dilayani binary ELF ARM64 statis hasil target DZECK (syscall socket/bind/listen/accept langsung, tanpa libc).</p><ul><li><a href=\"/tentang\">/tentang</a></li><li><a href=\"/api/halo\">/api/halo</a></li></ul></body></html>\n");
+    } else if r == 2 {
+        tulis_teks(klien, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 335\r\nConnection: close\r\n\r\n");
+        tulis_teks(klien, "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>Tentang DZECK</title></head><body><h1>Tentang DZECK</h1><p>DZECK bahasa pemrograman self-hosting. Paket Termux ini berisi program subset ARM64: halo, website, ular, dan interpreter subset. Compiler penuh ARM64 belum ada.</p><p><a href=\"/\">kembali</a></p></body></html>\n");
+    } else if r == 3 {
+        tulis_teks(klien, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 54\r\nConnection: close\r\n\r\n");
+        tulis_teks(klien, "{\"pesan\":\"Halo dari DZECK\",\"target\":\"termux-aarch64\"}\n");
+    } else {
+        tulis_teks(klien, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 24\r\nConnection: close\r\n\r\n");
+        tulis_teks(klien, "404: rute tidak dikenal\n");
+    }
+}
+
+fn main() {
+    let port: i64 = port_dari_arg();
+    let fd: i64 = soket_tcp();
+    if fd < 0 {
+        tulis_teks(2, "dzeck-website: gagal membuat soket\n");
+        keluar(1);
+    }
+    if ikat_dengar(fd, port) < 0 {
+        tulis_teks(2, "dzeck-website: gagal bind/listen (port dipakai?)\n");
+        keluar(1);
+    }
+    print("DZECK website di http://localhost:");
+    println(port);
+    println("Berhenti dengan Ctrl+C");
+    loop {
+        let klien: i64 = terima(fd);
+        if klien >= 0 {
+            let n: i64 = baca(klien, 0, 4096);
+            if n > 0 {
+                kirim(klien, rute());
+            }
+            tutup(klien);
+        }
+    }
+}

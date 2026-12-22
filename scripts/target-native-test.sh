@@ -316,7 +316,9 @@ printf 'struct T { x: i64, y: i64 }\nfn main() { let t = T { x: 1 }; println(t.x
     >"$TMP/buruk_field.dzeck"
 printf 'fn main() { println(1.5); }\n' >"$TMP/buruk_float.dzeck"
 tolak_ok=0
-for berkas in buruk_param buruk_dinamis buruk_batas buruk_field \
+# Indeks dinamis kini sah khusus arm64-exe (Termux, diuji
+# scripts/termux-test.sh); mode lain tetap menolak.
+for berkas in buruk_param buruk_batas buruk_field \
         buruk_float; do
     for mode in windows-exe macos-exe arm64-exe; do
         rm -f "$TMP/buruk.out"
@@ -329,7 +331,17 @@ for berkas in buruk_param buruk_dinamis buruk_batas buruk_field \
         fi
     done
 done
-catat "target native menolak struct parameter/indeks dinamis/di luar batas/field kurang/float (exit non-nol, tanpa keluaran)" $tolak_ok
+for mode in windows-exe macos-exe; do
+    rm -f "$TMP/buruk.out"
+    if "$TMP/target" "$mode" "$TMP/buruk_dinamis.dzeck" \
+            "$TMP/buruk.out" >"$TMP/tolak.log" 2>&1; then
+        tolak_ok=1
+    fi
+    if [ -e "$TMP/buruk.out" ]; then
+        tolak_ok=1
+    fi
+done
+catat "target native menolak struct parameter/di luar batas/field kurang/float di semua mode + indeks dinamis di windows/macos-exe (exit non-nol, tanpa keluaran)" $tolak_ok
 
 echo "RINGKASAN TARGET NATIVE: $LULUS/$TOTAL lulus (PE/Mach-O kode mesin mock di Linux, ARM64 ELF simulasi instruksi; BELUM dijalankan di Windows/macOS/ARM asli)"
 if [ "$LULUS" -ne "$TOTAL" ]; then

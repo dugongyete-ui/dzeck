@@ -1,0 +1,28 @@
+// Contoh program untuk dzeck-jalankan (interpreter subset).
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    println("Halo dari interpreter DZECK!");
+    print("fib(10) = ");
+    println(fib(10));
+    let mut total: i64 = 0;
+    for i in 1..=10 {
+        total += i;
+    }
+    print("jumlah 1..=10 = ");
+    println(total);
+    let mut x: i64 = 1;
+    while x < 100 {
+        x = x * 2;
+    }
+    print("pangkat dua pertama >= 100: ");
+    println(x);
+    if total == 55 && x == 128 {
+        println("semua benar");
+    } else {
+        println("ada yang salah");
+    }
+}

@@ -7,9 +7,14 @@
 #   kode mesin x86-64 di Linux dengan mock libSystem
 #   (_write/_exit di GOT). Bukan menjalankan di macOS asli.
 # - arm: parse ELF AArch64 statis + SIMULASI instruksi subset
-#   yang diemisikan encoder (syscall write/exit ditangkap).
-#   Bukan menjalankan di CPU ARM asli / qemu.
-import ctypes, os, struct, sys
+#   yang diemisikan encoder. Syscall Linux AArch64 diteruskan
+#   ke host: read/write/close/openat, socket/bind/listen/
+#   accept/setsockopt (soket host sungguhan), nanosleep
+#   (disingkat), ioctl termios (palsu, sukses), rt_sigaction
+#   (sukses). Argumen sesudah path diteruskan sebagai
+#   argc/argv di stack simulasi. Bukan menjalankan di CPU
+#   ARM asli / qemu.
+import ctypes, os, socket, struct, sys, time
 
 def diag(*a):
     print(*a, file=sys.stderr)
@@ -260,7 +265,7 @@ def s64(v):
     v &= MASK
     return v - (1 << 64) if v >> 63 else v
 
-def run_arm(path):
+def run_arm(path, argv=None):
     d = open(path, 'rb').read()
     assert d[:4] == b'\x7fELF' and d[4] == 2 and d[5] == 1
     etype, machine = struct.unpack_from('<HH', d, 16)
@@ -274,11 +279,14 @@ def run_arm(path):
         diag("ELF phdr type=%#x flags=%d off=%#x va=%#x filesz=%d" %
              (p_type, p_flags, p_off, p_va, p_filesz))
         if p_type == 1:
-            loads.append((p_va, p_off, p_filesz))
+            loads.append((p_va, p_off, p_filesz, p_memsz))
         assert p_type != 3, "PT_INTERP tidak boleh ada (statis)"
     diag("ELF entry=%#x" % entry)
-    mem = bytearray(d)
     base_va = loads[0][0]
+    mem_end = max(va + memsz for va, _, _, memsz in loads)
+    mem = bytearray(mem_end - base_va)
+    for va, off, filesz, _ in loads:
+        mem[va - base_va:va - base_va + filesz] = d[off:off+filesz]
     stack = bytearray(1 << 20)
     stack_base = 0x7f000000
     def read_mem(addr, n):
@@ -297,8 +305,26 @@ def run_arm(path):
         assert 0 <= o and o + len(data) <= len(mem), hex(addr)
         mem[o:o+len(data)] = data
     regs = [0]*31
-    sp = stack_base + len(stack) - 16
+    # Stack awal ala kernel: argc, argv..., NULL, envp NULL,
+    # auxv AT_NULL. String argumen di puncak stack.
+    args = [path] + list(argv or [])
+    str_ptrs = []
+    top = stack_base + len(stack)
+    for a in reversed(args):
+        b = a.encode() + b'\0'
+        top -= len(b)
+        stack[top - stack_base:top - stack_base + len(b)] = b
+        str_ptrs.append(top)
+    str_ptrs.reverse()
+    top &= ~15
+    words = [len(args)] + str_ptrs + [0, 0, 0, 0]
+    sp = top - 8 * len(words)
+    sp &= ~15
+    for i, v in enumerate(words):
+        struct.pack_into('<Q', stack, sp - stack_base + 8 * i, v)
     pc = entry
+    socks = {}
+    next_fd = [100]
     flags = {'N': 0, 'Z': 0, 'C': 0, 'V': 0}
     def get(r):
         return sp if r == 31 else regs[r]
@@ -324,21 +350,87 @@ def run_arm(path):
         n, z, v = flags['N'], flags['Z'], flags['V']
         return {0: z == 1, 1: z == 0, 10: n == v, 11: n != v,
                 12: z == 0 and n == v, 13: z == 1 or n != v}[c]
+    # Cache kata instruksi segmen berkas (kode tidak
+    # mengubah diri; segmen R+X).
+    code_words = struct.unpack(
+        '<%dI' % (len(mem) // 4), bytes(mem[:len(mem) // 4 * 4]))
     steps = 0
     while True:
         steps += 1
-        assert steps < 5000000, "simulasi ARM terlalu panjang"
-        w = struct.unpack('<I', read_mem(pc, 4))[0]
+        assert steps < 200000000, "simulasi ARM terlalu panjang"
+        ci = (pc - base_va) // 4
+        if 0 <= ci < len(code_words) and pc % 4 == 0:
+            w = code_words[ci]
+        else:
+            w = struct.unpack('<I', read_mem(pc, 4))[0]
         npc = pc + 4
         rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
         if w == 0xd65f03c0:  # ret
             npc = regs[30]
         elif w == 0xd4000001:  # svc
             num = regs[8]
-            if num == 64:
-                assert regs[0] == 1
+            if num == 64:  # write
                 data = read_mem(regs[1], regs[2])
-                regs[0] = os.write(1, data)
+                if regs[0] in socks:
+                    regs[0] = socks[regs[0]].send(data)
+                else:
+                    regs[0] = os.write(regs[0], data)
+            elif num == 63:  # read
+                if regs[0] in socks:
+                    data = socks[regs[0]].recv(regs[2])
+                else:
+                    data = os.read(regs[0], regs[2])
+                write_mem(regs[1], data)
+                regs[0] = len(data)
+            elif num == 57:  # close
+                if regs[0] in socks:
+                    socks.pop(regs[0]).close()
+                else:
+                    os.close(regs[0])
+                regs[0] = 0
+            elif num == 56:  # openat(AT_FDCWD, path, flags)
+                raw = read_mem(regs[1], 1024)
+                fpath = raw[:raw.index(b'\0')].decode()
+                try:
+                    regs[0] = os.open(fpath, regs[2] & 3)
+                except OSError as e:
+                    regs[0] = -e.errno
+            elif num == 198:  # socket
+                sk = socket.socket(socket.AF_INET,
+                                   socket.SOCK_STREAM)
+                fd = next_fd[0]; next_fd[0] += 1
+                socks[fd] = sk
+                regs[0] = fd
+            elif num == 208:  # setsockopt
+                sk = socks[regs[0]]
+                val = struct.unpack('<i',
+                                    read_mem(regs[3], 4))[0]
+                sk.setsockopt(socket.SOL_SOCKET,
+                              socket.SO_REUSEADDR, val)
+                regs[0] = 0
+            elif num == 200:  # bind
+                sa = read_mem(regs[1], 16)
+                port = struct.unpack('>H', sa[2:4])[0]
+                try:
+                    socks[regs[0]].bind(('0.0.0.0', port))
+                    regs[0] = 0
+                except OSError as e:
+                    regs[0] = -e.errno
+            elif num == 201:  # listen
+                socks[regs[0]].listen(regs[1])
+                regs[0] = 0
+            elif num == 202:  # accept
+                conn, _ = socks[regs[0]].accept()
+                fd = next_fd[0]; next_fd[0] += 1
+                socks[fd] = conn
+                regs[0] = fd
+            elif num == 101:  # nanosleep: singkat saja
+                sec, nsec = struct.unpack(
+                    '<qq', read_mem(regs[0], 16))
+                time.sleep(min(sec + nsec / 1e9, 0.05))
+                regs[0] = 0
+            elif num in (29, 134):  # ioctl termios / sigaction
+                regs[0] = 0
             elif num == 93:
                 diag("ARM simulasi exit=%d langkah=%d" % (regs[0], steps))
                 sys.stdout.flush()
@@ -397,15 +489,30 @@ def run_arm(path):
                 set_flags_add(get(rn), imm)
         elif (w >> 24) in (0x8b, 0xcb, 0xeb):  # add/sub/cmp reg
             top = w >> 24
+            shifted = (get(rm) << ((w >> 10) & 0x3f)) & MASK
             if top == 0x8b:
-                setr(rd, get(rn) + get(rm))
+                setr(rd, get(rn) + shifted)
             elif top == 0xcb:
-                setr(rd, (0 if rn == 31 else regs[rn]) - get(rm)
-                     if rn == 31 else get(rn) - get(rm))
+                setr(rd, (0 if rn == 31 else regs[rn]) - shifted
+                     if rn == 31 else get(rn) - shifted)
             else:
-                set_flags_sub(get(rn), get(rm))
-        elif (w >> 24) == 0xaa:  # orr (mov)
-            setr(rd, get(rm))
+                set_flags_sub(get(rn), shifted)
+        elif (w >> 24) in (0x8a, 0xaa, 0xca):  # and/bic/orr/eor
+            top = w >> 24
+            a = 0 if rn == 31 else regs[rn]
+            b = get(rm)
+            if (w >> 21) & 1:  # N: bic/orn/eon
+                b = (~b) & MASK
+            if top == 0x8a:
+                setr(rd, a & b)
+            elif top == 0xaa:
+                setr(rd, a | b)
+            else:
+                setr(rd, a ^ b)
+        elif (w >> 24) == 0xd3:  # ubfm (lsr imm)
+            immr, imms = (w >> 16) & 0x3f, (w >> 10) & 0x3f
+            assert imms == 63, hex(w)
+            setr(rd, get(rn) >> immr)
         elif (w >> 24) == 0x9b:  # madd/msub/mul
             ra = (w >> 10) & 31
             prod = (get(rn) * get(rm)) & MASK
@@ -432,7 +539,7 @@ def run_arm(path):
         elif w == 0xf81f0fe0:  # str x0,[sp,#-16]!
             sp -= 16
             write_mem(sp, struct.pack('<Q', regs[0]))
-        elif (w & 0xffc00000) == 0xf8400000:  # ldr post-index
+        elif (w & 0xffe00c00) == 0xf8400400:  # ldr post-index
             imm = (w >> 12) & 0x1ff
             if imm >> 8:
                 imm -= 1 << 9
@@ -441,6 +548,41 @@ def run_arm(path):
         elif (w & 0xffc00000) == 0x39000000:  # strb unsigned
             imm = (w >> 10) & 0xfff
             write_mem(get(rn) + imm, bytes([get(rd) & 0xff]))
+        elif (w & 0xffc00000) == 0x39400000:  # ldrb unsigned
+            imm = (w >> 10) & 0xfff
+            setr(rd, read_mem(get(rn) + imm, 1)[0])
+        elif (w & 0xffe0fc00) in (0xf8607800, 0xf8207800,
+                                  0x38606800, 0x38206800):
+            # ldr/str x,[rn,rm,lsl#3] dan ldrb/strb w,[rn,rm]
+            base = w & 0xffe0fc00
+            if base in (0xf8607800, 0xf8207800):
+                addr = get(rn) + get(rm) * 8
+                if base == 0xf8607800:
+                    setr(rd, struct.unpack(
+                        '<Q', read_mem(addr, 8))[0])
+                else:
+                    write_mem(addr, struct.pack('<Q', get(rd)))
+            else:
+                addr = get(rn) + get(rm)
+                if base == 0x38606800:
+                    setr(rd, read_mem(addr, 1)[0])
+                else:
+                    write_mem(addr, bytes([get(rd) & 0xff]))
+        elif (w & 0xffc00000) in (0xb9400000, 0xb9000000,
+                                  0x79000000):
+            # ldr/str w unsigned, strh unsigned
+            if (w & 0xffc00000) == 0x79000000:
+                imm = ((w >> 10) & 0xfff) * 2
+                write_mem(get(rn) + imm,
+                          struct.pack('<H', get(rd) & 0xffff))
+            elif (w & 0xffc00000) == 0xb9400000:
+                imm = ((w >> 10) & 0xfff) * 4
+                setr(rd, struct.unpack(
+                    '<I', read_mem(get(rn) + imm, 4))[0])
+            else:
+                imm = ((w >> 10) & 0xfff) * 4
+                write_mem(get(rn) + imm,
+                          struct.pack('<I', get(rd) & 0xffffffff))
         elif (w >> 16) == 0x9a9f:  # cset (csinc xzr,xzr)
             cond = ((w >> 12) & 15) ^ 1
             setr(rd, 1 if cond_ok(cond) else 0)
@@ -451,4 +593,7 @@ def run_arm(path):
 
 if __name__ == '__main__':
     mode, path = sys.argv[1], sys.argv[2]
-    {'pe': run_pe, 'macho': run_macho, 'arm': run_arm}[mode](path)
+    if mode == 'arm':
+        run_arm(path, sys.argv[3:])
+    else:
+        {'pe': run_pe, 'macho': run_macho}[mode](path)

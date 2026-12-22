@@ -140,7 +140,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 
 | No | Fase konkret | Bukti selesai | Status |
 |----|--------------|---------------|--------|
-| 64 | Termux ARM64: rantai DZECK jalan di perangkat Android asli | Rekaman/log dari perangkat asli | butuh perangkat |
+| 64 | Termux ARM64: rantai DZECK jalan di perangkat Android asli | Paket nyata `dist/dzeck_2.2.0_aarch64.deb` (24.012 byte) berisi binary ARM64 statis hasil target DZECK: dzeck-halo/website/ular/jalankan (interpreter subset) + dzeck-termux, `scripts/termux-test.sh` 16/16 simulasi instruksi+curl; sisa: bukti jalan di Termux/CPU ARM asli dan compiler penuh ARM64 | butuh perangkat |
 | 65 | Android: APK contoh DZECK terbangun (NDK) | APK terpasang dan jalan | belum |
 | 66 | iOS: aplikasi contoh DZECK di perangkat/simulator Apple | Jalan di iOS asli | butuh perangkat |
 | 67 | UI mobile: sentuh, layout responsif, navigasi | Contoh UI mobile teruji | belum |
@@ -192,7 +192,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 |----|--------------|---------------|--------|
 | 94 | Buku DZECK lengkap pemula → produksi (Bahasa Indonesia) | Buku terbit, contohnya teruji CI | selesai sebagian |
 | 95 | Referensi stdlib otomatis lengkap terbit di situs | Setiap fungsi publik terdokumentasi | selesai sebagian |
-| 96 | Contoh proyek nyata per domain (toko, API, CLI, game) teruji CI | Tiap contoh punya tes curl/jalan di CI; tambahan batch situs: `examples/situs_lengkap/` blog + ecommerce + chat + pencarian dokumentasi satu binary (CSRF, i18n id/en `stdlib/i18n.dzeck`, indeks cari `stdlib/cari_dok.dzeck` + `tools/indeks_dok.dzeck` -> `docs/indeks-cari.json` 27 halaman dimuat `docs/index.html`), teruji `scripts/situs-test.sh` 38/38; sisa: contoh domain lain dan bukti CI untuk contoh terbaru (belum push saat catatan ini ditulis) | selesai sebagian |
+| 96 | Contoh proyek nyata per domain (toko, API, CLI, game) teruji CI | Tiap contoh punya tes curl/jalan di CI; tambahan batch situs: `examples/situs_lengkap/` blog + ecommerce + chat + pencarian dokumentasi satu binary (CSRF, i18n id/en `stdlib/i18n.dzeck`, indeks cari `stdlib/cari_dok.dzeck` + `tools/indeks_dok.dzeck` -> `docs/indeks-cari.json` 27 halaman dimuat `docs/index.html`), teruji `scripts/situs-test.sh` 38/38; tambahan template siap pakai `templates/{website,blog,toko,game-ular,game-2d}` + `docs/MULAI.md`, teruji `scripts/template-test.sh` 34/34; sisa: contoh domain lain dan bukti CI untuk contoh terbaru (belum push saat catatan ini ditulis) | selesai sebagian |
 | 97 | Terjemahan dokumentasi Inggris + glosarium istilah | Docs Inggris setara Indonesia | belum |
 
 ## Komunitas (98–100)

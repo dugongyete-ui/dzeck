@@ -243,6 +243,9 @@ if [ -f "$SUMBER/examples/toko/main.dzeck" ]; then
     cp "$SUMBER/examples/toko/README.md" \
         "$STAGE/examples/toko/" 2>/dev/null || true
 fi
+if [ -d "$SUMBER/templates" ]; then
+    cp -r "$SUMBER/templates" "$STAGE/templates"
+fi
 cp "$SUMBER/scripts/rantai-dzeck.sh" "$STAGE/scripts/" \
     2>/dev/null || true
 chmod +x "$STAGE/bin/dzeckc-dzeck" "$STAGE/bin/asm-dzeck" \

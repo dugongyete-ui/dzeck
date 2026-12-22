@@ -1,0 +1,16 @@
+// Halo DZECK untuk Termux aarch64 (subset arm64-exe).
+// Menjadi binary ELF AArch64 statis dzeck-halo di paket
+// .deb Termux; lihat docs/TERMUX.md.
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    println("Halo dari DZECK di Termux aarch64!");
+    print("fib(20) = ");
+    println(fib(20));
+    print("argumen: ");
+    println(arg_jumlah() - 1);
+    println("Coba juga: dzeck-website, dzeck-ular, dzeck-jalankan");
+}

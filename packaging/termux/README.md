@@ -1,18 +1,26 @@
 # DZECK di Termux — status dan pengajuan
 
 ## Status jujur
-- Binary bootstrap DZECK baru Linux x86-64 glibc.
-- Belum ada bibit ARM64/aarch64, jadi `pkg install dzeck`
-  di Termux Android BELUM bisa. Backend+assembler+linker
-  ARM64 DZECK adalah pekerjaan tersendiri
-  (docs/TERMUX_ARM64.md).
-- `build.sh` di folder ini struktur ala termux-packages;
-  build aarch64 sengaja gagal dengan pesan jelas, bukan
-  paket kosong yang pura-pura jalan.
-- `dzeck_2.0.0_aarch64-STRUKTUR-SAJA.deb` di dist/ hanya
-  membuktikan struktur control/data .deb Termux
-  (prefix /data/data/com.termux/files/usr), TANPA binary,
-  jangan dipasang mengharap dzeck jalan.
+- Binary bootstrap DZECK (compiler penuh) baru Linux
+  x86-64 glibc; compiler penuh ARM64 belum ada.
+- BARU 2.2.0: `dist/dzeck_2.2.0_aarch64.deb` adalah
+  paket Termux NYATA berisi binary ELF AArch64 statis
+  subset (dzeck-halo, dzeck-website, dzeck-ular,
+  dzeck-jalankan/interpreter subset, dzeck-termux)
+  hasil `tools/target.dzeck arm64-exe` dari
+  `examples/termux/*.dzeck`. Pasang tanpa sudo:
+  `pkg install ./dzeck_2.2.0_aarch64.deb`
+  (panduan: docs/TERMUX.md; bangun ulang:
+  `sh packaging/termux/build-aarch64-deb.sh`; tes:
+  `sh scripts/termux-test.sh`). Belum dijalankan di
+  perangkat Termux asli; bukti ELF + simulasi syscall.
+- `build.sh` di folder ini struktur ala termux-packages
+  untuk compiler PENUH; build aarch64-nya sengaja gagal
+  dengan pesan jelas sampai backend+assembler+linker
+  ARM64 DZECK ada, bukan paket kosong pura-pura jalan.
+- Paket `*_aarch64-STRUKTUR-SAJA.deb` lama (2.0.0/2.1.0)
+  hanya bukti struktur tanpa binary; yang 2.2.0 sudah
+  diganti paket nyata di atas.
 
 ## Langkah pengajuan ke termux-packages (sesudah bibit ARM64 ada)
 1. Fork https://github.com/termux/termux-packages
