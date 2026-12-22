@@ -1,6 +1,7 @@
 // Website DZECK sederhana untuk Termux aarch64.
 // Binary ELF ARM64 statis (dzeck-website): syscall
-// socket/bind/listen/accept/read/write/close langsung
+// socket/bind/listen/accept4/read/write/close langsung
+// (accept warisan diblokir seccomp Android: SIGSYS)
 // lewat builtin arm64-exe, tanpa libc.
 //
 //   dzeck-website          port 8080
@@ -64,7 +65,7 @@ fn rute() -> i64 {
 fn kirim(klien: i64, r: i64) {
     if r == 1 {
         tulis_teks(klien, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 378\r\nConnection: close\r\n\r\n");
-        tulis_teks(klien, "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>DZECK di Termux</title></head><body><h1>Halo dari DZECK di Termux aarch64</h1><p>Website ini dilayani binary ELF ARM64 statis hasil target DZECK (syscall socket/bind/listen/accept langsung, tanpa libc).</p><ul><li><a href=\"/tentang\">/tentang</a></li><li><a href=\"/api/halo\">/api/halo</a></li></ul></body></html>\n");
+        tulis_teks(klien, "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>DZECK di Termux</title></head><body><h1>Halo dari DZECK di Termux aarch64</h1><p>Website ini dilayani binary ELF ARM64 statis hasil target DZECK (syscall socket/bind/listen/accept4 langsung, tanpa libc).</p><ul><li><a href=\"/tentang\">/tentang</a></li><li><a href=\"/api/halo\">/api/halo</a></li></ul></body></html>\n");
     } else if r == 2 {
         tulis_teks(klien, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 335\r\nConnection: close\r\n\r\n");
         tulis_teks(klien, "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>Tentang DZECK</title></head><body><h1>Tentang DZECK</h1><p>DZECK bahasa pemrograman self-hosting. Paket Termux ini berisi program subset ARM64: halo, website, ular, dan interpreter subset. Compiler penuh ARM64 belum ada.</p><p><a href=\"/\">kembali</a></p></body></html>\n");

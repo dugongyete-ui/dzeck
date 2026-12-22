@@ -5,13 +5,13 @@ Codename: stable
 Architectures: aarch64
 Components: main
 Description: Repo apt DZECK untuk Termux aarch64 (belum bertanda tangan GPG; sumber memakai trusted=yes)
-Date: Tue, 22 Dec 2026 13:11:48 UTC
+Date: Tue, 22 Dec 2026 17:49:05 UTC
 MD5Sum:
- abaa046144b6629b17ff856edd8d7074 1041 main/binary-aarch64/Packages
- 28d3fb51d2ae0c89716a61077dccbf83 674 main/binary-aarch64/Packages.gz
+ 6ca89afbba4e283c1b9c05538a9feabf 1041 main/binary-aarch64/Packages
+ 4ac58d8c6b34d4d922ecca50312c9b07 673 main/binary-aarch64/Packages.gz
 SHA1:
- f7a6eb9064e5d1f2095f4cdd1b7c273e48944b17 1041 main/binary-aarch64/Packages
- 0aeef4f952313f9498f7a1751f8a2b291f9d4f7f 674 main/binary-aarch64/Packages.gz
+ 7b5061564b81195105ce72bf8e026e6fe5cd3038 1041 main/binary-aarch64/Packages
+ 6f8152f6bc4f89fcfa8ea421c5926fbf7586f4de 673 main/binary-aarch64/Packages.gz
 SHA256:
- 0fffa3f1648198c334cfabe3758254d7e9144d90e291d09907179ebf519f1ad8 1041 main/binary-aarch64/Packages
- ebd673db87e3ad6abdcf3606ff383d79042ace4ca6eb91762d3aacb77df7043a 674 main/binary-aarch64/Packages.gz
+ d4ea7e0f16c9a23ed3cd366b6fbabac617544211a23fe551418217a91bac94b7 1041 main/binary-aarch64/Packages
+ 2f0f0c70a9b9e45faa02b39c4023fde9921b71f38c29cf85256b3b3e35ebe59a 673 main/binary-aarch64/Packages.gz

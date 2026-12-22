@@ -9,7 +9,8 @@
 # - arm: parse ELF AArch64 statis + SIMULASI instruksi subset
 #   yang diemisikan encoder. Syscall Linux AArch64 diteruskan
 #   ke host: read/write/close/openat, socket/bind/listen/
-#   accept/setsockopt (soket host sungguhan), nanosleep
+#   accept4/setsockopt (soket host sungguhan; accept
+#   warisan 202 ditolak meniru seccomp Android), nanosleep
 #   (disingkat), ioctl termios (palsu, sukses), rt_sigaction
 #   (sukses). Argumen sesudah path diteruskan sebagai
 #   argc/argv di stack simulasi. Bukan menjalankan di CPU
@@ -419,7 +420,13 @@ def run_arm(path, argv=None):
             elif num == 201:  # listen
                 socks[regs[0]].listen(regs[1])
                 regs[0] = 0
-            elif num == 202:  # accept
+            elif num == 202:  # accept warisan: DIBLOKIR seccomp Android (SIGSYS)
+                raise AssertionError(
+                    "syscall accept (202) diblokir seccomp "
+                    "Android; pakai accept4 (242)")
+            elif num == 242:  # accept4(fd, NULL, NULL, SOCK_CLOEXEC)
+                assert regs[1] == 0 and regs[2] == 0
+                assert regs[3] == 524288, regs[3]
                 conn, _ = socks[regs[0]].accept()
                 fd = next_fd[0]; next_fd[0] += 1
                 socks[fd] = conn

@@ -1,6 +1,6 @@
 # DZECK di Termux (Android aarch64)
 
-Paket `dzeck_2.2.2_aarch64.deb` berisi binary **ELF AArch64
+Paket `dzeck_2.2.3_aarch64.deb` berisi binary **ELF AArch64
 statis nyata** hasil target DZECK (`tools/target.dzeck`
 mode `arm64-exe`) dari sumber `.dzeck` di
 `examples/termux/`. Binary-nya memakai syscall Linux
@@ -18,9 +18,11 @@ sudo/root.
 > mesin x86-64 (`scripts/termux-test.sh`), paket ini
 > sudah terbukti di perangkat Termux asli pengguna
 > (lihat "Bukti perangkat asli" di bawah); bukti itu
-> mencakup pemasangan paket dan `dzeck-halo`, belum
-> `dzeck-website`/`dzeck-ular`/`dzeck-jalankan` di
-> perangkat.
+> mencakup pemasangan paket, `dzeck-halo`, dan
+> `dzeck-ular`; `dzeck-website` 2.2.2 mati di perangkat
+> dengan `Unknown signal 31` (SIGSYS seccomp Android
+> memblokir syscall `accept` warisan) — diperbaiki di
+> 2.2.3 dengan `accept4`, menunggu uji ulang perangkat.
 
 ## Bukti perangkat asli
 
@@ -30,6 +32,16 @@ berhasil terpasang dan `dzeck-halo` berjalan dengan
 keluaran `fib(20) = 6765`. Ini bukti nyata jalur
 pemasangan paket aarch64 + eksekusi binary ARM64 hasil
 target DZECK di perangkat, bukan hanya simulasi.
+Pada 2026-12-23 `dzeck-ular` terbukti jalan di perangkat
+yang sama, sedangkan `dzeck-website` 2.2.2 mati sesudah
+mencetak alamatnya dengan `Unknown signal 31`: seccomp
+aplikasi Android memblokir syscall `accept` (202) yang
+tidak dipakai Bionic. Paket 2.2.3 memakai `accept4`
+(242, SOCK_CLOEXEC) di `terima()`; simulator tes kini
+menolak 202 meniru seccomp agar regresi tertangkap.
+Uji ulang `dzeck-website` 2.2.3 di perangkat masih
+menunggu pengguna (`pkg update && pkg upgrade`, lalu
+`dzeck-website` + buka `http://localhost:8080`).
 
 ## Pasang seperti python: `pkg install dzeck`
 
@@ -59,10 +71,10 @@ dengan `pkg uninstall dzeck`, dan hapus sumbernya dengan
 > jalurnya.
 
 Alternatif tanpa menambah sumber: unduh
-`dzeck_2.2.2_aarch64.deb`, lalu di Termux:
+`dzeck_2.2.3_aarch64.deb`, lalu di Termux:
 
 ```bash
-pkg install ./dzeck_2.2.2_aarch64.deb
+pkg install ./dzeck_2.2.3_aarch64.deb
 ```
 
 Keduanya memasang ke prefix Termux
@@ -216,7 +228,7 @@ bibit bootstrap):
 
 ```bash
 sh packaging/termux/build-aarch64-deb.sh
-# -> dist/dzeck_2.2.2_aarch64.deb
+# -> dist/dzeck_2.2.3_aarch64.deb
 sh scripts/termux-test.sh
 ```
 
@@ -230,7 +242,7 @@ tiap binary, lalu mengemas `.deb` prefix Termux.
 Repo apt yang disajikan GitHub Pages ada di
 `docs/apt/termux/` (`dists/stable/Release`,
 `dists/stable/main/binary-aarch64/Packages` + `.gz`,
-`pool/main/d/dzeck/dzeck_2.2.2_aarch64.deb`). Sesudah
+`pool/main/d/dzeck/dzeck_2.2.3_aarch64.deb`). Sesudah
 .deb baru dibangun, perbarui indeksnya dengan:
 
 ```bash

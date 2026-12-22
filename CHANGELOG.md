@@ -4,6 +4,20 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — perbaikan dzeck-website Termux (SIGSYS)
+
+### Diperbaiki
+
+- `dzeck-website` di Termux HP pengguna mati dengan
+  `Unknown signal 31` sesudah mencetak alamat: seccomp
+  aplikasi Android memblokir syscall `accept` warisan
+  (202) yang tidak dipakai Bionic. `terima()` di
+  `tools/target.dzeck` (arm64-exe/android-so) kini
+  memakai `accept4` (242, SOCK_CLOEXEC). Simulator
+  `scripts/bukti-target-native.py` menolak 202 meniru
+  seccomp. Paket Termux naik 2.2.3 + repo apt dibangun
+  ulang; uji ulang di perangkat menunggu pengguna.
+
 ## [Belum dirilis] — fase belum terakhir + uji perangkat
 
 ### Ditambah

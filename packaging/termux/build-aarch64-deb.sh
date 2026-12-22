@@ -7,7 +7,7 @@
 # clang/cc untuk binary ARM64-nya.
 #
 # Pakai: sh packaging/termux/build-aarch64-deb.sh [dir-keluaran]
-# Versi: DZECK_VERSI (default 2.2.2).
+# Versi: DZECK_VERSI (default 2.2.3).
 #
 # Isi paket (prefix Termux):
 #   .../usr/bin/dzeck-halo dzeck-website dzeck-ular
@@ -19,7 +19,7 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${1:-$ROOT/dist}"
-VERSI="${DZECK_VERSI:-2.2.2}"
+VERSI="${DZECK_VERSI:-2.2.3}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 STAGE="$(mktemp -d)"

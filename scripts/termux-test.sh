@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tes jalur Termux aarch64 DZECK: builtin syscall ARM64
-# (socket/bind/listen/accept/read/write/close, termios,
+# (socket/bind/listen/accept4/read/write/close, termios,
 # tidur, argumen, buffer BSS), indeks array dinamis,
 # contoh halo/website/ular/interpreter menjadi ELF
 # AArch64 statis, dan paket .deb aarch64 nyata.
@@ -160,7 +160,7 @@ fi
 kill "$WEB_PID" 2>/dev/null
 wait "$WEB_PID" 2>/dev/null
 WEB_PID=""
-catat "dzeck-website simulasi socket/bind/listen/accept melayani curl /, /tentang, /api/halo, 404" $web_ok
+catat "dzeck-website simulasi socket/bind/listen/accept4 (bukan accept 202 yang diblokir seccomp Android) melayani curl /, /tentang, /api/halo, 404" $web_ok
 [ $web_ok -ne 0 ] && cat "$TMP/web.log" "$TMP/web.err" 2>/dev/null
 
 # --- 4. Ular demo + stdin q -----------------------------------------
@@ -409,14 +409,14 @@ fi
 # --- 6. Paket .deb aarch64 nyata ------------------------------------
 if sh packaging/termux/build-aarch64-deb.sh "$TMP/dist" \
         >"$TMP/deb.log" 2>&1 \
-    && [ -f "$TMP/dist/dzeck_2.2.2_aarch64.deb" ]; then
-    catat "build-aarch64-deb.sh mereproduksi dzeck_2.2.2_aarch64.deb dari sumber" 0
+    && [ -f "$TMP/dist/dzeck_2.2.3_aarch64.deb" ]; then
+    catat "build-aarch64-deb.sh mereproduksi dzeck_2.2.3_aarch64.deb dari sumber" 0
 else
     catat "build-aarch64-deb.sh" 1
     cat "$TMP/deb.log" 2>/dev/null
 fi
 
-DEB="$TMP/dist/dzeck_2.2.2_aarch64.deb"
+DEB="$TMP/dist/dzeck_2.2.3_aarch64.deb"
 deb_ok=0
 ar t "$DEB" >"$TMP/ar.log" 2>&1 || deb_ok=1
 grep -qx "debian-binary" "$TMP/ar.log" || deb_ok=1
@@ -424,7 +424,7 @@ grep -qx "control.tar.gz" "$TMP/ar.log" || deb_ok=1
 grep -qx "data.tar.gz" "$TMP/ar.log" || deb_ok=1
 [ "$(dpkg-deb -f "$DEB" Architecture 2>/dev/null)" = "aarch64" ] \
     || deb_ok=1
-[ "$(dpkg-deb -f "$DEB" Version 2>/dev/null)" = "2.2.2" ] || deb_ok=1
+[ "$(dpkg-deb -f "$DEB" Version 2>/dev/null)" = "2.2.3" ] || deb_ok=1
 dpkg-deb -f "$DEB" Description 2>/dev/null | grep -q "STRUKTUR" \
     && deb_ok=1
 dpkg-deb -c "$DEB" >"$TMP/isi.log" 2>&1 || deb_ok=1
@@ -465,7 +465,7 @@ fi
 
 # --- 7. Dokumentasi persis ------------------------------------------
 dok_ok=0
-grep -q "pkg install ./dzeck_2.2.2_aarch64.deb" docs/TERMUX.md \
+grep -q "pkg install ./dzeck_2.2.3_aarch64.deb" docs/TERMUX.md \
     || dok_ok=1
 grep -q "dzeck-halo" docs/TERMUX.md || dok_ok=1
 grep -q "http://localhost:8080" docs/TERMUX.md || dok_ok=1

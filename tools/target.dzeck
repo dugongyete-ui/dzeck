@@ -5042,10 +5042,18 @@ fn emisi_runtime_native(g: &mut Gen) {
         arm_svc_ret(g, 57);
         nlabel(g, "rt_keluar".clone());
         arm_svc_ret(g, 93);
+        // terima(fd): accept4 (242), BUKAN accept (202).
+        // Seccomp aplikasi Android (Termux) memblokir
+        // accept warisan dengan SIGSYS (signal 31) --
+        // terbukti di HP pengguna: dzeck-website mencetak
+        // alamat lalu mati sebelum melayani. Bionic hanya
+        // memakai accept4, jadi hanya itu yang diizinkan.
+        // Flags SOCK_CLOEXEC (524288).
         nlabel(g, "rt_terima".clone());
         arm_mov_imm(g, 1, 0);
         arm_mov_imm(g, 2, 0);
-        arm_svc_ret(g, 202);
+        arm_mov_besar(g, 3, 524288);
+        arm_svc_ret(g, 242);
         nlabel(g, "rt_ukuran_buf".clone());
         arm_mov_besar(g, 0, 258048);
         arm_kata(g, 0xd65f03c0);

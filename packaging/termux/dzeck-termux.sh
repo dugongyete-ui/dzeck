@@ -57,7 +57,7 @@ case "${1:-bantuan}" in
         exec "$BIN/dzeck-jalankan" "$CONTOH"
         ;;
     versi|--versi)
-        echo "dzeck 2.2.2 (Termux aarch64, subset ARM64)"
+        echo "dzeck 2.2.3 (Termux aarch64, subset ARM64)"
         ;;
     *)
         echo "dzeck-termux: perintah tidak dikenal: $1" >&2
