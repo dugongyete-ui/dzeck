@@ -14,18 +14,33 @@
   `sh packaging/termux/build-aarch64-deb.sh`; tes:
   `sh scripts/termux-test.sh`). Belum dijalankan di
   perangkat Termux asli; bukti ELF + simulasi syscall.
-- `build.sh` di folder ini struktur ala termux-packages
-  untuk compiler PENUH; build aarch64-nya sengaja gagal
-  dengan pesan jelas sampai backend+assembler+linker
-  ARM64 DZECK ada, bukan paket kosong pura-pura jalan.
+- BARU: repo apt Termux SENDIRI di `docs/apt/termux/`
+  (disajikan GitHub Pages). Pengguna tambah sumber sekali
+  lalu `pkg install dzeck` seperti `pkg install python`
+  (perintah persis + catatan keamanan `trusted=yes` tanpa
+  GPG: docs/TERMUX.md). Bangun ulang indeks:
+  `sh packaging/termux/build-apt-repo.sh`. Terverifikasi
+  lokal dengan apt asli (update/policy/download aarch64,
+  SHA256 cocok); belum terverifikasi dari URL publik
+  karena belum di-push, dan .deb di pool/ butuh unggah
+  binary via browser.
+- Pengajuan repo resmi: `packages/dzeck/build.sh` +
+  README di folder ini siap disalin ke fork
+  termux-packages (membangun subset ARM64 yang sama).
+  `build.sh` lama di folder ini struktur compiler PENUH
+  yang sengaja gagal di aarch64; yang di `packages/dzeck/`
+  adalah berkas pengajuan yang berlaku.
 - Paket `*_aarch64-STRUKTUR-SAJA.deb` lama (2.0.0/2.1.0)
   hanya bukti struktur tanpa binary; yang 2.2.0 sudah
   diganti paket nyata di atas.
 
-## Langkah pengajuan ke termux-packages (sesudah bibit ARM64 ada)
-1. Fork https://github.com/termux/termux-packages
-2. Salin folder ini ke `packages/dzeck/` (build.sh di atas),
-   sesuaikan TERMUX_PKG_SRCURL/SHA256 ke tag rilis DZECK.
+## Langkah pengajuan ke termux-packages
+Detail + titik peninjauan: `packages/dzeck/README.md`.
+Ringkasnya:
+1. Buat tag rilis v2.2.0, isi TERMUX_PKG_SHA256 sungguhan
+   (sekarang masih SKIP_CHECKSUM).
+2. Fork https://github.com/termux/termux-packages, salin
+   `packages/dzeck/` dari folder ini ke `packages/dzeck/`.
 3. Uji lokal: `./build-package.sh -I dzeck` dan pasang
    .deb hasil di Termux perangkat asli, jalankan hello+website.
 4. Buka Pull Request ke termux/termux-packages dengan bukti

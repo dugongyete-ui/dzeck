@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repo apt DZECK untuk Termux</title>
+</head>
+<body>
+<h1>Repo apt DZECK untuk Termux (aarch64)</h1>
+<p>Tambahkan sumber ini sekali di Termux, sesudah itu
+<code>pkg install dzeck</code> seperti <code>pkg install python</code>:</p>
+<pre>echo 'deb [trusted=yes] https://dugongyete-ui.github.io/dzeck/apt/termux stable main' &gt; $PREFIX/etc/apt/sources.list.d/dzeck.list
+pkg update &amp;&amp; pkg install dzeck</pre>
+<p><strong>Keamanan jujur:</strong> repo ini belum ditandatangani
+GPG, karena itu sumbernya memakai <code>[trusted=yes]</code> dan
+keasliannya hanya dijaga HTTPS GitHub Pages. Tambahkan hanya bila
+percaya pada repo GitHub dugongyete-ui/dzeck.</p>
+<p>Isi repo: <a href="dists/stable/Release">dists/stable/Release</a>,
+<a href="dists/stable/main/binary-aarch64/Packages">Packages</a>,
+<a href="pool/main/d/dzeck/dzeck_2.2.0_aarch64.deb">dzeck_2.2.0_aarch64.deb</a>.
+Panduan lengkap: <a href="../../">situs DZECK</a>.</p>
+</body>
+</html>

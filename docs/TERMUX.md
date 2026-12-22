@@ -20,19 +20,45 @@ sudo/root.
 > (`scripts/termux-test.sh`). Laporkan hasilmu bila
 > mencobanya di perangkat asli.
 
-## Pasang (tanpa sudo/root)
+## Pasang seperti python: `pkg install dzeck`
 
-Unduh `dzeck_2.2.0_aarch64.deb`, lalu di Termux:
+DZECK belum masuk repo resmi Termux, jadi tambahkan repo
+apt DZECK sendiri **sekali**, sesudah itu persis seperti
+`pkg install python`:
+
+```bash
+echo 'deb [trusted=yes] https://dugongyete-ui.github.io/dzeck/apt/termux stable main' > $PREFIX/etc/apt/sources.list.d/dzeck.list
+pkg update && pkg install dzeck
+```
+
+Update berikutnya cukup `pkg update && pkg upgrade`, copot
+dengan `pkg uninstall dzeck`, dan hapus sumbernya dengan
+`rm $PREFIX/etc/apt/sources.list.d/dzeck.list`.
+
+> Keamanan jujur: repo apt ini **belum ditandatangani GPG**
+> (tidak ada `InRelease`/`Release.gpg`), karena itu baris
+> sumbernya memakai `[trusted=yes]` — apt melewati
+> verifikasi tanda tangan. Hash SHA256 paket tetap diperiksa
+> apt, tetapi keaslian repo hanya dijaga HTTPS GitHub Pages.
+> Tambahkan sumber ini hanya bila kamu percaya pada repo
+> GitHub `dugongyete-ui/dzeck`. Pengajuan ke repo resmi
+> termux-packages (agar `pkg install dzeck` tanpa sumber
+> tambahan) disiapkan di `packaging/termux/packages/dzeck/`;
+> sampai maintainer Termux merge, repo sendiri inilah
+> jalurnya.
+
+Alternatif tanpa menambah sumber: unduh
+`dzeck_2.2.0_aarch64.deb`, lalu di Termux:
 
 ```bash
 pkg install ./dzeck_2.2.0_aarch64.deb
 ```
 
-`pkg install ./berkas.deb` memasang ke prefix Termux
+Keduanya memasang ke prefix Termux
 (`/data/data/com.termux/files/usr`) sebagai pengguna
-biasa. Jangan pakai paket `*_amd64.deb` (itu untuk
-Linux x86-64) dan jangan pakai `sudo`/`dpkg` sistem
-Android.
+biasa, tanpa sudo/root. Jangan pakai paket `*_amd64.deb`
+(itu untuk Linux x86-64) dan jangan pakai `sudo`/`dpkg`
+sistem Android.
 
 ## Pakai
 
@@ -145,3 +171,24 @@ Skrip bangun mengompilasi `tools/target.dzeck` dengan
 rantai DZECK, menghasilkan empat binary ARM64 dari
 `examples/termux/*.dzeck`, memverifikasi ELF aarch64
 tiap binary, lalu mengemas `.deb` prefix Termux.
+
+## Membangun ulang repo apt Termux
+
+Repo apt yang disajikan GitHub Pages ada di
+`docs/apt/termux/` (`dists/stable/Release`,
+`dists/stable/main/binary-aarch64/Packages` + `.gz`,
+`pool/main/d/dzeck/dzeck_2.2.0_aarch64.deb`). Sesudah
+.deb baru dibangun, perbarui indeksnya dengan:
+
+```bash
+sh packaging/termux/build-apt-repo.sh
+```
+
+Skrip itu menyalin .deb aarch64 terbaru dari `dist/` ke
+`pool/`, menulis ulang `Packages` (control + Filename,
+Size, MD5sum/SHA1/SHA256) dan `Release` (hash+ukuran
+tiap berkas indeks). Commit+push hasilnya ke `main`;
+GitHub Pages menyajikannya, lalu pengguna cukup
+`pkg update && pkg upgrade`. Catatan: .deb di `pool/`
+adalah berkas binary — push-nya butuh jalur unggah binary
+(browser), bukan konektor teks.

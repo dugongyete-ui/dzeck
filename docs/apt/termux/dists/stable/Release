@@ -1,0 +1,17 @@
+Origin: DZECK
+Label: DZECK Termux
+Suite: stable
+Codename: stable
+Architectures: aarch64
+Components: main
+Description: Repo apt DZECK untuk Termux aarch64 (belum bertanda tangan GPG; sumber memakai trusted=yes)
+Date: Tue, 22 Dec 2026 12:13:49 UTC
+MD5Sum:
+ d8a47f5f397ba815f32ee4d8ff95ad8c 965 main/binary-aarch64/Packages
+ a202f3f13ccf66006153ade28d745f56 619 main/binary-aarch64/Packages.gz
+SHA1:
+ 1e162b2cf44932d7d31bbba33abd10965c446822 965 main/binary-aarch64/Packages
+ 50517b87dc0f778daf946935c5fa10cd68f0a178 619 main/binary-aarch64/Packages.gz
+SHA256:
+ d8c0e5ffd935c4f2f0615542b2ca6486d2b91c9e037270628b2793251d5ff39b 965 main/binary-aarch64/Packages
+ 7ab9b173399a968e8a456284c9990e489c7b7f05c81de01dc841def4b6546456 619 main/binary-aarch64/Packages.gz
