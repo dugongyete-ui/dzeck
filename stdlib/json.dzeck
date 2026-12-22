@@ -1,0 +1,630 @@
+// stdlib/json.dzeck — parser + serializer JSON murni DZECK.
+//
+// Pakai dari program lain:
+//     use stdlib::json;
+//     fn main() {
+//         let teks: String = "{\"nama\":\"Ani\",\"nilai\":[90,80]}";
+//         let data: json::Json = json::parse(&teks);
+//         let nama: json::Json = json::field(&data, "nama");
+//         println(json::sebagai_teks(nama));
+//         println(json::stringify(data.clone()));
+//     }
+//
+// Nilai JSON adalah enum rekursif Json. Angka disimpan sebagai
+// teks literal aslinya (Json::Angka(String)) supaya bilangan bulat
+// besar tidak kehilangan presisi lewat f64; pakai sebagai_angka()
+// untuk nilai f64-nya. parse() pada masukan tidak valid
+// mengembalikan Json::Null; pakai valid() untuk membedakan
+// "null" yang sah dari masukan rusak.
+
+extern "C" {
+    // Untuk membangun String dari byte UTF-8 hasil escape \uXXXX.
+    fn strndup(s: *mut i64, n: i64) -> String;
+}
+
+// Isi objek: kunci dan nilai sejajar menurut indeks.
+pub struct ObjekData {
+    pub kunci: Vec<String>,
+    pub nilai: Vec<Json>
+}
+
+pub enum Json {
+    Null,
+    Bool(bool),
+    Angka(String),
+    Teks(String),
+    Array(Vec<Json>),
+    Objek(ObjekData)
+}
+
+struct Parser {
+    cs: Vec<char>,
+    pos: usize,
+    gagal: bool
+}
+
+// --- Konstruktor -----------------------------------------------------
+
+pub fn kosong() -> Json {
+    return Json::Null;
+}
+
+pub fn dari_bool(b: bool) -> Json {
+    return Json::Bool(b);
+}
+
+pub fn dari_bulat(n: i64) -> Json {
+    return Json::Angka(to_string(n));
+}
+
+pub fn dari_angka(n: f64) -> Json {
+    return Json::Angka(to_string(n));
+}
+
+pub fn dari_teks(s: String) -> Json {
+    return Json::Teks(s);
+}
+
+pub fn array_kosong() -> Json {
+    let v: Vec<Json> = Vec::new();
+    return Json::Array(v);
+}
+
+pub fn objek_kosong() -> Json {
+    let k: Vec<String> = Vec::new();
+    let v: Vec<Json> = Vec::new();
+    return Json::Objek(ObjekData { kunci: k, nilai: v });
+}
+
+// Tambah elemen ke Json::Array; nilai lain dikembalikan apa adanya.
+pub fn tambah_array(j: Json, item: Json) -> Json {
+    return match j {
+        Json::Array(v) => {
+            let mut w: Vec<Json> = v.clone();
+            w.push(item);
+            Json::Array(w)
+        },
+        lain => lain.clone(),
+    };
+}
+
+// Tambah/ganti field Json::Objek; nilai lain dikembalikan apa adanya.
+pub fn tambah_field(j: Json, kunci: String, nilai: Json) -> Json {
+    return match j {
+        Json::Objek(d0) => {
+            let mut d: ObjekData = d0.clone();
+            let mut i: usize = 0;
+            let mut n: i64 = 0;
+            let mut ketemu: bool = false;
+            while i < d.kunci.len() {
+                if d.kunci[i] == kunci {
+                    d.nilai.set(n, nilai.clone());
+                    ketemu = true;
+                }
+                i = i + 1;
+                n = n + 1;
+            }
+            if !ketemu {
+                d.kunci.push(kunci);
+                d.nilai.push(nilai);
+            }
+            Json::Objek(d)
+        },
+        lain => lain.clone(),
+    };
+}
+
+// --- Akses -----------------------------------------------------------
+
+pub fn jenis(j: &Json) -> String {
+    return match j {
+        Json::Null => "null",
+        Json::Bool(b) => "bool",
+        Json::Angka(n) => "angka",
+        Json::Teks(s) => "teks",
+        Json::Array(v) => "array",
+        Json::Objek(d) => "objek",
+    };
+}
+
+// Field objek (salinan); Json::Null bila tidak ada / bukan objek.
+pub fn field(j: &Json, kunci: String) -> Json {
+    return match j {
+        Json::Objek(d) => {
+            let mut hasil: Json = Json::Null;
+            let mut i: usize = 0;
+            while i < d.kunci.len() {
+                if d.kunci[i] == kunci {
+                    hasil = d.nilai[i].clone();
+                }
+                i = i + 1;
+            }
+            hasil
+        },
+        lain => Json::Null,
+    };
+}
+
+// Elemen array ke-i (salinan); Json::Null bila di luar rentang.
+pub fn indeks(j: &Json, i: i64) -> Json {
+    return match j {
+        Json::Array(v) => {
+            let mut hasil: Json = Json::Null;
+            let mut q: usize = 0;
+            let mut n: i64 = 0;
+            while q < v.len() {
+                if n == i {
+                    hasil = v[q].clone();
+                }
+                q = q + 1;
+                n = n + 1;
+            }
+            hasil
+        },
+        lain => Json::Null,
+    };
+}
+
+// Panjang array / jumlah field objek; 0 untuk nilai lain.
+pub fn panjang(j: &Json) -> i64 {
+    let mut n: i64 = 0;
+    match j {
+        Json::Array(v) => {
+            let mut i: usize = 0;
+            while i < v.len() {
+                n = n + 1;
+                i = i + 1;
+            }
+        },
+        Json::Objek(d) => {
+            let mut i: usize = 0;
+            while i < d.kunci.len() {
+                n = n + 1;
+                i = i + 1;
+            }
+        },
+        lain => {},
+    }
+    return n;
+}
+
+// Daftar kunci objek, urutan seperti di dokumen.
+pub fn kunci(j: &Json) -> Vec<String> {
+    return match j {
+        Json::Objek(d) => d.kunci.clone(),
+        lain => {
+            let kosong_v: Vec<String> = Vec::new();
+            kosong_v
+        },
+    };
+}
+
+pub fn sebagai_teks(j: Json) -> String {
+    return match j {
+        Json::Teks(s) => s.clone(),
+        Json::Angka(n) => n.clone(),
+        Json::Bool(b) => {
+            if b { "true" } else { "false" }
+        },
+        lain => "",
+    };
+}
+
+pub fn sebagai_angka(j: Json) -> f64 {
+    return match j {
+        Json::Angka(n) => parse_f64(n.clone()).unwrap_or(0.0),
+        Json::Teks(s) => parse_f64(s.clone()).unwrap_or(0.0),
+        lain => 0.0,
+    };
+}
+
+// Bilangan bulat dari Json::Angka/Teks; 0 bila bukan bilangan bulat.
+pub fn sebagai_bulat(j: Json) -> i64 {
+    return match j {
+        Json::Angka(n) => parse_i64(n.clone()).unwrap_or(0),
+        Json::Teks(s) => parse_i64(s.clone()).unwrap_or(0),
+        lain => 0,
+    };
+}
+
+pub fn sebagai_bool(j: Json) -> bool {
+    return match j {
+        Json::Bool(b) => b,
+        lain => false,
+    };
+}
+
+// --- Parser ----------------------------------------------------------
+
+fn lewati_spasi(p: &mut Parser) {
+    while p.pos < p.cs.len() {
+        let c: char = p.cs[p.pos];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            p.pos = p.pos + 1;
+        } else {
+            return;
+        }
+    }
+}
+
+fn intip(p: &Parser) -> char {
+    if p.pos < p.cs.len() {
+        return p.cs[p.pos];
+    }
+    return '\0';
+}
+
+fn nilai_hex(c: char) -> i64 {
+    if c >= '0' && c <= '9' {
+        let digit: String = "0123456789";
+        let cs: Vec<char> = chars(digit);
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < cs.len() {
+            if cs[i] == c { return n; }
+            i = i + 1;
+            n = n + 1;
+        }
+    }
+    if c >= 'a' && c <= 'f' {
+        let huruf: String = "abcdef";
+        let cs: Vec<char> = chars(huruf);
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < cs.len() {
+            if cs[i] == c { return 10 + n; }
+            i = i + 1;
+            n = n + 1;
+        }
+    }
+    if c >= 'A' && c <= 'F' {
+        let huruf: String = "ABCDEF";
+        let cs: Vec<char> = chars(huruf);
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < cs.len() {
+            if cs[i] == c { return 10 + n; }
+            i = i + 1;
+            n = n + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+// String satu karakter dari titik kode unicode (encode UTF-8
+// manual, lalu strndup lewat FFI). Titik kode tidak valid -> "?".
+fn karakter_dari_kode(kode: i64) -> String {
+    let mut b0: i64 = 63;
+    let mut b1: i64 = 0;
+    let mut b2: i64 = 0;
+    let mut b3: i64 = 0;
+    let mut n: i64 = 1;
+    if kode >= 0 && kode < 128 {
+        b0 = kode;
+        n = 1;
+    } else if kode >= 128 && kode < 2048 {
+        b0 = 192 + kode / 64;
+        b1 = 128 + kode % 64;
+        n = 2;
+    } else if kode >= 2048 && kode < 65536 {
+        b0 = 224 + kode / 4096;
+        b1 = 128 + (kode / 64) % 64;
+        b2 = 128 + kode % 64;
+        n = 3;
+    } else if kode >= 65536 && kode < 1114112 {
+        b0 = 240 + kode / 262144;
+        b1 = 128 + (kode / 4096) % 64;
+        b2 = 128 + (kode / 64) % 64;
+        b3 = 128 + kode % 64;
+        n = 4;
+    }
+    let mut buf: Vec<i64> = [b0 + b1 * 256 + b2 * 65536 + b3 * 16777216];
+    return strndup(&mut buf[0], n);
+}
+
+fn baca_hex4(p: &mut Parser) -> i64 {
+    let mut nilai: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 4 {
+        if p.pos >= p.cs.len() {
+            p.gagal = true;
+            return 0;
+        }
+        let h: i64 = nilai_hex(p.cs[p.pos]);
+        if h < 0 {
+            p.gagal = true;
+            return 0;
+        }
+        nilai = nilai * 16 + h;
+        p.pos = p.pos + 1;
+        i = i + 1;
+    }
+    return nilai;
+}
+
+fn parse_teks(p: &mut Parser) -> String {
+    // p.pos menunjuk sesudah tanda kutip pembuka.
+    let mut hasil: String = "";
+    while p.pos < p.cs.len() {
+        let c: char = p.cs[p.pos];
+        p.pos = p.pos + 1;
+        if c == '"' {
+            return hasil;
+        }
+        if c == '\\' {
+            if p.pos >= p.cs.len() {
+                p.gagal = true;
+                return hasil;
+            }
+            let e: char = p.cs[p.pos];
+            p.pos = p.pos + 1;
+            if e == '"' {
+                hasil.push_str("\"");
+            } else if e == '\\' {
+                hasil.push_str("\\");
+            } else if e == '/' {
+                hasil.push_str("/");
+            } else if e == 'b' {
+                hasil.push_str("\u{8}");
+            } else if e == 'f' {
+                hasil.push_str("\u{c}");
+            } else if e == 'n' {
+                hasil.push_str("\n");
+            } else if e == 'r' {
+                hasil.push_str("\r");
+            } else if e == 't' {
+                hasil.push_str("\t");
+            } else if e == 'u' {
+                let mut kode: i64 = baca_hex4(p);
+                // Pasangan surrogate: \uD83D\uDE00 -> satu karakter.
+                if kode >= 55296 && kode < 56320
+                    && p.pos + 1 < p.cs.len()
+                    && p.cs[p.pos] == '\\' && p.cs[p.pos + 1] == 'u' {
+                    p.pos = p.pos + 2;
+                    let rendah: i64 = baca_hex4(p);
+                    if rendah >= 56320 && rendah < 57344 {
+                        kode = 65536 + (kode - 55296) * 1024
+                            + (rendah - 56320);
+                    } else {
+                        p.gagal = true;
+                    }
+                }
+                hasil.push_str(karakter_dari_kode(kode));
+            } else {
+                p.gagal = true;
+                return hasil;
+            }
+        } else if c < ' ' {
+            // Karakter kontrol mentah tidak sah di string JSON.
+            p.gagal = true;
+            return hasil;
+        } else {
+            hasil.push_str(to_string(c));
+        }
+    }
+    p.gagal = true;
+    return hasil;
+}
+
+fn parse_angka(p: &mut Parser) -> Json {
+    let mut teks: String = "";
+    let mut ada_digit: bool = false;
+    while p.pos < p.cs.len() {
+        let c: char = p.cs[p.pos];
+        if (c >= '0' && c <= '9') || c == '-' || c == '+'
+            || c == '.' || c == 'e' || c == 'E' {
+            if c >= '0' && c <= '9' { ada_digit = true; }
+            teks.push_str(to_string(c));
+            p.pos = p.pos + 1;
+        } else {
+            break;
+        }
+    }
+    if !ada_digit || parse_f64(teks.clone()).is_none() {
+        p.gagal = true;
+        return Json::Null;
+    }
+    return Json::Angka(teks);
+}
+
+fn parse_kata(p: &mut Parser, kata: String, nilai: Json) -> Json {
+    let cs: Vec<char> = chars(kata);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if p.pos >= p.cs.len() || p.cs[p.pos] != cs[i] {
+            p.gagal = true;
+            return Json::Null;
+        }
+        p.pos = p.pos + 1;
+        i = i + 1;
+    }
+    return nilai;
+}
+
+fn parse_nilai(p: &mut Parser) -> Json {
+    lewati_spasi(p);
+    let c: char = intip(p);
+    if c == '{' {
+        p.pos = p.pos + 1;
+        let mut k: Vec<String> = Vec::new();
+        let mut v: Vec<Json> = Vec::new();
+        lewati_spasi(p);
+        if intip(p) == '}' {
+            p.pos = p.pos + 1;
+            return Json::Objek(ObjekData { kunci: k, nilai: v });
+        }
+        loop {
+            lewati_spasi(p);
+            if intip(p) != '"' {
+                p.gagal = true;
+                return Json::Null;
+            }
+            p.pos = p.pos + 1;
+            let kunci: String = parse_teks(p);
+            lewati_spasi(p);
+            if intip(p) != ':' {
+                p.gagal = true;
+                return Json::Null;
+            }
+            p.pos = p.pos + 1;
+            let nilai: Json = parse_nilai(p);
+            k.push(kunci);
+            v.push(nilai);
+            lewati_spasi(p);
+            if intip(p) == ',' {
+                p.pos = p.pos + 1;
+            } else if intip(p) == '}' {
+                p.pos = p.pos + 1;
+                return Json::Objek(ObjekData { kunci: k, nilai: v });
+            } else {
+                p.gagal = true;
+                return Json::Null;
+            }
+        }
+    }
+    if c == '[' {
+        p.pos = p.pos + 1;
+        let mut v: Vec<Json> = Vec::new();
+        lewati_spasi(p);
+        if intip(p) == ']' {
+            p.pos = p.pos + 1;
+            return Json::Array(v);
+        }
+        loop {
+            let nilai: Json = parse_nilai(p);
+            v.push(nilai);
+            lewati_spasi(p);
+            if intip(p) == ',' {
+                p.pos = p.pos + 1;
+            } else if intip(p) == ']' {
+                p.pos = p.pos + 1;
+                return Json::Array(v);
+            } else {
+                p.gagal = true;
+                return Json::Null;
+            }
+        }
+    }
+    if c == '"' {
+        p.pos = p.pos + 1;
+        return Json::Teks(parse_teks(p));
+    }
+    if c == 't' {
+        return parse_kata(p, "true", Json::Bool(true));
+    }
+    if c == 'f' {
+        return parse_kata(p, "false", Json::Bool(false));
+    }
+    if c == 'n' {
+        return parse_kata(p, "null", Json::Null);
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return parse_angka(p);
+    }
+    p.gagal = true;
+    return Json::Null;
+}
+
+// Parse teks JSON. Masukan tidak valid -> Json::Null
+// (bedakan dengan valid()).
+pub fn parse(s: &String) -> Json {
+    let mut p: Parser = Parser {
+        cs: chars(s.clone()), pos: 0, gagal: false
+    };
+    let hasil: Json = parse_nilai(&mut p);
+    lewati_spasi(&mut p);
+    if p.gagal || p.pos < p.cs.len() {
+        return Json::Null;
+    }
+    return hasil;
+}
+
+// true bila teks adalah satu dokumen JSON yang sah.
+pub fn valid(s: &String) -> bool {
+    let mut p: Parser = Parser {
+        cs: chars(s.clone()), pos: 0, gagal: false
+    };
+    let hasil: Json = parse_nilai(&mut p);
+    lewati_spasi(&mut p);
+    return !p.gagal && p.pos >= p.cs.len();
+}
+
+// --- Serializer ------------------------------------------------------
+
+fn escape_teks(s: String) -> String {
+    let kontrol: String =
+        "\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}";
+    let kcs: Vec<char> = chars(kontrol);
+    let hex: String = "0123456789abcdef";
+    let hcs: Vec<char> = chars(hex);
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "\"";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '"' {
+            hasil.push_str("\\\"");
+        } else if c == '\\' {
+            hasil.push_str("\\\\");
+        } else if c == '\n' {
+            hasil.push_str("\\n");
+        } else if c == '\r' {
+            hasil.push_str("\\r");
+        } else if c == '\t' {
+            hasil.push_str("\\t");
+        } else if c < ' ' {
+            let mut kode: i64 = 0;
+            let mut q: usize = 0;
+            let mut n: i64 = 0;
+            while q < kcs.len() {
+                if kcs[q] == c { kode = n; }
+                q = q + 1;
+                n = n + 1;
+            }
+            hasil.push_str("\\u00");
+            hasil.push_str(to_string(hcs[kode / 16]));
+            hasil.push_str(to_string(hcs[kode % 16]));
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("\"");
+    return hasil;
+}
+
+// Serialisasi nilai Json menjadi teks JSON ringkas.
+pub fn stringify(j: Json) -> String {
+    return match j {
+        Json::Null => "null",
+        Json::Bool(b) => {
+            if b { "true" } else { "false" }
+        },
+        Json::Angka(n) => n.clone(),
+        Json::Teks(s) => escape_teks(s.clone()),
+        Json::Array(v) => {
+            let mut hasil: String = "[";
+            let mut i: usize = 0;
+            while i < v.len() {
+                if i > 0 { hasil.push_str(","); }
+                hasil.push_str(stringify(v[i].clone()));
+                i = i + 1;
+            }
+            hasil.push_str("]");
+            hasil
+        },
+        Json::Objek(d) => {
+            let mut hasil: String = "{";
+            let mut i: usize = 0;
+            while i < d.kunci.len() {
+                if i > 0 { hasil.push_str(","); }
+                hasil.push_str(escape_teks(d.kunci[i].clone()));
+                hasil.push_str(":");
+                hasil.push_str(stringify(d.nilai[i].clone()));
+                i = i + 1;
+            }
+            hasil.push_str("}");
+            hasil
+        },
+    };
+}

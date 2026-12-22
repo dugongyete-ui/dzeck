@@ -1,0 +1,56 @@
+# stdlib DZECK
+
+Pustaka standar sebagai kode `.dzeck` murni di atas builtin inti.
+Builtin inti (print, berkas, parse, JSON, dan kawan-kawan) tetap
+runtime assembly di compiler; berkas di folder ini adalah lapisan
+DZECK di atasnya, bukan penggantinya.
+
+## Pakai
+
+```dzeck
+use stdlib::teks;
+use stdlib::daftar;
+use stdlib::matematika;
+
+fn main() {
+    let s: String = "DZECK";
+    println(teks::balik(&s));
+    let v: Vec<i64> = [10, 20, 12];
+    println(daftar::jumlah(&v));
+    println(matematika::faktorial(5));
+}
+```
+
+Satu item juga bisa diimpor langsung: `use stdlib::teks::balik;`
+lalu panggil `balik(&s)` tanpa awalan modul.
+
+Compiler DZECK (`selfhost/dzeckc.dzeck`) mencari
+`stdlib/<modul>.dzeck` berurutan di: `$DZECK_STDLIB`, `./stdlib`,
+`<dir berkas sumber>/stdlib`, `<dir berkas sumber>/../stdlib`,
+`<dir executable>/stdlib`, `<dir executable>/../stdlib`.
+Bila tidak ketemu, kompilasi berhenti dengan pesan error yang
+menyebut jalur-jalur itu.
+
+## Modul
+
+- `teks.dzeck` — `balik`, `hitung_kata`, `hitung_huruf`,
+  `pad_kiri`, `pad_kanan`, `ulangi`.
+- `daftar.dzeck` — `jumlah`, `rata_rata`, `maks`, `min`,
+  `saring_genap`, `saring_ganjil`, `urutkan` untuk `Vec<i64>`.
+- `matematika.dzeck` — `faktorial`, `fib`, `gcd`, `pangkat`,
+  `prima`.
+- `json.dzeck` — parser + serializer JSON penuh: `parse`, `valid`,
+  `field`, `indeks`, `panjang`, `kunci`, `sebagai_teks/angka/
+  bulat/bool`, `stringify`, konstruktor `dari_teks/dari_bulat/
+  dari_angka/dari_bool`, `array_kosong/objek_kosong`,
+  `tambah_array/tambah_field`. Angka disimpan sebagai teks
+  literal agar bilangan bulat besar tidak kehilangan presisi.
+- `http.dzeck` — HTTP terstruktur: `parse` request menjadi
+  `Permintaan` (method/path/query/versi/header/body),
+  `query_param`, `form_param`, `cookie`, `header`, `url_encode`,
+  `url_decode`, `respon_json/teks/html`, dan client `http_get`/
+  `http_post` untuk `http://` (belum TLS) dengan
+  `status_dari_respons`/`body_dari_respons`.
+
+Contoh backend lengkap: `examples/backend.dzeck` (API JSON produk
+di atas SQLite). Tesnya: `sh scripts/backend-test.sh`.

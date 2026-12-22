@@ -1600,11 +1600,58 @@ fn ganti_teks(s: &String, lama: &String, baru: &String) -> String {
     return hasil;
 }
 
+// Karakter yang boleh ada di dalam identifier DZECK.
+fn adalah_ident_char(c: char) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Seperti ganti_teks, tetapi hanya mengganti kemunculan yang
+// berdiri sebagai identifier utuh: mengganti "parse" tidak boleh
+// menyentuh "parse_f64". Pengecualian: pola yang berakhiran "::"
+// (awalan path modul, mis. "json::") boleh diikuti identifier.
+fn ganti_ident(s: &String, lama: &String, baru: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let cl: Vec<char> = chars(lama.clone());
+    let awalan_path: bool = cl.len() >= 2
+        && cl[cl.len() - 1] == ':' && cl[cl.len() - 2] == ':';
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let mut cocok: bool = i + cl.len() <= cs.len();
+        let mut j: usize = 0;
+        while cocok && j < cl.len() {
+            if cs[i + j] != cl[j] { cocok = false; }
+            j = j + 1;
+        }
+        if cocok && cl.len() > 0 && i > 0
+                && adalah_ident_char(cs[i - 1]) {
+            cocok = false;
+        }
+        if cocok && cl.len() > 0 && !awalan_path
+                && i + cl.len() < cs.len()
+                && adalah_ident_char(cs[i + cl.len()]) {
+            cocok = false;
+        }
+        if cocok && cl.len() > 0 {
+            hasil.push_str(baru.clone());
+            i = i + cl.len();
+        } else {
+            hasil.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
 fn rename_walk(n: &mut Node, lama: String, baru: String) {
-    let nama_lama: String = n.name.clone();
-    n.name = ganti_teks(&nama_lama, &lama, &baru);
-    let extra_lama: String = n.extra.clone();
-    n.extra = ganti_teks(&extra_lama, &lama, &baru);
+    // Literal string bukan identifier: isinya tidak boleh diganti.
+    if n.kind != k_str() {
+        let nama_lama: String = n.name.clone();
+        n.name = ganti_ident(&nama_lama, &lama, &baru);
+        let extra_lama: String = n.extra.clone();
+        n.extra = ganti_ident(&extra_lama, &lama, &baru);
+    }
     let mut i: usize = 0;
     while i < n.kids.len() {
         let mut kid: Node = clone_node(&n.kids[i]);
@@ -1718,7 +1765,41 @@ fn muat_modul(hasil: &mut Node, modul: String, berkas: String) {
     }
     j = 0;
     while j < sub.kids.len() {
-        hasil.kids.push(clone_node(&sub.kids[j]));
+        if sub.kids[j].kind == k_extern() {
+            // Deklarasi extern yang sama boleh muncul di beberapa
+            // modul (mis. strndup di stdlib json dan http): yang
+            // sudah ada di program hasil tidak dimasukkan lagi.
+            let mut blok: Node = clone_node(&sub.kids[j]);
+            let mut tersisa: Vec<Node> = Vec::new();
+            let mut e: usize = 0;
+            while e < blok.kids.len() {
+                let mut sudah: bool = false;
+                let mut h: usize = 0;
+                while h < hasil.kids.len() {
+                    if hasil.kids[h].kind == k_extern() {
+                        let mut q: usize = 0;
+                        while q < hasil.kids[h].kids.len() {
+                            if hasil.kids[h].kids[q].name
+                                    == blok.kids[e].name {
+                                sudah = true;
+                            }
+                            q = q + 1;
+                        }
+                    }
+                    h = h + 1;
+                }
+                if !sudah {
+                    tersisa.push(clone_node(&blok.kids[e]));
+                }
+                e = e + 1;
+            }
+            if tersisa.len() > 0 {
+                blok.kids = tersisa;
+                hasil.kids.push(blok);
+            }
+        } else {
+            hasil.kids.push(clone_node(&sub.kids[j]));
+        }
         j = j + 1;
     }
 }

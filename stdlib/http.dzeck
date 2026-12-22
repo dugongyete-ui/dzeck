@@ -1,0 +1,520 @@
+// stdlib/http.dzeck — HTTP terstruktur murni DZECK: parser
+// request, query/form/cookie, dan client http:// di atas socket
+// FFI libc. Servernya tetap builtin http_serve; handler memakai
+// parser ini, bukan contains() pada request mentah.
+//
+//     use stdlib::http;
+//     fn handler(request: String) -> String {
+//         let req: http::Permintaan = http::parse(&request);
+//         if req.method == "GET" && req.path == "/api/halo" {
+//             let nama: String = http::query_param(&req, "nama");
+//             return http::respon_json(200,
+//                 "{\"pesan\":\"Halo " + nama + "\"}");
+//         }
+//         return http::respon_json(404, "{\"error\":\"tidak ada\"}");
+//     }
+//
+// Client:
+//     let respons: String = http::http_get("http://127.0.0.1:8080/api/halo");
+//     println(http::status_dari_respons(&respons));
+//     println(http::body_dari_respons(&respons));
+//
+// Batas jujur: client hanya http:// (belum TLS/https), respons
+// chunked tidak didekode (server DZECK memakai Content-Length),
+// nama host diselesaikan lewat gethostbyname libc.
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn send(fd: i32, buf: String, len: i64, flags: i32) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn gethostbyname(nama: String) -> *mut i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64) -> *mut i64;
+    fn strncpy(dst: *mut i64, src: String, n: i64) -> *mut i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64) -> *mut i64;
+}
+
+// Request HTTP yang sudah diurai. Nama header disimpan huruf
+// kecil; ambil nilainya dengan header(&req, "content-type").
+pub struct Permintaan {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub versi: String,
+    pub nama_header: Vec<String>,
+    pub nilai_header: Vec<String>,
+    pub body: String
+}
+
+// --- Util teks internal ----------------------------------------------
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Indeks karakter pertama pola di s mulai dari posisi dari;
+// -1 bila tidak ketemu.
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Byte UTF-8 dari teks (lewat memcpy FFI).
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    strncpy(&mut buf[0], s, n);
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            kata = kata / 256;
+            geser = geser + 1;
+        }
+        hasil.push(kata % 256);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+// String dari daftar byte (mis. hasil percent-decoding).
+fn teks_dari_byte(byte: Vec<i64>) -> String {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < byte.len() {
+        if n % 8 == 0 {
+            buf.push(0);
+        }
+        let mut pengali: i64 = 1;
+        let mut geser: i64 = 0;
+        while geser < n % 8 {
+            pengali = pengali * 256;
+            geser = geser + 1;
+        }
+        let lama: i64 = buf[n / 8];
+        buf.set(n / 8, lama + byte[i] * pengali);
+        i = i + 1;
+        n = n + 1;
+    }
+    if buf.len() == 0 {
+        buf.push(0);
+    }
+    return strndup(&mut buf[0], n);
+}
+
+// Dekode percent-encoding dan '+' (query/form).
+pub fn url_decode(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut byte: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '%' && i + 2 < cs.len()
+            && nilai_hex(cs[i + 1]) >= 0 && nilai_hex(cs[i + 2]) >= 0 {
+            byte.push(nilai_hex(cs[i + 1]) * 16 + nilai_hex(cs[i + 2]));
+            i = i + 3;
+        } else if c == '+' {
+            byte.push(32);
+            i = i + 1;
+        } else {
+            let bs: Vec<i64> = byte_teks(to_string(c));
+            let mut j: usize = 0;
+            while j < bs.len() {
+                byte.push(bs[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return teks_dari_byte(byte);
+}
+
+// Encode teks untuk query/form (spasi jadi %20).
+pub fn url_encode(s: String) -> String {
+    let hex: String = "0123456789ABCDEF";
+    let hcs: Vec<char> = chars(hex);
+    let aman: String =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
+    let acs: Vec<char> = chars(aman);
+    let byte: Vec<i64> = byte_teks(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < byte.len() {
+        let b: i64 = byte[i];
+        let mut boleh: bool = false;
+        if b >= 32 && b < 127 {
+            let satu: String = teks_dari_byte([b]);
+            let scs: Vec<char> = chars(satu);
+            let mut j: usize = 0;
+            while j < acs.len() {
+                if acs[j] == scs[0] { boleh = true; }
+                j = j + 1;
+            }
+            if boleh {
+                hasil.push_str(satu);
+            }
+        }
+        if !boleh {
+            hasil.push_str("%");
+            hasil.push_str(to_string(hcs[b / 16]));
+            hasil.push_str(to_string(hcs[b % 16]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Parser request --------------------------------------------------
+
+// Urai request mentah dari http_serve menjadi Permintaan.
+pub fn parse(request: &String) -> Permintaan {
+    let mut kepala: String = request.clone();
+    let mut body: String = "";
+    let mut batas: i64 = cari(request, "\r\n\r\n", 0);
+    let mut lebar_batas: i64 = 4;
+    if batas < 0 {
+        batas = cari(request, "\n\n", 0);
+        lebar_batas = 2;
+    }
+    if batas >= 0 {
+        kepala = potong(request, 0, batas);
+        body = potong(request, batas + lebar_batas,
+            jumlah_karakter(request));
+    }
+    let baris: Vec<String> = split(kepala, "\n");
+    let mut method: String = "";
+    let mut target: String = "";
+    let mut versi: String = "";
+    let mut nama_header: Vec<String> = Vec::new();
+    let mut nilai_header: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if i == 0 {
+            let bagian: Vec<String> = split(bersih, " ");
+            if bagian.len() > 0 { method = bagian[0].clone(); }
+            if bagian.len() > 1 { target = bagian[1].clone(); }
+            if bagian.len() > 2 { versi = bagian[2].clone(); }
+        } else if bersih != "" {
+            let titik: i64 = cari(&bersih, ":", 0);
+            if titik >= 0 {
+                let nama: String = lower(trim(potong(&bersih, 0, titik)));
+                let nilai: String = trim(potong(&bersih, titik + 1,
+                    jumlah_karakter(&bersih)));
+                nama_header.push(nama);
+                nilai_header.push(nilai);
+            }
+        }
+        i = i + 1;
+    }
+    let mut path: String = target.clone();
+    let mut query: String = "";
+    let tanya: i64 = cari(&target, "?", 0);
+    if tanya >= 0 {
+        path = potong(&target, 0, tanya);
+        query = potong(&target, tanya + 1, jumlah_karakter(&target));
+    }
+    return Permintaan {
+        method: method, path: url_decode(path.clone()), query: query,
+        versi: versi, nama_header: nama_header,
+        nilai_header: nilai_header, body: body
+    };
+}
+
+// Nilai header (nama tidak peka huruf besar/kecil); "" bila tidak ada.
+pub fn header(req: &Permintaan, nama: String) -> String {
+    let dicari: String = lower(nama);
+    let mut i: usize = 0;
+    while i < req.nama_header.len() {
+        if req.nama_header[i] == dicari {
+            return req.nilai_header[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn param_dari(teks: String, nama: String) -> String {
+    if teks.clone() == "" {
+        return "";
+    }
+    let pasangan: Vec<String> = split(teks.clone(), "&");
+    let mut i: usize = 0;
+    while i < pasangan.len() {
+        let sama: i64 = cari(&pasangan[i], "=", 0);
+        if sama >= 0 {
+            let kunci: String = url_decode(potong(&pasangan[i], 0, sama));
+            if kunci == nama {
+                return url_decode(potong(&pasangan[i], sama + 1,
+                    jumlah_karakter(&pasangan[i])));
+            }
+        } else if url_decode(pasangan[i].clone()) == nama {
+            return "";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Parameter query ?nama=nilai (sudah url-decode); "" bila tidak ada.
+pub fn query_param(req: &Permintaan, nama: String) -> String {
+    return param_dari(req.query.clone(), nama);
+}
+
+// Parameter body application/x-www-form-urlencoded; "" bila tidak ada.
+pub fn form_param(req: &Permintaan, nama: String) -> String {
+    return param_dari(req.body.clone(), nama);
+}
+
+// Nilai cookie dari header Cookie; "" bila tidak ada.
+pub fn cookie(req: &Permintaan, nama: String) -> String {
+    let mentah: String = header(req, "cookie");
+    if mentah == "" {
+        return "";
+    }
+    let pasangan: Vec<String> = split(mentah, ";");
+    let mut i: usize = 0;
+    while i < pasangan.len() {
+        let bersih: String = trim(pasangan[i].clone());
+        let sama: i64 = cari(&bersih, "=", 0);
+        if sama >= 0 && potong(&bersih, 0, sama) == nama {
+            return url_decode(potong(&bersih, sama + 1,
+                jumlah_karakter(&bersih)));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// --- Pembantu respons ------------------------------------------------
+
+pub fn respon_json(status: i64, body: String) -> String {
+    return http_response(status, "application/json", body);
+}
+
+pub fn respon_teks(status: i64, body: String) -> String {
+    return http_response(status, "text/plain; charset=utf-8", body);
+}
+
+pub fn respon_html(status: i64, body: String) -> String {
+    return http_response(status, "text/html; charset=utf-8", body);
+}
+
+// --- Client ----------------------------------------------------------
+
+struct Url {
+    host: String,
+    port: i64,
+    path: String,
+    sah: bool
+}
+
+fn parse_url(url: &String) -> Url {
+    let mut sisa: String = url.clone();
+    if sisa.starts_with("http://") {
+        sisa = potong(&sisa, 7, jumlah_karakter(&sisa));
+    } else {
+        // https:// dan skema lain belum didukung client ini.
+        return Url { host: "", port: 0, path: "", sah: false };
+    }
+    let garis: i64 = cari(&sisa, "/", 0);
+    let mut hostport: String = sisa.clone();
+    let mut path: String = "/";
+    if garis >= 0 {
+        hostport = potong(&sisa, 0, garis);
+        path = potong(&sisa, garis, jumlah_karakter(&sisa));
+    }
+    let mut host: String = hostport.clone();
+    let mut port: i64 = 80;
+    let titik: i64 = cari(&hostport, ":", 0);
+    if titik >= 0 {
+        host = potong(&hostport, 0, titik);
+        port = parse_i64(potong(&hostport, titik + 1,
+            jumlah_karakter(&hostport))).unwrap_or(80);
+    }
+    let sah: bool = host != "";
+    return Url { host: host, port: port, path: path, sah: sah };
+}
+
+fn kirim_request(url: String, method: String, body: String,
+        content_type: String) -> String {
+    let u: Url = parse_url(&url);
+    if !u.sah {
+        return "";
+    }
+    let h: *mut i64 = gethostbyname(u.host.clone());
+    if h == null {
+        return "";
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memmove(&mut daftar[0], ent[3], 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memmove(&mut alamat_ip[0], daftar[0], 4);
+    let port_be: i64 = (u.port % 256) * 256 + u.port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0
+    ];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return "";
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return "";
+    }
+    let mut req: String = method.clone() + " " + u.path + " HTTP/1.1\r\n";
+    req.push_str("Host: " + u.host + ":" + to_string(u.port) + "\r\n");
+    req.push_str("Connection: close\r\n");
+    if content_type != "" {
+        req.push_str("Content-Type: " + content_type + "\r\n");
+    }
+    if body != "" || method == "POST" {
+        req.push_str("Content-Length: "
+            + to_string(strlen(body.clone())) + "\r\n");
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    let total: i64 = strlen(req.clone());
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let sisa: String = potong(&req, terkirim, jumlah_karakter(&req));
+        let n: i64 = send(fd, sisa.clone(), strlen(sisa), 0);
+        if n <= 0 {
+            close(fd);
+            return "";
+        }
+        terkirim = terkirim + n;
+    }
+    let mut respons: String = "";
+    loop {
+        let mut buf: Vec<i64> = Vec::new();
+        let mut i: i64 = 0;
+        while i < 1024 {
+            buf.push(0);
+            i = i + 1;
+        }
+        let n: i64 = recv(fd, &mut buf[0], 8192, 0);
+        if n <= 0 {
+            break;
+        }
+        respons.push_str(strndup(&mut buf[0], n));
+    }
+    close(fd);
+    return respons;
+}
+
+// GET http://... -> respons mentah lengkap ("" bila gagal).
+// Ambil status/body dengan status_dari_respons/body_dari_respons.
+pub fn http_get(url: String) -> String {
+    return kirim_request(url, "GET", "", "");
+}
+
+// POST http://... dengan body dan content-type -> respons mentah.
+pub fn http_post(url: String, body: String,
+        content_type: String) -> String {
+    return kirim_request(url, "POST", body, content_type);
+}
+
+// Kode status dari respons mentah; 0 bila tidak terbaca.
+pub fn status_dari_respons(respons: &String) -> i64 {
+    let baris: Vec<String> = split(respons.clone(), "\n");
+    if baris.len() == 0 {
+        return 0;
+    }
+    let bagian: Vec<String> = split(trim(baris[0].clone()), " ");
+    if bagian.len() < 2 {
+        return 0;
+    }
+    return parse_i64(bagian[1].clone()).unwrap_or(0);
+}
+
+// Body dari respons mentah (sesudah baris kosong pemisah header).
+pub fn body_dari_respons(respons: &String) -> String {
+    let mut batas: i64 = cari(respons, "\r\n\r\n", 0);
+    let mut lebar: i64 = 4;
+    if batas < 0 {
+        batas = cari(respons, "\n\n", 0);
+        lebar = 2;
+    }
+    if batas < 0 {
+        return "";
+    }
+    return potong(respons, batas + lebar, jumlah_karakter(respons));
+}

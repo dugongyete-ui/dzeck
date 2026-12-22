@@ -1,0 +1,151 @@
+// Backend DZECK: API JSON produk di atas SQLite.
+//
+// Jalankan:  ./backend [port]        (bawaan 18080)
+// Basis data: berkas produk.db di direktori kerja saat ini.
+//
+//   GET  /                       -> {"status":"ok",...}
+//   GET  /api/produk             -> daftar produk dari SQLite
+//   GET  /api/produk?id=1        -> satu produk, 404 bila tidak ada
+//   POST /api/produk             -> tambah dari body JSON
+//                                   {"nama":"Kopi","harga":15000}
+//   rute lain                    -> 404 JSON
+//
+// Handler memakai parser stdlib::http (method/path/query/header/
+// body terstruktur) dan stdlib::json, bukan contains() mentah.
+
+use stdlib::http;
+use stdlib::json;
+
+fn escape_sql(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\'' {
+            hasil.push_str("''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn produk_json(id: i64, nama: String, harga: i64) -> json::Json {
+    let mut p: json::Json = json::objek_kosong();
+    p = json::tambah_field(p, "id", json::dari_bulat(id));
+    p = json::tambah_field(p, "nama", json::dari_teks(nama));
+    p = json::tambah_field(p, "harga", json::dari_bulat(harga));
+    return p;
+}
+
+// Baris sqlite_exec "id|nama|harga" menjadi Json produk.
+fn baris_ke_produk(baris: String) -> json::Json {
+    let kolom: Vec<String> = split(baris, "|");
+    if kolom.len() < 3 {
+        return json::kosong();
+    }
+    return produk_json(
+        parse_i64(kolom[0].clone()).unwrap_or(0),
+        kolom[1].clone(),
+        parse_i64(kolom[2].clone()).unwrap_or(0));
+}
+
+fn daftar_produk() -> String {
+    let hasil: String = sqlite_exec("produk.db",
+        "SELECT id, nama, harga FROM produk ORDER BY id;");
+    let mut daftar: json::Json = json::array_kosong();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            daftar = json::tambah_array(daftar,
+                baris_ke_produk(baris[i].clone()));
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "produk", daftar);
+    return json::stringify(bungkus);
+}
+
+fn satu_produk(id: i64) -> String {
+    let hasil: String = sqlite_exec("produk.db",
+        "SELECT id, nama, harga FROM produk WHERE id = "
+        + to_string(id) + ";");
+    let baris: Vec<String> = split(hasil, "\n");
+    if baris.len() == 0 || trim(baris[0].clone()) == "" {
+        return "";
+    }
+    return json::stringify(baris_ke_produk(baris[0].clone()));
+}
+
+fn handler(request: String) -> String {
+    let req: http::Permintaan = http::parse(&request);
+    if req.path == "/" {
+        return http::respon_json(200,
+            "{\"status\":\"ok\",\"layanan\":\"backend DZECK\"}");
+    }
+    if req.path == "/api/produk" {
+        if req.method == "GET" {
+            let id_teks: String = http::query_param(&req, "id");
+            if id_teks == "" {
+                return http::respon_json(200, daftar_produk());
+            }
+            let id: i64 = parse_i64(id_teks).unwrap_or(0 - 1);
+            let satu: String = satu_produk(id);
+            if satu == "" {
+                return http::respon_json(404,
+                    "{\"error\":\"produk tidak ditemukan\"}");
+            }
+            return http::respon_json(200, satu);
+        }
+        if req.method == "POST" {
+            if !json::valid(&req.body) {
+                return http::respon_json(400,
+                    "{\"error\":\"body bukan JSON yang sah\"}");
+            }
+            let data: json::Json = json::parse(&req.body);
+            let nama: String = json::sebagai_teks(
+                json::field(&data, "nama"));
+            let harga: i64 = json::sebagai_bulat(
+                json::field(&data, "harga"));
+            if nama == "" || harga <= 0 {
+                return http::respon_json(400,
+                    "{\"error\":\"nama dan harga positif wajib diisi\"}");
+            }
+            sqlite_exec("produk.db",
+                "INSERT INTO produk (nama, harga) VALUES ('"
+                + escape_sql(&nama) + "', " + to_string(harga) + ");");
+            let id_baru: String = trim(sqlite_exec("produk.db",
+                "SELECT MAX(id) FROM produk;"));
+            let id: i64 = parse_i64(id_baru).unwrap_or(0);
+            return http::respon_json(201,
+                json::stringify(produk_json(id, nama, harga)));
+        }
+        return http::respon_json(405,
+            "{\"error\":\"metode tidak didukung\"}");
+    }
+    return http::respon_json(404, "{\"error\":\"rute tidak ditemukan\"}");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18080;
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(18080);
+    }
+    sqlite_exec("produk.db",
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);");
+    let jumlah: String = trim(sqlite_exec("produk.db",
+        "SELECT COUNT(*) FROM produk;"));
+    if jumlah == "0" {
+        sqlite_exec("produk.db",
+            "INSERT INTO produk (nama, harga) VALUES "
+            + "('Kopi Tubruk', 15000), ('Teh Manis', 8000);");
+    }
+    println("Backend DZECK di http://127.0.0.1:" + to_string(port));
+    http_serve(port, handler);
+}
