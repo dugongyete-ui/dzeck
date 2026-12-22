@@ -57,6 +57,13 @@ menyebut jalur-jalur itu.
   lewat CONNECT tunnel + Proxy-Authorization Basic, dengan
   `no_proxy`/`NO_PROXY` untuk melewati proxy.
 
+- `jembatan.dzeck` — jembatan runtime diperluas:
+  `perl_eval`/`perl_eval_arg`/`perl_eval_json`,
+  `python_eval_arg`/`js_eval_arg` (variabel `arg`),
+  `python_eval_json`/`js_eval_json`, `shell_eval`,
+  `runtime_eval(bahasa, kode)`, `runtime_daftar`. Terbukti
+  Python/Node/Perl/shell; Java/.NET menunggu interpreter-nya.
+  Contoh: `examples/jembatan_runtime2.dzeck`.
 - `sha256.dzeck` — SHA-256 murni DZECK: `hex(teks)` 64 digit
   heksadesimal. Aritmetika per bit (tanpa operator bitwise),
   benar tetapi tidak cepat untuk payload megabita.

@@ -1,29 +1,50 @@
 // tools/frontend.dzeck — frontend bahasa lain, ditulis dalam DZECK.
 //
 // Pakai:
-//     frontend python|js|c <masukan> <keluaran.dzeck>
+//     frontend python|js|c|go|rust|java|php|ruby <masukan> <keluaran.dzeck>
 //
-// Menerjemahkan subset Python/JavaScript/C menjadi DZECK:
-// - fungsi (parameter Python/JS bertipe i64; parameter C mengikuti
-//   tipe C-nya), rekursi, return;
-// - if/elif/else (Python) dan if/else if/else (JS/C), while,
-//   for rentang: Python `for i in range(a[, b])`, JS/C
-//   `for (let/int i = a; i < b; i++)` (juga <=);
-// - variabel, penugasan majemuk += -= *= /= %=, aritmetika
-//   + - * / %, perbandingan, &&/||/! (Python and/or/not);
-// - print Python / console.log JS / printf-puts C satu argumen
-//   menjadi println (printf tanpa \n menjadi print).
-// Tipe kembalian Python/JS disimpulkan dari literal return
-// (String/bool/f64), selain itu i64. Variabel Python diangkat
-// (hoist) ke awal fungsi/main seperti cakupan fungsi Python.
+// Menerjemahkan subset delapan bahasa menjadi DZECK. Bentuk bersama:
+// fungsi + rekursi + return, if/else-if/else, while, for rentang
+// naik langkah 1, break/continue, variabel, penugasan majemuk
+// += -= *= /= %=, aritmetika + - * / %, perbandingan,
+// &&/||/! (Python/Ruby and/or/not), cetak satu argumen.
+// Parameter Python/JS/Ruby bertipe i64; parameter bahasa bertipe
+// (C/Go/Rust/Java/PHP beranotasi) mengikuti tipenya, dipetakan ke
+// i64/u64/f64/bool/String. Tipe kembalian tanpa anotasi disimpulkan
+// dari literal return (String/bool/f64), selain itu i64.
+//
+// Per bahasa:
+// - Python: def, if/elif/else, for in range, print, hoist variabel.
+// - JavaScript: function, let/const/var, for klasik, console.log.
+// - C: fungsi bertipe, printf satu konversi, puts, char* = String.
+// - Go: package/import dilewati, func (parameter berkelompok
+//   a, b int), var/const/:=, if/for tanpa kurung, for kondisi
+//   (while), for {} (tanpa batas), fmt.Print/Println/Printf,
+//   titik koma disisipkan ala Go. Metode/generik/goroutine/channel/
+//   slice/map/struct/for-range/multi-return ditolak.
+// - Rust: [pub] fn, let/let mut beranotasi, if/while tanpa kurung,
+//   for in a..b/a..=b, loop, println!/print! satu {}, use dilewati.
+//   impl/struct/enum/match/closure/iterator/makro lain/generik/
+//   lifetime ditolak. let tanpa mut menjadi let mut DZECK
+//   (immutability tidak ditegakkan), &str/String menjadi String.
+// - Java: satu class, metode static saja, public static void
+//   main(String[] args), System.out.print/println/printf,
+//   package/import dilewati. Field/konstruktor/pewarisan/interface/
+//   generik/array (selain args main) ditolak.
+// - PHP: <?php ?>, function ($a, int $b): int, $variabel
+//   (deklarasi lewat penugasan pertama), if/elseif/else, for
+//   klasik, while, echo/print/printf, gabung string '.', .=.
+//   class/namespace/array/closure ditolak.
+// - Ruby: def/end, if/elsif/else/end, while/end, for in a..b
+//   (inklusif) dan a...b (eksklusif), puts/print, next = continue,
+//   deklarasi lewat penugasan pertama. class/module/blok
+//   do/each/times/map/modifier if/interpolasi #{} ditolak.
 //
 // Di luar subset ditolak dengan pesan Indonesia + nomor baris dan
-// exit non-nol, bukan diterjemahkan salah diam-diam: import/class/
-// lambda/list/dict/f-string Python, arrow function/template
-// literal/class JS, struct/array/pointer (selain char *)/typedef
-// C, operator ** // << >>, ternary, indeks [], akses anggota .,
-// penugasan ke variabel for, break/continue di luar perulangan.
-// Nama yang bentrok kata kunci DZECK diberi akhiran '_'.
+// exit non-nol, bukan diterjemahkan salah diam-diam. Nama yang
+// bentrok kata kunci DZECK diberi akhiran '_'. Ini frontend subset,
+// bukan kompiler penuh bahasa-bahasa itu: lihat
+// docs/KATALOG_KOMPATIBILITAS.md untuk status jujurnya.
 
 extern "C" {
     fn write(fd: i32, buf: String, n: usize) -> i64;
@@ -207,7 +228,8 @@ fn mengandung(v: &Vec<String>, s: String) -> bool {
 // Nama DZECK aman: kata kunci diberi '_'; main Python/JS menjadi
 // main_ agar tidak bentrok fn main hasil terjemahan.
 fn nama_dzeck(nama: String, bahasa: String) -> String {
-    if nama == "main" && bahasa != "c" {
+    if nama == "main" && bahasa != "c" && bahasa != "go"
+            && bahasa != "rust" && bahasa != "java" {
         return "main_";
     }
     let kunci: Vec<String> = ["fn", "let", "mut", "if", "else",
@@ -219,7 +241,11 @@ fn nama_dzeck(nama: String, bahasa: String) -> String {
         "finally", "do", "switch", "case", "default", "class",
         "function", "var", "new", "delete", "typeof", "instanceof",
         "void", "of", "yield", "global", "lambda", "pass", "print",
-        "println", "printf", "puts", "range", "super", "crate"];
+        "println", "printf", "puts", "range", "super", "crate",
+        "package", "func", "go", "defer", "chan", "select", "map",
+        "interface", "echo", "fmt", "System", "elsif", "end",
+        "unless", "until", "then", "begin", "rescue", "ensure",
+        "module", "require", "nil", "loop", "impl", "where"];
     if mengandung(&kunci, nama.clone()) {
         return nama.clone() + "_";
     }
@@ -228,8 +254,10 @@ fn nama_dzeck(nama: String, bahasa: String) -> String {
 
 fn tipe_dari_nilai(nilai: String, bahasa: String) -> String {
     let t: String = potong(nilai);
-    if t.starts_with("\"") || (bahasa == "python" && t.starts_with("'"))
-            || (bahasa == "js" && t.starts_with("'")) {
+    if t.starts_with("\"") || t.starts_with("`")
+            || ((bahasa == "python" || bahasa == "js"
+                || bahasa == "php" || bahasa == "ruby")
+                && t.starts_with("'")) {
         return "String";
     }
     if t == "true" || t == "false" || t == "True" || t == "False" {
@@ -241,6 +269,74 @@ fn tipe_dari_nilai(nilai: String, bahasa: String) -> String {
         return "f64";
     }
     return "i64";
+}
+
+// Buang '$' penanda variabel PHP di luar literal string.
+fn buang_dolar(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let n: i64 = ulen(cs.len());
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        if c == '"' || c == '\'' {
+            let kutip_c: char = c;
+            hasil.push_str(to_string(c));
+            i = i + 1;
+            while i < n && cs[i] != kutip_c {
+                if cs[i] == '\\' && i + 1 < n {
+                    hasil.push_str(to_string(cs[i]));
+                    i = i + 1;
+                }
+                if i < n {
+                    hasil.push_str(to_string(cs[i]));
+                    i = i + 1;
+                }
+            }
+            if i < n {
+                hasil.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            continue;
+        }
+        if c != '$' {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Peta nama tipe satu kata (Go/Rust/Java/PHP) ke tipe DZECK.
+// "" bila di luar subset.
+fn tipe_umum(tipe: String) -> String {
+    let t: String = potong(tipe);
+    let bulat: Vec<String> = ["int", "int64", "int32", "int16",
+        "int8", "i64", "i32", "i16", "i8", "isize", "long", "short",
+        "byte", "char", "rune", "integer"];
+    if mengandung(&bulat, t.clone()) {
+        return "i64";
+    }
+    let tak_bertanda: Vec<String> = ["uint", "uint64", "u64",
+        "uint32", "u32", "usize"];
+    if mengandung(&tak_bertanda, t.clone()) {
+        return "u64";
+    }
+    if t == "float64" || t == "float32" || t == "double"
+            || t == "float" || t == "f64" || t == "f32" {
+        return "f64";
+    }
+    if t == "bool" || t == "boolean" {
+        return "bool";
+    }
+    if t == "string" || t == "String" || t == "&str"
+            || t == "&String" || t == "str" {
+        return "String";
+    }
+    if t == "void" || t == "unit" || t == "()" {
+        return "unit";
+    }
+    return "";
 }
 
 fn default_tipe(tipe: String) -> String {
@@ -393,7 +489,8 @@ fn cari_penugasan(s: &String) -> Penugasan {
                 i = i + 1;
             } else if sebelum == '+' || sebelum == '-'
                     || sebelum == '*' || sebelum == '/'
-                    || sebelum == '%' {
+                    || sebelum == '%' || sebelum == '.'
+                    || sebelum == ':' {
                 return Penugasan {
                     pos: i - 1,
                     op: to_string(sebelum) + "="
@@ -460,6 +557,50 @@ fn kata_terlarang_expr(kata: String, bahasa: String) -> bool {
             "this", "super", "import", "export"];
         return mengandung(&daftar, kata);
     }
+    if bahasa == "go" {
+        let daftar: Vec<String> = ["nil", "chan", "go", "defer",
+            "select", "range", "map", "struct", "interface", "type",
+            "func", "package", "import", "fmt", "var", "const",
+            "fallthrough", "goto"];
+        return mengandung(&daftar, kata);
+    }
+    if bahasa == "rust" {
+        let daftar: Vec<String> = ["match", "impl", "struct", "enum",
+            "trait", "Some", "None", "Ok", "Err", "vec", "move",
+            "ref", "mut", "let", "fn", "pub", "mod", "use", "crate",
+            "self", "Self", "super", "where", "dyn", "async",
+            "await", "unsafe", "const", "static", "type", "in",
+            "println", "print"];
+        return mengandung(&daftar, kata);
+    }
+    if bahasa == "java" {
+        let daftar: Vec<String> = ["null", "new", "class", "public",
+            "private", "protected", "static", "void", "this",
+            "super", "instanceof", "extends", "implements",
+            "interface", "enum", "abstract", "final", "throws",
+            "throw", "try", "catch", "System", "String", "int",
+            "long", "double", "boolean", "char", "byte", "short",
+            "float", "var"];
+        return mengandung(&daftar, kata);
+    }
+    if bahasa == "php" {
+        let daftar: Vec<String> = ["null", "NULL", "new", "class",
+            "function", "echo", "print", "array", "fn", "match",
+            "instanceof", "global", "static", "const", "use",
+            "namespace", "extends", "implements", "interface",
+            "trait", "abstract", "final", "public", "private",
+            "protected", "isset", "empty", "unset", "list",
+            "foreach", "switch", "try", "catch", "throw"];
+        return mengandung(&daftar, kata);
+    }
+    if bahasa == "ruby" {
+        let daftar: Vec<String> = ["nil", "def", "class", "module",
+            "begin", "rescue", "ensure", "case", "when", "unless",
+            "until", "elsif", "end", "then", "require", "lambda",
+            "proc", "yield", "self", "super", "puts", "print", "p",
+            "loop", "raise", "in", "defined"];
+        return mengandung(&daftar, kata);
+    }
     let daftar: Vec<String> = ["NULL", "sizeof", "struct", "union",
         "enum", "typedef", "goto", "do", "switch", "case"];
     return mengandung(&daftar, kata);
@@ -478,21 +619,24 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
             i = i + 1;
             continue;
         }
-        if c == '"' || (c == '\'' && bahasa != "c") {
+        if c == '"' || (c == '\'' && (bahasa == "python"
+                || bahasa == "js" || bahasa == "php"
+                || bahasa == "ruby")) {
             let h: HasilString = baca_string(&cs, i, bahasa.clone(),
                 baris);
             token.push(kutip(h.nilai.clone()));
             i = h.berikut;
             continue;
         }
-        if c == '\'' && bahasa == "c" {
-            // Literal char C menjadi kode numeriknya.
+        if c == '\'' && (bahasa == "c" || bahasa == "go"
+                || bahasa == "rust" || bahasa == "java") {
+            // Literal char menjadi kode numeriknya.
             let h: HasilString = baca_string(&cs, i, bahasa.clone(),
                 baris);
             let nilai_cs: Vec<char> = chars(h.nilai.clone());
             if nilai_cs.len() != 1 {
                 gagal_baris(bahasa.clone(), baris,
-                    "literal char C harus satu karakter");
+                    "literal char harus satu karakter");
             }
             let ch: char = nilai_cs[0];
             let mut kode: i64 = 0 - 1;
@@ -512,15 +656,52 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
             }
             if kode < 0 {
                 gagal_baris(bahasa.clone(), baris,
-                    "literal char C di luar ASCII belum didukung");
+                    "literal char di luar ASCII belum didukung");
             }
             token.push(to_string(kode));
             i = h.berikut;
             continue;
         }
         if c == '`' {
-            gagal_baris(bahasa.clone(), baris,
-                "template literal belum didukung subset");
+            if bahasa != "go" {
+                gagal_baris(bahasa.clone(), baris,
+                    "template literal belum didukung subset");
+            }
+            // Raw string Go: isi apa adanya sampai backtick tutup.
+            let mut j: i64 = i + 1;
+            let mut nilai: String = "";
+            while j < n && cs[j] != '`' {
+                nilai.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            if j >= n {
+                gagal_baris(bahasa.clone(), baris,
+                    "raw string Go tidak ditutup");
+            }
+            token.push(kutip(nilai.clone()));
+            i = j + 1;
+            continue;
+        }
+        if c == '$' {
+            if bahasa != "php" {
+                gagal_baris(bahasa.clone(), baris,
+                    "karakter '$' belum didukung frontend subset");
+            }
+            let mut kata: String = "";
+            let mut j: i64 = i + 1;
+            while j < n && (adalah_huruf(cs[j])
+                    || adalah_angka(cs[j])) {
+                kata.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            if kata == "" || !adalah_huruf(cs[i + 1]) {
+                gagal_baris(bahasa.clone(), baris,
+                    "variabel PHP harus $nama sederhana "
+                    + "($$variabel-variabel belum didukung)");
+            }
+            token.push(nama_dzeck(kata.clone(), bahasa.clone()));
+            i = j;
+            continue;
         }
         if adalah_angka(c) || (c == '.' && i + 1 < n
                 && adalah_angka(cs[i + 1])) {
@@ -613,6 +794,29 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
                 }
                 j = j + 1;
             }
+            if bahasa == "rust" || bahasa == "java" {
+                let akhiran: Vec<String> = ["i64", "i32", "i16",
+                    "i8", "u64", "u32", "u16", "u8", "isize",
+                    "usize", "f64", "f32"];
+                let mut a: usize = 0;
+                while a < akhiran.len() {
+                    let suf: String = akhiran[a].clone();
+                    let slen: i64 = ulen(chars(suf.clone()).len());
+                    if j + slen <= n
+                            && sub_chars(&cs, j, j + slen) == suf {
+                        if suf == "f64" || suf == "f32" {
+                            ada_titik = true;
+                        }
+                        j = j + slen;
+                    }
+                    a = a + 1;
+                }
+            }
+            if j < n && (cs[j] == 'd' || cs[j] == 'D')
+                    && bahasa == "java" {
+                ada_titik = true;
+                j = j + 1;
+            }
             if j < n && cs[j] == 'n' && bahasa == "js" {
                 gagal_baris(bahasa.clone(), baris,
                     "BigInt JS belum didukung subset");
@@ -644,11 +848,14 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
                 token.push("true".clone());
             } else if bahasa == "python" && kata == "False" {
                 token.push("false".clone());
-            } else if bahasa == "python" && kata == "and" {
+            } else if (bahasa == "python" || bahasa == "ruby")
+                    && kata == "and" {
                 token.push("&&".clone());
-            } else if bahasa == "python" && kata == "or" {
+            } else if (bahasa == "python" || bahasa == "ruby")
+                    && kata == "or" {
                 token.push("||".clone());
-            } else if bahasa == "python" && kata == "not" {
+            } else if (bahasa == "python" || bahasa == "ruby")
+                    && kata == "not" {
                 not_depths.push(dalam_kurung);
                 token.push("!".clone());
             } else if kata_terlarang_expr(kata.clone(), bahasa.clone()) {
@@ -712,7 +919,8 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
             token.push(")".clone());
         } else if c == '+' || c == '-' || c == '*' || c == '/'
                 || c == '%' || c == '<' || c == '>' || c == ',' {
-            if (c == '<' || c == '>') && bahasa == "python" {
+            if (c == '<' || c == '>')
+                        && (bahasa == "python" || bahasa == "ruby") {
                 let mut k: usize = 0;
                 while k < not_depths.len() {
                     if not_depths[k] == dalam_kurung {
@@ -724,7 +932,8 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
                 }
             }
             token.push(to_string(c));
-        } else if c == '!' && bahasa != "python" {
+        } else if c == '!' && bahasa != "python"
+                && bahasa != "ruby" {
             token.push("!".clone());
         } else if c == '=' {
             gagal_baris(bahasa.clone(), baris,
@@ -732,6 +941,9 @@ fn terjemah_expr(e: String, bahasa: String, baris: i64) -> String {
         } else if c == '[' || c == ']' || c == '{' || c == '}' {
             gagal_baris(bahasa.clone(), baris,
                 "list/array/dict/indeks belum didukung frontend subset");
+        } else if c == '.' && bahasa == "php" {
+            // Gabung string PHP '.' menjadi '+' DZECK.
+            token.push("+".clone());
         } else if c == '.' {
             gagal_baris(bahasa.clone(), baris,
                 "akses anggota/metode '.' belum didukung frontend subset");
@@ -801,6 +1013,9 @@ fn terjemah_penugasan(s: String, pen: Penugasan, bahasa: String,
     let op_len: i64 = ulen(chars(pen.op.clone()).len());
     let mut kiri: String = potong(sub_chars(&cs, 0, pen.pos));
     // Anotasi Python: x: int = 1
+    if bahasa == "php" {
+        kiri = buang_dolar(kiri.clone());
+    }
     if bahasa == "python" && kiri.contains(":") {
         let titik: i64 = cari(&kiri, ":".clone());
         let kcs: Vec<char> = chars(kiri.clone());
@@ -820,7 +1035,15 @@ fn terjemah_penugasan(s: String, pen: Penugasan, bahasa: String,
         return nama.clone() + " = " + nilai_dzeck.clone() + ";";
     }
     let op_cs: Vec<char> = chars(pen.op.clone());
-    return nama.clone() + " = " + nama.clone() + " " + to_string(op_cs[0])
+    let mut op: String = to_string(op_cs[0]);
+    if pen.op == ".=" {
+        op = "+";
+    }
+    if pen.op == ":=" {
+        gagal_baris(bahasa.clone(), baris,
+            "':=' hanya untuk deklarasi Go");
+    }
+    return nama.clone() + " = " + nama.clone() + " " + op.clone()
         + " (" + nilai_dzeck + ");";
 }
 
@@ -1228,10 +1451,27 @@ fn dari_python(src: String, prog: &mut Program) {
                             "parameter default/*argumen belum didukung: '"
                             + param.clone() + "'");
                     }
+                    let mut tipe_param: String = "i64";
                     if param.contains(":") {
                         let titik: i64 = cari(&param, ":".clone());
                         let pcs: Vec<char> = chars(param.clone());
+                        let anotasi: String = potong(sub_chars(&pcs,
+                            titik + 1, ulen(pcs.len())));
                         param = potong(sub_chars(&pcs, 0, titik));
+                        if anotasi == "int" {
+                            tipe_param = "i64";
+                        } else if anotasi == "float" {
+                            tipe_param = "f64";
+                        } else if anotasi == "str" {
+                            tipe_param = "String";
+                        } else if anotasi == "bool" {
+                            tipe_param = "bool";
+                        } else {
+                            gagal_baris("python".clone(), no,
+                                "anotasi tipe parameter belum "
+                                + "didukung: '" + anotasi.clone()
+                                + "'");
+                        }
                     }
                     if !adalah_ident(&param) {
                         gagal_baris("python".clone(), no,
@@ -1239,7 +1479,7 @@ fn dari_python(src: String, prog: &mut Program) {
                     }
                     params.push(param.clone());
                     params_teks.push(nama_dzeck(param.clone(),
-                        "python".clone()) + ": i64");
+                        "python".clone()) + ": " + tipe_param.clone());
                     p = p + 1;
                 }
             }
@@ -1297,7 +1537,8 @@ fn dari_python(src: String, prog: &mut Program) {
 
 // ---------- JS / C (kurung kurawal) ----------
 
-// Buang komentar // /* */ (JS/C) dan baris # (C), sadar string;
+// Buang komentar // /* */ dan baris # (C/PHP), tag <?php ?>,
+// sadar string;
 // newline dipertahankan agar nomor baris tetap benar.
 fn bersihkan_kurawal(src: String, bahasa: String) -> String {
     let cs: Vec<char> = chars(src);
@@ -1308,10 +1549,58 @@ fn bersihkan_kurawal(src: String, bahasa: String) -> String {
     let mut baris: i64 = 1;
     while i < n {
         let c: char = cs[i];
+        if bahasa == "php" && c == '<' && i + 4 < n
+                && sub_chars(&cs, i, i + 5) == "<?php" {
+            i = i + 5;
+            hasil.push_str(" ");
+            continue;
+        }
+        if bahasa == "php" && c == '?' && i + 1 < n
+                && cs[i + 1] == '>' {
+            i = i + 2;
+            hasil.push_str(" ");
+            continue;
+        }
+        if bahasa == "php" && c == '<' && i + 2 < n
+                && sub_chars(&cs, i, i + 3) == "<<<" {
+            gagal_baris(bahasa.clone(), baris,
+                "heredoc PHP belum didukung frontend subset");
+        }
+        if bahasa == "java" && c == '"' && i + 2 < n
+                && sub_chars(&cs, i, i + 3) == "\"\"\"" {
+            gagal_baris(bahasa.clone(), baris,
+                "text block Java belum didukung frontend subset");
+        }
         if bahasa == "c" && awal_baris && c == '#' {
             while i < n && cs[i] != '\n' {
                 i = i + 1;
             }
+            continue;
+        }
+        if bahasa == "php" && c == '#' {
+            while i < n && cs[i] != '\n' {
+                i = i + 1;
+            }
+            continue;
+        }
+        if c == '`' && bahasa == "go" {
+            // Raw string Go disalin apa adanya.
+            hasil.push_str("`");
+            i = i + 1;
+            while i < n && cs[i] != '`' {
+                if cs[i] == '\n' {
+                    baris = baris + 1;
+                }
+                hasil.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            if i >= n {
+                gagal_baris(bahasa.clone(), baris,
+                    "raw string Go tidak ditutup");
+            }
+            hasil.push_str("`");
+            i = i + 1;
+            awal_baris = false;
             continue;
         }
         if c == '"' || c == '\'' {
@@ -1362,7 +1651,7 @@ fn ratakan(s: String) -> String {
     let mut spasi_terakhir: bool = true;
     while i < n {
         let c: char = cs[i];
-        if c == '"' || c == '\'' {
+        if c == '"' || c == '\'' || c == '`' {
             let kutip_c: char = c;
             hasil.push_str(to_string(c));
             i = i + 1;
@@ -1400,7 +1689,7 @@ struct Potongan {
     nomor: Vec<i64>
 }
 
-// Pecah sumber JS/C menjadi potongan pernyataan: berakhiran
+// Pecah sumber bahasa kurawal menjadi potongan pernyataan: berakhiran
 // '{', '}', atau ';' pada kedalaman kurung biasa 0.
 fn pecah_potongan(src: String, bahasa: String) -> Potongan {
     let bersih: String = bersihkan_kurawal(src, bahasa.clone());
@@ -1421,6 +1710,22 @@ fn pecah_potongan(src: String, bahasa: String) -> Potongan {
                 && c != '\n' && c != '\r' {
             kini_baris = baris;
         }
+        if c == '`' && bahasa == "go" {
+            kini.push_str("`");
+            i = i + 1;
+            while i < n && cs[i] != '`' {
+                if cs[i] == '\n' {
+                    baris = baris + 1;
+                }
+                kini.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            if i < n {
+                kini.push_str("`");
+                i = i + 1;
+            }
+            continue;
+        }
         if c == '"' || c == '\'' {
             let h: HasilString = baca_string(&cs, i, bahasa.clone(),
                 baris);
@@ -1438,7 +1743,12 @@ fn pecah_potongan(src: String, bahasa: String) -> Potongan {
         }
         kini.push_str(to_string(c));
         i = i + 1;
-        if dalam_kurung == 0 && (c == '{' || c == '}' || c == ';') {
+        // Kepala for Go tanpa kurung: ';' di dalamnya bukan
+        // pemisah pernyataan.
+        let kepala_for_go: bool = bahasa == "go" && c == ';'
+            && potong(kini.clone()).starts_with("for ");
+        if dalam_kurung == 0 && !kepala_for_go
+                && (c == '{' || c == '}' || c == ';') {
             let teks: String = ratakan(kini.clone());
             if teks != "" && teks != ";" {
                 hasil.teks.push(teks);
@@ -1462,11 +1772,11 @@ fn delta_kurawal(s: &String) -> i64 {
     let mut i: i64 = 0;
     while i < n {
         let c: char = cs[i];
-        if c == '"' || c == '\'' {
+        if c == '"' || c == '\'' || c == '`' {
             let kutip_c: char = c;
             i = i + 1;
             while i < n && cs[i] != kutip_c {
-                if cs[i] == '\\' {
+                if cs[i] == '\\' && kutip_c != '`' {
                     i = i + 1;
                 }
                 i = i + 1;
@@ -1489,24 +1799,30 @@ fn berakhiran(s: &String, c: char) -> bool {
     return cs[ulen(cs.len()) - 1] == c;
 }
 
-// Tipe C di awal teks deklarasi: pasangan (tipe DZECK, sisa).
+// Tipe C/Java di awal teks deklarasi: pasangan (tipe DZECK, sisa).
 // Tipe DZECK "" bila tidak dikenal.
-fn tipe_c_awal(s: String) -> Pasangan {
+fn tipe_c_awal(s: String, bahasa: String) -> Pasangan {
     let mut t: String = potong(s);
     if diawali_kata(&t, "const".clone()) {
         let kp: Pasangan = kata_pertama(&t);
         t = kp.b.clone();
     }
-    let daftar_tipe: Vec<String> = ["unsigned long long",
+    let mut daftar_tipe: Vec<String> = ["unsigned long long",
         "long long", "unsigned long", "unsigned int",
         "unsigned short", "unsigned char", "char *", "char*",
         "int64_t", "uint64_t", "int32_t", "uint32_t", "size_t",
         "double", "float", "void", "char", "bool", "long", "short",
         "int"];
-    let daftar_dzeck: Vec<String> = ["u64", "i64", "u64", "u32",
+    let mut daftar_dzeck: Vec<String> = ["u64", "i64", "u64", "u32",
         "u16", "u8", "String", "String", "i64", "u64", "i64", "u32",
         "usize", "f64", "f64", "unit", "i64", "bool", "i64", "i64",
         "i64"];
+    if bahasa == "java" {
+        daftar_tipe = ["String", "boolean", "double", "float",
+            "void", "char", "byte", "long", "short", "int"];
+        daftar_dzeck = ["String", "bool", "f64", "f64", "unit",
+            "i64", "i64", "i64", "i64", "i64"];
+    }
     let mut i: i64 = 0;
     while i < ulen(daftar_tipe.len()) {
         let tipe: String = daftar_tipe[i].clone();
@@ -1532,52 +1848,111 @@ fn tipe_c_awal(s: String) -> Pasangan {
     return Pasangan { a: "".clone(), b: t };
 }
 
-// Transformasi kepala for JS/C menjadi `for x in a..b {`;
-// mengembalikan pasangan (baris, nama var).
-fn kepala_for(sisa: String, bahasa: String, baris: i64) -> Pasangan {
-    // sisa: "(init; cond; step) {"
+// Kondisi kepala if/while/else-if: JS/C/Java/PHP memakai kurung
+// biasa, Go/Rust/Ruby tidak. Mengembalikan teks kondisi mentah.
+fn kondisi_kepala(sisa: String, bahasa: String, baris: i64,
+        jenis: String) -> String {
+    if bahasa == "go" || bahasa == "rust" || bahasa == "ruby" {
+        if !berakhiran(&sisa, '{') {
+            gagal_baris(bahasa.clone(), baris,
+                "'" + jenis.clone() + "' harus '" + jenis.clone()
+                + " kondisi {'");
+        }
+        let cs: Vec<char> = chars(sisa.clone());
+        let cond: String = potong(sub_chars(&cs, 0,
+            ulen(cs.len()) - 1));
+        if cond == "" {
+            gagal_baris(bahasa.clone(), baris,
+                "'" + jenis.clone() + "' tanpa kondisi");
+        }
+        return cond;
+    }
     let buka: i64 = cari(&sisa, "(".clone());
     if buka < 0 {
-        gagal_baris(bahasa.clone(), baris, "kepala for tidak lengkap");
+        gagal_baris(bahasa.clone(), baris,
+            "'" + jenis.clone() + "' harus '" + jenis.clone()
+            + " (kondisi) {'");
     }
-    let kd: Pasangan = kurung_dalam(&sisa, buka, bahasa.clone(), baris);
+    let scs: Vec<char> = chars(sisa.clone());
+    if potong(sub_chars(&scs, 0, buka)) != "" {
+        gagal_baris(bahasa.clone(), baris,
+            "bentuk '" + jenis.clone() + "' belum didukung subset: '"
+            + sisa.clone() + "'");
+    }
+    let kd: Pasangan = kurung_dalam(&sisa, buka, bahasa.clone(),
+        baris);
     if kd.b != "{" {
         gagal_baris(bahasa.clone(), baris,
-            "for harus memakai kurung kurawal '{'");
+            "'" + jenis.clone() + "' harus memakai kurung kurawal '{'");
     }
-    let bagian: Vec<String> = split(kd.a.clone(), ";");
+    return kd.a.clone();
+}
+
+// Transformasi kepala for JS/C/Java/PHP/Go menjadi
+// `for x in a..b {`; pasangan (baris, nama var).
+fn kepala_for(sisa: String, bahasa: String, baris: i64) -> Pasangan {
+    // sisa: "(init; cond; step) {" atau Go "init; cond; step {"
+    let mut isi: String = "";
+    if potong(sisa.clone()).starts_with("(") {
+        let buka: i64 = cari(&sisa, "(".clone());
+        let kd: Pasangan = kurung_dalam(&sisa, buka, bahasa.clone(),
+            baris);
+        if kd.b != "{" {
+            gagal_baris(bahasa.clone(), baris,
+                "for harus memakai kurung kurawal '{'");
+        }
+        isi = kd.a.clone();
+    } else if bahasa == "go" && berakhiran(&sisa, '{') {
+        let cs: Vec<char> = chars(sisa.clone());
+        isi = potong(sub_chars(&cs, 0, ulen(cs.len()) - 1));
+    } else {
+        gagal_baris(bahasa.clone(), baris,
+            "kepala for tidak lengkap: '" + sisa.clone() + "'");
+    }
+    let bagian: Vec<String> = split(isi.clone(), ";");
     if bagian.len() != 3 {
         gagal_baris(bahasa.clone(), baris,
             "for subset hanya pola (init; kondisi; langkah)");
     }
-    // init: [let|var|const|tipe] nama = awal
+    // init: [let|var|const|tipe] nama = awal (Go juga :=)
     let mut init: String = potong(bagian[0].clone());
-    if bahasa == "js" {
+    if bahasa == "js" || bahasa == "go" {
         let kp: Pasangan = kata_pertama(&init);
         if kp.a == "let" || kp.a == "var" || kp.a == "const" {
             init = kp.b.clone();
         }
-    } else {
-        let tp: Pasangan = tipe_c_awal(init.clone());
+    } else if bahasa == "c" || bahasa == "java" {
+        let tp: Pasangan = tipe_c_awal(init.clone(), bahasa.clone());
         if tp.a != "" {
             init = tp.b.clone();
         }
     }
     let pen: Penugasan = cari_penugasan(&init);
-    if pen.op != "=" {
+    if pen.op != "=" && pen.op != ":=" {
         gagal_baris(bahasa.clone(), baris,
             "init for harus 'nama = awal'");
     }
     let ics: Vec<char> = chars(init.clone());
-    let var: String = potong(sub_chars(&ics, 0, pen.pos));
-    let awal: String = potong(sub_chars(&ics, pen.pos + 1,
-        ulen(ics.len())));
+    let mut var: String = potong(sub_chars(&ics, 0, pen.pos));
+    let awal: String = potong(sub_chars(&ics, pen.pos
+        + ulen(chars(pen.op.clone()).len()), ulen(ics.len())));
+    if bahasa == "go" && var.contains(" ") {
+        // var i int = 0
+        let kp: Pasangan = kata_pertama(&var);
+        var = kp.a.clone();
+    }
+    if bahasa == "php" {
+        var = buang_dolar(var.clone());
+    }
     if !adalah_ident(&var) {
         gagal_baris(bahasa.clone(), baris,
             "variabel for tidak valid: '" + var.clone() + "'");
     }
     // cond: var < akhir | var <= akhir | akhir > var | akhir >= var
-    let cond: String = potong(bagian[1].clone());
+    let mut cond: String = potong(bagian[1].clone());
+    if bahasa == "php" {
+        cond = buang_dolar(cond.clone());
+    }
     let mut akhir: String = "";
     let mut inklusif: bool = false;
     let pos_le: i64 = cari(&cond, "<=".clone());
@@ -1605,7 +1980,10 @@ fn kepala_for(sisa: String, bahasa: String, baris: i64) -> Pasangan {
             + "'var <= akhir': '" + cond.clone() + "'");
     }
     // step: var++ | ++var | var += 1 | var = var + 1
-    let step: String = potong(bagian[2].clone());
+    let mut step: String = potong(bagian[2].clone());
+    if bahasa == "php" {
+        step = buang_dolar(step.clone());
+    }
     let step_ok: bool = step == var.clone() + "++"
         || step == "++" + var.clone()
         || step == var.clone() + " += 1"
@@ -1613,8 +1991,8 @@ fn kepala_for(sisa: String, bahasa: String, baris: i64) -> Pasangan {
         || step == var.clone() + " = " + var.clone() + " + 1";
     if !step_ok {
         gagal_baris(bahasa.clone(), baris,
-            "langkah for subset hanya 'var++'/'var += 1': '" + step.clone()
-            + "'");
+            "langkah for subset hanya 'var++'/'var += 1': '"
+            + step.clone() + "'");
     }
     let rentang: String = if inklusif { "..=" } else { ".." };
     let baris_dzeck: String = "for "
@@ -1624,31 +2002,85 @@ fn kepala_for(sisa: String, bahasa: String, baris: i64) -> Pasangan {
     return Pasangan { a: baris_dzeck, b: var };
 }
 
-// printf C menjadi satu/lebih pernyataan DZECK (tanpa indentasi).
-fn terjemah_printf(s: String, baris: i64) -> Vec<String> {
+// for rentang Rust/Ruby: `for i in a..b {` / `a..=b`.
+fn kepala_for_rentang(sisa: String, bahasa: String,
+        baris: i64) -> Pasangan {
+    if !berakhiran(&sisa, '{') {
+        gagal_baris(bahasa.clone(), baris,
+            "for harus 'for nama in awal..akhir {'");
+    }
+    let cs: Vec<char> = chars(sisa.clone());
+    let isi: String = potong(sub_chars(&cs, 0, ulen(cs.len()) - 1));
+    let kp: Pasangan = kata_pertama(&isi);
+    let var: String = kp.a.clone();
+    if !adalah_ident(&var) {
+        gagal_baris(bahasa.clone(), baris,
+            "variabel for tidak valid: '" + var.clone() + "'");
+    }
+    if !diawali_kata(&kp.b, "in".clone()) {
+        gagal_baris(bahasa.clone(), baris,
+            "for subset hanya 'for nama in awal..akhir': '"
+            + isi.clone() + "'");
+    }
+    let kp2: Pasangan = kata_pertama(&kp.b);
+    let rentang: String = potong(kp2.b.clone());
+    let rcs: Vec<char> = chars(rentang.clone());
+    let pos_ink: i64 = cari(&rentang, "..=".clone());
+    let pos: i64 = cari(&rentang, "..".clone());
+    let mut awal: String = "";
+    let mut akhir: String = "";
+    let mut op: String = "..";
+    if pos_ink >= 0 {
+        awal = potong(sub_chars(&rcs, 0, pos_ink));
+        akhir = potong(sub_chars(&rcs, pos_ink + 3, ulen(rcs.len())));
+        op = "..=";
+    } else if pos >= 0 {
+        awal = potong(sub_chars(&rcs, 0, pos));
+        akhir = potong(sub_chars(&rcs, pos + 2, ulen(rcs.len())));
+    } else {
+        gagal_baris(bahasa.clone(), baris,
+            "for subset hanya rentang a..b / a..=b (iterator/koleksi "
+            + "belum didukung): '" + rentang.clone() + "'");
+    }
+    if awal == "" || akhir == "" {
+        gagal_baris(bahasa.clone(), baris,
+            "rentang for subset wajib dua batas: '" + rentang.clone()
+            + "'");
+    }
+    let baris_dzeck: String = "for "
+        + nama_dzeck(var.clone(), bahasa.clone()) + " in "
+        + terjemah_expr(awal, bahasa.clone(), baris) + op.clone()
+        + terjemah_expr(akhir, bahasa.clone(), baris) + " {";
+    return Pasangan { a: baris_dzeck, b: var };
+}
+
+// printf C/Go/Java/PHP menjadi pernyataan DZECK (tanpa indentasi).
+fn terjemah_printf(s: String, baris: i64,
+        bahasa: String) -> Vec<String> {
     let mut hasil: Vec<String> = Vec::new();
     let buka: i64 = cari(&s, "(".clone());
-    let kd: Pasangan = kurung_dalam(&s, buka, "c".clone(), baris);
+    let kd: Pasangan = kurung_dalam(&s, buka, bahasa.clone(), baris);
     if kd.b != ";" {
-        gagal_baris("c".clone(), baris, "printf harus diakhiri ';'");
+        gagal_baris(bahasa.clone(), baris,
+            "printf harus diakhiri ';'");
     }
-    let argumen: Vec<String> = pisah_koma_atas(&kd.a, "c".clone(), baris);
+    let argumen: Vec<String> = pisah_koma_atas(&kd.a, bahasa.clone(),
+        baris);
     if argumen.len() == 0 {
-        gagal_baris("c".clone(), baris, "printf tanpa argumen");
+        gagal_baris(bahasa.clone(), baris, "printf tanpa argumen");
     }
     let fmt_teks: String = potong(argumen[0].clone());
     let fcs: Vec<char> = chars(fmt_teks.clone());
     if fcs.len() == 0 || fcs[0] != '"' {
-        gagal_baris("c".clone(), baris,
+        gagal_baris(bahasa.clone(), baris,
             "format printf harus literal string");
     }
-    let h: HasilString = baca_string(&fcs, 0, "c".clone(), baris);
+    let h: HasilString = baca_string(&fcs, 0, bahasa.clone(), baris);
     if h.berikut != ulen(fcs.len()) {
-        gagal_baris("c".clone(), baris,
+        gagal_baris(bahasa.clone(), baris,
             "format printf harus satu literal string");
     }
     let fmt: String = h.nilai.clone();
-    // Cari konversi %... (%% adalah persen literal).
     let cs: Vec<char> = chars(fmt.clone());
     let n: i64 = ulen(cs.len());
     let mut awalan: String = "";
@@ -1668,7 +2100,7 @@ fn terjemah_printf(s: String, baris: i64) -> Vec<String> {
         }
         if cs[i] == '%' {
             if sesudah {
-                gagal_baris("c".clone(), baris,
+                gagal_baris(bahasa.clone(), baris,
                     "printf subset hanya satu konversi %");
             }
             let mut j: i64 = i + 1;
@@ -1678,17 +2110,17 @@ fn terjemah_printf(s: String, baris: i64) -> Vec<String> {
                 j = j + 1;
             }
             if j >= n {
-                gagal_baris("c".clone(), baris,
+                gagal_baris(bahasa.clone(), baris,
                     "konversi printf tidak lengkap");
             }
             spec.push_str(to_string(cs[j]));
             if spec != "%d" && spec != "%i" && spec != "%ld"
                     && spec != "%lld" && spec != "%s" && spec != "%f"
                     && spec != "%lf" && spec != "%u" && spec != "%lu"
-                    && spec != "%llu" {
-                gagal_baris("c".clone(), baris,
-                    "konversi printf belum didukung subset: '" + spec.clone()
-                    + "'");
+                    && spec != "%llu" && spec != "%v" {
+                gagal_baris(bahasa.clone(), baris,
+                    "konversi printf belum didukung subset: '"
+                    + spec.clone() + "'");
             }
             konversi = spec.clone();
             sesudah = true;
@@ -1704,24 +2136,25 @@ fn terjemah_printf(s: String, baris: i64) -> Vec<String> {
     }
     if konversi == "" {
         if argumen.len() != 1 {
-            gagal_baris("c".clone(), baris,
+            gagal_baris(bahasa.clone(), baris,
                 "printf tanpa konversi tidak boleh berargumen lain");
         }
         let acs: Vec<char> = chars(awalan.clone());
         if acs.len() > 0 && acs[ulen(acs.len()) - 1] == '\n' {
             hasil.push("println("
-                + kutip(sub_chars(&acs, 0, ulen(acs.len()) - 1)) + ");");
+                + kutip(sub_chars(&acs, 0, ulen(acs.len()) - 1))
+                + ");");
         } else {
             hasil.push("print(" + kutip(awalan.clone()) + ");");
         }
         return hasil;
     }
     if argumen.len() != 2 {
-        gagal_baris("c".clone(), baris,
+        gagal_baris(bahasa.clone(), baris,
             "printf subset hanya satu argumen nilai");
     }
-    let nilai: String = terjemah_expr(argumen[1].clone(), "c".clone(),
-        baris);
+    let nilai: String = terjemah_expr(argumen[1].clone(),
+        bahasa.clone(), baris);
     if awalan != "" {
         hasil.push("print(" + kutip(awalan.clone()) + ");");
     }
@@ -1741,13 +2174,124 @@ fn terjemah_printf(s: String, baris: i64) -> Vec<String> {
     return hasil;
 }
 
-// Emisi badan JS/C dari potongan. adalah_fn: potongan terakhir
-// '}' penutup fungsi diabaikan. ret: tipe kembalian DZECK.
+// println!/print! Rust: format literal, maksimal satu {}.
+fn terjemah_rust_print(s: String, baris: i64) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let baris_baru: bool = s.starts_with("println!(");
+    let buka: i64 = cari(&s, "(".clone());
+    let kd: Pasangan = kurung_dalam(&s, buka, "rust".clone(), baris);
+    if kd.b != ";" {
+        gagal_baris("rust".clone(), baris,
+            "println!/print! harus diakhiri ';'");
+    }
+    let fungsi: String = if baris_baru { "println" } else { "print" };
+    if potong(kd.a.clone()) == "" {
+        hasil.push(fungsi.clone() + "(\"\");");
+        return hasil;
+    }
+    let argumen: Vec<String> = pisah_koma_atas(&kd.a, "rust".clone(),
+        baris);
+    let fmt_teks: String = potong(argumen[0].clone());
+    let fcs: Vec<char> = chars(fmt_teks.clone());
+    if fcs.len() == 0 || fcs[0] != '"' {
+        gagal_baris("rust".clone(), baris,
+            "format println! subset harus literal string "
+            + "(pakai println!(\"{}\", nilai))");
+    }
+    let h: HasilString = baca_string(&fcs, 0, "rust".clone(), baris);
+    if h.berikut != ulen(fcs.len()) {
+        gagal_baris("rust".clone(), baris,
+            "format println! harus satu literal string");
+    }
+    let cs: Vec<char> = chars(h.nilai.clone());
+    let n: i64 = ulen(cs.len());
+    let mut awalan: String = "";
+    let mut akhiran: String = "";
+    let mut ada_placeholder: bool = false;
+    let mut i: i64 = 0;
+    while i < n {
+        if cs[i] == '{' && i + 1 < n && cs[i + 1] == '{' {
+            if ada_placeholder {
+                akhiran.push_str("{");
+            } else {
+                awalan.push_str("{");
+            }
+            i = i + 2;
+            continue;
+        }
+        if cs[i] == '}' && i + 1 < n && cs[i + 1] == '}' {
+            if ada_placeholder {
+                akhiran.push_str("}");
+            } else {
+                awalan.push_str("}");
+            }
+            i = i + 2;
+            continue;
+        }
+        if cs[i] == '{' && i + 1 < n && cs[i + 1] == '}' {
+            if ada_placeholder {
+                gagal_baris("rust".clone(), baris,
+                    "println! subset hanya satu placeholder {}");
+            }
+            ada_placeholder = true;
+            i = i + 2;
+            continue;
+        }
+        if cs[i] == '{' || cs[i] == '}' {
+            gagal_baris("rust".clone(), baris,
+                "format Rust selain {} belum didukung subset "
+                + "({:?}, {:>5}, {nama})");
+        }
+        if ada_placeholder {
+            akhiran.push_str(to_string(cs[i]));
+        } else {
+            awalan.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    if !ada_placeholder {
+        if argumen.len() != 1 {
+            gagal_baris("rust".clone(), baris,
+                "println! tanpa {} tidak boleh berargumen lain");
+        }
+        hasil.push(fungsi.clone() + "(" + kutip(awalan.clone())
+            + ");");
+        return hasil;
+    }
+    if argumen.len() != 2 {
+        gagal_baris("rust".clone(), baris,
+            "println! subset hanya satu argumen nilai");
+    }
+    let nilai: String = terjemah_expr(argumen[1].clone(),
+        "rust".clone(), baris);
+    if awalan != "" {
+        hasil.push("print(" + kutip(awalan.clone()) + ");");
+    }
+    if akhiran == "" {
+        hasil.push(fungsi.clone() + "(" + nilai.clone() + ");");
+    } else {
+        hasil.push("print(" + nilai.clone() + ");");
+        hasil.push(fungsi.clone() + "(" + kutip(akhiran.clone())
+            + ");");
+    }
+    return hasil;
+}
+
+// Emisi badan bahasa kurawal dari potongan. adalah_fn: potongan
+// terakhir '}' penutup fungsi diabaikan. ret: tipe kembalian
+// DZECK. params_awal: nama parameter (untuk PHP/Ruby yang
+// deklarasinya lewat penugasan pertama).
 fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
         bahasa: String, adalah_fn: bool, adalah_main: bool,
-        ret: String) -> String {
+        ret: String, params_awal: &Vec<String>) -> String {
     let mut keluar: Vec<String> = Vec::new();
     let mut blok_jenis: Vec<String> = Vec::new();
+    let mut terdeklarasi: Vec<String> = Vec::new();
+    let mut p: usize = 0;
+    while p < params_awal.len() {
+        terdeklarasi.push(params_awal[p].clone());
+        p = p + 1;
+    }
     let mut tingkat: i64 = 0;
     let mut i: i64 = 0;
     while i < ulen(potongan.len()) {
@@ -1770,8 +2314,7 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
         }
         let kp: Pasangan = kata_pertama(&s);
         let kata: String = kp.a.clone();
-        if kata == "else" {
-            // Gabung dengan baris '}' sebelumnya.
+        if kata == "else" || (bahasa == "php" && kata == "elseif") {
             if keluar.len() == 0
                     || potong(keluar[ulen(keluar.len()) - 1].clone())
                         != "}" {
@@ -1779,25 +2322,19 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                     "'else' tanpa 'if' yang cocok");
             }
             keluar.pop();
-            let sisa: String = kp.b.clone();
+            let sisa: String = if kata == "elseif" {
+                "if ".clone() + kp.b.clone()
+            } else {
+                kp.b.clone()
+            };
             if sisa == "{" {
                 keluar.push(pad(tingkat + 1) + "} else {");
             } else if diawali_kata(&sisa, "if".clone()) {
                 let kp2: Pasangan = kata_pertama(&sisa);
-                let buka: i64 = cari(&kp2.b, "(".clone());
-                if buka < 0 {
-                    gagal_baris(bahasa.clone(), no,
-                        "else if harus 'else if (kondisi) {'");
-                }
-                let kd: Pasangan = kurung_dalam(&kp2.b, buka,
-                    bahasa.clone(), no);
-                if kd.b != "{" {
-                    gagal_baris(bahasa.clone(), no,
-                        "else if harus memakai kurung kurawal '{'");
-                }
+                let cond: String = kondisi_kepala(kp2.b.clone(),
+                    bahasa.clone(), no, "else if".clone());
                 keluar.push(pad(tingkat + 1) + "} else if "
-                    + terjemah_expr(kd.a.clone(), bahasa.clone(), no)
-                    + " {");
+                    + terjemah_expr(cond, bahasa.clone(), no) + " {");
             } else {
                 gagal_baris(bahasa.clone(), no,
                     "bentuk else belum didukung: '" + s.clone() + "'");
@@ -1809,28 +2346,50 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
         let awalan: String = pad(tingkat + 1);
         if berakhiran(&s, '{') {
             if kata == "if" || kata == "while" {
-                let buka: i64 = cari(&kp.b, "(".clone());
-                if buka < 0 {
+                if bahasa == "go" && kata == "while" {
                     gagal_baris(bahasa.clone(), no,
-                        "'" + kata.clone() + "' harus '" + kata.clone()
-                        + " (kondisi) {'");
+                        "Go tidak punya while; pakai 'for kondisi {'");
                 }
-                let kd: Pasangan = kurung_dalam(&kp.b, buka,
-                    bahasa.clone(), no);
-                if kd.b != "{" {
-                    gagal_baris(bahasa.clone(), no,
-                        "'" + kata.clone() + "' harus memakai kurung kurawal");
-                }
+                let cond: String = kondisi_kepala(kp.b.clone(),
+                    bahasa.clone(), no, kata.clone());
                 keluar.push(awalan + kata.clone() + " "
-                    + terjemah_expr(kd.a.clone(), bahasa.clone(), no)
-                    + " {");
+                    + terjemah_expr(cond, bahasa.clone(), no) + " {");
                 blok_jenis.push(kata.clone());
                 tingkat = tingkat + 1;
             } else if kata == "for" {
-                let hasil: Pasangan = kepala_for(kp.b.clone(),
-                    bahasa.clone(), no);
-                keluar.push(awalan + hasil.a.clone());
-                blok_jenis.push("for:" + hasil.b.clone());
+                if bahasa == "rust" || bahasa == "ruby" {
+                    let hasil: Pasangan = kepala_for_rentang(
+                        kp.b.clone(), bahasa.clone(), no);
+                    keluar.push(awalan + hasil.a.clone());
+                    blok_jenis.push("for:".clone() + hasil.b.clone());
+                    tingkat = tingkat + 1;
+                } else if bahasa == "go" && kp.b == "{" {
+                    keluar.push(awalan + "while true {");
+                    blok_jenis.push("while".clone());
+                    tingkat = tingkat + 1;
+                } else if bahasa == "go" && !kp.b.contains(";") {
+                    if kp.b.contains(" range ") {
+                        gagal_baris(bahasa.clone(), no,
+                            "for range Go belum didukung frontend "
+                            + "subset");
+                    }
+                    let cond: String = kondisi_kepala(kp.b.clone(),
+                        bahasa.clone(), no, "for".clone());
+                    keluar.push(awalan + "while "
+                        + terjemah_expr(cond, bahasa.clone(), no)
+                        + " {");
+                    blok_jenis.push("while".clone());
+                    tingkat = tingkat + 1;
+                } else {
+                    let hasil: Pasangan = kepala_for(kp.b.clone(),
+                        bahasa.clone(), no);
+                    keluar.push(awalan + hasil.a.clone());
+                    blok_jenis.push("for:".clone() + hasil.b.clone());
+                    tingkat = tingkat + 1;
+                }
+            } else if bahasa == "rust" && s == "loop {" {
+                keluar.push(awalan + "while true {");
+                blok_jenis.push("while".clone());
                 tingkat = tingkat + 1;
             } else if s == "{" {
                 keluar.push(awalan + "{");
@@ -1883,10 +2442,16 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
             continue;
         }
         if kata == "break" || kata == "continue" {
+            if tanpa_titik != kata {
+                gagal_baris(bahasa.clone(), no,
+                    "'" + kata.clone()
+                    + "' berlabel/berargumen belum didukung subset");
+            }
             cek_kendali(kata.clone(), &blok_jenis, bahasa.clone(), no);
             keluar.push(awalan + kata.clone() + ";");
             continue;
         }
+        // --- cetak per bahasa ---
         if bahasa == "js" && s.starts_with("console.log(") {
             let kd: Pasangan = kurung_dalam(&s, 11, bahasa.clone(),
                 no);
@@ -1904,14 +2469,14 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                         "console.log subset hanya satu argumen");
                 }
                 keluar.push(awalan + "println("
-                    + terjemah_expr(argumen[0].clone(), bahasa.clone(), no)
-                    + ");");
+                    + terjemah_expr(argumen[0].clone(),
+                        bahasa.clone(), no) + ");");
             }
             continue;
         }
         if bahasa == "c" && s.starts_with("printf(") {
-            let baris_printf: Vec<String> = terjemah_printf(s.clone(),
-                no);
+            let baris_printf: Vec<String> = terjemah_printf(
+                s.clone(), no, bahasa.clone());
             let mut k: usize = 0;
             while k < baris_printf.len() {
                 keluar.push(awalan.clone() + baris_printf[k].clone());
@@ -1930,7 +2495,209 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                 + ");");
             continue;
         }
-        // Deklarasi variabel.
+        if bahasa == "go" && s.starts_with("fmt.") {
+            if s.starts_with("fmt.Println(")
+                    || s.starts_with("fmt.Print(") {
+                let baris_baru: bool = s.starts_with("fmt.Println(");
+                let buka: i64 = cari(&s, "(".clone());
+                let kd: Pasangan = kurung_dalam(&s, buka,
+                    bahasa.clone(), no);
+                if kd.b != ";" {
+                    gagal_baris(bahasa.clone(), no,
+                        "fmt.Print/Println harus diakhiri ';'");
+                }
+                let fungsi: String = if baris_baru {
+                    "println"
+                } else {
+                    "print"
+                };
+                if potong(kd.a.clone()) == "" {
+                    keluar.push(awalan + fungsi.clone() + "(\"\");");
+                } else {
+                    let argumen: Vec<String> = pisah_koma_atas(
+                        &kd.a, bahasa.clone(), no);
+                    if argumen.len() != 1 {
+                        gagal_baris(bahasa.clone(), no,
+                            "fmt.Print/Println subset hanya satu "
+                            + "argumen");
+                    }
+                    keluar.push(awalan + fungsi.clone() + "("
+                        + terjemah_expr(argumen[0].clone(),
+                            bahasa.clone(), no) + ");");
+                }
+            } else if s.starts_with("fmt.Printf(") {
+                let scs2: Vec<char> = chars(s.clone());
+                let tanpa_fmt: String = sub_chars(&scs2, 4,
+                    ulen(scs2.len()));
+                let baris_printf: Vec<String> = terjemah_printf(
+                    tanpa_fmt, no, bahasa.clone());
+                let mut k: usize = 0;
+                while k < baris_printf.len() {
+                    keluar.push(awalan.clone()
+                        + baris_printf[k].clone());
+                    k = k + 1;
+                }
+            } else {
+                gagal_baris(bahasa.clone(), no,
+                    "fungsi fmt selain Print/Println/Printf belum "
+                    + "didukung frontend subset");
+            }
+            continue;
+        }
+        if bahasa == "java" && s.starts_with("System.") {
+            if s.starts_with("System.out.println(")
+                    || s.starts_with("System.out.print(") {
+                let baris_baru: bool = s.starts_with(
+                    "System.out.println(");
+                let buka: i64 = cari(&s, "(".clone());
+                let kd: Pasangan = kurung_dalam(&s, buka,
+                    bahasa.clone(), no);
+                if kd.b != ";" {
+                    gagal_baris(bahasa.clone(), no,
+                        "System.out.print/println harus diakhiri ';'");
+                }
+                let fungsi: String = if baris_baru {
+                    "println"
+                } else {
+                    "print"
+                };
+                if potong(kd.a.clone()) == "" {
+                    keluar.push(awalan + fungsi.clone() + "(\"\");");
+                } else {
+                    let argumen: Vec<String> = pisah_koma_atas(
+                        &kd.a, bahasa.clone(), no);
+                    if argumen.len() != 1 {
+                        gagal_baris(bahasa.clone(), no,
+                            "System.out.print/println subset hanya "
+                            + "satu argumen");
+                    }
+                    keluar.push(awalan + fungsi.clone() + "("
+                        + terjemah_expr(argumen[0].clone(),
+                            bahasa.clone(), no) + ");");
+                }
+            } else if s.starts_with("System.out.printf(") {
+                let buka: i64 = cari(&s, "(".clone());
+                let scs2: Vec<char> = chars(s.clone());
+                let tanpa_awal: String = "printf".clone()
+                    + sub_chars(&scs2, buka, ulen(scs2.len()));
+                let baris_printf: Vec<String> = terjemah_printf(
+                    tanpa_awal, no, bahasa.clone());
+                let mut k: usize = 0;
+                while k < baris_printf.len() {
+                    keluar.push(awalan.clone()
+                        + baris_printf[k].clone());
+                    k = k + 1;
+                }
+            } else {
+                gagal_baris(bahasa.clone(), no,
+                    "System selain out.print/println/printf belum "
+                    + "didukung frontend subset");
+            }
+            continue;
+        }
+        if bahasa == "rust" && (s.starts_with("println!(")
+                || s.starts_with("print!(")) {
+            let baris_print: Vec<String> = terjemah_rust_print(
+                s.clone(), no);
+            let mut k: usize = 0;
+            while k < baris_print.len() {
+                keluar.push(awalan.clone() + baris_print[k].clone());
+                k = k + 1;
+            }
+            continue;
+        }
+        if bahasa == "rust" && s.contains("!(") {
+            gagal_baris(bahasa.clone(), no,
+                "makro Rust selain println!/print! belum didukung "
+                + "frontend subset");
+        }
+        if bahasa == "php" && (kata == "echo" || kata == "print") {
+            let mut sisa: String = potong(kp.b.clone());
+            let scs2: Vec<char> = chars(sisa.clone());
+            sisa = potong(sub_chars(&scs2, 0, ulen(scs2.len()) - 1));
+            let mut nilai: String = sisa.clone();
+            if sisa.starts_with("(") {
+                let kd: Pasangan = kurung_dalam(&sisa, 0,
+                    bahasa.clone(), no);
+                if kd.b == "" {
+                    nilai = kd.a.clone();
+                }
+            }
+            if nilai.contains(",") && kata == "echo" {
+                let argumen: Vec<String> = pisah_koma_atas(&nilai,
+                    bahasa.clone(), no);
+                if argumen.len() != 1 {
+                    gagal_baris(bahasa.clone(), no,
+                        "echo subset hanya satu argumen");
+                }
+            }
+            // Pola umum PHP: echo expr . "\n"; -> println(expr)
+            // (gabung i64 . String tidak ada di DZECK).
+            let ncs: Vec<char> = chars(nilai.clone());
+            let nn: i64 = ulen(ncs.len());
+            if nn > 6 && sub_chars(&ncs, nn - 4, nn) == "\"\\n\""
+                    && potong(sub_chars(&ncs, 0, nn - 4)) != "" {
+                let sebelum: String = potong(sub_chars(&ncs, 0,
+                    nn - 4));
+                let scs3: Vec<char> = chars(sebelum.clone());
+                if scs3[ulen(scs3.len()) - 1] == '.' {
+                    let inti: String = potong(sub_chars(&scs3, 0,
+                        ulen(scs3.len()) - 1));
+                    keluar.push(awalan + "println("
+                        + terjemah_expr(inti, bahasa.clone(), no)
+                        + ");");
+                    continue;
+                }
+            }
+            keluar.push(awalan + "print("
+                + terjemah_expr(nilai, bahasa.clone(), no) + ");");
+            continue;
+        }
+        if bahasa == "php" && s.starts_with("printf(") {
+            let baris_printf: Vec<String> = terjemah_printf(
+                s.clone(), no, bahasa.clone());
+            let mut k: usize = 0;
+            while k < baris_printf.len() {
+                keluar.push(awalan.clone() + baris_printf[k].clone());
+                k = k + 1;
+            }
+            continue;
+        }
+        if bahasa == "ruby" && (s.starts_with("puts(")
+                || s.starts_with("print(")) {
+            let baris_baru: bool = s.starts_with("puts(");
+            let buka: i64 = cari(&s, "(".clone());
+            let kd: Pasangan = kurung_dalam(&s, buka, bahasa.clone(),
+                no);
+            if kd.b != ";" {
+                gagal_baris(bahasa.clone(), no,
+                    "puts/print harus diakhiri ';'");
+            }
+            let fungsi: String = if baris_baru {
+                "println"
+            } else {
+                "print"
+            };
+            if potong(kd.a.clone()) == "" {
+                keluar.push(awalan + fungsi.clone() + "(\"\");");
+            } else {
+                let argumen: Vec<String> = pisah_koma_atas(&kd.a,
+                    bahasa.clone(), no);
+                if argumen.len() != 1 {
+                    gagal_baris(bahasa.clone(), no,
+                        "puts/print subset hanya satu argumen");
+                }
+                keluar.push(awalan + fungsi.clone() + "("
+                    + terjemah_expr(argumen[0].clone(),
+                        bahasa.clone(), no) + ");");
+            }
+            continue;
+        }
+        if bahasa == "ruby" && s.starts_with("p(") {
+            gagal_baris(bahasa.clone(), no,
+                "p Ruby belum didukung subset; pakai puts");
+        }
+        // --- deklarasi variabel ---
         let mut adalah_deklarasi: bool = false;
         if bahasa == "js" && (kata == "let" || kata == "const"
                 || kata == "var") {
@@ -1953,7 +2720,8 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                         pen.pos + 1, ulen(dcs.len())));
                     if !adalah_ident(&nama) {
                         gagal_baris(bahasa.clone(), no,
-                            "nama variabel tidak valid: '" + nama.clone() + "'");
+                            "nama variabel tidak valid: '"
+                            + nama.clone() + "'");
                     }
                     let tipe: String = tipe_dari_nilai(nilai.clone(),
                         bahasa.clone());
@@ -1962,19 +2730,163 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                         + ": " + tipe.clone() + " = "
                         + terjemah_expr(nilai, bahasa.clone(), no)
                         + ";");
+                    terdeklarasi.push(nama.clone());
                 } else if pen.op == "" && adalah_ident(&decl) {
                     keluar.push(awalan.clone() + "let mut "
                         + nama_dzeck(decl.clone(), bahasa.clone())
                         + ": i64 = 0;");
+                    terdeklarasi.push(decl.clone());
                 } else {
                     gagal_baris(bahasa.clone(), no,
-                        "deklarasi JS belum didukung subset: '" + decl.clone()
-                        + "'");
+                        "deklarasi JS belum didukung subset: '"
+                        + decl.clone() + "'");
                 }
                 d = d + 1;
             }
-        } else if bahasa == "c" {
-            let tp: Pasangan = tipe_c_awal(tanpa_titik.clone());
+        } else if bahasa == "go" && (kata == "var" || kata == "const") {
+            adalah_deklarasi = true;
+            let sisa: String = kp.b.clone();
+            let scs2: Vec<char> = chars(sisa.clone());
+            let isi: String = potong(sub_chars(&scs2, 0,
+                ulen(scs2.len()) - 1));
+            if isi.starts_with("(") {
+                gagal_baris(bahasa.clone(), no,
+                    "blok var/const Go belum didukung frontend subset");
+            }
+            let pen: Penugasan = cari_penugasan(&isi);
+            let mut kiri: String = isi.clone();
+            let mut nilai: String = "";
+            let mut ada_nilai: bool = false;
+            if pen.op == "=" {
+                let ics: Vec<char> = chars(isi.clone());
+                kiri = potong(sub_chars(&ics, 0, pen.pos));
+                nilai = potong(sub_chars(&ics, pen.pos + 1,
+                    ulen(ics.len())));
+                ada_nilai = true;
+            } else if pen.op != "" {
+                gagal_baris(bahasa.clone(), no,
+                    "deklarasi Go belum didukung subset: '"
+                    + isi.clone() + "'");
+            }
+            if kiri.contains(",") {
+                gagal_baris(bahasa.clone(), no,
+                    "deklarasi Go multi-variabel belum didukung "
+                    + "frontend subset");
+            }
+            let bagian_kiri: Vec<String> = split(kiri.clone(), " ");
+            let mut kata_kiri: Vec<String> = Vec::new();
+            let mut q: usize = 0;
+            while q < bagian_kiri.len() {
+                if potong(bagian_kiri[q].clone()) != "" {
+                    kata_kiri.push(potong(bagian_kiri[q].clone()));
+                }
+                q = q + 1;
+            }
+            let mut nama: String = "";
+            let mut tipe: String = "";
+            if kata_kiri.len() == 1 {
+                nama = kata_kiri[0].clone();
+                if !ada_nilai {
+                    gagal_baris(bahasa.clone(), no,
+                        "var Go tanpa tipe wajib bernilai awal");
+                }
+                tipe = tipe_dari_nilai(nilai.clone(), bahasa.clone());
+            } else if kata_kiri.len() == 2 {
+                nama = kata_kiri[0].clone();
+                tipe = tipe_umum(kata_kiri[1].clone());
+                if tipe == "" {
+                    gagal_baris(bahasa.clone(), no,
+                        "tipe Go belum didukung subset: '"
+                        + kata_kiri[1].clone() + "'");
+                }
+            } else {
+                gagal_baris(bahasa.clone(), no,
+                    "deklarasi Go belum didukung subset: '"
+                    + isi.clone() + "'");
+            }
+            if !adalah_ident(&nama) {
+                gagal_baris(bahasa.clone(), no,
+                    "nama variabel Go tidak valid: '" + nama.clone()
+                    + "'");
+            }
+            let nilai_dzeck: String = if ada_nilai {
+                terjemah_expr(nilai.clone(), bahasa.clone(), no)
+            } else {
+                default_tipe(tipe.clone())
+            };
+            keluar.push(awalan.clone() + "let mut "
+                + nama_dzeck(nama.clone(), bahasa.clone()) + ": "
+                + tipe.clone() + " = " + nilai_dzeck.clone() + ";");
+            terdeklarasi.push(nama.clone());
+        } else if bahasa == "rust" && kata == "let" {
+            adalah_deklarasi = true;
+            let mut sisa: String = kp.b.clone();
+            let scs2: Vec<char> = chars(sisa.clone());
+            sisa = potong(sub_chars(&scs2, 0, ulen(scs2.len()) - 1));
+            if diawali_kata(&sisa, "mut".clone()) {
+                let mkp: Pasangan = kata_pertama(&sisa);
+                sisa = mkp.b.clone();
+            }
+            let pen: Penugasan = cari_penugasan(&sisa);
+            let mut kiri: String = sisa.clone();
+            let mut nilai: String = "";
+            let mut ada_nilai: bool = false;
+            if pen.op == "=" {
+                let ics: Vec<char> = chars(sisa.clone());
+                kiri = potong(sub_chars(&ics, 0, pen.pos));
+                nilai = potong(sub_chars(&ics, pen.pos + 1,
+                    ulen(ics.len())));
+                ada_nilai = true;
+            } else if pen.op != "" {
+                gagal_baris(bahasa.clone(), no,
+                    "deklarasi Rust belum didukung subset: '"
+                    + sisa.clone() + "'");
+            }
+            let mut nama: String = kiri.clone();
+            let mut tipe: String = "";
+            if kiri.contains(":") {
+                let titik: i64 = cari(&kiri, ":".clone());
+                let kcs: Vec<char> = chars(kiri.clone());
+                nama = potong(sub_chars(&kcs, 0, titik));
+                let tipe_teks: String = potong(sub_chars(&kcs,
+                    titik + 1, ulen(kcs.len())));
+                tipe = tipe_umum(tipe_teks.clone());
+                if tipe == "" {
+                    gagal_baris(bahasa.clone(), no,
+                        "tipe Rust belum didukung subset: '"
+                        + tipe_teks.clone() + "'");
+                }
+            } else if ada_nilai {
+                tipe = tipe_dari_nilai(nilai.clone(), bahasa.clone());
+            } else {
+                gagal_baris(bahasa.clone(), no,
+                    "let Rust tanpa tipe wajib bernilai awal");
+            }
+            if !adalah_ident(&nama) {
+                gagal_baris(bahasa.clone(), no,
+                    "pola let Rust belum didukung subset (hanya nama "
+                    + "sederhana): '" + nama.clone() + "'");
+            }
+            let nilai_dzeck: String = if ada_nilai {
+                terjemah_expr(nilai.clone(), bahasa.clone(), no)
+            } else {
+                default_tipe(tipe.clone())
+            };
+            // Catatan: let tanpa mut menjadi let mut DZECK;
+            // keabadian (immutability) tidak ditegakkan frontend.
+            keluar.push(awalan.clone() + "let mut "
+                + nama_dzeck(nama.clone(), bahasa.clone()) + ": "
+                + tipe.clone() + " = " + nilai_dzeck.clone() + ";");
+            terdeklarasi.push(nama.clone());
+        } else if bahasa == "c" || bahasa == "java" {
+            let mut teks_decl: String = tanpa_titik.clone();
+            if bahasa == "java"
+                    && diawali_kata(&teks_decl, "final".clone()) {
+                let fkp: Pasangan = kata_pertama(&teks_decl);
+                teks_decl = fkp.b.clone();
+            }
+            let tp: Pasangan = tipe_c_awal(teks_decl.clone(),
+                bahasa.clone());
             if tp.a != "" && tp.a != "unit" {
                 adalah_deklarasi = true;
                 let deklarasi: Vec<String> = pisah_koma_atas(&tp.b,
@@ -1984,7 +2896,8 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                     let decl: String = potong(deklarasi[d].clone());
                     if decl.contains("[") {
                         gagal_baris(bahasa.clone(), no,
-                            "array C belum didukung frontend subset");
+                            "array " + bahasa.clone()
+                            + " belum didukung frontend subset");
                     }
                     let pen: Penugasan = cari_penugasan(&decl);
                     let mut nama: String = decl.clone();
@@ -1998,8 +2911,9 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                         ada_nilai = true;
                     } else if pen.op != "" {
                         gagal_baris(bahasa.clone(), no,
-                            "deklarasi C belum didukung subset: '"
-                            + decl.clone() + "'");
+                            "deklarasi " + bahasa.clone()
+                            + " belum didukung subset: '" + decl.clone()
+                            + "'");
                     }
                     if nama.starts_with("*") {
                         gagal_baris(bahasa.clone(), no,
@@ -2008,8 +2922,8 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                     }
                     if !adalah_ident(&nama) {
                         gagal_baris(bahasa.clone(), no,
-                            "nama variabel C tidak valid: '" + nama.clone()
-                            + "'");
+                            "nama variabel " + bahasa.clone()
+                            + " tidak valid: '" + nama.clone() + "'");
                     }
                     let nilai_dzeck: String = if ada_nilai {
                         terjemah_expr(nilai, bahasa.clone(), no)
@@ -2018,8 +2932,9 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
                     };
                     keluar.push(awalan.clone() + "let mut "
                         + nama_dzeck(nama.clone(), bahasa.clone())
-                        + ": " + tp.a.clone() + " = " + nilai_dzeck.clone()
-                        + ";");
+                        + ": " + tp.a.clone() + " = "
+                        + nilai_dzeck.clone() + ";");
+                    terdeklarasi.push(nama.clone());
                     d = d + 1;
                 }
             }
@@ -2027,12 +2942,46 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
         if adalah_deklarasi {
             continue;
         }
-        // ++/-- pernyataan.
+        // Deklarasi singkat Go: x := nilai
+        let pen_awal: Penugasan = cari_penugasan(&tanpa_titik);
+        if bahasa == "go" && pen_awal.op == ":=" {
+            let tcs: Vec<char> = chars(tanpa_titik.clone());
+            let nama: String = potong(sub_chars(&tcs, 0,
+                pen_awal.pos));
+            let nilai: String = potong(sub_chars(&tcs,
+                pen_awal.pos + 2, ulen(tcs.len())));
+            if nama.contains(",") {
+                gagal_baris(bahasa.clone(), no,
+                    ":= Go multi-variabel belum didukung frontend "
+                    + "subset");
+            }
+            if !adalah_ident(&nama) {
+                gagal_baris(bahasa.clone(), no,
+                    "nama variabel Go tidak valid: '" + nama.clone()
+                    + "'");
+            }
+            let tipe: String = tipe_dari_nilai(nilai.clone(),
+                bahasa.clone());
+            keluar.push(awalan + "let mut "
+                + nama_dzeck(nama.clone(), bahasa.clone()) + ": "
+                + tipe.clone() + " = "
+                + terjemah_expr(nilai, bahasa.clone(), no) + ";");
+            terdeklarasi.push(nama.clone());
+            continue;
+        }
+        // ++/-- pernyataan (Ruby tidak punya).
         if tanpa_titik.starts_with("++")
                 || tanpa_titik.starts_with("--") {
+            if bahasa == "ruby" {
+                gagal_baris(bahasa.clone(), no,
+                    "Ruby tidak punya ++/--; pakai += 1");
+            }
             let tcs: Vec<char> = chars(tanpa_titik.clone());
-            let nama: String = potong(sub_chars(&tcs, 2,
+            let mut nama: String = potong(sub_chars(&tcs, 2,
                 ulen(tcs.len())));
+            if bahasa == "php" {
+                nama = buang_dolar(nama.clone());
+            }
             if !adalah_ident(&nama) {
                 gagal_baris(bahasa.clone(), no,
                     "++/-- hanya untuk variabel sederhana");
@@ -2045,8 +2994,8 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
             };
             let nama_dz: String = nama_dzeck(nama.clone(),
                 bahasa.clone());
-            keluar.push(awalan + nama_dz.clone() + " = " + nama_dz.clone()
-                + " " + op + " 1;");
+            keluar.push(awalan + nama_dz.clone() + " = "
+                + nama_dz.clone() + " " + op + " 1;");
             continue;
         }
         if berakhiran(&tanpa_titik, '+')
@@ -2055,7 +3004,16 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
             let n_t: i64 = ulen(tcs.len());
             if n_t >= 3 && tcs[n_t - 1] == tcs[n_t - 2]
                     && (tcs[n_t - 1] == '+' || tcs[n_t - 1] == '-') {
-                let nama: String = potong(sub_chars(&tcs, 0, n_t - 2));
+                if bahasa == "ruby" || bahasa == "rust" {
+                    gagal_baris(bahasa.clone(), no,
+                        bahasa.clone()
+                        + " tidak punya ++/--; pakai += 1");
+                }
+                let mut nama: String = potong(sub_chars(&tcs, 0,
+                    n_t - 2));
+                if bahasa == "php" {
+                    nama = buang_dolar(nama.clone());
+                }
                 if adalah_ident(&nama) {
                     cek_tujuan(nama.clone(), &blok_jenis,
                         bahasa.clone(), no);
@@ -2070,15 +3028,48 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
         }
         let pen: Penugasan = cari_penugasan(&tanpa_titik);
         if pen.op != "" {
-            keluar.push(awalan + terjemah_penugasan(tanpa_titik.clone(),
-                pen, bahasa.clone(), no, &blok_jenis));
+            // PHP/Ruby: penugasan pertama = deklarasi.
+            if bahasa == "php" || bahasa == "ruby" {
+                let tcs: Vec<char> = chars(tanpa_titik.clone());
+                let mut kiri: String = potong(sub_chars(&tcs, 0,
+                    pen.pos));
+                if bahasa == "php" {
+                    kiri = buang_dolar(kiri.clone());
+                }
+                let nilai: String = potong(sub_chars(&tcs, pen.pos
+                    + ulen(chars(pen.op.clone()).len()),
+                    ulen(tcs.len())));
+                if adalah_ident(&kiri)
+                        && !mengandung(&terdeklarasi, kiri.clone()) {
+                    if pen.op != "=" {
+                        gagal_baris(bahasa.clone(), no,
+                            "variabel '" + kiri.clone()
+                            + "' dipakai sebelum diberi nilai awal");
+                    }
+                    cek_tujuan(kiri.clone(), &blok_jenis,
+                        bahasa.clone(), no);
+                    let tipe: String = tipe_dari_nilai(nilai.clone(),
+                        bahasa.clone());
+                    keluar.push(awalan + "let mut "
+                        + nama_dzeck(kiri.clone(), bahasa.clone())
+                        + ": " + tipe.clone() + " = "
+                        + terjemah_expr(nilai, bahasa.clone(), no)
+                        + ";");
+                    terdeklarasi.push(kiri.clone());
+                    continue;
+                }
+            }
+            keluar.push(awalan + terjemah_penugasan(
+                tanpa_titik.clone(), pen, bahasa.clone(), no,
+                &blok_jenis));
         } else if tanpa_titik.contains("(") {
             keluar.push(awalan
-                + terjemah_expr(tanpa_titik.clone(), bahasa.clone(), no)
-                + ";");
+                + terjemah_expr(tanpa_titik.clone(), bahasa.clone(),
+                    no) + ";");
         } else {
-            gagal_baris(bahasa.clone(), no, "pernyataan " + bahasa.clone()
-                + " belum didukung subset: '" + s.clone() + "'");
+            gagal_baris(bahasa.clone(), no, "pernyataan "
+                + bahasa.clone() + " belum didukung subset: '"
+                + s.clone() + "'");
         }
     }
     if tingkat != 0 {
@@ -2087,39 +3078,42 @@ fn emisi_kurawal_badan(potongan: &Vec<String>, nomor: &Vec<i64>,
     return gabung_baris(&keluar);
 }
 
-// Kepala fungsi JS: `function nama(a, b) {`
-fn kepala_fungsi_js(s: String, baris: i64) -> Pasangan {
+// Kepala fungsi JS/Ruby (hasil transformasi def): `function nama(a, b) {`
+fn kepala_fungsi_js(s: String, baris: i64,
+        bahasa: String) -> Pasangan {
     let kp: Pasangan = kata_pertama(&s);
     let sisa: String = kp.b.clone();
     let buka: i64 = cari(&sisa, "(".clone());
     if buka < 0 {
-        gagal_baris("js".clone(), baris, "definisi fungsi tidak lengkap");
+        gagal_baris(bahasa.clone(), baris,
+            "definisi fungsi tidak lengkap");
     }
     let scs: Vec<char> = chars(sisa.clone());
     let nama: String = potong(sub_chars(&scs, 0, buka));
     if !adalah_ident(&nama) {
-        gagal_baris("js".clone(), baris,
+        gagal_baris(bahasa.clone(), baris,
             "nama fungsi tidak valid: '" + nama.clone() + "'");
     }
-    let kd: Pasangan = kurung_dalam(&sisa, buka, "js".clone(), baris);
+    let kd: Pasangan = kurung_dalam(&sisa, buka, bahasa.clone(),
+        baris);
     if kd.b != "{" {
-        gagal_baris("js".clone(), baris,
-            "fungsi JS harus memakai kurung kurawal '{'");
+        gagal_baris(bahasa.clone(), baris,
+            "fungsi harus memakai kurung kurawal '{'");
     }
     let mut params_teks: Vec<String> = Vec::new();
     if potong(kd.a.clone()) != "" {
-        let bagian: Vec<String> = pisah_koma_atas(&kd.a, "js".clone(),
-            baris);
+        let bagian: Vec<String> = pisah_koma_atas(&kd.a,
+            bahasa.clone(), baris);
         let mut p: i64 = 0;
         while p < ulen(bagian.len()) {
             let param: String = potong(bagian[p].clone());
             if !adalah_ident(&param) {
-                gagal_baris("js".clone(), baris,
-                    "parameter JS subset hanya nama sederhana: '"
+                gagal_baris(bahasa.clone(), baris,
+                    "parameter subset hanya nama sederhana: '"
                     + param.clone() + "'");
             }
-            params_teks.push(nama_dzeck(param.clone(), "js".clone())
-                + ": i64");
+            params_teks.push(nama_dzeck(param.clone(),
+                bahasa.clone()) + ": i64");
             p = p + 1;
         }
     }
@@ -2129,29 +3123,28 @@ fn kepala_fungsi_js(s: String, baris: i64) -> Pasangan {
     };
 }
 
-// Kepala fungsi C: pasangan (nama, params) dan ret lewat struct
-// terpisah; di sini a = nama + "|" + ret, b = params teks.
+// Kepala fungsi C: a = nama + "|" + ret, b = params teks.
 fn kepala_fungsi_c(s: String, baris: i64) -> Pasangan {
     let buka: i64 = cari(&s, "(".clone());
     if buka < 0 {
-        gagal_baris("c".clone(), baris, "definisi fungsi tidak lengkap");
+        gagal_baris("c".clone(), baris,
+            "definisi fungsi tidak lengkap");
     }
     let scs: Vec<char> = chars(s.clone());
     let sebelum: String = potong(sub_chars(&scs, 0, buka));
-    let tp: Pasangan = tipe_c_awal(sebelum.clone());
+    let tp: Pasangan = tipe_c_awal(sebelum.clone(), "c".clone());
     if tp.a == "" {
         gagal_baris("c".clone(), baris,
-            "tipe kembali fungsi C belum didukung subset: '" + sebelum.clone()
-            + "'");
+            "tipe kembali fungsi C belum didukung subset: '"
+            + sebelum.clone() + "'");
     }
     let mut ret: String = tp.a.clone();
     let mut nama: String = tp.b.clone();
     if nama.starts_with("*") {
-        // int *buat(...) -> *mut i32; char * sudah String.
         let ncs: Vec<char> = chars(nama.clone());
         nama = potong(sub_chars(&ncs, 1, ulen(ncs.len())));
         if ret != "String" {
-            ret = "*mut " + ret;
+            ret = "*mut ".clone() + ret;
         }
     }
     if !adalah_ident(&nama) {
@@ -2174,7 +3167,8 @@ fn kepala_fungsi_c(s: String, baris: i64) -> Pasangan {
                 gagal_baris("c".clone(), baris,
                     "definisi fungsi variadic C belum didukung subset");
             }
-            let ptp: Pasangan = tipe_c_awal(param.clone());
+            let ptp: Pasangan = tipe_c_awal(param.clone(),
+                "c".clone());
             if ptp.a == "" {
                 gagal_baris("c".clone(), baris,
                     "tipe parameter C belum didukung subset: '"
@@ -2186,11 +3180,11 @@ fn kepala_fungsi_c(s: String, baris: i64) -> Pasangan {
                 let ncs: Vec<char> = chars(nama_p.clone());
                 nama_p = potong(sub_chars(&ncs, 1, ulen(ncs.len())));
                 if tipe_p != "String" {
-                    tipe_p = "*mut " + tipe_p;
+                    tipe_p = "*mut ".clone() + tipe_p;
                 }
             }
             if nama_p == "" {
-                nama_p = "arg" + to_string(p);
+                nama_p = "arg".clone() + to_string(p);
             }
             if !adalah_ident(&nama_p) {
                 gagal_baris("c".clone(), baris,
@@ -2207,7 +3201,623 @@ fn kepala_fungsi_c(s: String, baris: i64) -> Pasangan {
     };
 }
 
+// Pisah teks menjadi kata-kata (spasi tunggal hasil ratakan).
+fn kata_kata(s: String) -> Vec<String> {
+    let bagian: Vec<String> = split(s.clone(), " ");
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        if potong(bagian[i].clone()) != "" {
+            hasil.push(potong(bagian[i].clone()));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Kepala fungsi Go: `func nama(a, b int) int {`
+fn kepala_fungsi_go(s: String, baris: i64) -> Pasangan {
+    let kp: Pasangan = kata_pertama(&s);
+    let sisa: String = kp.b.clone();
+    let buka: i64 = cari(&sisa, "(".clone());
+    if buka < 0 {
+        gagal_baris("go".clone(), baris,
+            "definisi fungsi Go tidak lengkap");
+    }
+    let scs: Vec<char> = chars(sisa.clone());
+    let nama: String = potong(sub_chars(&scs, 0, buka));
+    if nama == "" {
+        gagal_baris("go".clone(), baris,
+            "metode Go (receiver) belum didukung frontend subset");
+    }
+    if !adalah_ident(&nama) {
+        gagal_baris("go".clone(), baris,
+            "nama fungsi Go tidak valid (generik belum didukung): '"
+            + nama.clone() + "'");
+    }
+    let kd: Pasangan = kurung_dalam(&sisa, buka, "go".clone(),
+        baris);
+    let sesudah_cs: Vec<char> = chars(kd.b.clone());
+    if kd.b == "" || sesudah_cs[ulen(sesudah_cs.len()) - 1] != '{' {
+        gagal_baris("go".clone(), baris,
+            "fungsi Go harus memakai kurung kurawal '{'");
+    }
+    let ret_teks: String = potong(sub_chars(&sesudah_cs, 0,
+        ulen(sesudah_cs.len()) - 1));
+    let mut ret: String = "unit";
+    if ret_teks != "" {
+        ret = tipe_umum(ret_teks.clone());
+        if ret == "" {
+            gagal_baris("go".clone(), baris,
+                "tipe kembali Go belum didukung subset (multi-nilai/"
+                + "error/slice/map): '" + ret_teks.clone() + "'");
+        }
+    }
+    let mut params_teks: Vec<String> = Vec::new();
+    if potong(kd.a.clone()) != "" {
+        let bagian: Vec<String> = pisah_koma_atas(&kd.a, "go".clone(),
+            baris);
+        let mut pending: Vec<String> = Vec::new();
+        let mut p: i64 = 0;
+        while p < ulen(bagian.len()) {
+            let param: String = potong(bagian[p].clone());
+            if param.contains("...") {
+                gagal_baris("go".clone(), baris,
+                    "parameter variadic Go belum didukung subset");
+            }
+            let kata: Vec<String> = kata_kata(param.clone());
+            if kata.len() == 1 {
+                pending.push(kata[0].clone());
+            } else if kata.len() == 2 {
+                pending.push(kata[0].clone());
+                let tipe: String = tipe_umum(kata[1].clone());
+                if tipe == "" {
+                    gagal_baris("go".clone(), baris,
+                        "tipe parameter Go belum didukung subset: '"
+                        + kata[1].clone() + "'");
+                }
+                let mut q: usize = 0;
+                while q < pending.len() {
+                    if !adalah_ident(&pending[q]) {
+                        gagal_baris("go".clone(), baris,
+                            "parameter Go tidak valid: '"
+                            + pending[q].clone() + "'");
+                    }
+                    params_teks.push(nama_dzeck(pending[q].clone(),
+                        "go".clone()) + ": " + tipe.clone());
+                    q = q + 1;
+                }
+                pending = Vec::new();
+            } else {
+                gagal_baris("go".clone(), baris,
+                    "parameter Go belum didukung subset: '"
+                    + param.clone() + "'");
+            }
+            p = p + 1;
+        }
+        if pending.len() > 0 {
+            gagal_baris("go".clone(), baris,
+                "parameter Go tanpa tipe belum didukung subset");
+        }
+    }
+    return Pasangan {
+        a: nama + "|" + ret,
+        b: gabung(&params_teks, ", ".clone())
+    };
+}
+
+// Kepala fungsi Rust: `[pub] fn nama(a: i64) -> i64 {`
+fn kepala_fungsi_rust(s: String, baris: i64) -> Pasangan {
+    let mut teks: String = s.clone();
+    if diawali_kata(&teks, "pub".clone()) {
+        let pkp: Pasangan = kata_pertama(&teks);
+        teks = pkp.b.clone();
+    }
+    let kp: Pasangan = kata_pertama(&teks);
+    if kp.a != "fn" {
+        gagal_baris("rust".clone(), baris,
+            "definisi fungsi Rust harus 'fn nama(...)': '" + s.clone()
+            + "'");
+    }
+    let sisa: String = kp.b.clone();
+    let buka: i64 = cari(&sisa, "(".clone());
+    if buka < 0 {
+        gagal_baris("rust".clone(), baris,
+            "definisi fungsi Rust tidak lengkap");
+    }
+    let scs: Vec<char> = chars(sisa.clone());
+    let nama: String = potong(sub_chars(&scs, 0, buka));
+    if !adalah_ident(&nama) {
+        gagal_baris("rust".clone(), baris,
+            "nama fungsi Rust tidak valid (generik/lifetime belum "
+            + "didukung): '" + nama.clone() + "'");
+    }
+    let kd: Pasangan = kurung_dalam(&sisa, buka, "rust".clone(),
+        baris);
+    let sesudah_cs: Vec<char> = chars(kd.b.clone());
+    if kd.b == "" || sesudah_cs[ulen(sesudah_cs.len()) - 1] != '{' {
+        gagal_baris("rust".clone(), baris,
+            "fungsi Rust harus memakai kurung kurawal '{'");
+    }
+    let sesudah: String = potong(sub_chars(&sesudah_cs, 0,
+        ulen(sesudah_cs.len()) - 1));
+    let mut ret: String = "unit";
+    if sesudah != "" {
+        if !sesudah.starts_with("->") {
+            gagal_baris("rust".clone(), baris,
+                "kepala fungsi Rust belum didukung subset (where/"
+                + "generik): '" + sesudah.clone() + "'");
+        }
+        let rcs: Vec<char> = chars(sesudah.clone());
+        let ret_teks: String = potong(sub_chars(&rcs, 2,
+            ulen(rcs.len())));
+        ret = tipe_umum(ret_teks.clone());
+        if ret == "" {
+            gagal_baris("rust".clone(), baris,
+                "tipe kembali Rust belum didukung subset: '"
+                + ret_teks.clone() + "'");
+        }
+    }
+    let mut params_teks: Vec<String> = Vec::new();
+    if potong(kd.a.clone()) != "" {
+        let bagian: Vec<String> = pisah_koma_atas(&kd.a,
+            "rust".clone(), baris);
+        let mut p: i64 = 0;
+        while p < ulen(bagian.len()) {
+            let mut param: String = potong(bagian[p].clone());
+            if param == "self" || param == "&self"
+                    || param == "&mut self" {
+                gagal_baris("rust".clone(), baris,
+                    "metode impl Rust belum didukung frontend subset");
+            }
+            if diawali_kata(&param, "mut".clone()) {
+                let mkp: Pasangan = kata_pertama(&param);
+                param = mkp.b.clone();
+            }
+            let titik: i64 = cari(&param, ":".clone());
+            if titik < 0 {
+                gagal_baris("rust".clone(), baris,
+                    "parameter Rust harus 'nama: tipe': '"
+                    + param.clone() + "'");
+            }
+            let pcs: Vec<char> = chars(param.clone());
+            let nama_p: String = potong(sub_chars(&pcs, 0, titik));
+            let tipe_teks: String = potong(sub_chars(&pcs, titik + 1,
+                ulen(pcs.len())));
+            let tipe: String = tipe_umum(tipe_teks.clone());
+            if tipe == "" {
+                gagal_baris("rust".clone(), baris,
+                    "tipe parameter Rust belum didukung subset: '"
+                    + tipe_teks.clone() + "'");
+            }
+            if !adalah_ident(&nama_p) {
+                gagal_baris("rust".clone(), baris,
+                    "parameter Rust tidak valid: '" + param.clone()
+                    + "'");
+            }
+            params_teks.push(nama_dzeck(nama_p.clone(),
+                "rust".clone()) + ": " + tipe.clone());
+            p = p + 1;
+        }
+    }
+    return Pasangan {
+        a: nama + "|" + ret,
+        b: gabung(&params_teks, ", ".clone())
+    };
+}
+
+// Kepala metode Java: `[public] static int nama(int a) {`
+fn kepala_fungsi_java(s: String, baris: i64) -> Pasangan {
+    let mut teks: String = s.clone();
+    let mut ada_static: bool = false;
+    let mut lagi: bool = true;
+    while lagi {
+        let kp: Pasangan = kata_pertama(&teks);
+        if kp.a == "public" || kp.a == "private"
+                || kp.a == "protected" || kp.a == "final"
+                || kp.a == "static" {
+            if kp.a == "static" {
+                ada_static = true;
+            }
+            teks = kp.b.clone();
+        } else {
+            lagi = false;
+        }
+    }
+    if !ada_static {
+        gagal_baris("java".clone(), baris,
+            "metode Java non-static belum didukung frontend subset "
+            + "(hanya static): '" + s.clone() + "'");
+    }
+    let buka: i64 = cari(&teks, "(".clone());
+    if buka < 0 {
+        gagal_baris("java".clone(), baris,
+            "definisi metode Java tidak lengkap");
+    }
+    let tcs: Vec<char> = chars(teks.clone());
+    let sebelum: String = potong(sub_chars(&tcs, 0, buka));
+    let tp: Pasangan = tipe_c_awal(sebelum.clone(), "java".clone());
+    if tp.a == "" {
+        gagal_baris("java".clone(), baris,
+            "tipe kembali metode Java belum didukung subset "
+            + "(konstruktor/generik/kelas lain): '" + sebelum.clone()
+            + "'");
+    }
+    let ret: String = tp.a.clone();
+    let nama: String = tp.b.clone();
+    if !adalah_ident(&nama) {
+        gagal_baris("java".clone(), baris,
+            "nama metode Java tidak valid: '" + nama.clone() + "'");
+    }
+    let kd: Pasangan = kurung_dalam(&teks, buka, "java".clone(),
+        baris);
+    if kd.b != "{" {
+        gagal_baris("java".clone(), baris,
+            "metode Java harus memakai kurung kurawal '{'");
+    }
+    let mut params_teks: Vec<String> = Vec::new();
+    if nama == "main" {
+        let isi: String = potong(kd.a.clone());
+        if isi != "" && !isi.starts_with("String") {
+            gagal_baris("java".clone(), baris,
+                "main Java subset harus 'main(String[] args)'");
+        }
+        if ret != "unit" {
+            gagal_baris("java".clone(), baris,
+                "main Java harus void");
+        }
+        return Pasangan {
+            a: nama + "|" + ret,
+            b: "".clone()
+        };
+    }
+    if potong(kd.a.clone()) != "" {
+        let bagian: Vec<String> = pisah_koma_atas(&kd.a,
+            "java".clone(), baris);
+        let mut p: i64 = 0;
+        while p < ulen(bagian.len()) {
+            let mut param: String = potong(bagian[p].clone());
+            if diawali_kata(&param, "final".clone()) {
+                let fkp: Pasangan = kata_pertama(&param);
+                param = fkp.b.clone();
+            }
+            if param.contains("...") || param.contains("[") {
+                gagal_baris("java".clone(), baris,
+                    "parameter array/varargs Java belum didukung "
+                    + "subset: '" + param.clone() + "'");
+            }
+            let ptp: Pasangan = tipe_c_awal(param.clone(),
+                "java".clone());
+            if ptp.a == "" || ptp.a == "unit" {
+                gagal_baris("java".clone(), baris,
+                    "tipe parameter Java belum didukung subset: '"
+                    + param.clone() + "'");
+            }
+            let nama_p: String = ptp.b.clone();
+            if !adalah_ident(&nama_p) {
+                gagal_baris("java".clone(), baris,
+                    "parameter Java tidak valid: '" + param.clone()
+                    + "'");
+            }
+            params_teks.push(nama_dzeck(nama_p.clone(),
+                "java".clone()) + ": " + ptp.a.clone());
+            p = p + 1;
+        }
+    }
+    return Pasangan {
+        a: nama + "|" + ret,
+        b: gabung(&params_teks, ", ".clone())
+    };
+}
+
+// Kepala fungsi PHP: `function nama($a, int $b): int {`
+// ret "simpul" bila tanpa deklarasi tipe kembali.
+fn kepala_fungsi_php(s: String, baris: i64) -> Pasangan {
+    let kp: Pasangan = kata_pertama(&s);
+    let sisa: String = kp.b.clone();
+    let buka: i64 = cari(&sisa, "(".clone());
+    if buka < 0 {
+        gagal_baris("php".clone(), baris,
+            "definisi fungsi PHP tidak lengkap");
+    }
+    let scs: Vec<char> = chars(sisa.clone());
+    let nama: String = potong(sub_chars(&scs, 0, buka));
+    if !adalah_ident(&nama) {
+        gagal_baris("php".clone(), baris,
+            "nama fungsi PHP tidak valid: '" + nama.clone() + "'");
+    }
+    let kd: Pasangan = kurung_dalam(&sisa, buka, "php".clone(),
+        baris);
+    let sesudah_cs: Vec<char> = chars(kd.b.clone());
+    if kd.b == "" || sesudah_cs[ulen(sesudah_cs.len()) - 1] != '{' {
+        gagal_baris("php".clone(), baris,
+            "fungsi PHP harus memakai kurung kurawal '{'");
+    }
+    let sesudah: String = potong(sub_chars(&sesudah_cs, 0,
+        ulen(sesudah_cs.len()) - 1));
+    let mut ret: String = "simpul";
+    if sesudah != "" {
+        if !sesudah.starts_with(":") {
+            gagal_baris("php".clone(), baris,
+                "kepala fungsi PHP belum didukung subset: '"
+                + sesudah.clone() + "'");
+        }
+        let rcs: Vec<char> = chars(sesudah.clone());
+        let ret_teks: String = potong(sub_chars(&rcs, 1,
+            ulen(rcs.len())));
+        ret = tipe_umum(ret_teks.clone());
+        if ret == "" {
+            gagal_baris("php".clone(), baris,
+                "tipe kembali PHP belum didukung subset: '"
+                + ret_teks.clone() + "'");
+        }
+    }
+    let mut params_teks: Vec<String> = Vec::new();
+    if potong(kd.a.clone()) != "" {
+        let bagian: Vec<String> = pisah_koma_atas(&kd.a, "php".clone(),
+            baris);
+        let mut p: i64 = 0;
+        while p < ulen(bagian.len()) {
+            let param: String = potong(bagian[p].clone());
+            if param.contains("=") || param.contains("...")
+                    || param.contains("&") {
+                gagal_baris("php".clone(), baris,
+                    "parameter PHP subset hanya [$tipe] $nama: '"
+                    + param.clone() + "'");
+            }
+            let dolar: i64 = cari(&param, "$".clone());
+            if dolar < 0 {
+                gagal_baris("php".clone(), baris,
+                    "parameter PHP harus $nama: '" + param.clone()
+                    + "'");
+            }
+            let pcs: Vec<char> = chars(param.clone());
+            let tipe_teks: String = potong(sub_chars(&pcs, 0,
+                dolar));
+            let nama_p: String = potong(sub_chars(&pcs, dolar + 1,
+                ulen(pcs.len())));
+            let mut tipe: String = "i64";
+            if tipe_teks != "" {
+                tipe = tipe_umum(tipe_teks.clone());
+                if tipe == "" {
+                    gagal_baris("php".clone(), baris,
+                        "tipe parameter PHP belum didukung subset: '"
+                        + tipe_teks.clone() + "'");
+                }
+            }
+            if !adalah_ident(&nama_p) {
+                gagal_baris("php".clone(), baris,
+                    "parameter PHP tidak valid: '" + param.clone()
+                    + "'");
+            }
+            params_teks.push(nama_dzeck(nama_p.clone(), "php".clone())
+                + ": " + tipe.clone());
+            p = p + 1;
+        }
+    }
+    return Pasangan {
+        a: nama + "|" + ret,
+        b: gabung(&params_teks, ", ".clone())
+    };
+}
+
+struct Kumpulan {
+    teks: Vec<String>,
+    nomor: Vec<i64>,
+    berikut: i64
+}
+
+// Kumpulkan potongan badan fungsi mulai sesudah kepala '{'.
+fn kumpul_badan(potongan: &Potongan, mulai: i64, bahasa: String,
+        nama: String, baris_kepala: i64) -> Kumpulan {
+    let total: i64 = ulen(potongan.teks.len());
+    let mut hasil: Kumpulan = Kumpulan {
+        teks: Vec::new(),
+        nomor: Vec::new(),
+        berikut: mulai
+    };
+    let mut i: i64 = mulai;
+    let mut dalam: i64 = 1;
+    while i < total && dalam > 0 {
+        let bs: String = potongan.teks[i].clone();
+        hasil.teks.push(bs.clone());
+        hasil.nomor.push(potongan.nomor[i]);
+        dalam = dalam + delta_kurawal(&bs);
+        i = i + 1;
+    }
+    if dalam != 0 {
+        gagal_baris(bahasa.clone(), baris_kepala,
+            "badan fungsi tidak ditutup: '" + nama.clone() + "'");
+    }
+    hasil.berikut = i;
+    return hasil;
+}
+
+// Nama parameter dari teks params DZECK "a: i64, b: String".
+fn nama_param(params: String) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    if potong(params.clone()) == "" {
+        return hasil;
+    }
+    let bagian: Vec<String> = split(params.clone(), ",");
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let titik: i64 = cari(&bagian[i], ":".clone());
+        if titik >= 0 {
+            let bcs: Vec<char> = chars(bagian[i].clone());
+            hasil.push(potong(sub_chars(&bcs, 0, titik)));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Simpan satu fungsi (atau main) hasil terjemahan ke Program.
+fn simpan_fungsi(prog: &mut Program, nama: String, params: String,
+        ret: String, badan: &Vec<String>, badan_nomor: &Vec<i64>,
+        bahasa: String, baris: i64, adalah_main: bool) {
+    let params_awal: Vec<String> = nama_param(params.clone());
+    if adalah_main {
+        if prog.ada_main {
+            gagal_baris(bahasa.clone(), baris, "fungsi main ganda");
+        }
+        prog.main_badan = emisi_kurawal_badan(badan, badan_nomor,
+            bahasa.clone(), true, true, "unit".clone(),
+            &params_awal);
+        prog.ada_main = true;
+        return;
+    }
+    let mut badan_teks: String = emisi_kurawal_badan(badan,
+        badan_nomor, bahasa.clone(), true, false, ret.clone(),
+        &params_awal);
+    if ret != "unit" {
+        badan_teks.push_str(pad(1) + "return "
+            + default_tipe(ret.clone()) + ";\n");
+    }
+    let nama_dz: String = nama_dzeck(nama.clone(), bahasa.clone());
+    if mengandung(&prog.fn_nama, nama_dz.clone()) {
+        gagal_baris(bahasa.clone(), baris,
+            "fungsi ganda: '" + nama.clone() + "'");
+    }
+    prog.fn_nama.push(nama_dz);
+    prog.fn_params.push(params);
+    prog.fn_ret.push(ret);
+    prog.fn_badan.push(badan_teks);
+}
+
+// Parameter tanpa anotasi (JS/Ruby/PHP) yang digabung dengan
+// literal string di badan fungsi disimpulkan String, bukan i64.
+fn simpulkan_param_string(badan: &Vec<String>,
+        params: String) -> String {
+    if potong(params.clone()) == "" {
+        return params;
+    }
+    let bagian: Vec<String> = split(params.clone(), ",");
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let entri: String = potong(bagian[i].clone());
+        let titik: i64 = cari(&entri, ":".clone());
+        let ecs: Vec<char> = chars(entri.clone());
+        let nama: String = potong(sub_chars(&ecs, 0, titik));
+        let tipe: String = potong(sub_chars(&ecs, titik + 1,
+            ulen(ecs.len())));
+        let mut jadi_string: bool = false;
+        if tipe == "i64" {
+            let mut b: usize = 0;
+            while b < badan.len() {
+                let baris: String = badan[b].clone();
+                let ada_string: bool = baris.contains("\"")
+                    || baris.contains("'");
+                let gabung: bool = baris.contains(
+                        "+ ".clone() + nama.clone())
+                    || baris.contains(nama.clone() + " +")
+                    || baris.contains(". $".clone() + nama.clone())
+                    || baris.contains("$".clone() + nama.clone()
+                        + " .");
+                if ada_string && gabung {
+                    jadi_string = true;
+                }
+                b = b + 1;
+            }
+        }
+        if jadi_string {
+            hasil.push(nama.clone() + ": String");
+        } else {
+            hasil.push(entri.clone());
+        }
+        i = i + 1;
+    }
+    return gabung(&hasil, ", ".clone());
+}
+
+fn dari_java(src: String, prog: &mut Program) {
+    let potongan: Potongan = pecah_potongan(src, "java".clone());
+    let total: i64 = ulen(potongan.teks.len());
+    let mut i: i64 = 0;
+    let mut dalam_kelas: bool = false;
+    let mut sudah_kelas: bool = false;
+    while i < total {
+        let s: String = potongan.teks[i].clone();
+        let no: i64 = potongan.nomor[i];
+        let kp: Pasangan = kata_pertama(&s);
+        if !dalam_kelas {
+            if (kp.a == "package" || kp.a == "import")
+                    && berakhiran(&s, ';') {
+                i = i + 1;
+                continue;
+            }
+            if berakhiran(&s, '{') && s.contains("class ") {
+                if sudah_kelas {
+                    gagal_baris("java".clone(), no,
+                        "subset Java hanya satu class per berkas");
+                }
+                if s.contains("extends") || s.contains("implements") {
+                    gagal_baris("java".clone(), no,
+                        "pewarisan/interface Java belum didukung "
+                        + "frontend subset");
+                }
+                let pos: i64 = cari(&s, "class ".clone());
+                let scs: Vec<char> = chars(s.clone());
+                let sesudah: String = potong(sub_chars(&scs, pos + 6,
+                    ulen(scs.len()) - 1));
+                if !adalah_ident(&sesudah) {
+                    gagal_baris("java".clone(), no,
+                        "kepala class Java belum didukung subset: '"
+                        + s.clone() + "'");
+                }
+                dalam_kelas = true;
+                sudah_kelas = true;
+                i = i + 1;
+                continue;
+            }
+            gagal_baris("java".clone(), no,
+                "konstruksi tingkat atas Java belum didukung subset "
+                + "(hanya package/import + satu class): '" + s.clone()
+                + "'");
+        }
+        if s == "}" {
+            dalam_kelas = false;
+            i = i + 1;
+            continue;
+        }
+        if berakhiran(&s, '{') && s.contains("(") {
+            if s.contains("class ") {
+                gagal_baris("java".clone(), no,
+                    "class bersarang Java belum didukung subset");
+            }
+            let kepala: Pasangan = kepala_fungsi_java(s.clone(), no);
+            let pos: i64 = cari(&kepala.a, "|".clone());
+            let acs: Vec<char> = chars(kepala.a.clone());
+            let nama: String = sub_chars(&acs, 0, pos);
+            let ret: String = sub_chars(&acs, pos + 1,
+                ulen(acs.len()));
+            let kumpulan: Kumpulan = kumpul_badan(&potongan, i + 1,
+                "java".clone(), nama.clone(), no);
+            simpan_fungsi(prog, nama.clone(), kepala.b.clone(),
+                ret.clone(), &kumpulan.teks, &kumpulan.nomor,
+                "java".clone(), no, nama == "main");
+            i = kumpulan.berikut;
+            continue;
+        }
+        gagal_baris("java".clone(), no,
+            "field/blok inisialisasi Java belum didukung frontend "
+            + "subset: '" + s.clone() + "'");
+    }
+    if dalam_kelas {
+        gagal("java: class tidak ditutup");
+    }
+    if !prog.ada_main {
+        gagal("program Java subset wajib memiliki "
+            + "public static void main(String[] args)");
+    }
+}
+
 fn dari_kurawal(src: String, bahasa: String, prog: &mut Program) {
+    if bahasa == "java" {
+        dari_java(src, prog);
+        return;
+    }
     let potongan: Potongan = pecah_potongan(src, bahasa.clone());
     let mut i: i64 = 0;
     let total: i64 = ulen(potongan.teks.len());
@@ -2217,129 +3827,398 @@ fn dari_kurawal(src: String, bahasa: String, prog: &mut Program) {
         let s: String = potongan.teks[i].clone();
         let no: i64 = potongan.nomor[i];
         let kp: Pasangan = kata_pertama(&s);
-        let adalah_fungsi_js: bool = bahasa == "js"
-            && kp.a == "function" && berakhiran(&s, '{');
-        let mut adalah_fungsi_c: bool = false;
-        if bahasa == "c" && berakhiran(&s, '{')
-                && s.contains("(") {
-            // Definisi fungsi: tipe dikenal di awal dan '(' sebelum
-            // '{' dengan nama fungsi; if/while/for bukan tipe.
-            let tp: Pasangan = tipe_c_awal(s.clone());
+        let mut adalah_fungsi: bool = false;
+        if (bahasa == "js" || bahasa == "ruby" || bahasa == "php")
+                && kp.a == "function" && berakhiran(&s, '{') {
+            adalah_fungsi = true;
+        }
+        if bahasa == "go" && kp.a == "func" && berakhiran(&s, '{') {
+            adalah_fungsi = true;
+        }
+        if bahasa == "rust" && berakhiran(&s, '{')
+                && (kp.a == "fn" || (kp.a == "pub"
+                    && s.contains(" fn "))) {
+            adalah_fungsi = true;
+        }
+        if bahasa == "c" && berakhiran(&s, '{') && s.contains("(") {
+            let tp: Pasangan = tipe_c_awal(s.clone(), bahasa.clone());
             if tp.a != "" {
-                adalah_fungsi_c = true;
+                adalah_fungsi = true;
             }
         }
-        if adalah_fungsi_js || adalah_fungsi_c {
+        if adalah_fungsi {
             let mut nama: String = "";
             let mut params: String = "";
             let mut ret: String = "i64";
-            if bahasa == "js" {
-                let kepala: Pasangan = kepala_fungsi_js(s.clone(), no);
+            if bahasa == "js" || bahasa == "ruby" {
+                let kepala: Pasangan = kepala_fungsi_js(s.clone(), no,
+                    bahasa.clone());
                 nama = kepala.a.clone();
                 params = kepala.b.clone();
-            } else {
+                ret = "simpul";
+            } else if bahasa == "c" {
                 let kepala: Pasangan = kepala_fungsi_c(s.clone(), no);
                 let pos: i64 = cari(&kepala.a, "|".clone());
                 let acs: Vec<char> = chars(kepala.a.clone());
                 nama = sub_chars(&acs, 0, pos);
                 ret = sub_chars(&acs, pos + 1, ulen(acs.len()));
                 params = kepala.b.clone();
-            }
-            i = i + 1;
-            let mut badan: Vec<String> = Vec::new();
-            let mut badan_nomor: Vec<i64> = Vec::new();
-            let mut dalam: i64 = 1;
-            while i < total && dalam > 0 {
-                let bs: String = potongan.teks[i].clone();
-                badan.push(bs.clone());
-                badan_nomor.push(potongan.nomor[i]);
-                dalam = dalam + delta_kurawal(&bs);
-                i = i + 1;
-            }
-            if dalam != 0 {
-                gagal_baris(bahasa.clone(), no,
-                    "badan fungsi tidak ditutup: '" + nama.clone() + "'");
-            }
-            if bahasa == "js" {
-                ret = simpulkan_ret(&badan, bahasa.clone());
-            }
-            if bahasa == "c" && nama == "main" {
-                if prog.ada_main {
-                    gagal_baris(bahasa.clone(), no, "fungsi main ganda");
-                }
-                prog.main_badan = emisi_kurawal_badan(&badan,
-                    &badan_nomor, bahasa.clone(), true, true,
-                    "unit".clone());
-                prog.ada_main = true;
+            } else if bahasa == "go" {
+                let kepala: Pasangan = kepala_fungsi_go(s.clone(), no);
+                let pos: i64 = cari(&kepala.a, "|".clone());
+                let acs: Vec<char> = chars(kepala.a.clone());
+                nama = sub_chars(&acs, 0, pos);
+                ret = sub_chars(&acs, pos + 1, ulen(acs.len()));
+                params = kepala.b.clone();
+            } else if bahasa == "rust" {
+                let kepala: Pasangan = kepala_fungsi_rust(s.clone(),
+                    no);
+                let pos: i64 = cari(&kepala.a, "|".clone());
+                let acs: Vec<char> = chars(kepala.a.clone());
+                nama = sub_chars(&acs, 0, pos);
+                ret = sub_chars(&acs, pos + 1, ulen(acs.len()));
+                params = kepala.b.clone();
             } else {
-                let mut badan_teks: String = emisi_kurawal_badan(
-                    &badan, &badan_nomor, bahasa.clone(), true, false,
-                    ret.clone());
-                if ret != "unit" {
-                    badan_teks.push_str(pad(1) + "return "
-                        + default_tipe(ret.clone()) + ";\n");
-                }
-                let nama_dz: String = nama_dzeck(nama.clone(),
-                    bahasa.clone());
-                if mengandung(&prog.fn_nama, nama_dz.clone()) {
-                    gagal_baris(bahasa.clone(), no,
-                        "fungsi ganda: '" + nama.clone() + "'");
-                }
-                prog.fn_nama.push(nama_dz);
-                prog.fn_params.push(params);
-                prog.fn_ret.push(ret);
-                prog.fn_badan.push(badan_teks);
+                let kepala: Pasangan = kepala_fungsi_php(s.clone(),
+                    no);
+                let pos: i64 = cari(&kepala.a, "|".clone());
+                let acs: Vec<char> = chars(kepala.a.clone());
+                nama = sub_chars(&acs, 0, pos);
+                ret = sub_chars(&acs, pos + 1, ulen(acs.len()));
+                params = kepala.b.clone();
             }
-        } else if bahasa == "c" && berakhiran(&s, ';')
-                && s.contains("(") {
-            // Prototipe fungsi C di tingkat atas: dilewati bila
-            // bentuknya tipe nama(params); selain itu ditolak.
-            let tp: Pasangan = tipe_c_awal(s.clone());
+            let kumpulan: Kumpulan = kumpul_badan(&potongan, i + 1,
+                bahasa.clone(), nama.clone(), no);
+            if ret == "simpul" {
+                ret = simpulkan_ret(&kumpulan.teks, bahasa.clone());
+                params = simpulkan_param_string(&kumpulan.teks,
+                    params.clone());
+            }
+            let adalah_main: bool = nama == "main"
+                && (bahasa == "c" || bahasa == "go"
+                    || bahasa == "rust");
+            simpan_fungsi(prog, nama.clone(), params.clone(),
+                ret.clone(), &kumpulan.teks, &kumpulan.nomor,
+                bahasa.clone(), no, adalah_main);
+            i = kumpulan.berikut;
+            continue;
+        }
+        if bahasa == "go" && (kp.a == "package" || kp.a == "import")
+                && berakhiran(&s, ';') {
+            i = i + 1;
+            continue;
+        }
+        if bahasa == "rust" && kp.a == "use" && berakhiran(&s, ';') {
+            i = i + 1;
+            continue;
+        }
+        if bahasa == "php" && kp.a == "declare"
+                && berakhiran(&s, ';') {
+            i = i + 1;
+            continue;
+        }
+        if bahasa == "c" && berakhiran(&s, ';') && s.contains("(") {
+            let tp: Pasangan = tipe_c_awal(s.clone(), bahasa.clone());
             if tp.a == "" {
                 gagal_baris(bahasa.clone(), no,
                     "deklarasi tingkat atas C belum didukung subset: '"
                     + s.clone() + "'");
             }
             i = i + 1;
-        } else if bahasa == "c" {
+            continue;
+        }
+        if bahasa == "c" || bahasa == "go" || bahasa == "rust" {
             gagal_baris(bahasa.clone(), no,
-                "konstruksi tingkat atas C belum didukung subset "
-                + "(variabel global/struct/typedef): '" + s.clone() + "'");
-        } else {
-            // JS tingkat atas -> main (termasuk blok if/for).
-            let mut dalam: i64 = 0;
-            while i < total {
-                let bs: String = potongan.teks[i].clone();
-                let bkp: Pasangan = kata_pertama(&bs);
-                if dalam == 0 && bkp.a == "function"
-                        && berakhiran(&bs, '{') {
-                    break;
-                }
-                if dalam == 0 && (bkp.a == "class"
-                        || bkp.a == "import" || bkp.a == "export") {
-                    gagal_baris(bahasa.clone(), potongan.nomor[i],
-                        "konstruksi '" + bkp.a
-                        + "' belum didukung frontend subset");
-                }
-                main_potongan.push(bs.clone());
-                main_nomor.push(potongan.nomor[i]);
-                dalam = dalam + delta_kurawal(&bs);
-                if dalam < 0 {
-                    gagal_baris(bahasa.clone(), potongan.nomor[i],
-                        "kurung kurawal tutup berlebih");
+                "konstruksi tingkat atas " + bahasa.clone()
+                + " belum didukung subset (variabel global/struct/"
+                + "impl/typedef): '" + s.clone() + "'");
+        }
+        // JS/PHP/Ruby tingkat atas -> main.
+        let mut dalam: i64 = 0;
+        while i < total {
+            let bs: String = potongan.teks[i].clone();
+            let bkp: Pasangan = kata_pertama(&bs);
+            if dalam == 0 && bkp.a == "function"
+                    && berakhiran(&bs, '{') {
+                break;
+            }
+            if dalam == 0 && (bkp.a == "class" || bkp.a == "import"
+                    || bkp.a == "export" || bkp.a == "interface"
+                    || bkp.a == "trait" || bkp.a == "namespace") {
+                gagal_baris(bahasa.clone(), potongan.nomor[i],
+                    "konstruksi '" + bkp.a.clone()
+                    + "' belum didukung frontend subset");
+            }
+            main_potongan.push(bs.clone());
+            main_nomor.push(potongan.nomor[i]);
+            dalam = dalam + delta_kurawal(&bs);
+            if dalam < 0 {
+                gagal_baris(bahasa.clone(), potongan.nomor[i],
+                    "kurung kurawal tutup berlebih");
+            }
+            i = i + 1;
+        }
+    }
+    if bahasa == "js" || bahasa == "php" || bahasa == "ruby" {
+        let kosong: Vec<String> = Vec::new();
+        prog.main_badan = emisi_kurawal_badan(&main_potongan,
+            &main_nomor, bahasa.clone(), false, bahasa != "js",
+            "unit".clone(), &kosong);
+        prog.ada_main = true;
+    }
+    if (bahasa == "c" || bahasa == "go" || bahasa == "rust")
+            && !prog.ada_main {
+        gagal("program " + bahasa.clone()
+            + " subset wajib memiliki fungsi main");
+    }
+}
+
+// Buang komentar // satu baris, sadar string (untuk Go/Ruby).
+fn potong_komentar_garis(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let n: i64 = ulen(cs.len());
+    let mut i: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        if c == '"' || c == '\'' || c == '`' {
+            let kutip_c: char = c;
+            i = i + 1;
+            while i < n && cs[i] != kutip_c {
+                if cs[i] == '\\' && kutip_c != '`' {
+                    i = i + 1;
                 }
                 i = i + 1;
             }
+            i = i + 1;
+            continue;
+        }
+        if c == '/' && i + 1 < n && cs[i + 1] == '/' {
+            return sub_chars(&cs, 0, i);
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+// Go: sisipkan titik koma ala aturan Go (akhir baris sesudah
+// ident/angka/string/)/}/++/--/return/break/continue), lalu
+// jalur kurawal biasa.
+fn dari_go(src: String, prog: &mut Program) {
+    let baris_list: Vec<String> = split(src.clone(), "\n");
+    let mut keluar: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < baris_list.len() {
+        let bersih: String = potong(potong_komentar_garis(
+            baris_list[i].clone()));
+        if bersih == "" {
+            keluar.push("".clone());
+            i = i + 1;
+            continue;
+        }
+        let cs: Vec<char> = chars(bersih.clone());
+        let akhir: char = cs[ulen(cs.len()) - 1];
+        let mut tambah: bool = adalah_huruf(akhir)
+            || adalah_angka(akhir) || akhir == '"'
+            || akhir == '`' || akhir == ')' || akhir == ']'
+            || akhir == '}';
+        if ulen(cs.len()) >= 2
+                && cs[ulen(cs.len()) - 1] == cs[ulen(cs.len()) - 2]
+                && (akhir == '+' || akhir == '-') {
+            tambah = true;
+        }
+        if akhir == '{' || akhir == ';' || akhir == ','
+                || akhir == '(' {
+            tambah = false;
+        }
+        if tambah {
+            keluar.push(bersih.clone() + ";");
+        } else {
+            keluar.push(bersih.clone());
+        }
+        i = i + 1;
+    }
+    dari_kurawal(gabung_baris(&keluar), "go".clone(), prog);
+}
+
+// Ruby: transformasi baris def/if/while/for/elsif/else/end
+// menjadi bentuk kurawal, lalu jalur kurawal biasa.
+fn dari_ruby(src: String, prog: &mut Program) {
+    let baris_list: Vec<String> = split(src.clone(), "\n");
+    let mut keluar: Vec<String> = Vec::new();
+    let mut i: i64 = 0;
+    while i < ulen(baris_list.len()) {
+        let no: i64 = i + 1;
+        let mentah: String = baris_list[i].clone();
+        i = i + 1;
+        if mentah.contains("#{") {
+            gagal_baris("ruby".clone(), no,
+                "interpolasi string Ruby belum didukung subset");
+        }
+        // Buang komentar # di luar string.
+        let cs: Vec<char> = chars(mentah.clone());
+        let n: i64 = ulen(cs.len());
+        let mut potong_di: i64 = n;
+        let mut j: i64 = 0;
+        while j < n {
+            let c: char = cs[j];
+            if c == '"' || c == '\'' {
+                let kutip_c: char = c;
+                j = j + 1;
+                while j < n && cs[j] != kutip_c {
+                    if cs[j] == '\\' {
+                        j = j + 1;
+                    }
+                    j = j + 1;
+                }
+            } else if c == '#' {
+                potong_di = j;
+                j = n;
+            }
+            j = j + 1;
+        }
+        let t: String = potong(sub_chars(&cs, 0, potong_di));
+        if t == "" {
+            continue;
+        }
+        if t.starts_with("=begin") || t.starts_with("__END__") {
+            gagal_baris("ruby".clone(), no,
+                "komentar blok/__END__ Ruby belum didukung subset");
+        }
+        let kp: Pasangan = kata_pertama(&t);
+        let kata: String = kp.a.clone();
+        if kata == "def" {
+            let sisa: String = kp.b.clone();
+            let buka: i64 = cari(&sisa, "(".clone());
+            let mut nama: String = sisa.clone();
+            let mut params: String = "";
+            if buka >= 0 {
+                let scs: Vec<char> = chars(sisa.clone());
+                nama = potong(sub_chars(&scs, 0, buka));
+                let kd: Pasangan = kurung_dalam(&sisa, buka,
+                    "ruby".clone(), no);
+                if kd.b != "" {
+                    gagal_baris("ruby".clone(), no,
+                        "definisi def satu baris belum didukung "
+                        + "subset");
+                }
+                params = kd.a.clone();
+            }
+            if !adalah_ident(&nama) {
+                gagal_baris("ruby".clone(), no,
+                    "nama metode Ruby tidak valid (self./?/! belum "
+                    + "didukung): '" + nama.clone() + "'");
+            }
+            keluar.push("function ".clone() + nama.clone() + "("
+                + params.clone() + ") {");
+        } else if kata == "if" || kata == "while" {
+            if kp.b == "" || kp.b.contains(" then") {
+                gagal_baris("ruby".clone(), no,
+                    "'" + kata.clone()
+                    + "' Ruby subset harus '" + kata.clone()
+                    + " kondisi' satu baris");
+            }
+            keluar.push(kata.clone() + " " + kp.b.clone() + " {");
+        } else if kata == "elsif" {
+            if kp.b == "" {
+                gagal_baris("ruby".clone(), no,
+                    "elsif tanpa kondisi");
+            }
+            keluar.push("} else if ".clone() + kp.b.clone() + " {");
+        } else if kata == "else" {
+            if kp.b != "" {
+                gagal_baris("ruby".clone(), no,
+                    "else Ruby harus berdiri sendiri");
+            }
+            keluar.push("} else {");
+        } else if kata == "end" {
+            if kp.b != "" {
+                gagal_baris("ruby".clone(), no,
+                    "end Ruby harus berdiri sendiri");
+            }
+            keluar.push("}".clone());
+        } else if kata == "for" {
+            // for i in a...b (eksklusif) / a..b (inklusif)
+            let kp2: Pasangan = kata_pertama(&kp.b);
+            let var: String = kp2.a.clone();
+            if !adalah_ident(&var)
+                    || !diawali_kata(&kp2.b, "in".clone()) {
+                gagal_baris("ruby".clone(), no,
+                    "for Ruby subset hanya 'for nama in a..b'");
+            }
+            let kp3: Pasangan = kata_pertama(&kp2.b);
+            let rentang: String = potong(kp3.b.clone());
+            let rcs: Vec<char> = chars(rentang.clone());
+            let pos3: i64 = cari(&rentang, "...".clone());
+            let pos2: i64 = cari(&rentang, "..".clone());
+            let mut baru: String = "";
+            if pos3 >= 0 {
+                baru = potong(sub_chars(&rcs, 0, pos3)) + ".."
+                    + potong(sub_chars(&rcs, pos3 + 3,
+                        ulen(rcs.len())));
+            } else if pos2 >= 0 {
+                baru = potong(sub_chars(&rcs, 0, pos2)) + "..="
+                    + potong(sub_chars(&rcs, pos2 + 2,
+                        ulen(rcs.len())));
+            } else {
+                gagal_baris("ruby".clone(), no,
+                    "for Ruby subset hanya rentang a..b / a...b");
+            }
+            keluar.push("for ".clone() + var.clone() + " in "
+                + baru.clone() + " {");
+        } else if kata == "class" || kata == "module"
+                || kata == "begin" || kata == "rescue"
+                || kata == "ensure" || kata == "case"
+                || kata == "when" || kata == "unless"
+                || kata == "until" || kata == "require"
+                || kata == "require_relative" || kata == "loop"
+                || kata == "attr_accessor" || kata == "attr_reader"
+                || kata == "include" || kata == "extend"
+                || kata == "lambda" || kata == "proc"
+                || kata == "yield" || kata == "raise" {
+            gagal_baris("ruby".clone(), no,
+                "konstruksi '" + kata.clone()
+                + "' belum didukung frontend subset Ruby");
+        } else if kata == "puts" || kata == "print" || kata == "p" {
+            if kp.b == "" {
+                keluar.push(kata.clone() + "();");
+            } else if kp.b.starts_with("(") {
+                keluar.push(t.clone() + ";");
+            } else {
+                keluar.push(kata.clone() + "(" + kp.b.clone()
+                    + ");");
+            }
+        } else if kata == "next" {
+            if kp.b != "" {
+                gagal_baris("ruby".clone(), no,
+                    "next berargumen Ruby belum didukung subset");
+            }
+            keluar.push("continue;".clone());
+        } else {
+            if !t.contains("\"") && !t.contains("'")
+                    && (t.contains(" if ") || t.contains(" unless ")
+                        || t.contains(" while ")
+                        || t.contains(" until ")) {
+                gagal_baris("ruby".clone(), no,
+                    "modifier if/unless/while Ruby belum didukung "
+                    + "subset; pakai blok if/end");
+            }
+            if (t.contains(" do |") || potong(t.clone()) == "do"
+                    || cari(&t, " do".clone()) == ulen(chars(t.clone()).len()) - 3)
+                    || t.contains(" do |")
+                    || t.contains(".each") || t.contains(".times")
+                    || t.contains(".map") {
+                gagal_baris("ruby".clone(), no,
+                    "blok do/each/times/map Ruby belum didukung "
+                    + "subset; pakai for/while");
+            }
+            if berakhiran(&t, ';') {
+                keluar.push(t.clone());
+            } else {
+                keluar.push(t.clone() + ";");
+            }
         }
     }
-    if bahasa == "js" {
-        prog.main_badan = emisi_kurawal_badan(&main_potongan,
-            &main_nomor, bahasa.clone(), false, false, "unit".clone());
-        prog.ada_main = true;
-    }
-    if bahasa == "c" && !prog.ada_main {
-        gagal("program C subset wajib memiliki fungsi main");
-    }
+    dari_kurawal(gabung_baris(&keluar), "ruby".clone(), prog);
 }
 
 fn baca_berkas(path: String) -> String {
@@ -2353,14 +4232,18 @@ fn baca_berkas(path: String) -> String {
 fn main() {
     let a: Vec<String> = args();
     if a.len() != 4 {
-        println("pakai: frontend python|js|c <masukan> "
+        println("pakai: frontend "
+            + "python|js|c|go|rust|java|php|ruby <masukan> "
             + "<keluaran.dzeck>");
         exit(2);
     }
     let bahasa: String = a[1].clone();
-    if bahasa != "python" && bahasa != "js" && bahasa != "c" {
+    if bahasa != "python" && bahasa != "js" && bahasa != "c"
+            && bahasa != "go" && bahasa != "rust" && bahasa != "java"
+            && bahasa != "php" && bahasa != "ruby" {
         println("error: frontend: bahasa tidak dikenal: " + bahasa.clone()
-            + " (pilih python, js, atau c)");
+            + " (pilih python, js, c, go, rust, java, php, "
+            + "atau ruby)");
         exit(2);
     }
     let src: String = baca_berkas(a[2].clone());
@@ -2374,6 +4257,10 @@ fn main() {
     };
     if bahasa == "python" {
         dari_python(src, &mut prog);
+    } else if bahasa == "go" {
+        dari_go(src, &mut prog);
+    } else if bahasa == "ruby" {
+        dari_ruby(src, &mut prog);
     } else {
         dari_kurawal(src, bahasa.clone(), &mut prog);
     }

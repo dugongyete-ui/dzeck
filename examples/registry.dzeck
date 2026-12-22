@@ -39,6 +39,29 @@
 //   GET  /dok/<pemilik>/<nama>   dokumentasi HTML versi terbaru
 //   GET  /daftar                 daftar lama {nama, versi}
 //   GET  /api/daftar             daftar lengkap JSON
+//   GET  /admin/backup           backup SQLite (admin, lihat
+//                                bawah) -> JSON base64
+//   POST /admin/restore          pulihkan backup (admin)
+//
+// Backup/restore admin: aktif hanya bila env
+// DZECK_REGISTRY_ADMIN_TOKEN terisi (token panjang acak,
+// jangan pernah dicetak/dicatat); env kosong berarti kedua
+// endpoint nonaktif dan menjawab 404 seperti rute tidak ada.
+// Bila aktif, wajib header Authorization: Bearer <token>
+// (token salah/tidak ada -> 401). Backup adalah snapshot
+// SQLite konsisten (VACUUM INTO) yang dikirim sebagai JSON
+// {"format":"dzeck-registry-backup-v1","ukuran_byte":N,
+// "sha256_base64":"...","data_base64":"..."} karena String
+// DZECK berakhir NUL sehingga byte mentah SQLite tidak bisa
+// lewat body HTTP apa adanya. Restore menerima JSON yang
+// sama, memverifikasi sha256_base64 bila ada, header SQLite,
+// PRAGMA integrity_check, dan skema tabel akun/paket_v2
+// SEBELUM mengganti berkas; basis data lama disimpan di
+// <db>.sebelum-restore. Batas ukuran basis data untuk
+// backup/restore lewat endpoint: 48 MiB. Alur selamat dari
+// redeploy tanpa volume persisten: backup berkala dari luar
+// (cron + curl dengan token admin), sesudah redeploy restore
+// backup terakhir; panduan di docs/EKOSISTEM.md.
 //
 // Payload kanonik (checksum = SHA256 teks JSON ini persis):
 //   {"pemilik":"alice","nama":"hitung","versi":"1.0.0",
@@ -61,8 +84,28 @@
 // tanpa namespace (pemilik "") masih bisa diterbitkan tanpa
 // token demi kompatibilitas v1 dan TIDAK dimiliki siapa pun;
 // paket ber-namespace selalu wajib token pemiliknya. Berkas
-// hanya teks, body publish <= 8 MiB, server satu request
-// berurutan, unduhan dihitung per GET payload.
+// hanya teks, body publish <= 8 MiB, unduhan dihitung per
+// GET payload.
+//
+// Server (bagian bawah berkas ini, menggantikan http_serve
+// builtin yang satu request lalu tutup): kolam 16 thread
+// pekerja menerima koneksi dari antrean internal; tiap koneksi
+// mendukung HTTP keep-alive (maks 100 request, idle 10 detik)
+// dan request pipelined, body Content-Length maupun chunked,
+// Expect: 100-continue, header <= 1 MiB, request total
+// <= 64 MiB. Membaca request berjalan paralel antar-koneksi
+// (klien lambat/diam tidak memblokir klien lain), tetapi
+// EKSEKUSI handler terserialisasi satu mutex global: SQLite
+// diakses lewat sqlite_exec yang membuka koneksi baru per
+// panggilan tanpa busy-timeout, dan handler melakukan pola
+// cek-lalu-sisip (semver wajib naik, akun unik, restore
+// mengganti berkas) yang tidak aman dijalankan serentak.
+// Konsekuensi jujur: throughput handler tetap satu per satu
+// (termasuk verifikasi GitHub saat login), yang paralel
+// adalah penerimaan + pembacaan koneksi. Koneksi keep-alive
+// yang idle menempati satu pekerja sampai batas idle 10
+// detik; antrean koneksi masuk terbatas 128 di atas backlog
+// listen 128.
 
 use stdlib::http;
 use stdlib::json;
@@ -97,9 +140,53 @@ extern "C" {
         -> fn(i64, String, i64, i64) -> i64;
     fn wcpncpy(dst: *mut i64, src: String, n: i64)
         -> fn(*mut i64, i64, i64, i64) -> String;
+    // Server + berkas biner backup/restore di bawah. Nama
+    // socket/send/recv/close/setsockopt/strlen/strndup sudah
+    // dideklarasikan stdlib::http (E0203 bila diulang), jadi
+    // simbol-simbol itu diambil lewat dlsym seperti client
+    // GitHub; nama-nama berikut belum dipakai modul mana pun
+    // yang diimpor berkas ini, jadi boleh extern langsung.
+    fn bind(fd: i64, addr: *mut i64, len: i64) -> i64;
+    fn listen(fd: i64, antre: i64) -> i64;
+    fn accept(fd: i64, addr: *mut i64, len: *mut i64) -> i64;
+    fn signal(nomor: i64, penangan: i64) -> i64;
+    fn fopen(path: String, mode: String) -> i64;
+    fn fread(buf: *mut i64, ukuran: i64, jumlah: i64,
+        berkas: i64) -> i64;
+    fn fwrite(buf: *mut i64, ukuran: i64, jumlah: i64,
+        berkas: i64) -> i64;
+    fn fclose(berkas: i64) -> i64;
+    fn rename(lama: String, baru: String) -> i64;
+    fn remove(path: String) -> i64;
+    // strcat mengembalikan argumen pertamanya dan dengan src
+    // kosong hanya menulis ulang NUL yang sudah ada; dipakai
+    // sebagai cast env closure untuk setsockopt (5 argumen).
+    fn strcat(dst: *mut i64, src: String)
+        -> fn(i64, i64, i64, *mut i64, i64) -> i64;
+    // strncat(dst, "", 0) mengembalikan alamat data String
+    // tanpa mengubah isinya; dipakai mengirim respons per
+    // byte-offset (partial send yang benar untuk UTF-8).
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+    // Antrean koneksi antar-thread (bagian server di bawah).
+    // stdlib::saluran tidak diimpor di sini karena nama cast
+    // wmemcpy/wmemmove-nya bentrok dengan deklarasi di atas
+    // (E0203); antrean kecilnya ditulis langsung di berkas
+    // ini di atas pthread mutex/cond. labs/llabs adalah cast
+    // *mut i64 <-> i64 (alamat heap positif, abs = identitas)
+    // karena DZECK tidak punya cast dan thread_spawn hanya
+    // meneruskan satu i64.
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+    fn pthread_mutex_init(m: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_mutex_lock(m: *mut i64) -> i32;
+    fn pthread_mutex_unlock(m: *mut i64) -> i32;
+    fn pthread_cond_init(c: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_cond_wait(c: *mut i64, m: *mut i64) -> i32;
+    fn pthread_cond_signal(c: *mut i64) -> i32;
 }
 
-fn basis() -> db::Db {
+fn path_basis() -> String {
     let mut path: String = "registry.db";
     let dari_env: Option<String> = env_var("DZECK_REGISTRY_DB");
     if dari_env.is_some() {
@@ -108,7 +195,11 @@ fn basis() -> db::Db {
             path = isi;
         }
     }
-    return db::buka(path);
+    return path;
+}
+
+fn basis() -> db::Db {
+    return db::buka(path_basis());
 }
 
 // --- Util teks ---------------------------------------------------------
@@ -1530,6 +1621,492 @@ fn halaman_utama(kata: String) -> String {
     return http::respon_html(200, isi);
 }
 
+// --- Admin: backup/restore basis data ------------------------------------
+//
+// Lihat catatan endpoint di kepala berkas. Semua fungsi di
+// bagian ini berjalan di dalam mutex handler (lihat server di
+// bawah), jadi tidak ada request lain yang menyentuh SQLite
+// selagi backup/restore berjalan.
+
+// Migrasi skema registry; dipanggil saat start dan sesudah
+// restore (backup dari versi lebih lama naik ke skema kini).
+fn migrasi_registry() {
+    let b: db::Db = basis();
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS paket ("
+        + "nama TEXT NOT NULL, versi TEXT NOT NULL, "
+        + "payload TEXT NOT NULL, PRIMARY KEY (nama, versi));",
+        "CREATE TABLE IF NOT EXISTS akun ("
+        + "nama TEXT PRIMARY KEY, token_hash TEXT NOT NULL, "
+        + "dibuat INTEGER NOT NULL);"
+        + "CREATE TABLE IF NOT EXISTS paket_v2 ("
+        + "pemilik TEXT NOT NULL, nama TEXT NOT NULL, "
+        + "versi TEXT NOT NULL, deskripsi TEXT NOT NULL, "
+        + "dependensi TEXT NOT NULL, payload TEXT NOT NULL, "
+        + "checksum TEXT NOT NULL, dok TEXT NOT NULL, "
+        + "deprecated INTEGER NOT NULL, alasan TEXT NOT NULL, "
+        + "unduhan INTEGER NOT NULL, dibuat INTEGER NOT NULL, "
+        + "PRIMARY KEY (pemilik, nama, versi));",
+        // Sumber akun: 'lokal' (POST /akun) atau 'github'
+        // (POST /login/github). Namespace lokal tidak bisa
+        // diambil alih login GitHub (409).
+        "ALTER TABLE akun ADD COLUMN sumber TEXT NOT NULL "
+        + "DEFAULT 'lokal';"
+    ]);
+}
+
+// Perbandingan token tanpa berhenti di beda pertama
+// (mengurangi bocor waktu; panjang tetap terlihat dari waktu).
+fn sama_rahasia(a: &String, b: &String) -> bool {
+    let acs: Vec<char> = chars(a.clone());
+    let bcs: Vec<char> = chars(b.clone());
+    let mut beda: i64 = 0;
+    if acs.len() != bcs.len() {
+        beda = 1;
+    }
+    let mut i: usize = 0;
+    while i < acs.len() || i < bcs.len() {
+        let mut ca: char = '\0';
+        let mut cb: char = '\0';
+        if i < acs.len() { ca = acs[i]; }
+        if i < bcs.len() { cb = bcs[i]; }
+        if ca != cb {
+            beda = beda + 1;
+        }
+        i = i + 1;
+    }
+    return beda == 0;
+}
+
+// 0 = terotorisasi, 404 = endpoint nonaktif (env token
+// kosong), 401 = token tidak ada/salah. Token env tidak
+// pernah dicetak atau dimasukkan ke pesan error.
+fn status_admin(req: &http::Permintaan) -> i64 {
+    let token_env: String = env_var(
+        "DZECK_REGISTRY_ADMIN_TOKEN").unwrap_or("");
+    if token_env == "" {
+        return 404;
+    }
+    let auth: String = http::header(req, "authorization");
+    if !auth.starts_with("Bearer ") {
+        return 401;
+    }
+    let token: String = trim(potong(&auth, 7,
+        jumlah_karakter(&auth)));
+    if token == "" || !sama_rahasia(&token, &token_env) {
+        return 401;
+    }
+    return 0;
+}
+
+fn tolak_admin(status: i64) -> String {
+    if status == 404 {
+        return error_json(404, "rute tidak ditemukan");
+    }
+    return error_json(401,
+        "token admin tidak ada atau tidak sah");
+}
+
+// Byte ke-offset dari kata-kata Vec<i64> (little-endian).
+fn byte_dari_kata(buf: &Vec<i64>, offset: i64) -> i64 {
+    let mut kata: i64 = buf[offset / 8];
+    let mut geser: i64 = 0;
+    while geser < offset % 8 {
+        let sisa: i64 = kata % 256;
+        if kata >= 0 {
+            kata = (kata - sisa) / 256;
+        } else if sisa < 0 {
+            kata = kata / 256 - 1 + 72057594037927936;
+        } else {
+            kata = kata / 256 + 72057594037927936;
+        }
+        geser = geser + 1;
+    }
+    let mut b: i64 = kata % 256;
+    if b < 0 {
+        b = b + 256;
+    }
+    return b;
+}
+
+// Baca berkas biner utuh sebagai daftar byte (0-255).
+// Kosong bila berkas tidak ada/gagal dibaca/melewati batas.
+fn baca_berkas_biner(path: String, batas: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let berkas: i64 = fopen(path, "rb");
+    if berkas == 0 {
+        return hasil;
+    }
+    let mut selesai: bool = false;
+    while !selesai {
+        let mut buf: Vec<i64> = Vec::new();
+        let mut i: i64 = 0;
+        while i < 8192 {
+            buf.push(0);
+            i = i + 1;
+        }
+        let n: i64 = fread(&mut buf[0], 1, 65536, berkas);
+        if n <= 0 {
+            selesai = true;
+        } else {
+            let mut offset: i64 = 0;
+            while offset < n {
+                hasil.push(byte_dari_kata(&buf, offset));
+                offset = offset + 1;
+            }
+            let mut jumlah: i64 = 0;
+            let mut h: usize = 0;
+            while h < hasil.len() {
+                jumlah = jumlah + 1;
+                h = h + 1;
+            }
+            if jumlah > batas {
+                fclose(berkas);
+                return Vec::new();
+            }
+            if n < 65536 {
+                selesai = true;
+            }
+        }
+    }
+    fclose(berkas);
+    return hasil;
+}
+
+// Tulis daftar byte ke berkas biner; true bila utuh tertulis.
+fn tulis_berkas_biner(path: String, byte: &Vec<i64>) -> bool {
+    let berkas: i64 = fopen(path, "wb");
+    if berkas == 0 {
+        return false;
+    }
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < byte.len() {
+        if n % 8 == 0 {
+            buf.push(0);
+        }
+        let mut pengali: i64 = 1;
+        let mut geser: i64 = 0;
+        while geser < n % 8 {
+            pengali = pengali * 256;
+            geser = geser + 1;
+        }
+        let lama: i64 = buf[n / 8];
+        buf.set(n / 8, lama + byte[i] * pengali);
+        i = i + 1;
+        n = n + 1;
+    }
+    if buf.len() == 0 {
+        buf.push(0);
+    }
+    let tertulis: i64 = fwrite(&mut buf[0], 1, n, berkas);
+    let tutup: i64 = fclose(berkas);
+    return tertulis == n && tutup == 0;
+}
+
+fn jumlah_byte(byte: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < byte.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn base64_encode(byte: &Vec<i64>) -> String {
+    let abjad: String =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let acs: Vec<char> = chars(abjad);
+    let total: i64 = jumlah_byte(byte);
+    let mut hasil: String = "";
+    let mut blok: String = "";
+    let mut i: i64 = 0;
+    while i < total {
+        let b0: i64 = byte[i];
+        let mut b1: i64 = 0;
+        let mut b2: i64 = 0;
+        let mut ada1: bool = false;
+        let mut ada2: bool = false;
+        if i + 1 < total { b1 = byte[i + 1]; ada1 = true; }
+        if i + 2 < total { b2 = byte[i + 2]; ada2 = true; }
+        blok.push_str(to_string(acs[b0 / 4]));
+        blok.push_str(to_string(acs[(b0 % 4) * 16 + b1 / 16]));
+        if ada1 {
+            blok.push_str(to_string(acs[(b1 % 16) * 4 + b2 / 64]));
+        } else {
+            blok.push_str("=");
+        }
+        if ada2 {
+            blok.push_str(to_string(acs[b2 % 64]));
+        } else {
+            blok.push_str("=");
+        }
+        // Gabung per blok agar push_str tidak kuadratik.
+        if jumlah_karakter(&blok) >= 8192 {
+            hasil.push_str(blok.clone());
+            blok = "";
+        }
+        i = i + 3;
+    }
+    hasil.push_str(blok);
+    return hasil;
+}
+
+fn nilai_base64(c: char) -> i64 {
+    let abjad: String =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let acs: Vec<char> = chars(abjad);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < acs.len() {
+        if acs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Dekode base64 (spasi/baris baru diabaikan, padding = di
+// ujung). Kosong bila tidak sah atau melewati batas; pemanggil
+// membedakan dari hasil sah yang memang tidak pernah kosong
+// untuk basis data SQLite.
+fn base64_decode(teks: &String, batas: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let cs: Vec<char> = chars(teks.clone());
+    let mut nilai: Vec<i64> = Vec::new();
+    let mut padding: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            // abaikan
+        } else if c == '=' {
+            padding = padding + 1;
+            nilai.push(0);
+        } else {
+            if padding > 0 {
+                return Vec::new();
+            }
+            let v: i64 = nilai_base64(c);
+            if v < 0 {
+                return Vec::new();
+            }
+            nilai.push(v);
+        }
+        i = i + 1;
+    }
+    if padding > 2 || nilai.len() % 4 != 0 || nilai.len() == 0 {
+        return Vec::new();
+    }
+    let mut j: usize = 0;
+    while j < nilai.len() {
+        let gabung: i64 = nilai[j] * 262144 + nilai[j + 1] * 4096
+            + nilai[j + 2] * 64 + nilai[j + 3];
+        hasil.push(gabung / 65536);
+        hasil.push((gabung / 256) % 256);
+        hasil.push(gabung % 256);
+        if jumlah_byte(&hasil) > batas + 3 {
+            return Vec::new();
+        }
+        j = j + 4;
+    }
+    // Buang byte padding di ujung dengan membangun ulang.
+    let total: i64 = jumlah_byte(&hasil) - padding;
+    if total <= 0 || total > batas {
+        return Vec::new();
+    }
+    let mut bersih: Vec<i64> = Vec::new();
+    let mut k: i64 = 0;
+    while k < total {
+        bersih.push(hasil[k]);
+        k = k + 1;
+    }
+    return bersih;
+}
+
+// Batas basis data lewat endpoint admin: 48 MiB (base64-nya
+// ~64 MiB, batas request server).
+fn batas_backup() -> i64 {
+    return 50331648;
+}
+
+fn tangani_backup(req: &http::Permintaan) -> String {
+    let status: i64 = status_admin(req);
+    if status != 0 {
+        return tolak_admin(status);
+    }
+    if req.method != "GET" {
+        return error_json(405, "pakai GET /admin/backup");
+    }
+    let path: String = path_basis();
+    let tmp: String = path.clone() + ".backup-tmp";
+    remove(tmp.clone());
+    // Snapshot konsisten; handler terserialisasi sehingga
+    // tidak ada penulis lain, tetapi VACUUM INTO juga aman
+    // terhadap journal/WAL yang belum ter-checkpoint.
+    let b: db::Db = basis();
+    db::jalankan(&b, "VACUUM INTO " + db::kutip(&tmp) + ";");
+    let mut byte: Vec<i64> = baca_berkas_biner(tmp.clone(),
+        batas_backup());
+    remove(tmp);
+    if byte.len() == 0 {
+        // VACUUM INTO gagal (SQLite lama/direktori hanya-baca
+        // untuk berkas baru): salin berkas basis data langsung.
+        // Aman di sini karena handler terserialisasi dan tiap
+        // sqlite_exec menutup koneksinya sesudah commit.
+        byte = baca_berkas_biner(path.clone(), batas_backup());
+    }
+    if byte.len() == 0 {
+        return error_json(500, "backup gagal: basis data tidak "
+            + "terbaca atau melewati batas 48 MiB");
+    }
+    let data64: String = base64_encode(&byte);
+    let mut ok: json::Json = json::objek_kosong();
+    ok = json::tambah_field(ok, "format",
+        json::dari_teks("dzeck-registry-backup-v1"));
+    ok = json::tambah_field(ok, "dibuat_ms",
+        json::dari_bulat(time_ms()));
+    ok = json::tambah_field(ok, "ukuran_byte",
+        json::dari_bulat(jumlah_byte(&byte)));
+    ok = json::tambah_field(ok, "sha256_base64",
+        json::dari_teks(sha256::hex(data64.clone())));
+    ok = json::tambah_field(ok, "data_base64",
+        json::dari_teks(data64));
+    return http::respon_json(200, json::stringify(ok));
+}
+
+fn tangani_restore(req: &http::Permintaan) -> String {
+    let status: i64 = status_admin(req);
+    if status != 0 {
+        return tolak_admin(status);
+    }
+    if req.method != "POST" {
+        return error_json(405, "pakai POST /admin/restore");
+    }
+    if !json::valid(&req.body) {
+        return error_json(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&req.body);
+    let format: String = json::sebagai_teks(
+        json::field(&data, "format"));
+    if format != "" && format != "dzeck-registry-backup-v1" {
+        return error_json(400, "format backup tidak dikenal: "
+            + format);
+    }
+    let data64: String = json::sebagai_teks(
+        json::field(&data, "data_base64"));
+    if data64 == "" {
+        return error_json(400,
+            "field data_base64 tidak ada atau kosong");
+    }
+    let sha_diharapkan: String = lower(trim(json::sebagai_teks(
+        json::field(&data, "sha256_base64"))));
+    if sha_diharapkan != ""
+        && sha_diharapkan != sha256::hex(data64.clone()) {
+        return error_json(400, "sha256_base64 tidak cocok; "
+            + "backup rusak/diubah, restore ditolak");
+    }
+    let byte: Vec<i64> = base64_decode(&data64, batas_backup());
+    if byte.len() == 0 {
+        return error_json(400, "data_base64 tidak sah atau "
+            + "melewati batas 48 MiB");
+    }
+    // Kepala berkas SQLite: "SQLite format 3\0" (16 byte).
+    let mut kepala_sah: bool = jumlah_byte(&byte) >= 100;
+    let kode_kepala: Vec<i64> = [83, 81, 76, 105, 116, 101, 32,
+        102, 111, 114, 109, 97, 116, 32, 51, 0];
+    let mut k: usize = 0;
+    while k < kode_kepala.len() {
+        if kepala_sah && byte[k] != kode_kepala[k] {
+            kepala_sah = false;
+        }
+        k = k + 1;
+    }
+    if !kepala_sah {
+        return error_json(400,
+            "isi backup bukan berkas SQLite yang sah");
+    }
+    let path: String = path_basis();
+    let tmp: String = path.clone() + ".restore-tmp";
+    let sebelum: String = path.clone() + ".sebelum-restore";
+    remove(tmp.clone());
+    if !tulis_berkas_biner(tmp.clone(), &byte) {
+        remove(tmp.clone());
+        return error_json(500,
+            "gagal menulis berkas restore sementara");
+    }
+    // Validasi isi sebelum menyentuh basis data hidup.
+    let b_tmp: db::Db = db::buka(tmp.clone());
+    let integritas: String = db::nilai_tunggal(&b_tmp,
+        "PRAGMA integrity_check;");
+    let skema_paket: String = db::jalankan(&b_tmp,
+        "PRAGMA table_info(paket_v2);");
+    let skema_akun: String = db::jalankan(&b_tmp,
+        "PRAGMA table_info(akun);");
+    if integritas != "ok" || !skema_paket.contains("|payload|")
+        || !skema_paket.contains("|checksum|")
+        || !skema_akun.contains("|token_hash|") {
+        remove(tmp.clone());
+        return error_json(400, "backup bukan basis data "
+            + "registry DZECK yang sah (integrity_check/skema "
+            + "tidak cocok), restore ditolak");
+    }
+    // Ganti berkas: simpan yang lama, pindahkan yang baru,
+    // kembalikan yang lama bila pemindahan gagal. Berkas
+    // samping journal/WAL lama dibuang agar tidak menimpa
+    // isi hasil restore.
+    remove(path.clone() + "-journal");
+    remove(path.clone() + "-wal");
+    remove(path.clone() + "-shm");
+    let mut ada_lama: bool = false;
+    if file_exists(path.clone()) {
+        remove(sebelum.clone());
+        if rename(path.clone(), sebelum.clone()) != 0 {
+            remove(tmp.clone());
+            return error_json(500, "gagal menyimpan basis data "
+                + "lama sebelum restore");
+        }
+        ada_lama = true;
+    }
+    if rename(tmp.clone(), path.clone()) != 0 {
+        if ada_lama {
+            rename(sebelum.clone(), path.clone());
+        }
+        remove(tmp.clone());
+        return error_json(500,
+            "gagal memasang basis data hasil restore");
+    }
+    remove(path.clone() + "-journal");
+    remove(path.clone() + "-wal");
+    remove(path.clone() + "-shm");
+    migrasi_registry();
+    let b: db::Db = basis();
+    let jumlah_paket: i64 = parse_i64(db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM paket_v2;")).unwrap_or(0 - 1);
+    let jumlah_akun: i64 = parse_i64(db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM akun;")).unwrap_or(0 - 1);
+    if jumlah_paket < 0 || jumlah_akun < 0 {
+        return error_json(500, "restore terpasang tetapi basis "
+            + "data tidak terbaca; salinan lama ada di "
+            + sebelum);
+    }
+    let mut ok: json::Json = json::objek_kosong();
+    ok = json::tambah_field(ok, "status",
+        json::dari_teks("dipulihkan"));
+    ok = json::tambah_field(ok, "ukuran_byte",
+        json::dari_bulat(jumlah_byte(&byte)));
+    ok = json::tambah_field(ok, "paket",
+        json::dari_bulat(jumlah_paket));
+    ok = json::tambah_field(ok, "akun",
+        json::dari_bulat(jumlah_akun));
+    ok = json::tambah_field(ok, "catatan", json::dari_teks(
+        "basis data lama disimpan di berkas .sebelum-restore "
+        + "di samping basis data"));
+    return http::respon_json(200, json::stringify(ok));
+}
+
 // --- Router --------------------------------------------------------------
 
 fn handler(request: String) -> String {
@@ -1579,6 +2156,12 @@ fn handler(request: String) -> String {
             return error_json(405, "pakai POST /deprecate");
         }
         return tangani_deprecate(&req);
+    }
+    if req.path == "/admin/backup" {
+        return tangani_backup(&req);
+    }
+    if req.path == "/admin/restore" {
+        return tangani_restore(&req);
     }
     if req.path == "/daftar" {
         if req.method != "GET" {
@@ -1633,6 +2216,534 @@ fn handler(request: String) -> String {
     return error_json(404, "rute tidak ditemukan");
 }
 
+// --- Server keep-alive multi-koneksi -------------------------------------
+//
+// Menggantikan http_serve builtin (satu request, Connection:
+// close, berurutan). Lihat catatan arsitektur + alasan mutex
+// handler di kepala berkas. Simbol socket/send/recv/close/
+// setsockopt/strndup/free diambil lewat dlsym (nama externnya
+// sudah dipakai stdlib::http, pola sama dengan client GitHub
+// di atas); bind/listen/accept/signal extern langsung.
+
+fn jumlah_byte_teks(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        total = total + gh_byte_karakter(cs[i]);
+        i = i + 1;
+    }
+    return total;
+}
+
+// Jumlah karakter yang mencakup offset_byte byte pertama s.
+fn posisi_karakter_dari_byte(s: &String, offset_byte: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut terkumpul: i64 = 0;
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() && terkumpul < offset_byte {
+        terkumpul = terkumpul + gh_byte_karakter(cs[i]);
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Indeks karakter sesudah terminator header; -1 bila belum
+// lengkap.
+fn akhir_header(buf: &String) -> i64 {
+    let pos: i64 = gh_cari(buf, "\r\n\r\n", 0);
+    if pos >= 0 {
+        return pos + 4;
+    }
+    let pos_lf: i64 = gh_cari(buf, "\n\n", 0);
+    if pos_lf >= 0 {
+        return pos_lf + 2;
+    }
+    return 0 - 1;
+}
+
+// Panjang karakter body chunked yang utuh di awal s
+// (termasuk chunk 0 + trailer); -1 belum lengkap, -2 rusak.
+fn ukur_chunked(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let total: i64 = jumlah_karakter(s);
+    let mut pos: i64 = 0;
+    loop {
+        // Baris ukuran chunk.
+        let mut akhir_baris: i64 = 0 - 1;
+        let mut i: i64 = pos;
+        while i < total {
+            if cs[i] == '\n' {
+                akhir_baris = i;
+                break;
+            }
+            i = i + 1;
+        }
+        if akhir_baris < 0 {
+            return 0 - 1;
+        }
+        let bagian: Vec<String> = split(
+            trim(potong(s, pos, akhir_baris)), ";");
+        let digit: Vec<char> = chars(trim(bagian[0].clone()));
+        if digit.len() == 0 {
+            return 0 - 2;
+        }
+        let mut ukuran: i64 = 0;
+        let mut d: usize = 0;
+        while d < digit.len() {
+            let nilai: i64 = gh_nilai_hex(digit[d]);
+            if nilai < 0 {
+                return 0 - 2;
+            }
+            ukuran = ukuran * 16 + nilai;
+            if ukuran > 67108864 {
+                return 0 - 2;
+            }
+            d = d + 1;
+        }
+        pos = akhir_baris + 1;
+        if ukuran == 0 {
+            // Trailer sampai baris kosong.
+            loop {
+                let mut akhir_trailer: i64 = 0 - 1;
+                let mut j: i64 = pos;
+                while j < total {
+                    if cs[j] == '\n' {
+                        akhir_trailer = j;
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if akhir_trailer < 0 {
+                    return 0 - 1;
+                }
+                let baris_trailer: String = trim(potong(s, pos,
+                    akhir_trailer));
+                pos = akhir_trailer + 1;
+                if baris_trailer == "" {
+                    return pos;
+                }
+            }
+        }
+        // Data chunk: tepat ukuran byte.
+        let mut terbaca: i64 = 0;
+        while terbaca < ukuran {
+            if pos >= total {
+                return 0 - 1;
+            }
+            terbaca = terbaca + gh_byte_karakter(cs[pos]);
+            pos = pos + 1;
+            if terbaca > ukuran {
+                return 0 - 2;
+            }
+        }
+        // CRLF/LF sesudah data.
+        if pos >= total {
+            return 0 - 1;
+        }
+        if cs[pos] == '\r' {
+            pos = pos + 1;
+            if pos >= total {
+                return 0 - 1;
+            }
+        }
+        if cs[pos] != '\n' {
+            return 0 - 2;
+        }
+        pos = pos + 1;
+    }
+    return 0 - 2;
+}
+
+fn mau_keep_alive(req: &http::Permintaan) -> bool {
+    let koneksi: String = lower(http::header(req, "connection"));
+    if koneksi.contains("close") {
+        return false;
+    }
+    if req.versi == "HTTP/1.0"
+        && !koneksi.contains("keep-alive") {
+        return false;
+    }
+    return true;
+}
+
+// Respons handler memakai http_response (Connection: close);
+// sesuaikan kepala responsnya saja (body tidak disentuh,
+// payload paket bisa mengandung teks yang sama).
+fn sesuaikan_respons(respons: String, keep_alive: bool,
+        sisa_maks: i64) -> String {
+    let mut batas: i64 = gh_cari(&respons, "\r\n\r\n", 0);
+    let mut lebar: i64 = 4;
+    if batas < 0 {
+        batas = gh_cari(&respons, "\n\n", 0);
+        lebar = 2;
+    }
+    if batas < 0 {
+        return respons;
+    }
+    let mut kepala: String = potong(&respons, 0, batas);
+    let badan: String = potong(&respons, batas + lebar,
+        jumlah_karakter(&respons));
+    if keep_alive {
+        kepala = ganti(kepala, "Connection: close",
+            "Connection: keep-alive");
+        kepala.push_str("\r\nKeep-Alive: timeout=10, max="
+            + to_string(sisa_maks));
+    }
+    return kepala + "\r\n\r\n" + badan;
+}
+
+// Kirim teks utuh per byte-offset (partial send benar untuk
+// UTF-8). Salinan heap-nya dibebaskan lewat free dlsym.
+fn kirim_semua(kirim: fn(i64, i64, i64, i64) -> i64,
+        bebas: fn(i64, i64, i64, i64) -> i64, fd: i64,
+        teks: String) -> bool {
+    let mut salinan: String = "";
+    salinan.push_str(teks);
+    let total: i64 = jumlah_byte_teks(&salinan);
+    if total == 0 {
+        return true;
+    }
+    let alamat: i64 = strncat(salinan, "", 0);
+    let mut terkirim: i64 = 0;
+    let mut ok: bool = true;
+    while terkirim < total {
+        let n: i64 = kirim(fd, alamat + terkirim,
+            total - terkirim, 0);
+        if n <= 0 || n > total - terkirim {
+            ok = false;
+            break;
+        }
+        terkirim = terkirim + n;
+    }
+    bebas(alamat, 0, 0, 0);
+    return ok;
+}
+
+// Layani satu koneksi: keep-alive sampai klien menutup,
+// meminta close, idle 10 detik, atau 100 request. Membaca
+// request di luar mutex; handler di dalam mutex.
+fn layani_koneksi(fd: i64) {
+    let alamat_dlsym: i64 = gh_alamat_dlsym();
+    if alamat_dlsym == 0 {
+        return;
+    }
+    let mut env_dlsym: Vec<i64> = [alamat_dlsym, 0];
+    let dlsym_fn: fn(i64, String, i64, i64) -> i64 =
+        stpncpy(&mut env_dlsym[0], "", 0);
+    let mut env_send: Vec<i64> = [dlsym_fn(0, "send", 0, 0), 0];
+    let mut env_recv: Vec<i64> = [dlsym_fn(0, "recv", 0, 0), 0];
+    let mut env_close: Vec<i64> = [dlsym_fn(0, "close", 0, 0), 0];
+    let mut env_opsi: Vec<i64> = [
+        dlsym_fn(0, "setsockopt", 0, 0), 0];
+    let mut env_strndup: Vec<i64> = [
+        dlsym_fn(0, "strndup", 0, 0), 0];
+    let mut env_free: Vec<i64> = [dlsym_fn(0, "free", 0, 0), 0];
+    if env_send[0] == 0 || env_recv[0] == 0 || env_close[0] == 0
+        || env_opsi[0] == 0 || env_strndup[0] == 0
+        || env_free[0] == 0 {
+        return;
+    }
+    let kirim_fn: fn(i64, i64, i64, i64) -> i64 =
+        wmemcpy(&mut env_send[0], null, 0);
+    let terima_fn: fn(i64, *mut i64, i64, i64) -> i64 =
+        wmemset(&mut env_recv[0], 0, 0);
+    let tutup_fn: fn(i64, i64, i64, i64) -> i64 =
+        wmemcpy(&mut env_close[0], null, 0);
+    let opsi_fn: fn(i64, i64, i64, *mut i64, i64) -> i64 =
+        strcat(&mut env_opsi[0], "");
+    let strndup_fn: fn(*mut i64, i64, i64, i64) -> String =
+        wcpncpy(&mut env_strndup[0], "", 0);
+    let bebas_fn: fn(i64, i64, i64, i64) -> i64 =
+        wmemcpy(&mut env_free[0], null, 0);
+    // Idle keep-alive 10 detik; kirim macet maks 30 detik.
+    let mut batas_terima: Vec<i64> = [10, 0];
+    opsi_fn(fd, 1, 20, &mut batas_terima[0], 16);
+    let mut batas_kirim: Vec<i64> = [30, 0];
+    opsi_fn(fd, 1, 21, &mut batas_kirim[0], 16);
+
+    let mut buf: Vec<i64> = Vec::new();
+    let mut isi_buf: i64 = 0;
+    while isi_buf < 8192 {
+        buf.push(0);
+        isi_buf = isi_buf + 1;
+    }
+    let mut sisa: String = "";
+    let mut jumlah_request: i64 = 0;
+    let mut koneksi_selesai: bool = false;
+    while !koneksi_selesai {
+        // --- Baca satu request utuh dari sisa + socket ---
+        let mut kepala_akhir: i64 = 0 - 1;
+        let mut kepala_byte: i64 = 0;
+        let mut panjang_isi: i64 = 0;
+        let mut chunked: bool = false;
+        let mut expect100: bool = false;
+        let mut interim_terkirim: bool = false;
+        let mut keep_alive: bool = true;
+        let mut request_teks: String = "";
+        let mut status_error: i64 = 0;
+        let mut pesan_error: String = "";
+        let mut tutup_diam: bool = false;
+        let mut request_utuh: bool = false;
+        while !request_utuh && !tutup_diam && status_error == 0 {
+            if kepala_akhir < 0 {
+                kepala_akhir = akhir_header(&sisa);
+                if kepala_akhir >= 0 {
+                    let kepala: String = potong(&sisa, 0,
+                        kepala_akhir);
+                    kepala_byte = jumlah_byte_teks(&kepala);
+                    let req_awal: http::Permintaan =
+                        http::parse(&kepala);
+                    keep_alive = mau_keep_alive(&req_awal);
+                    chunked = lower(http::header(&req_awal,
+                        "transfer-encoding")).contains("chunked");
+                    expect100 = lower(http::header(&req_awal,
+                        "expect")).contains("100-continue");
+                    let cl_teks: String = trim(http::header(
+                        &req_awal, "content-length"));
+                    if cl_teks != "" {
+                        panjang_isi = parse_i64(cl_teks)
+                            .unwrap_or(0 - 2);
+                        if panjang_isi < 0 {
+                            status_error = 400;
+                            pesan_error = "request HTTP tidak "
+                                + "sah (Content-Length rusak)";
+                        } else if panjang_isi > 67108864 {
+                            status_error = 413;
+                            pesan_error = "request melebihi "
+                                + "batas 64 MiB";
+                        }
+                    }
+                } else if jumlah_byte_teks(&sisa) > 1048576 {
+                    status_error = 413;
+                    pesan_error = "header request melebihi "
+                        + "batas 1 MiB";
+                }
+            }
+            if kepala_akhir >= 0 && status_error == 0 {
+                if chunked {
+                    let badan_mentah: String = potong(&sisa,
+                        kepala_akhir, jumlah_karakter(&sisa));
+                    let terpakai: i64 = ukur_chunked(
+                        &badan_mentah);
+                    if terpakai >= 0 {
+                        let chunk_utuh: String = potong(
+                            &badan_mentah, 0, terpakai);
+                        let badan: String = gh_dechunk(
+                            &chunk_utuh);
+                        request_teks = potong(&sisa, 0,
+                            kepala_akhir) + badan;
+                        sisa = potong(&sisa,
+                            kepala_akhir + terpakai,
+                            jumlah_karakter(&sisa));
+                        request_utuh = true;
+                    } else if terpakai == 0 - 2 {
+                        status_error = 400;
+                        pesan_error = "request HTTP tidak sah "
+                            + "(body chunked rusak)";
+                    } else if jumlah_byte_teks(&sisa)
+                        > 67108864 {
+                        status_error = 413;
+                        pesan_error = "request melebihi batas "
+                            + "64 MiB";
+                    }
+                } else if jumlah_byte_teks(&sisa)
+                    >= kepala_byte + panjang_isi {
+                    let akhir_karakter: i64 =
+                        posisi_karakter_dari_byte(&sisa,
+                            kepala_byte + panjang_isi);
+                    request_teks = potong(&sisa, 0,
+                        akhir_karakter);
+                    sisa = potong(&sisa, akhir_karakter,
+                        jumlah_karakter(&sisa));
+                    request_utuh = true;
+                }
+            }
+            if !request_utuh && status_error == 0 {
+                if expect100 && !interim_terkirim
+                    && kepala_akhir >= 0 {
+                    kirim_semua(kirim_fn, bebas_fn, fd,
+                        "HTTP/1.1 100 Continue\r\n\r\n");
+                    interim_terkirim = true;
+                }
+                let n: i64 = terima_fn(fd, &mut buf[0], 65536, 0);
+                if n <= 0 || n > 65536 {
+                    // Klien menutup / idle timeout / error:
+                    // tutup diam (request parsial dibuang).
+                    tutup_diam = true;
+                } else {
+                    sisa.push_str(strndup_fn(&mut buf[0], n,
+                        0, 0));
+                }
+            }
+        }
+        if tutup_diam {
+            koneksi_selesai = true;
+        } else if status_error != 0 {
+            kirim_semua(kirim_fn, bebas_fn, fd,
+                sesuaikan_respons(error_json(status_error,
+                    pesan_error), false, 0));
+            koneksi_selesai = true;
+        } else {
+            jumlah_request = jumlah_request + 1;
+            let tetap: bool = keep_alive
+                && jumlah_request < 100;
+            // Handler + SQLite terserialisasi (lihat kepala
+            // berkas); membaca koneksi lain tetap paralel.
+            mutex_lock();
+            let respons: String = handler(request_teks);
+            mutex_unlock();
+            let respons_akhir: String = sesuaikan_respons(
+                respons, tetap, 100 - jumlah_request);
+            if !kirim_semua(kirim_fn, bebas_fn, fd,
+                    respons_akhir) || !tetap {
+                koneksi_selesai = true;
+            }
+        }
+    }
+    tutup_fn(fd, 0, 0, 0);
+}
+
+// Antrean fd koneksi terbatas 128: blok heap calloc dengan
+// tata letak byte: 0 pthread_mutex_t (40), 40 cond tidak
+// kosong (48), 88 cond tidak penuh (48), 136 kepala ring,
+// 144 ekor ring, 152 jumlah isi, 160.. ring 128 slot i64.
+// Ukuran mutex/cond adalah ukuran glibc x86-64, sama seperti
+// stdlib::saluran; registry memang hanya Linux x86-64 glibc.
+fn antrean_baca(antrean: i64, offset: i64) -> i64 {
+    let slot: *mut i64 = llabs(antrean + offset);
+    return *slot;
+}
+
+fn antrean_tulis(antrean: i64, offset: i64, nilai: i64) {
+    let slot: *mut i64 = llabs(antrean + offset);
+    *slot = nilai;
+}
+
+// Handle antrean (alamat blok), 0 bila gagal alokasi/init.
+fn antrean_buat() -> i64 {
+    let blok: *mut i64 = calloc(200, 8);
+    if blok == null {
+        return 0;
+    }
+    let antrean: i64 = labs(blok);
+    if pthread_mutex_init(blok, null) != 0 {
+        return 0;
+    }
+    if pthread_cond_init(llabs(antrean + 40), null) != 0 {
+        return 0;
+    }
+    if pthread_cond_init(llabs(antrean + 88), null) != 0 {
+        return 0;
+    }
+    return antrean;
+}
+
+// Masukkan fd; memblokir selama antrean penuh (backpressure
+// ke accept loop, backlog listen menampung sisanya).
+fn antrean_kirim(antrean: i64, fd: i64) {
+    pthread_mutex_lock(llabs(antrean));
+    while antrean_baca(antrean, 152) >= 128 {
+        pthread_cond_wait(llabs(antrean + 88), llabs(antrean));
+    }
+    let ekor: i64 = antrean_baca(antrean, 144);
+    antrean_tulis(antrean, 160 + ekor * 8, fd);
+    antrean_tulis(antrean, 144, (ekor + 1) % 128);
+    antrean_tulis(antrean, 152, antrean_baca(antrean, 152) + 1);
+    pthread_cond_signal(llabs(antrean + 40));
+    pthread_mutex_unlock(llabs(antrean));
+}
+
+// Ambil fd berikutnya; memblokir selama antrean kosong.
+fn antrean_terima(antrean: i64) -> i64 {
+    pthread_mutex_lock(llabs(antrean));
+    while antrean_baca(antrean, 152) == 0 {
+        pthread_cond_wait(llabs(antrean + 40), llabs(antrean));
+    }
+    let kepala: i64 = antrean_baca(antrean, 136);
+    let fd: i64 = antrean_baca(antrean, 160 + kepala * 8);
+    antrean_tulis(antrean, 136, (kepala + 1) % 128);
+    antrean_tulis(antrean, 152, antrean_baca(antrean, 152) - 1);
+    pthread_cond_signal(llabs(antrean + 88));
+    pthread_mutex_unlock(llabs(antrean));
+    return fd;
+}
+
+fn pekerja_koneksi(antrean: i64) -> i64 {
+    loop {
+        layani_koneksi(antrean_terima(antrean));
+    }
+    return 0;
+}
+
+fn layani_registry(port: i64) {
+    // SIGPIPE diabaikan: klien yang putus di tengah kirim
+    // membuat send gagal, bukan membunuh proses.
+    signal(13, 1);
+    let alamat_dlsym: i64 = gh_alamat_dlsym();
+    if alamat_dlsym == 0 {
+        println("error: dlsym libc tidak ditemukan; server "
+            + "tidak bisa start");
+        exit(1);
+    }
+    let mut env_dlsym: Vec<i64> = [alamat_dlsym, 0];
+    let dlsym_fn: fn(i64, String, i64, i64) -> i64 =
+        stpncpy(&mut env_dlsym[0], "", 0);
+    let mut env_socket: Vec<i64> = [
+        dlsym_fn(0, "socket", 0, 0), 0];
+    let mut env_opsi: Vec<i64> = [
+        dlsym_fn(0, "setsockopt", 0, 0), 0];
+    if env_socket[0] == 0 || env_opsi[0] == 0 {
+        println("error: simbol socket libc tidak ditemukan; "
+            + "server tidak bisa start");
+        exit(1);
+    }
+    let socket_fn: fn(i64, i64, i64, i64) -> i64 =
+        wmemcpy(&mut env_socket[0], null, 0);
+    let opsi_fn: fn(i64, i64, i64, *mut i64, i64) -> i64 =
+        strcat(&mut env_opsi[0], "");
+    let fd: i64 = socket_fn(2, 1, 0, 0);
+    if fd < 0 || fd > 1048576 {
+        println("error: gagal membuat socket server");
+        exit(1);
+    }
+    // SO_REUSEADDR: restart/redeploy di port sama tidak
+    // terhalang TIME_WAIT koneksi lama.
+    let mut pakai_ulang: Vec<i64> = [1, 0];
+    opsi_fn(fd, 1, 2, &mut pakai_ulang[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [2 + port_be * 65536, 0];
+    if bind(fd, &mut alamat[0], 16) != 0 {
+        println("error: gagal bind port " + to_string(port)
+            + " (sudah dipakai proses lain?)");
+        exit(1);
+    }
+    if listen(fd, 128) != 0 {
+        println("error: gagal listen port " + to_string(port));
+        exit(1);
+    }
+    let antrean: i64 = antrean_buat();
+    if antrean == 0 {
+        println("error: gagal membuat antrean koneksi");
+        exit(1);
+    }
+    let mut pekerja: i64 = 0;
+    while pekerja < 16 {
+        thread_spawn(pekerja_koneksi, antrean);
+        pekerja = pekerja + 1;
+    }
+    loop {
+        let klien: i64 = accept(fd, null, null);
+        if klien < 0 || klien > 1048576 {
+            sleep_ms(10);
+        } else {
+            antrean_kirim(antrean, klien);
+        }
+    }
+}
+
 fn main() {
     let argumen: Vec<String> = args();
     let mut port: i64 = 18090;
@@ -1653,29 +2764,8 @@ fn main() {
             + "harus 1..65535");
         exit(1);
     }
-    let b: db::Db = basis();
-    db::migrasi(&b, [
-        "CREATE TABLE IF NOT EXISTS paket ("
-        + "nama TEXT NOT NULL, versi TEXT NOT NULL, "
-        + "payload TEXT NOT NULL, PRIMARY KEY (nama, versi));",
-        "CREATE TABLE IF NOT EXISTS akun ("
-        + "nama TEXT PRIMARY KEY, token_hash TEXT NOT NULL, "
-        + "dibuat INTEGER NOT NULL);"
-        + "CREATE TABLE IF NOT EXISTS paket_v2 ("
-        + "pemilik TEXT NOT NULL, nama TEXT NOT NULL, "
-        + "versi TEXT NOT NULL, deskripsi TEXT NOT NULL, "
-        + "dependensi TEXT NOT NULL, payload TEXT NOT NULL, "
-        + "checksum TEXT NOT NULL, dok TEXT NOT NULL, "
-        + "deprecated INTEGER NOT NULL, alasan TEXT NOT NULL, "
-        + "unduhan INTEGER NOT NULL, dibuat INTEGER NOT NULL, "
-        + "PRIMARY KEY (pemilik, nama, versi));",
-        // Sumber akun: 'lokal' (POST /akun) atau 'github'
-        // (POST /login/github). Namespace lokal tidak bisa
-        // diambil alih login GitHub (409).
-        "ALTER TABLE akun ADD COLUMN sumber TEXT NOT NULL "
-        + "DEFAULT 'lokal';"
-    ]);
+    migrasi_registry();
     println("Registry DZECK v2 di http://0.0.0.0:"
         + to_string(port));
-    http_serve(port, handler);
+    layani_registry(port);
 }

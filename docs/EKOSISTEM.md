@@ -27,6 +27,14 @@ Catatan jujur: registry publik di-host di HostKB dan
 persistensi basis datanya saat redeploy/restart **belum
 terbukti**; tanpa volume persisten yang terkonfirmasi, paket
 yang terbit bisa hilang saat container dibangun ulang.
+Mitigasinya sekarang ada di registry sendiri: endpoint admin
+backup/restore (lihat "Backup & restore registry" di bawah)
+untuk mengambil snapshot SQLite dari luar secara berkala dan
+memulihkannya sesudah redeploy. Itu terbukti lokal
+(`scripts/keandalan-registry-test.sh`), tetapi belum
+dijalankan terhadap registry publik HostKB; sampai backup
+berkala benar-benar terpasang dan volume persisten
+terkonfirmasi, catatan di atas tetap berlaku.
 
 ## Pasang DZECK
 
@@ -52,6 +60,55 @@ Binary bootstrap Linux x86-64 glibc; hash diverifikasi dari
 Buka `http://127.0.0.1:18090/` untuk halaman paket terbaru +
 trending + pencarian. Basis data SQLite di `registry.db`
 (atau `$DZECK_REGISTRY_DB`).
+
+Server registry mendukung HTTP keep-alive (maks 100 request
+per koneksi, idle 10 detik) dan banyak koneksi sekaligus
+(kolam 16 thread pekerja): klien yang lambat/diam tidak
+memblokir klien lain. Eksekusi handler tetap terserialisasi
+satu mutex demi keamanan SQLite (koneksi baru per
+`sqlite_exec` tanpa busy-timeout, pola cek-lalu-sisip untuk
+semver/akun), jadi yang paralel adalah penerimaan dan
+pembacaan koneksi, bukan throughput handler.
+
+## Backup & restore registry
+
+Aktifkan endpoint admin dengan env token panjang acak
+(jangan dicetak/dicatat di log; perlakukan seperti kata
+sandi root registry):
+
+```sh
+export DZECK_REGISTRY_ADMIN_TOKEN='<token panjang acak>'
+./registry 18090
+```
+
+Tanpa env itu (kosong/tidak diset) kedua endpoint nonaktif
+dan menjawab 404. Dengan env terisi, wajib header
+`Authorization: Bearer <token>`; token salah/tidak ada
+dijawab 401.
+
+```sh
+# Backup: snapshot SQLite konsisten (VACUUM INTO) sebagai
+# JSON base64 + sha256_base64, simpan di luar server.
+curl -sf -H "Authorization: Bearer $DZECK_REGISTRY_ADMIN_TOKEN" \
+    https://registry.example/admin/backup > backup-registry.json
+
+# Restore: verifikasi sha/header/integrity_check/skema dulu,
+# basis data lama disimpan sebagai <db>.sebelum-restore.
+curl -sf -X POST -H "Authorization: Bearer $DZECK_REGISTRY_ADMIN_TOKEN" \
+    -H 'Content-Type: application/json' \
+    --data-binary @backup-registry.json \
+    https://registry.example/admin/restore
+```
+
+Alur selamat redeploy tanpa volume persisten: pasang cron
+di mesin lain yang mengambil `/admin/backup` berkala
+(mis. tiap jam) dan menyimpan beberapa salinan terakhir;
+sesudah redeploy, restore backup terakhir ke instance baru
+sebelum mengumumkan registry siap. Batas ukuran basis data
+lewat endpoint ini 48 MiB; di atas itu salin berkas SQLite
+langsung dari volume. Restore sebaiknya dari backup versi
+registry yang sama atau lebih lama (migrasi skema dijalankan
+sesudah restore).
 
 ## Terbitkan paket
 
@@ -121,6 +178,20 @@ vendor, modul, dan entri lock.
 Versi deprecated (`pkg deprecate alice/hitung 1.0.0 <url>
 alasan`) dilewati resolver kecuali sudah terkunci di lock.
 
+Keandalan koneksi `pkg`: publish, install, search, view, dan
+deprecate dicoba ulang otomatis sampai 4 kali (jeda backoff
+250/500/1000 ms, jeda dasar bisa diganti env
+`DZECK_PKG_RETRY_JEDA_MS`) bila koneksi gagal, respons tidak
+terbaca, atau registry menjawab 5xx. Jawaban 4xx tidak
+dicoba ulang. Login tidak dicoba ulang karena token hanya
+ditampilkan sekali. Socket client juga diberi batas tunggu
+30 detik per operasi, jadi server yang menerima koneksi
+lalu diam membuat `pkg` gagal lalu retry, bukan menggantung
+selamanya. Batas jujur retry publish: bila percobaan pertama
+sebenarnya sampai server tetapi responsnya hilang, percobaan
+berikutnya bisa ditolak 409 semver walaupun paket sudah
+terbit; periksa dengan `pkg view` sebelum menaikkan versi.
+
 ## Dokumentasi lokal
 
 ```sh
@@ -138,6 +209,14 @@ doc src/lib.dzeck
   nama lokal yang belum dipakai.
 - Persistensi basis data registry publik di HostKB saat
   redeploy/restart belum terbukti (lihat "Registry publik").
+  Endpoint admin backup/restore sudah ada dan terbukti lokal,
+  tetapi backup berkala ke registry publik belum terpasang
+  dan volume persisten HostKB belum terkonfirmasi; jangan
+  anggap data publik aman sebelum keduanya beres. Token
+  admin adalah kredensial penuh atas isi registry: siapa pun
+  yang memegangnya bisa menimpa seluruh basis data lewat
+  restore, jadi hanya pasang lewat env platform dan hanya
+  pakai lewat https.
 - Paket lama tanpa namespace masih bisa diterbitkan tanpa token
   (kompatibilitas v1) dan tidak dimiliki siapa pun.
 - Nama modul adalah nama paket saja: dua pemilik dengan nama
@@ -146,7 +225,13 @@ doc src/lib.dzeck
   `src/*.dzeck`), body publish ≤ 8 MiB.
 - SHA256 murni DZECK aritmetika per bit: benar, tidak cepat
   untuk payload megabita.
-- Registry melayani request berurutan satu per satu; unduhan
-  dihitung per GET payload (termasuk install ulang).
+- Registry menerima banyak koneksi sekaligus dengan
+  keep-alive, tetapi eksekusi handler terserialisasi satu
+  mutex demi keamanan SQLite; throughput handler tetap satu
+  per satu (termasuk verifikasi GitHub saat login).
+  Unduhan dihitung per GET payload (termasuk install ulang).
 
 Tes ujung-ke-ujung: `sh scripts/ekosistem-test.sh` (23/23).
+Tes keandalan (backup/restore admin, keep-alive/
+multi-koneksi, retry pkg lawan server flaky):
+`sh scripts/keandalan-registry-test.sh` (25/25).

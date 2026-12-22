@@ -63,6 +63,21 @@
 // sekali ke registry untuk ditukar token registry, tidak
 // disimpan pkg. Pakai url registry https:// di produksi agar
 // token GitHub tidak lewat teks polos.
+//
+// Keandalan koneksi: permintaan registry untuk publish,
+// install, search, view, dan deprecate dicoba ulang otomatis
+// sampai 4 kali (1 awal + 3 retry, jeda backoff 250/500/1000
+// ms; jeda dasar bisa diganti env DZECK_PKG_RETRY_JEDA_MS)
+// bila koneksi gagal, respons tidak terbaca, atau registry
+// menjawab 5xx. Jawaban 4xx TIDAK dicoba ulang (kesalahan
+// permintaan tidak akan sembuh dengan mengulang). Login
+// (POST /akun) sengaja tidak dicoba ulang: token hanya
+// ditampilkan sekali, retry sesudah akun sebenarnya terbuat
+// akan menabrak 409 dan tokennya hilang. Batas jujur retry
+// publish: bila percobaan pertama sebenarnya sampai server
+// tetapi responsnya hilang di jalan, percobaan berikutnya
+// bisa ditolak 409 semver walaupun paket sudah terbit;
+// periksa dengan pkg view sebelum menaikkan versi.
 
 use stdlib::http;
 use stdlib::json;
@@ -243,12 +258,62 @@ fn url_registry_valid(url: &String) -> bool {
 }
 
 // --- HTTP client ------------------------------------------------------
+//
+// Retry otomatis (lihat catatan keandalan di kepala berkas):
+// http_ambil (GET info/paket/cari: install, search, view) dan
+// http_auth (publish, deprecate, GET /saya) mencoba ulang
+// sampai 4 kali bila koneksi gagal/respons tidak terbaca/5xx,
+// dengan jeda backoff berlipat. 4xx tidak pernah dicoba ulang.
 
-fn http_ambil(url: String) -> String {
+fn jeda_retry_dasar_ms() -> i64 {
+    let dari_env: i64 = parse_i64(trim(env_var(
+        "DZECK_PKG_RETRY_JEDA_MS").unwrap_or(""))).unwrap_or(0 - 1);
+    if dari_env < 0 {
+        return 250;
+    }
+    if dari_env > 60000 {
+        return 60000;
+    }
+    return dari_env;
+}
+
+// Respons layak dicoba ulang? Koneksi gagal (""), status tidak
+// terbaca (0), atau 5xx. 4xx/3xx/2xx tidak.
+fn layak_retry(respons: &String) -> bool {
+    if respons.clone() == "" {
+        return true;
+    }
+    let status: i64 = http::status_dari_respons(respons);
+    return status == 0 || status >= 500;
+}
+
+fn catat_retry(percobaan: i64, jeda_ms: i64) {
+    println("peringatan: koneksi registry gagal (percobaan "
+        + to_string(percobaan) + "/4), mencoba lagi dalam "
+        + to_string(jeda_ms) + " ms...");
+    sleep_ms(jeda_ms);
+}
+
+fn http_ambil_sekali(url: String) -> String {
     if url.starts_with("https://") {
         return http::https_get(url);
     }
     return http::http_get(url);
+}
+
+fn http_ambil(url: String) -> String {
+    let mut jeda: i64 = jeda_retry_dasar_ms();
+    let mut percobaan: i64 = 1;
+    loop {
+        let respons: String = http_ambil_sekali(url.clone());
+        if !layak_retry(&respons) || percobaan >= 4 {
+            return respons;
+        }
+        catat_retry(percobaan, jeda);
+        jeda = jeda * 2;
+        percobaan = percobaan + 1;
+    }
+    return "";
 }
 
 fn http_kirim(url: String, body: String) -> String {
@@ -735,7 +800,21 @@ fn http_auth(url: String, method: String, body: String,
     if body != "" {
         tipe = "application/json";
     }
-    return http::kirim_dengan_header(url, method, body, tipe, header);
+    // Publish/deprecate/GET /saya: retry seperti http_ambil.
+    let mut jeda: i64 = jeda_retry_dasar_ms();
+    let mut percobaan: i64 = 1;
+    loop {
+        let respons: String = http::kirim_dengan_header(
+            url.clone(), method.clone(), body.clone(), tipe.clone(),
+            header.clone());
+        if !layak_retry(&respons) || percobaan >= 4 {
+            return respons;
+        }
+        catat_retry(percobaan, jeda);
+        jeda = jeda * 2;
+        percobaan = percobaan + 1;
+    }
+    return "";
 }
 
 fn ambil_info(pemilik: &String, nama: &String,

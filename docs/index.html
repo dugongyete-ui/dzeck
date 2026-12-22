@@ -43,15 +43,16 @@ fn main() {
 <div class="grid">
 <div class="card"><h3>Native &amp; cepat</h3><p>Backend x86-64, assembler, dan linker ELF milik DZECK sendiri. Rantai kompilasi tanpa cc, satu binary, tanpa runtime tambahan.</p></div>
 <div class="card"><h3>Aman</h3><p>Ownership dan borrowing seperti Rust, diagnostik jelas berbahasa Indonesia.</p></div>
-<div class="card"><h3>Universal</h3><p>FFI C, jembatan Python/JavaScript/JVM/.NET, frontend Python/JS/C, target WebAssembly, ARM64, Windows, macOS.</p></div>
+<div class="card"><h3>Universal</h3><p>FFI C, jembatan Python/JavaScript/JVM/.NET, frontend subset Python/JS/C/Go/Rust/Java/PHP/Ruby, jembatan Python/JavaScript/Perl (Java/.NET belum terbukti), target WebAssembly, ARM64, Windows, macOS.</p></div>
 <div class="card"><h3>Web bawaan</h3><p>HTTP terstruktur, JSON, HTTPS, WebSocket, SQLite, framework routing berbasis berkas + SSR + hot reload, <a href="https://dzeck-registry-iqw13u.hostkb.com">registry paket online</a>, dan <a href="https://dzeck-playground-z0lq45.hostkb.com">playground browser</a>.</p></div>
 <div class="card"><h3>Vibe coding</h3><p>Berkas llms.txt membuat AI langsung bisa menulis DZECK yang benar.</p></div>
 <div class="card"><h3>Self-hosting paritas inti</h3><p>Compiler, assembler, linker, stdlib, dan tools ditulis dalam DZECK; rantai tanpa cc/Rust mengompilasi semua contoh resmi dan membangun dirinya lagi identik byte-per-byte. Bibit binary awal terlampir di bootstrap/. Frontend/bindgen/target kini tools DZECK subset teruji (Wasm jalan di Node; ARM64/Windows/macOS terakit, belum jalan di CPU/OS asli). Bootstrap Rust sudah dihapus: seluruh kode proyek 100% DZECK + bibit binary bootstrap/ (Rust adalah bootstrap awal Fase 1-11 yang dibuang sesudah paritas terbukti).</p></div>
+<div class="card"><h3>Penyempurnaan batch 1-4 (2.1.0 belum dirilis)</h3><p>Registry: backup/restore admin, keep-alive multi-koneksi, retry pkg (25/25). Target native windows-exe/macos-exe/arm64-exe dari kode DZECK (14/14 mock/simulasi, belum OS/CPU asli). Bahasa: i128/u128, rentang terbuka/slice, aritmetika pointer, trait default + &amp;dyn, NLL + lifetime bernama (28/28). Support all: frontend 8 bahasa + jembatan Perl (24/24); katalog 280 entri adalah visi, bukan 280 bahasa jalan. Integrasi batch 5: semua skrip tes berurutan hijau sesudah perbaikan regresi stdlib/web.dzeck. Batas persis: bibit hanya Linux x86-64, target non-Linux subset, Termux belum terbukti di perangkat, persistensi registry publik HostKB saat redeploy belum terbukti dan backup berkala belum terpasang, artefak dist/ masih 2.0.0.</p></div>
 </div>
 <pre><code>fn main() {
     let basis: i64 = 100;
     let geser: fn(i64) -> i64 = |x| x + basis;
     println(geser(23)); // 123
 }</code></pre>
-<footer>DZECK 2.0.0 · Lisensi MIT · Dibuat oleh dzeck</footer>
+<footer>DZECK 2.1.0 (belum dirilis; dist/ masih 2.0.0) · Lisensi MIT · Dibuat oleh dzeck</footer>
 </div></body></html>

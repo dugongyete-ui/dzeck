@@ -3,7 +3,7 @@
 # Pakai: sh scripts/rilis.sh [versi]
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSI="${1:-2.0.0}"
+VERSI="${1:-2.1.0}"
 DIST="$ROOT/dist"
 mkdir -p "$DIST"
 export DZECK_VERSI="$VERSI"

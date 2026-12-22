@@ -1,0 +1,67 @@
+// Kematangan bahasa batch 3: i128/u128, rentang terbuka +
+// slice salinan, aritmetika pointer, trait metode default +
+// &dyn Trait, NLL dasar, dan lifetime bernama.
+
+trait Sapa {
+    fn sapa(&self) -> i64;
+    // Metode default: impl tidak wajib menulisnya.
+    fn ganda(&self) -> i64 { return self.sapa() * 2; }
+}
+
+struct Orang { umur: i64 }
+impl Sapa for Orang {
+    fn sapa(&self) -> i64 { return self.umur; }
+}
+
+struct Robot { baterai: i64 }
+impl Sapa for Robot {
+    fn sapa(&self) -> i64 { return self.baterai * 10; }
+}
+
+// Lifetime bernama: kembalian meminjam dari x.
+fn pilih<'a>(x: &'a i64, y: &i64) -> &'a i64 { return x; }
+
+fn tampil(d: &dyn Sapa) -> i64 { return d.ganda(); }
+
+fn main() {
+    // i128/u128 penuh 128-bit (terbungkus di heap, Copy).
+    let besar: i128 = 170141183460469231731687303715884105727;
+    println(besar);
+    println(besar / 10);
+    let maks: u128 = 340282366920938463463374607431768211455;
+    println(maks % 10);
+
+    // Rentang terbuka dan slice (salinan Vec baru).
+    for i in ..3 { print(i); }
+    println("");
+    let v: Vec<i64> = [10, 20, 30, 40];
+    let potong: Vec<i64> = v[1..];
+    println(potong[0] + potong[2]);
+    let s: String = "halo dunia";
+    println(s[5..]);
+
+    // Aritmetika pointer berskala ukuran pointee.
+    let mut w: Vec<i64> = [5, 6, 7];
+    let p: *mut i64 = &mut w[0];
+    println(*(p + 2));
+    println((p + 2) - p);
+
+    // Trait default + dispatch dinamis &dyn.
+    let o: Orang = Orang { umur: 21 };
+    let r: Robot = Robot { baterai: 3 };
+    println(o.ganda());
+    println(tampil(&o));
+    println(tampil(&r));
+
+    // NLL: pinjaman berakhir sesudah pemakaian terakhir,
+    // Vec boleh di-push sesudahnya di lingkup yang sama.
+    let mut daftar: Vec<i64> = [1, 2];
+    let pertama: &i64 = &daftar[0];
+    println(*pertama);
+    daftar.push(3);
+    println(daftar.len());
+
+    let a: i64 = 7;
+    let b: i64 = 9;
+    println(*pilih(&a, &b));
+}

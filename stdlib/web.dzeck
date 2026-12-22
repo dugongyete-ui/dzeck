@@ -47,6 +47,11 @@ extern "C" {
     fn strdup(s: *mut i64) -> String;
     fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
     fn memchr(s: i64, c: i64, n: i64) -> i64;
+    // wmemcpy mengembalikan argumen pertamanya; n = 0 tidak
+    // menyalin byte. Cara mengubah *mut i64 -> i64 karena DZECK
+    // tidak punya cast dan referensi tidak boleh diarimetika
+    // (E0205, kematangan batch 3). Pola sama: stdlib/saluran.
+    fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64) -> i64;
     fn realpath(path: String, buf: *mut i64) -> *mut i64;
     fn stat(path: String, buf: *mut i64) -> i32;
     fn mkdir(path: String, mode: i32) -> i32;
@@ -529,6 +534,11 @@ fn token_sah(token: &String) -> bool {
     return true;
 }
 
+// Alamat pointer sebagai i64 (lihat catatan wmemcpy di atas).
+fn alamat_i64(p: *mut i64) -> i64 {
+    return wmemcpy(p, null, 0);
+}
+
 // Byte ke-offset dari buffer mentah. DZECK tidak punya operator
 // bitwise dan pembagian u64-nya bertanda, jadi nilai byte dicari
 // lewat memchr satu byte.
@@ -565,7 +575,7 @@ pub fn sesi_buat(nama: String) -> String {
     let terbaca: i64 = getrandom(&mut buf[0], 16, 0);
     let mut token: String = "";
     if terbaca == 16 {
-        let alamat: i64 = &mut buf[0] + 0;
+        let alamat: i64 = alamat_i64(&mut buf[0]);
         let mut offset: i64 = 0;
         while offset < 16 {
             token.push_str(hex2(byte_pada(alamat, offset)));

@@ -13,6 +13,18 @@ Tulis program DZECK yang valid mengikuti aturan di bawah ini persis.
 - Kondisi if/while harus bool. `if` adalah ekspresi.
 - Perulangan: `for i in 0..10 {}`, `for i in 0..=10 {}`, `for x in vec {}`,
   `for c in string {}`, `while cond {}`, `loop { break; }`.
+  Rentang terbuka: `for i in 0.. {}` (break), `..10`, `..=10`, `..` (dari 0).
+- Slice salinan (bukan view): `v[1..3]`, `v[1..]`, `v[..2]`, `v[..]`
+  menghasilkan Vec/String baru; batas luar panic.
+- `i128`/`u128` penuh: literal besar/akhiran, `+ - * / %`, banding,
+  print/to_string. Campur i128+u128 dan penyempitan ke i64 ditolak.
+- Pointer: `p + n`, `p - n`, `q - p`, `p[i]` untuk `*mut T`/`*const T`
+  berskala ukuran pointee; referensi `&T` tidak bisa diarimetika.
+- Trait: metode default di trait boleh tidak ditulis impl;
+  `let d: &dyn Trait = &x;` dispatch dinamis (tanpa `&mut dyn`).
+- Borrow NLL dasar: pinjaman berakhir sesudah pemakaian terakhir
+  pemegangnya. Lifetime bernama `fn f<'a>(x: &'a T) -> &'a T`
+  ditegakkan dari asal parameter.
 - Fungsi: `fn tambah(a: i64, b: i64) -> i64 { return a + b; }`
   Ekspresi ekor tanpa `;` adalah nilai kembalian blok.
 - Operator majemuk: `+= -= *= /= %=`.
@@ -51,6 +63,10 @@ split(s,sep) Vec<String>; trim/upper/lower; json_get(json,kunci);
 json_escape; csv_field(baris,i); csv_count(baris);
 run_command(cmd) String; python_eval(kode); js_eval(kode);
 java_eval; dotnet_eval; runtime_available(nama) bool;
+use stdlib::jembatan; jembatan::perl_eval(kode); perl_eval_arg(kode,arg);
+python_eval_arg/js_eval_arg(kode,arg) variabel arg; python_eval_json/
+js_eval_json/perl_eval_json; runtime_eval(bahasa,kode); runtime_daftar();
+tools/frontend.dzeck python|js|c|go|rust|java|php|ruby in out.dzeck (subset).
 thread_spawn(fn,arg) i64; thread_join(h); mutex_lock/unlock; sleep_ms; time_ms;
 assert(kondisi,pesan); panic(pesan);
 http_serve(port, handler) — handler fn(String)->String menerima request mentah;
@@ -77,7 +93,7 @@ dzeckc program.dzeck            periksa saja
 dzeckc program.dzeck -o program kompilasi executable
 dzeckc new nama / pkg add|list|publish|install / --fmt / --lsp / debug
 dzeckc --bindgen header.h / --emit-header berkas.dzeck
-dzeckc --from-python|js|c berkas / --target wasm|arm64|windows|macos
+dzeckc --from-python|js|c berkas / --target wasm|arm64|windows|macos|windows-exe|macos-exe|arm64-exe
 
 ## Kesalahan umum AI
 - Jangan pakai `let` tanpa mut lalu diubah. Jangan pakai variabel sesudah move.

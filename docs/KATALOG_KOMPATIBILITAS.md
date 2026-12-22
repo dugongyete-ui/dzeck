@@ -1,8 +1,15 @@
 # Master Language Compatibility Catalog DZECK
 
-Dicatat 2026-12-21 dari visi pemilik proyek. Status: **visi jangka
-panjang, belum terimplementasi** — Fase 1 belum memiliki FFI,
-interoperabilitas runtime, maupun frontend bahasa lain.
+Dicatat 2026-12-21 dari visi pemilik proyek. Status diperbarui
+batch 4 (support all), 2026-12-22.
+
+> **Jujur soal angka:** katalog ini berisi 280 entri visi dalam
+> 15 kategori. Itu **bukan** 280 bahasa jalan. Yang terbukti hari
+> ini jauh lebih kecil dan dirinci di bawah per bahasa/kategori
+> dengan status: **terbukti subset**, **jembatan runtime
+> terbukti**, **FFI C**, **format parser**, atau **belum**.
+> Entri tanpa status terbukti berarti belum ada buktinya,
+> betapapun masuk akal jalurnya.
 
 ## Visi
 
@@ -18,20 +25,129 @@ program DZECK dapat bekerja sama dengan bahasa dan teknologi lain.
 - Kompatibilitas lintas sistem operasi dan arsitektur.
 - Dokumentasi integrasi untuk pengembang global.
 
-## Empat tingkat kompatibilitas
+## Empat tingkat kompatibilitas dan buktinya
 
-1. **Native FFI** — berkomunikasi melalui ABI, antarmuka C, dan
-   binding. Pintu pertama yang paling realistis: sekali ABI C
-   beres, banyak bahasa native dapat dihubungi lewat shared library.
-2. **Library interoperability** — memakai library yang dibangun
-   dengan bahasa lain melalui binding.
-3. **Runtime interoperability** — berintegrasi dengan runtime
-   seperti JVM, .NET, Python, dan JavaScript.
-4. **Source interoperability** — membaca atau mengompilasi kode
-   bahasa lain melalui frontend atau compiler khusus, satu frontend
-   per bahasa, diprioritaskan dari yang paling populer.
+1. **Native FFI** — ABI C: `extern "C"` + `tools/bindgen.dzeck`
+   (header C menjadi binding, `--emit-header` sebaliknya).
+   Terbukti untuk C (tes bindgen di `scripts/target-test.sh`).
+   Bahasa lain yang dapat mengekspor simbol C ABI (mis. C++
+   `extern "C"`, Rust `extern "C"`, Zig, D, Nim, Go lewat cgo)
+   punya jalur yang sama, tetapi **belum diuji satu per satu**;
+   statusnya "FFI C (jalur ada, belum diuji per bahasa)".
+2. **Library interoperability** — lewat binding FFI C di atas;
+   belum ada binding library ekosistem lain yang teruji selain
+   libc/libm/libpthread/libdl dan SQLite (`sqlite_exec`).
+3. **Runtime interoperability** — lihat tabel jembatan runtime.
+4. **Source interoperability** — frontend subset per bahasa di
+   `tools/frontend.dzeck`; lihat tabel frontend. Ini penerjemah
+   subset (fungsi/variabel/if/for/while/cetak/rekursi), bukan
+   kompiler penuh bahasa-bahasa itu.
 
-## Katalog awal
+## Frontend sumber: terbukti subset (8 bahasa)
+
+Bukti: `scripts/support-all-test.sh` (contoh diterjemahkan ke
+DZECK, dikompilasi rantai bootstrap, dijalankan, keluaran persis;
+konstruksi di luar subset ditolak pesan Indonesia + nomor baris).
+
+| Bahasa | Contoh | Subset yang terbukti | Di luar subset (ditolak) |
+|---|---|---|---|
+| Python | `examples/frontend/fib.py` | def, if/elif/else, for in range, while, print, anotasi tipe parameter/kembali | import, class, lambda, list/dict, f-string |
+| JavaScript | `examples/frontend/halo.js` | function, let/const/var, for klasik, if/else, console.log | class, arrow function, template literal, array/objek |
+| C | `examples/frontend/halo.c` | fungsi bertipe, if/else, for/while, printf satu konversi, puts, `char*` | struct, array, pointer selain `char*`, typedef |
+| Go | `examples/frontend/fib.go` | package/import dilewati, func (parameter berkelompok), var/const/`:=`, if/for tanpa kurung, for kondisi, fmt.Print/Println/Printf | metode, generik, goroutine, channel, slice/map/struct, for-range, multi-return |
+| Rust | `examples/frontend/fib.rs` | `[pub] fn`, let/let mut beranotasi, if/while, for in `a..b`/`a..=b`, loop, `println!`/`print!` satu `{}`, use dilewati | impl/struct/enum/match, closure, iterator, makro lain, generik, lifetime |
+| Java | `examples/frontend/Fib.java` | satu class, metode static, `main(String[] args)`, System.out.print/println/printf | field, konstruktor, pewarisan, interface, generik, array |
+| PHP | `examples/frontend/fib.php` | `<?php`, function beranotasi, `$variabel`, if/elseif/else, for/while, echo/print/printf, gabung `.` | class, namespace, array, closure, heredoc |
+| Ruby | `examples/frontend/fib.rb` | def/end, if/elsif/else/end, while/end, for in `a..b`/`a...b`, puts/print, next | class/module, blok do/each/times/map, modifier if, interpolasi `#{}` |
+
+Catatan semantik subset: bilangan bulat dipetakan ke i64/u64,
+string ke String, parameter tanpa anotasi i64 (String bila
+digabung literal string di badan fungsi), `let` Rust tanpa `mut`
+menjadi `let mut` DZECK, pembagian mengikuti i64/f64 DZECK.
+Program di luar subset ditolak, bukan diterjemahkan salah.
+
+Bahasa katalog lain: **belum** ada frontend-nya (termasuk
+TypeScript, Kotlin, Swift, C++, C#, Lua, Haskell, dan sisanya).
+
+## Jembatan runtime
+
+Bukti: `examples/jembatan_runtime.dzeck`,
+`examples/jembatan_runtime2.dzeck`, `scripts/support-all-test.sh`.
+Interpreter yang ada di VM pengembangan saat batch 4:
+python3, node, perl, sh/bash, gcc/cc. Tidak ada: java, dotnet,
+ruby, php, go, rustc, lua.
+
+| Runtime | Jalur | Status |
+|---|---|---|
+| Python | builtin `python_eval` (libpython tertanam via dlopen) + `stdlib::jembatan::python_eval_arg` (variabel `arg`) + `python_eval_json` | terbukti jalan |
+| JavaScript/Node | builtin `js_eval` (proses node) + `js_eval_arg` + `js_eval_json` | terbukti jalan |
+| Perl | `stdlib::jembatan::perl_eval` / `perl_eval_arg` (`$arg`) / `perl_eval_json` (JSON::PP) | terbukti jalan |
+| Shell | builtin `run_command` + `jembatan::shell_eval` | terbukti jalan |
+| Java/JVM | builtin `java_eval` (jshell) | kode ada, **belum terbukti** — tidak ada java/jshell di VM |
+| .NET | builtin `dotnet_eval` (dotnet fsi) | kode ada, **belum terbukti** — tidak ada dotnet di VM |
+| Ruby/PHP/Go/lainnya | — | belum (tidak ada interpreter di VM; `runtime_daftar` melaporkan ketersediaan) |
+
+`jembatan::runtime_eval(bahasa, kode)` men-dispatch ke jalur di
+atas; bahasa tak dikenal mengembalikan string kosong.
+
+## Format data: parser/penulis yang terbukti
+
+| Format | Status |
+|---|---|
+| JSON | parser + serializer penuh `stdlib/json.dzeck`; `json_get`/`json_escape` builtin |
+| CSV | `csv_field`/`csv_count` builtin (baris sederhana) |
+| SQL (SQLite) | `sqlite_exec` builtin; query builder `stdlib/db.dzeck` |
+| HTTP | server `http_serve`, parser/client `stdlib/http.dzeck` (termasuk HTTPS) |
+| TOML | subset kunci=nilai di `tools/pkg.dzeck`/`tools/doc.dzeck` (bukan parser TOML penuh) |
+| HTML/CSS | dihasilkan website/kerangka (penulis, bukan parser umum) |
+| XML, YAML, GraphQL, Protobuf, dan format katalog lain | belum |
+
+## Status per kategori katalog
+
+- **1. Sistem/native (30):** C terbukti subset (frontend + FFI C).
+  Rust terbukti subset (frontend). C++, Zig, D, Nim, Odin, V,
+  Hare, Mojo, Fortran, Ada, Pascal, dan lain-lain: jalur FFI C
+  bila mengekspor C ABI, belum diuji per bahasa; frontend belum.
+  Assembly: assembler DZECK sendiri untuk subset keluaran
+  backend DZECK (`tools/asm.dzeck`), bukan frontend assembly umum.
+- **2. Backend/enterprise (20):** Java, Go terbukti subset
+  (frontend). C#/.NET: jembatan `dotnet_eval` belum terbukti.
+  Kotlin, Scala, Groovy, F#, Clojure, ABAP, Apex, dan lain-lain:
+  belum.
+- **3. Web/frontend (19):** JavaScript, PHP, Ruby terbukti subset
+  (frontend). TypeScript, Dart, Elm, Haxe, JSX/TSX, dan
+  lain-lain: belum. WAT: target Wasm DZECK menghasilkan modul
+  biner (bukan frontend WAT).
+- **4. AI/data science (21):** Python terbukti subset + jembatan
+  runtime. R, Julia, MATLAB, SAS, CUDA, dan lain-lain: belum.
+- **5. Functional (23):** belum ada frontend/jembatan terbukti
+  (Haskell, OCaml, Erlang, Elixir, Lisp, dan lain-lain: belum).
+- **6. Scripting/automation (19):** Perl jembatan runtime
+  terbukti; Bash/sh lewat `run_command` terbukti. Lua, PowerShell,
+  AWK, Tcl, dan lain-lain: belum.
+- **7. Database/query (16):** SQLite SQL terbukti (`sqlite_exec`).
+  SQL umum lain, GraphQL, Cypher, SPARQL, dan lain-lain: belum.
+- **8. Mobile (11):** Java/JavaScript terbukti subset (frontend,
+  bukan aplikasi mobile). Swift, Kotlin, Dart, GDScript, dan
+  lain-lain: belum.
+- **9. Game (16):** belum (C++/C#/Lua/shader: belum; C hanya
+  subset frontend + FFI C).
+- **10. Blockchain (13):** Rust terbukti subset (frontend, bukan
+  smart contract). Solidity, Move, Cairo, dan lain-lain: belum.
+- **11. Embedded/hardware (15):** belum (Verilog, VHDL, Forth,
+  dan lain-lain). Target ARM64 DZECK subset terakit, belum jalan
+  di perangkat.
+- **12. Legacy/mainframe (19):** belum (COBOL, RPG, Fortran,
+  Pascal, BASIC, dan lain-lain; jalur FFI C saja bila relevan).
+- **13. Logika/simbolik/matematika (14):** belum (Prolog, Coq,
+  Lean, Mathematica, dan lain-lain).
+- **14. Akademik/eksperimental (24):** belum (Smalltalk, Eiffel,
+  Idris, Agda, dan lain-lain).
+- **15. Konfigurasi/markup/definisi (20):** JSON terbukti penuh,
+  TOML subset, HTML/CSS dihasilkan (penulis). XML, YAML, HCL,
+  Nix, Protobuf, LaTeX, dan lain-lain: belum.
+
+## Katalog awal (visi, 280 entri)
 
 Target besar: 280+ bahasa dan teknologi. Angka ini bukan jumlah
 bahasa pemrograman murni — katalog juga memasukkan bahasa query,

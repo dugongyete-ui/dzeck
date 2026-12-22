@@ -4,7 +4,167 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
-## [Belum dirilis] — 2026-12-22
+## [2.1.0] — 2026-12-22 (belum dirilis)
+
+Naik minor dari 2.0.0 karena batch 1-4 menambah fitur
+(keandalan registry, target native, kematangan bahasa,
+support all). Artefak `dist/` masih 2.0.0 sampai
+`scripts/rilis.sh 2.1.0` dijalankan dan diunggah; entri
+ini belum berarti rilis publik 2.1.0 sudah tersedia.
+
+### Diperbaiki / diverifikasi (integrasi batch 5)
+
+- Semua `scripts/*-test.sh` + `scripts/lsp-test.py`
+  dijalankan berurutan. Putaran pertama menemukan regresi
+  batch 3: `stdlib/web.dzeck` memakai `&mut buf[0] + 0`
+  yang kini ditolak E0205 (referensi tidak boleh
+  diarimetika), membuat backend2 7/15 dan kerangka 5/19.
+  Diperbaiki tanpa melemahkan tes: alamat diambil lewat
+  pola `wmemcpy(p, null, 0)` seperti `stdlib/saluran.dzeck`
+  (DZECK tidak punya cast). Sesudah perbaikan backend2
+  15/15, kerangka 19/19, dan putaran penuh ulang semua
+  skrip exit 0: async 4/4, backend 12/12, backend2 15/15,
+  bootstrap gen1=gen2 identik byte-per-byte, ekosistem
+  23/23, keandalan-registry 25/25, kematangan2 15/15,
+  kematangan3 28/28, kerangka 19/19, oauth-github 13/13
+  (mock lokal), paritas 39/39, proxy-https 5/5, registry
+  15/15, support-all 24/24, target-native 14/14, target
+  20/20, website OK, lsp 50/50.
+- Catatan kompatibilitas: kode yang mengandalkan
+  aritmetika referensi (`&x + n`) kini ditolak E0205;
+  gunakan pointer `*mut T` untuk aritmetika pointer.
+- README, ROADMAP, CHANGELOG, dan `docs/index.html`
+  diselaraskan: ringkasan batch 1-4, versi 2.1.0 belum
+  dirilis, batas tersisa di bawah.
+
+### Batas yang diketahui (2.1.0 belum dirilis)
+
+- Bibit bootstrap hanya Linux x86-64 glibc; assembler/
+  linker subset Linux x86-64; builtin inti stdlib masih
+  runtime assembly di compiler.
+- i128: tanpa const/kunci Map/rentang/indeks/FFI, cast
+  penyempitan, `parse_i128`; slice salinan bukan view;
+  `&mut dyn`/metode `&mut self`/`Self` pada dyn ditolak;
+  NLL konservatif, belum penuh.
+- Frontend subset 8 bahasa saja; jembatan Java/.NET
+  belum terbukti (tidak ada java/dotnet di VM), runtime
+  Ruby/PHP/Go belum; katalog 280 entri adalah visi.
+- Target Windows/macOS/ARM subset, belum dijalankan di
+  OS/CPU asli; Termux belum terbukti di perangkat;
+  paket Windows/macOS/Termux `dist/` struktur saja.
+- Registry publik HostKB: persistensi redeploy/restart
+  belum terbukti, backup berkala + volume persisten
+  belum terpasang/terkonfirmasi, handler serial satu
+  mutex, belum verifikasi email/reset token/rate-limit/
+  pencabutan token.
+- String berakhir NUL; data biner ber-NUL terpotong.
+- Artefak `dist/` masih 2.0.0.
+
+### Ditambahkan (support all batch 4)
+
+- Frontend subset `tools/frontend.dzeck` bertambah lima bahasa:
+  Go, Rust, Java, PHP, Ruby (total 8 bersama Python/JS/C).
+  Masing-masing terbukti fungsi/rekursi, variabel, if/else,
+  for rentang, while, dan cetak lewat contoh
+  `examples/frontend/fib.go|fib.rs|Fib.java|fib.php|fib.rb`
+  yang diterjemahkan ke DZECK, dikompilasi rantai bootstrap,
+  dan dijalankan dengan keluaran persis. Konstruksi di luar
+  subset ditolak exit non-nol pesan Indonesia + nomor baris.
+  Anotasi parameter Python kini dihormati tipenya.
+- Jembatan runtime diperluas `stdlib/jembatan.dzeck`:
+  `perl_eval`/`perl_eval_arg`/`perl_eval_json` (Perl terbukti
+  di VM), `python_eval_arg`/`js_eval_arg` (variabel `arg`),
+  `python_eval_json`/`js_eval_json` (hasil JSON), `shell_eval`,
+  `runtime_eval` dispatch, `runtime_daftar`. Java/.NET tetap
+  belum terbukti: tidak ada java/dotnet/ruby/php/go/rustc di VM.
+  Contoh `examples/jembatan_runtime2.dzeck`.
+- `docs/KATALOG_KOMPATIBILITAS.md` diperbarui berstatus jujur
+  per bahasa/kategori (terbukti subset / jembatan runtime /
+  FFI C / format parser / belum); 280 entri ditegaskan katalog
+  visi, bukan 280 bahasa jalan.
+- Tes baru `scripts/support-all-test.sh` 24/24.
+
+### Ditambahkan (kematangan bahasa batch 3)
+
+- `i128`/`u128` codegen penuh subset: literal 128-bit +
+  akhiran, aritmetika `+ - * / %` bertanda/tak bertanda,
+  negasi, perbandingan, `print`/`to_string`, pelebaran int
+  kecil, parameter/kembalian/field/Vec/Map-nilai/Option/match.
+  Representasi kotak heap 16 byte bersifat Copy; sebelumnya
+  nilai i128 diam-diam terpotong 64-bit. Batas: const/kunci
+  Map/rentang/indeks/FFI i128 ditolak berpesan Indonesia,
+  belum ada cast penyempitan dan `parse_i128`.
+- Rentang terbuka `a..`, `..b`, `..=b`, `..` pada `for`;
+  slice `v[a..b]`/`v[a..]`/`v[..b]`/`v[..=b]`/`v[..]` sebagai
+  salinan Vec/String baru (bukan view), batas luar panic 101.
+- Aritmetika pointer `*mut T + n`, `- n`, selisih pointer
+  sejenis, perbandingan, indeks pointer, skala pointee.
+- Trait metode default (disintesis ke impl, boleh ditimpa,
+  lewat bound generik) dan `&dyn Trait` dispatch dinamis
+  vtable heap saat koersi; `&mut dyn`/metode `&mut self`/
+  `Self` pada dyn ditolak object-safety.
+- NLL dasar: pinjaman berakhir sesudah pemakaian terakhir
+  pemegangnya (konservatif di loop/blok luar/tersimpan);
+  lifetime bernama `fn f<'a>(&'a T) -> &'a T` ditegakkan
+  dari asal parameter (E0504 bila salah asal).
+- Contoh `examples/kematangan_bahasa.dzeck`; tes baru
+  `scripts/kematangan3-test.sh` 28/28 (positif + negatif
+  berkode E + panic runtime).
+
+### Ditambahkan (target native dari kode DZECK)
+
+- `tools/target.dzeck` mode baru `windows-exe`, `macos-exe`,
+  `arm64-exe`: encoder x86-64/AArch64 + penulis format
+  PE32+/Mach-O/ELF ditulis dalam DZECK, menghasilkan
+  executable native subset langsung tanpa clang/cc/ld.
+  PE32+ mengimpor KERNEL32 `GetStdHandle`/`WriteFile`/
+  `ExitProcess`; Mach-O memakai `LC_MAIN` + impor libSystem
+  `_write`/`_exit` lewat GOT/bind opcode dyld klasik; ELF
+  AArch64 statis memakai syscall write(64)/exit(93).
+- Subset target diperluas: struct sederhana lokal (field
+  integer, literal, baca/tulis field) dan array tetap i64
+  lokal (literal, indeks literal, `a.len()`) di semua mode
+  (wasm/arm64/windows/macos + native). Struct/array sebagai
+  parameter/kembalian/nilai utuh dan indeks dinamis ditolak
+  pesan Indonesia.
+- Perbaikan bug lama assembly arm64: slot lokal kini via
+  frame pointer x29 (sebelumnya relatif sp, rusak sesudah
+  push temporer binop/panggilan).
+- Contoh `examples/target_native.dzeck`; tes baru
+  `scripts/target-native-test.sh` 14/14 (+ helper parser/
+  mock/simulator `scripts/bukti-target-native.py`): struktur
+  `file`/readelf/llvm-objdump, kode mesin PE/Mach-O
+  dieksekusi dengan mock KERNEL32/libSystem di Linux,
+  instruksi ARM64 disimulasikan. Jujur: BELUM dijalankan di
+  Windows/macOS/ARM asli (tidak ada OS/CPU itu di sini,
+  tanpa qemu-aarch64).
+
+### Ditambahkan (keandalan registry)
+
+- Registry: endpoint admin `GET /admin/backup` +
+  `POST /admin/restore` (snapshot SQLite `VACUUM INTO`
+  sebagai JSON base64 + sha256, validasi
+  integrity_check/skema sebelum mengganti berkas, salinan
+  lama `.sebelum-restore`). Aktif hanya bila env
+  `DZECK_REGISTRY_ADMIN_TOKEN` terisi; kosong berarti 404,
+  token salah 401. Untuk selamat dari redeploy tanpa volume
+  persisten lewat backup berkala dari luar.
+- Registry: server keep-alive multi-koneksi (kolam 16
+  thread pekerja, maks 100 request/koneksi, idle 10 detik,
+  body chunked + `Expect: 100-continue`) menggantikan
+  `http_serve` satu-request. Membaca koneksi paralel;
+  eksekusi handler terserialisasi mutex demi keamanan
+  SQLite.
+- `pkg`: retry otomatis publish/install/search/view/
+  deprecate sampai 4 kali dengan backoff bila koneksi
+  gagal/respons tidak terbaca/5xx (4xx tidak di-retry;
+  login tidak di-retry). Client HTTP stdlib diberi batas
+  tunggu socket 30 detik per operasi.
+- Tes baru `scripts/keandalan-registry-test.sh` 25/25:
+  backup->DB dirusak->restore->paket kembali, restore ke
+  instance baru, admin tanpa token/env kosong ditolak,
+  keep-alive satu koneksi, klien parsial tidak memblokir,
+  retry lawan server flaky gagal 2x lalu sukses.
 
 ### Diperbaiki / Ditambahkan (Fase C kematangan batch 2)
 

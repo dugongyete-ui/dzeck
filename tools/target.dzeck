@@ -2,6 +2,20 @@
 //
 // Pakai:
 //     target wasm|arm64|windows|macos <masukan.dzeck> <keluaran>
+//     target windows-exe|macos-exe|arm64-exe <masukan.dzeck> <keluaran>
+//
+// Mode *-exe menulis executable native langsung dari kode DZECK
+// ini (encoder x86-64/AArch64 + penulis format PE32+/Mach-O/
+// ELF di bawah, tanpa clang/cc/ld):
+// - windows-exe: PE32+ x86-64, impor KERNEL32.dll
+//   GetStdHandle/WriteFile/ExitProcess, entry memanggil main.
+// - macos-exe: Mach-O 64 x86-64, LC_MAIN + impor libSystem
+//   _write/_exit lewat GOT (bind opcode dyld klasik).
+// - arm64-exe: ELF64 AArch64 statis, syscall write(64)/exit(93).
+// BELUM dijalankan di Windows/macOS/ARM asli (tidak ada OS/CPU
+// itu di sini); buktinya struktur header/impor + eksekusi kode
+// mesin x86-64 dengan mock KERNEL32/libSystem di Linux +
+// simulasi instruksi AArch64 (scripts/target-native-test.sh).
 //
 // Parser DZECK subset sendiri di alat ini, lalu codegen per target:
 // - wasm: modul WebAssembly biner. Impor env.print_i64(i64),
@@ -30,12 +44,25 @@
 //   char ASCII, panggilan fungsi termasuk rekursi;
 // - print/println satu argumen: i64 atau literal String ASCII
 //   (maks 240 byte untuk wasm) langsung di argumennya; bool/char
-//   ditolak di print agar tidak tercetak sebagai angka.
+//   ditolak di print agar tidak tercetak sebagai angka;
+// - struct sederhana lokal: deklarasi tingkat atas
+//   `struct Nama { f: i64, ... }` (field integer saja, maks 16),
+//   literal `Nama { f: expr, ... }` (semua field tepat sekali,
+//   urutan bebas) sebagai init let, baca/tulis `t.f`, penugasan
+//   majemuk `t.f += 1`. Struct tidak bisa jadi parameter,
+//   kembalian, atau nilai utuh (print/aritmetika/penugasan
+//   utuh ditolak);
+// - array tetap i64 lokal: literal `[expr, ...]` (1..64 elemen)
+//   sebagai init let (anotasi opsional `[i64; N]`), baca/tulis
+//   `a[indeks literal]` (di luar batas ditolak), `a.len()`.
+//   Indeks dinamis dan array sebagai parameter/kembalian/nilai
+//   utuh ditolak.
 // Di luar subset ditolak pesan Indonesia + nomor baris, exit
-// non-nol, tanpa berkas keluaran: struct/enum/impl/extern/mod,
-// generik, closure, Vec/Map/String sebagai nilai, float, metode/
-// akses anggota, indeks [], tuple, variabel/fungsi tak dikenal,
-// jumlah argumen salah, break/continue di luar perulangan.
+// non-nol, tanpa berkas keluaran: enum/impl/extern/mod,
+// generik, closure, Vec/Map/String sebagai nilai, float, metode
+// selain a.len(), indeks dinamis, tuple, variabel/fungsi tak
+// dikenal, jumlah argumen salah, break/continue di luar
+// perulangan.
 // Pemeriksaan tipe ekspresi tidak penuh: program yang tidak valid
 // menurut compiler DZECK utama bisa saja diterima di sini selama
 // masih dalam bentuk subset di atas; semua nilai adalah i64.
@@ -45,6 +72,7 @@ extern "C" {
     fn fopen(path: String, mode: String) -> *mut i32;
     fn fputc(c: i64, f: *mut i32) -> i32;
     fn fclose(f: *mut i32) -> i32;
+    fn chmod(path: String, mode: i32) -> i32;
 }
 
 // Jenis node AST.
@@ -67,6 +95,11 @@ fn k_break() -> i64 { return 16; }
 fn k_continue() -> i64 { return 17; }
 fn k_exprstmt() -> i64 { return 18; }
 fn k_char() -> i64 { return 19; }
+fn k_field() -> i64 { return 20; }
+fn k_index() -> i64 { return 21; }
+fn k_structlit() -> i64 { return 22; }
+fn k_arraylit() -> i64 { return 23; }
+fn k_len() -> i64 { return 24; }
 fn k_arg() -> i64 { return 30; }
 fn k_seq() -> i64 { return 31; }
 
@@ -87,7 +120,11 @@ struct Par {
     fn_param_jumlah: Vec<i64>,
     fn_ret: Vec<i64>,
     fn_badan: Vec<i64>,
-    param_nama: Vec<String>
+    param_nama: Vec<String>,
+    st_nama: Vec<String>,
+    st_field_awal: Vec<i64>,
+    st_field_jumlah: Vec<i64>,
+    field_nama: Vec<String>
 }
 
 struct HasilPernyataan {
@@ -527,6 +564,18 @@ fn harap_ident(p: &mut Par, apa: String) -> String {
 
 // Urai tipe dan kembalikan teksnya; validasi subset di pemanggil.
 fn urai_tipe(p: &mut Par) -> String {
+    if cocok(p, "[".clone()) {
+        let dalam: String = urai_tipe(p);
+        harap(p, ";".clone());
+        if tok_jenis(p) != 2 {
+            gagal_baris(tok_baris(p),
+                "ukuran array tetap harus literal integer");
+        }
+        let ukuran: i64 = p.tok_nilai[p.pos];
+        maju(p);
+        harap(p, "]".clone());
+        return "[" + dalam.clone() + ";" + to_string(ukuran) + "]";
+    }
     let mut hasil: String = "";
     if cocok(p, "&".clone()) {
         hasil = "&";
@@ -590,6 +639,27 @@ fn cek_tipe_subset(p: &Par, tipe: String, apa: String) {
     }
 }
 
+fn cari_struct(p: &Par, nama: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < ulen(p.st_nama.len()) {
+        if p.st_nama[i] == nama {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Indeks array subset harus literal integer non-negatif.
+fn indeks_literal(p: &Par, node_index: i64) -> i64 {
+    let expr: i64 = p.node_a[node_index];
+    if p.node_jenis[expr] != k_int() {
+        gagal("indeks array target subset harus literal integer, "
+            + "indeks dinamis belum didukung");
+    }
+    return p.node_a[expr];
+}
+
 // Deklarasi maju rekursi parser lewat urutan definisi tidak bisa;
 // DZECK mengizinkan panggilan fungsi yang didefinisikan sesudahnya,
 // jadi fungsi-fungsi parse di bawah saling memanggil bebas.
@@ -603,23 +673,33 @@ fn urai_expr(p: &mut Par, boleh_tugas: bool) -> i64 {
             gagal_baris(tok_baris(p),
                 "penugasan hanya sebagai pernyataan di target subset");
         }
-        if p.node_jenis[kiri] != k_var() {
+        let jenis_kiri: i64 = p.node_jenis[kiri];
+        if jenis_kiri != k_var() && jenis_kiri != k_field()
+                && jenis_kiri != k_index() {
             gagal_baris(tok_baris(p),
-                "tujuan penugasan harus variabel sederhana");
+                "tujuan penugasan harus variabel, field struct, atau "
+                + "elemen array sederhana");
         }
+        // k_assign: teks = nama variabel/"t.f"/nama array;
+        // node_b = indeks literal array, atau -1.
         let nama: String = p.node_teks[kiri].clone();
+        let mut indeks: i64 = 0 - 1;
+        if jenis_kiri == k_index() {
+            indeks = indeks_literal(p, kiri);
+        }
         maju(p);
         let nilai: i64 = urai_atau(p);
         if t == "=" {
-            return buat_node(p, k_assign(), nilai, 0 - 1, 0 - 1, 0 - 1,
-                nama);
+            return buat_node(p, k_assign(), nilai, indeks, 0 - 1,
+                0 - 1, nama);
         }
-        let var_node: i64 = buat_node(p, k_var(), 0 - 1, 0 - 1, 0 - 1,
-            0 - 1, nama.clone());
+        let var_node: i64 = buat_node(p, jenis_kiri, p.node_a[kiri],
+            0 - 1, 0 - 1, 0 - 1, nama.clone());
         let tcs: Vec<char> = chars(t.clone());
         let bin: i64 = buat_node(p, k_bin(), var_node, nilai, 0 - 1,
             0 - 1, to_string(tcs[0]));
-        return buat_node(p, k_assign(), bin, 0 - 1, 0 - 1, 0 - 1, nama);
+        return buat_node(p, k_assign(), bin, indeks, 0 - 1, 0 - 1,
+            nama);
     }
     return kiri;
 }
@@ -740,11 +820,39 @@ fn urai_panggil(p: &mut Par) -> i64 {
             node = buat_node(p, k_call(), kepala, 0 - 1, 0 - 1, 0 - 1,
                 nama);
         } else if tok(p) == "." {
-            gagal_baris(tok_baris(p),
-                "akses anggota/metode '.' belum didukung target subset");
+            if p.node_jenis[node] != k_var() {
+                gagal_baris(tok_baris(p),
+                    "akses field target subset hanya dari variabel "
+                    + "struct/array lokal");
+            }
+            let dasar: String = p.node_teks[node].clone();
+            maju(p);
+            let anggota: String = harap_ident(p, "field".clone());
+            if anggota == "len" && tok(p) == "(" {
+                maju(p);
+                harap(p, ")".clone());
+                node = buat_node(p, k_len(), 0 - 1, 0 - 1, 0 - 1,
+                    0 - 1, dasar);
+            } else if tok(p) == "(" {
+                gagal_baris(tok_baris(p), "metode '." + anggota.clone()
+                    + "()' belum didukung target subset (hanya "
+                    + "a.len() array tetap)");
+            } else {
+                node = buat_node(p, k_field(), 0 - 1, 0 - 1, 0 - 1,
+                    0 - 1, dasar + "." + anggota);
+            }
         } else if tok(p) == "[" {
-            gagal_baris(tok_baris(p),
-                "indeks [] belum didukung target subset");
+            if p.node_jenis[node] != k_var() {
+                gagal_baris(tok_baris(p),
+                    "indeks target subset hanya dari variabel array "
+                    + "lokal");
+            }
+            let dasar: String = p.node_teks[node].clone();
+            maju(p);
+            let indeks: i64 = urai_expr(p, false);
+            harap(p, "]".clone());
+            node = buat_node(p, k_index(), indeks, 0 - 1, 0 - 1,
+                0 - 1, dasar);
         } else if tok(p) == "::" {
             gagal_baris(tok_baris(p),
                 "jalur modul '::' belum didukung target subset");
@@ -804,14 +912,79 @@ fn urai_primer(p: &mut Par) -> i64 {
         return dalam;
     }
     if t == "[" {
-        gagal_baris(tok_baris(p),
-            "list/array belum didukung target subset");
+        maju(p);
+        if tok(p) == "]" {
+            gagal_baris(tok_baris(p),
+                "array tetap kosong belum didukung target subset");
+        }
+        let mut kepala: i64 = 0 - 1;
+        let mut ekor: i64 = 0 - 1;
+        let mut jumlah: i64 = 0;
+        while true {
+            let elemen: i64 = urai_expr(p, false);
+            let arg_node: i64 = buat_node(p, k_arg(), elemen, 0 - 1,
+                0 - 1, 0 - 1, "".clone());
+            if kepala < 0 {
+                kepala = arg_node;
+            } else {
+                p.node_b[ekor] = arg_node;
+            }
+            ekor = arg_node;
+            jumlah = jumlah + 1;
+            if jumlah > 64 {
+                gagal_baris(tok_baris(p),
+                    "array tetap target subset maks 64 elemen");
+            }
+            if !cocok(p, ",".clone()) {
+                break;
+            }
+            if tok(p) == "]" {
+                break;
+            }
+        }
+        harap(p, "]".clone());
+        return buat_node(p, k_arraylit(), kepala, jumlah, 0 - 1,
+            0 - 1, "".clone());
     }
     if t == "|" {
         gagal_baris(tok_baris(p),
             "closure belum didukung target subset");
     }
     if jenis == 1 && !kata_kunci(t.clone()) {
+        // Literal struct: Nama { field: expr, ... } — dikenali
+        // dari pola ident '{' ident ':' agar tidak tertukar
+        // dengan blok sesudah kondisi if/while.
+        if p.pos + 3 < ulen(p.tok_teks.len())
+                && p.tok_teks[p.pos + 1] == "{"
+                && p.tok_jenis[p.pos + 2] == 1
+                && p.tok_teks[p.pos + 3] == ":" {
+            maju(p);
+            harap(p, "{".clone());
+            let mut kepala: i64 = 0 - 1;
+            let mut ekor: i64 = 0 - 1;
+            while true {
+                let field: String = harap_ident(p, "field".clone());
+                harap(p, ":".clone());
+                let nilai: i64 = urai_expr(p, false);
+                let arg_node: i64 = buat_node(p, k_arg(), nilai,
+                    0 - 1, 0 - 1, 0 - 1, field);
+                if kepala < 0 {
+                    kepala = arg_node;
+                } else {
+                    p.node_b[ekor] = arg_node;
+                }
+                ekor = arg_node;
+                if !cocok(p, ",".clone()) {
+                    break;
+                }
+                if tok(p) == "}" {
+                    break;
+                }
+            }
+            harap(p, "}".clone());
+            return buat_node(p, k_structlit(), kepala, 0 - 1, 0 - 1,
+                0 - 1, t.clone());
+        }
         maju(p);
         return buat_node(p, k_var(), 0 - 1, 0 - 1, 0 - 1, 0 - 1,
             t.clone());
@@ -871,13 +1044,45 @@ fn urai_pernyataan(p: &mut Par) -> HasilPernyataan {
         maju(p);
         cocok(p, "mut".clone());
         let nama: String = harap_ident(p, "variabel".clone());
+        let mut anotasi: String = "";
         if cocok(p, ":".clone()) {
-            let tipe: String = urai_tipe(p);
-            cek_tipe_subset(p, tipe, "variabel".clone());
+            anotasi = urai_tipe(p);
+            if !tipe_i64_subset(anotasi.clone())
+                    && cari_struct(p, anotasi.clone()) < 0
+                    && !anotasi.starts_with("[") {
+                cek_tipe_subset(p, anotasi.clone(),
+                    "variabel".clone());
+            }
         }
         let mut init: i64 = 0 - 1;
         if cocok(p, "=".clone()) {
             init = urai_expr(p, false);
+        }
+        if anotasi != "" && init >= 0 {
+            let jenis_init: i64 = p.node_jenis[init];
+            if cari_struct(p, anotasi.clone()) >= 0
+                    && (jenis_init != k_structlit()
+                        || p.node_teks[init] != anotasi) {
+                gagal_baris(tok_baris(p), "init variabel '" + nama
+                    + "' harus literal struct " + anotasi.clone());
+            }
+            if anotasi.starts_with("[")
+                    && jenis_init != k_arraylit() {
+                gagal_baris(tok_baris(p), "init variabel '" + nama
+                    + "' harus literal array tetap");
+            }
+            if tipe_i64_subset(anotasi.clone())
+                    && (jenis_init == k_structlit()
+                        || jenis_init == k_arraylit()) {
+                gagal_baris(tok_baris(p),
+                    "literal struct/array tidak cocok dengan tipe "
+                    + "integer variabel '" + nama + "'");
+            }
+        }
+        if anotasi != "" && init < 0
+                && !tipe_i64_subset(anotasi.clone()) {
+            gagal_baris(tok_baris(p), "variabel struct/array '"
+                + nama + "' wajib init literal di target subset");
         }
         harap(p, ";".clone());
         let node: i64 = buat_node(p, k_let(), init, 0 - 1, 0 - 1, 0 - 1,
@@ -990,17 +1195,76 @@ fn urai_pernyataan(p: &mut Par) -> HasilPernyataan {
     return HasilPernyataan { node: 0 - 1, ekor: 0 };
 }
 
+fn urai_struct(p: &mut Par) {
+    harap(p, "struct".clone());
+    let nama: String = harap_ident(p, "struct".clone());
+    if cari_struct(p, nama.clone()) >= 0 {
+        gagal_baris(tok_baris(p), "struct ganda: '" + nama.clone()
+            + "'");
+    }
+    if tok(p) == "<" {
+        gagal_baris(tok_baris(p),
+            "struct generik belum didukung target subset");
+    }
+    harap(p, "{".clone());
+    let awal: i64 = ulen(p.field_nama.len());
+    let mut jumlah: i64 = 0;
+    while tok(p) != "}" {
+        cocok(p, "pub".clone());
+        let field: String = harap_ident(p, "field".clone());
+        let mut k: i64 = awal;
+        while k < ulen(p.field_nama.len()) {
+            if p.field_nama[k] == field {
+                gagal_baris(tok_baris(p),
+                    "field ganda: '" + field.clone() + "'");
+            }
+            k = k + 1;
+        }
+        harap(p, ":".clone());
+        let tipe: String = urai_tipe(p);
+        if !tipe_i64_subset(tipe.clone()) {
+            gagal_baris(tok_baris(p), "field '" + field.clone()
+                + "' bertipe '" + tipe.clone()
+                + "' belum didukung target subset (hanya integer "
+                + "sebagai i64)");
+        }
+        p.field_nama.push(field);
+        jumlah = jumlah + 1;
+        if jumlah > 16 {
+            gagal_baris(tok_baris(p),
+                "struct target subset maks 16 field");
+        }
+        if !cocok(p, ",".clone()) {
+            break;
+        }
+    }
+    harap(p, "}".clone());
+    if jumlah == 0 {
+        gagal_baris(tok_baris(p),
+            "struct kosong belum didukung target subset");
+    }
+    p.st_nama.push(nama);
+    p.st_field_awal.push(awal);
+    p.st_field_jumlah.push(jumlah);
+}
+
 fn urai_program(p: &mut Par) {
     while tok_jenis(p) != 0 {
         if cocok(p, "pub".clone()) {
-            if tok(p) != "fn" {
+            if tok(p) != "fn" && tok(p) != "struct" {
                 gagal_baris(tok_baris(p),
-                    "hanya 'pub fn' yang didukung target subset");
+                    "hanya 'pub fn'/'pub struct' yang didukung target "
+                    + "subset");
             }
+        }
+        if tok(p) == "struct" {
+            urai_struct(p);
+            continue;
         }
         if tok(p) != "fn" {
             gagal_baris(tok_baris(p), "item tingkat atas '" + tok(p)
-                + "' belum didukung target subset; hanya fn");
+                + "' belum didukung target subset; hanya fn dan "
+                + "struct sederhana");
         }
         maju(p);
         let nama: String = harap_ident(p, "fungsi".clone());
@@ -1094,7 +1358,8 @@ fn kumpulkan_string(p: &Par, node: i64, keluar: &mut Vec<String>) {
             || jenis == k_return() || jenis == k_while()
             || jenis == k_loop() || jenis == k_for()
             || jenis == k_exprstmt() || jenis == k_arg()
-            || jenis == k_seq() {
+            || jenis == k_seq() || jenis == k_index()
+            || jenis == k_structlit() || jenis == k_arraylit() {
         kumpulkan_string(p, p.node_a[node], keluar);
     }
     if jenis == k_bin() || jenis == k_if() || jenis == k_block()
@@ -1110,7 +1375,29 @@ fn kumpulkan_string(p: &Par, node: i64, keluar: &mut Vec<String>) {
     }
 }
 
-// Jumlah slot lokal tambahan: tiap let/for 1, tiap for +1 batas.
+// Slot yang dipakai satu let: 1 untuk i64, jumlah field/elemen
+// untuk literal struct/array tetap.
+fn ukuran_let(p: &Par, node_let: i64) -> i64 {
+    let init: i64 = p.node_a[node_let];
+    if init < 0 {
+        return 1;
+    }
+    if p.node_jenis[init] == k_arraylit() {
+        return p.node_b[init];
+    }
+    if p.node_jenis[init] == k_structlit() {
+        let idx: i64 = cari_struct(p, p.node_teks[init].clone());
+        if idx < 0 {
+            gagal("struct '" + p.node_teks[init].clone()
+                + "' tidak dikenal di target subset");
+        }
+        return p.st_field_jumlah[idx];
+    }
+    return 1;
+}
+
+// Jumlah slot lokal tambahan: tiap let sesuai ukuran_let,
+// tiap for 1 + 1 batas.
 fn hitung_slot(p: &Par, node: i64) -> i64 {
     if node < 0 {
         return 0;
@@ -1118,7 +1405,7 @@ fn hitung_slot(p: &Par, node: i64) -> i64 {
     let jenis: i64 = p.node_jenis[node];
     let mut total: i64 = 0;
     if jenis == k_let() {
-        total = total + 1;
+        total = total + ukuran_let(p, node);
     }
     if jenis == k_for() {
         total = total + 2;
@@ -1129,7 +1416,8 @@ fn hitung_slot(p: &Par, node: i64) -> i64 {
             || jenis == k_return() || jenis == k_while()
             || jenis == k_loop() || jenis == k_for()
             || jenis == k_exprstmt() || jenis == k_arg()
-            || jenis == k_seq() {
+            || jenis == k_seq() || jenis == k_index()
+            || jenis == k_structlit() || jenis == k_arraylit() {
         total = total + hitung_slot(p, p.node_a[node]);
     }
     if jenis == k_bin() || jenis == k_if() || jenis == k_block()
@@ -1184,7 +1472,14 @@ struct Gen {
     tumpukan: i64,
     epilog: String,
     ret: i64,
-    strings: Vec<String>
+    strings: Vec<String>,
+    code: Vec<i64>,
+    lab_nama: Vec<String>,
+    lab_pos: Vec<i64>,
+    fix_pos: Vec<i64>,
+    fix_jenis: Vec<i64>,
+    fix_base: Vec<i64>,
+    fix_nama: Vec<String>
 }
 
 fn ins(g: &mut Gen, s: String) {
@@ -1227,6 +1522,31 @@ fn cari_slot(g: &Gen, nama: String) -> i64 {
     gagal("variabel '" + nama.clone()
         + "' tidak dikenal di target subset");
     return 0 - 1;
+}
+
+// Tipe scope terdekat untuk nama ("i64"/"bool"/"char"/
+// "struct:Nama"/"array:N"), atau "" bila tidak ada.
+fn tipe_scope(g: &Gen, nama: String) -> String {
+    let mut i: i64 = ulen(g.scope_nama.len()) - 1;
+    while i >= 0 {
+        if g.scope_nama[i] == nama {
+            return g.scope_tipe[i].clone();
+        }
+        i = i - 1;
+    }
+    return "".clone();
+}
+
+// Angka desimal sesudah posisi awal, mis. "array:12" dari 6.
+fn angka_setelah(s: String, awal: i64) -> i64 {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: i64 = 0;
+    let mut i: i64 = awal;
+    while i < ulen(cs.len()) {
+        hasil = hasil * 10 + parse_i64(to_string(cs[i])).unwrap_or(0);
+        i = i + 1;
+    }
+    return hasil;
 }
 
 fn indeks_string(g: &Gen, s: String) -> i64 {
@@ -1299,6 +1619,10 @@ fn wasm_local(g: &mut Gen, op: i64, slot: i64) {
 fn gen_nol(g: &mut Gen) {
     if g.mode == 0 {
         wasm_konst(g, 0);
+    } else if g.mode == 6 {
+        arm_mov_imm(g, 0, 0);
+    } else if g.mode >= 4 {
+        nbs(g, [0x31, 0xc0]);
     } else if g.mode == 1 {
         ins(g, "mov x0, #0".clone());
     } else {
@@ -1315,8 +1639,13 @@ fn gen_buang(g: &mut Gen) {
 fn gen_muat(g: &mut Gen, slot: i64) {
     if g.mode == 0 {
         wasm_local(g, 32, slot);
+    } else if g.mode == 6 {
+        arm_ldr_sp(g, 0, 16 + slot * 8);
+    } else if g.mode >= 4 {
+        nbs(g, [0x48, 0x8b, 0x85]);
+        nu32_code(g, 0 - (slot + 1) * 8);
     } else if g.mode == 1 {
-        ins(g, "ldr x0, [sp, #" + to_string(16 + slot * 8) + "]");
+        ins(g, "ldr x0, [x29, #" + to_string(16 + slot * 8) + "]");
     } else {
         ins(g, "mov rax, [rbp-" + to_string((slot + 1) * 8) + "]");
     }
@@ -1326,8 +1655,12 @@ fn gen_muat(g: &mut Gen, slot: i64) {
 fn gen_simpan_tee(g: &mut Gen, slot: i64) {
     if g.mode == 0 {
         wasm_local(g, 34, slot);
+    } else if g.mode == 6 {
+        arm_str_sp(g, 0, 16 + slot * 8);
+    } else if g.mode >= 4 {
+        x86_simpan_reg_slot(g, 0, slot);
     } else if g.mode == 1 {
-        ins(g, "str x0, [sp, #" + to_string(16 + slot * 8) + "]");
+        ins(g, "str x0, [x29, #" + to_string(16 + slot * 8) + "]");
     } else {
         ins(g, "mov [rbp-" + to_string((slot + 1) * 8) + "], rax");
     }
@@ -1473,6 +1806,10 @@ fn gen_print(p: &Par, g: &mut Gen, node: i64, nama: String,
             + "angka");
     }
     let newline: bool = nama == "println";
+    if g.mode >= 4 {
+        gen_print_native(p, g, arg, newline);
+        return;
+    }
     if p.node_jenis[arg] == k_str() {
         let s: String = p.node_teks[arg].clone();
         let idx: i64 = indeks_string(g, s.clone());
@@ -1567,6 +1904,10 @@ fn gen_panggil(p: &Par, g: &mut Gen, node: i64,
         gagal("fungsi void '" + nama.clone()
             + "' dipakai sebagai nilai di target subset");
     }
+    if g.mode >= 4 {
+        gen_panggil_native(p, g, nama.clone(), &argumen);
+        return;
+    }
     if g.mode == 0 {
         let mut i: i64 = 0;
         while i < ulen(argumen.len()) {
@@ -1594,17 +1935,22 @@ fn gen_panggil(p: &Par, g: &mut Gen, node: i64,
     }
 }
 
+fn gen_konst(g: &mut Gen, nilai: i64) {
+    if g.mode == 0 {
+        wasm_konst(g, nilai);
+    } else if g.mode == 1 {
+        ins(g, "ldr x0, =" + to_string(nilai));
+    } else if g.mode >= 4 {
+        gen_konst_native(g, nilai);
+    } else {
+        ins(g, "movabs rax, " + to_string(nilai));
+    }
+}
+
 fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
     let jenis: i64 = p.node_jenis[node];
     if jenis == k_int() || jenis == k_bool() || jenis == k_char() {
-        let nilai: i64 = p.node_a[node];
-        if g.mode == 0 {
-            wasm_konst(g, nilai);
-        } else if g.mode == 1 {
-            ins(g, "ldr x0, =" + to_string(nilai));
-        } else {
-            ins(g, "movabs rax, " + to_string(nilai));
-        }
+        gen_konst(g, p.node_a[node]);
         return;
     }
     if jenis == k_str() {
@@ -1612,13 +1958,91 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
             + "argumen print/println");
     }
     if jenis == k_var() {
+        let tipe: String = tipe_scope(g, p.node_teks[node].clone());
+        if tipe.starts_with("struct:") || tipe.starts_with("array:") {
+            gagal("'" + p.node_teks[node].clone()
+                + "' adalah struct/array lokal; target subset hanya "
+                + "memakai field/elemennya, bukan nilai utuh");
+        }
         let slot: i64 = cari_slot(g, p.node_teks[node].clone());
         gen_muat(g, slot);
         return;
     }
+    if jenis == k_field() {
+        // teks "t.f": pastikan t terdekat memang struct.
+        let penuh: String = p.node_teks[node].clone();
+        let cs: Vec<char> = chars(penuh.clone());
+        let mut dasar: String = "";
+        let mut i: usize = 0;
+        while i < cs.len() && cs[i] != '.' {
+            dasar.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+        let tipe: String = tipe_scope(g, dasar.clone());
+        if !tipe.starts_with("struct:") {
+            gagal("'" + dasar.clone()
+                + "' bukan variabel struct lokal di target subset");
+        }
+        let slot: i64 = cari_slot(g, penuh.clone());
+        gen_muat(g, slot);
+        return;
+    }
+    if jenis == k_index() || jenis == k_len() {
+        let dasar: String = p.node_teks[node].clone();
+        let tipe: String = tipe_scope(g, dasar.clone());
+        if !tipe.starts_with("array:") {
+            gagal("'" + dasar.clone()
+                + "' bukan variabel array tetap lokal di target "
+                + "subset");
+        }
+        let ukuran: i64 = angka_setelah(tipe.clone(), 6);
+        if jenis == k_len() {
+            gen_konst(g, ukuran);
+            return;
+        }
+        let indeks: i64 = indeks_literal(p, node);
+        if indeks < 0 || indeks >= ukuran {
+            gagal("indeks array " + to_string(indeks)
+                + " di luar batas 0.." + to_string(ukuran)
+                + " di target subset");
+        }
+        let slot: i64 = cari_slot(g, dasar.clone()) + indeks;
+        gen_muat(g, slot);
+        return;
+    }
+    if jenis == k_structlit() || jenis == k_arraylit() {
+        gagal("literal struct/array target subset hanya sebagai "
+            + "init let lokal");
+    }
     if jenis == k_assign() {
+        let nama: String = p.node_teks[node].clone();
+        let indeks: i64 = p.node_b[node];
+        let mut slot: i64 = 0;
+        if indeks >= 0 {
+            let tipe: String = tipe_scope(g, nama.clone());
+            if !tipe.starts_with("array:") {
+                gagal("'" + nama.clone()
+                    + "' bukan variabel array tetap lokal di target "
+                    + "subset");
+            }
+            let ukuran: i64 = angka_setelah(tipe.clone(), 6);
+            if indeks >= ukuran {
+                gagal("indeks array " + to_string(indeks)
+                    + " di luar batas 0.." + to_string(ukuran)
+                    + " di target subset");
+            }
+            slot = cari_slot(g, nama.clone()) + indeks;
+        } else {
+            let tipe: String = tipe_scope(g, nama.clone());
+            if tipe.starts_with("struct:")
+                    || tipe.starts_with("array:") {
+                gagal("penugasan utuh struct/array '" + nama.clone()
+                    + "' belum didukung target subset; tugaskan "
+                    + "field/elemennya");
+            }
+            slot = cari_slot(g, nama.clone());
+        }
         gen_expr(p, g, p.node_a[node]);
-        let slot: i64 = cari_slot(g, p.node_teks[node].clone());
         gen_simpan_tee(g, slot);
         return;
     }
@@ -1635,6 +2059,10 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
             return;
         }
         gen_expr(p, g, p.node_a[node]);
+        if g.mode >= 4 {
+            gen_un_native(g, op.clone());
+            return;
+        }
         if op == "-" {
             if g.mode == 1 {
                 ins(g, "neg x0, x0".clone());
@@ -1660,6 +2088,10 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
         let op: String = p.node_teks[node].clone();
         if op == "&&" || op == "||" {
             gen_hubungsingkat(p, g, node, op.clone());
+            return;
+        }
+        if g.mode >= 4 {
+            gen_bin_native(p, g, node, op.clone());
             return;
         }
         gen_expr(p, g, p.node_a[node]);
@@ -1766,6 +2198,10 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
 }
 
 fn gen_hubungsingkat(p: &Par, g: &mut Gen, node: i64, op: String) {
+    if g.mode >= 4 {
+        gen_hubungsingkat_native(p, g, node, op.clone());
+        return;
+    }
     if g.mode == 0 {
         gen_expr(p, g, p.node_a[node]);
         wb(g, 167);
@@ -1835,6 +2271,10 @@ fn gen_hubungsingkat(p: &Par, g: &mut Gen, node: i64, op: String) {
 }
 
 fn gen_if(p: &Par, g: &mut Gen, node: i64, nilai: bool) {
+    if g.mode >= 4 {
+        gen_if_native(p, g, node, nilai);
+        return;
+    }
     if g.mode == 0 {
         gen_expr(p, g, p.node_a[node]);
         wb(g, 167);
@@ -1950,9 +2390,103 @@ fn wasm_kedalaman_continue(g: &Gen) -> i64 {
     return 0;
 }
 
+// let struct/array tetap: alokasi N slot berurutan, evaluasi
+// tiap field/elemen dalam urutan tertulis, daftarkan scope
+// penanda "struct:Nama"/"array:N" + entri "t.f" per field.
+fn gen_let_majemuk(p: &Par, g: &mut Gen, node: i64) {
+    let init: i64 = p.node_a[node];
+    let nama: String = p.node_teks[node].clone();
+    let dasar_slot: i64 = g.next_slot;
+    if p.node_jenis[init] == k_arraylit() {
+        let jumlah: i64 = p.node_b[init];
+        g.next_slot = g.next_slot + jumlah;
+        let mut kini: i64 = p.node_a[init];
+        let mut i: i64 = 0;
+        while kini >= 0 {
+            gen_expr(p, g, p.node_a[kini]);
+            gen_simpan_tee(g, dasar_slot + i);
+            gen_buang(g);
+            kini = p.node_b[kini];
+            i = i + 1;
+        }
+        g.scope_nama.push(nama.clone());
+        g.scope_slot.push(dasar_slot);
+        g.scope_tipe.push("array:" + to_string(jumlah));
+        return;
+    }
+    let nama_struct: String = p.node_teks[init].clone();
+    let idx: i64 = cari_struct(p, nama_struct.clone());
+    if idx < 0 {
+        gagal("struct '" + nama_struct.clone()
+            + "' tidak dikenal di target subset");
+    }
+    let jumlah: i64 = p.st_field_jumlah[idx];
+    let awal: i64 = p.st_field_awal[idx];
+    g.next_slot = g.next_slot + jumlah;
+    let mut terlihat: Vec<i64> = Vec::new();
+    let mut k: i64 = 0;
+    while k < jumlah {
+        terlihat.push(0);
+        k = k + 1;
+    }
+    let mut kini: i64 = p.node_a[init];
+    while kini >= 0 {
+        let field: String = p.node_teks[kini].clone();
+        let mut posisi: i64 = 0 - 1;
+        let mut j: i64 = 0;
+        while j < jumlah {
+            if p.field_nama[awal + j] == field {
+                posisi = j;
+            }
+            j = j + 1;
+        }
+        if posisi < 0 {
+            gagal("struct " + nama_struct.clone()
+                + " tidak punya field '" + field.clone()
+                + "' di target subset");
+        }
+        if terlihat[posisi] == 1 {
+            gagal("field '" + field.clone()
+                + "' diisi dua kali di literal struct "
+                + nama_struct.clone());
+        }
+        terlihat[posisi] = 1;
+        gen_expr(p, g, p.node_a[kini]);
+        gen_simpan_tee(g, dasar_slot + posisi);
+        gen_buang(g);
+        kini = p.node_b[kini];
+    }
+    k = 0;
+    while k < jumlah {
+        if terlihat[k] == 0 {
+            gagal("literal struct " + nama_struct.clone()
+                + " kurang field '"
+                + p.field_nama[awal + k].clone() + "'");
+        }
+        k = k + 1;
+    }
+    g.scope_nama.push(nama.clone());
+    g.scope_slot.push(dasar_slot);
+    g.scope_tipe.push("struct:" + nama_struct.clone());
+    k = 0;
+    while k < jumlah {
+        g.scope_nama.push(nama.clone() + "."
+            + p.field_nama[awal + k].clone());
+        g.scope_slot.push(dasar_slot + k);
+        g.scope_tipe.push("i64".clone());
+        k = k + 1;
+    }
+}
+
 fn gen_pernyataan(p: &Par, g: &mut Gen, node: i64) {
     let jenis: i64 = p.node_jenis[node];
     if jenis == k_let() {
+        if p.node_a[node] >= 0
+                && (p.node_jenis[p.node_a[node]] == k_structlit()
+                    || p.node_jenis[p.node_a[node]] == k_arraylit()) {
+            gen_let_majemuk(p, g, node);
+            return;
+        }
         if p.node_a[node] >= 0 {
             gen_expr(p, g, p.node_a[node]);
         } else {
@@ -1990,6 +2524,8 @@ fn gen_pernyataan(p: &Par, g: &mut Gen, node: i64) {
         }
         if g.mode == 0 {
             wb(g, 15);
+        } else if g.mode >= 4 {
+            gen_lompat_native(g, g.epilog.clone());
         } else if g.mode == 1 {
             ins(g, "b " + g.epilog.clone());
         } else {
@@ -2018,12 +2554,20 @@ fn gen_pernyataan(p: &Par, g: &mut Gen, node: i64) {
             } else {
                 g.loop_cont[ulen(g.loop_cont.len()) - 1].clone()
             };
-            ins(g, if g.mode == 1 { "b " } else { "jmp " }
-                + tujuan.clone());
+            if g.mode >= 4 {
+                gen_lompat_native(g, tujuan.clone());
+            } else {
+                ins(g, if g.mode == 1 { "b " } else { "jmp " }
+                    + tujuan.clone());
+            }
         }
         return;
     }
     if jenis == k_while() || jenis == k_loop() {
+        if g.mode >= 4 {
+            gen_while_native(p, g, node, jenis);
+            return;
+        }
         if g.mode == 0 {
             wb(g, 2);
             wb(g, 64);
@@ -2090,7 +2634,9 @@ fn gen_pernyataan(p: &Par, g: &mut Gen, node: i64) {
         g.scope_slot.push(slot_var);
         g.scope_tipe.push("i64".clone());
         let inklusif: bool = p.node_c[node] == 1;
-        if g.mode == 0 {
+        if g.mode >= 4 {
+            gen_for_native(p, g, node, slot_var, slot_akhir);
+        } else if g.mode == 0 {
             wb(g, 2);
             wb(g, 64);
             wb(g, 3);
@@ -2125,9 +2671,9 @@ fn gen_pernyataan(p: &Par, g: &mut Gen, node: i64) {
             let lend: String = label_baru(g, "endfor".clone());
             g.out.push_str(lloop.clone() + ":\n");
             if g.mode == 1 {
-                ins(g, "ldr x0, [sp, #"
+                ins(g, "ldr x0, [x29, #"
                     + to_string(16 + slot_var * 8) + "]");
-                ins(g, "ldr x1, [sp, #"
+                ins(g, "ldr x1, [x29, #"
                     + to_string(16 + slot_akhir * 8) + "]");
                 ins(g, "cmp x0, x1".clone());
                 ins(g, if inklusif { "b.gt " } else { "b.ge " }
@@ -2147,10 +2693,10 @@ fn gen_pernyataan(p: &Par, g: &mut Gen, node: i64) {
             g.loop_cont.pop();
             g.out.push_str(lcont.clone() + ":\n");
             if g.mode == 1 {
-                ins(g, "ldr x0, [sp, #"
+                ins(g, "ldr x0, [x29, #"
                     + to_string(16 + slot_var * 8) + "]");
                 ins(g, "add x0, x0, #1".clone());
-                ins(g, "str x0, [sp, #"
+                ins(g, "str x0, [x29, #"
                     + to_string(16 + slot_var * 8) + "]");
                 ins(g, "b " + lloop.clone());
             } else {
@@ -2249,9 +2795,10 @@ fn emisi_asm(p: &Par, g: &mut Gen) -> String {
             let frame: i64 = ((16 + total * 8 + 15) / 16) * 16;
             ins(g, "stp x29, x30, [sp, #-16]!".clone());
             ins(g, "sub sp, sp, #" + to_string(frame));
+            ins(g, "mov x29, sp".clone());
             let mut i: i64 = 0;
             while i < p.fn_param_jumlah[idx] {
-                ins(g, "str x" + to_string(i) + ", [sp, #"
+                ins(g, "str x" + to_string(i) + ", [x29, #"
                     + to_string(16 + i * 8) + "]");
                 i = i + 1;
             }
@@ -2260,7 +2807,7 @@ fn emisi_asm(p: &Par, g: &mut Gen) -> String {
                 ins(g, "mov x0, #0".clone());
             }
             g.out.push_str(g.epilog.clone() + ":\n");
-            ins(g, "add sp, sp, #" + to_string(frame));
+            ins(g, "add sp, x29, #" + to_string(frame));
             ins(g, "ldp x29, x30, [sp], #16".clone());
             ins(g, "ret".clone());
         } else {
@@ -2321,6 +2868,1423 @@ fn emisi_asm(p: &Par, g: &mut Gen) -> String {
         g.out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     }
     return g.out.clone();
+}
+
+// ---------- encoder native (mode 4/5 x86-64, 6 AArch64) ----------
+// Kode mesin ditulis langsung ke g.code; label + fixup dicatat
+// lalu diselesaikan penulis format sesudah tata letak berkas
+// diketahui. Jenis fixup: 1 = rel32 x86 (call/jmp/lea/call
+// [rip+..]), 3 = b/bl AArch64 imm26, 4 = b.cond imm19,
+// 5 = adr AArch64 imm21.
+
+fn nb(g: &mut Gen, b: i64) {
+    g.code.push(((b % 256) + 256) % 256);
+}
+
+fn nbs(g: &mut Gen, bs: Vec<i64>) {
+    let mut i: usize = 0;
+    while i < bs.len() {
+        nb(g, bs[i]);
+        i = i + 1;
+    }
+}
+
+fn nu32_code(g: &mut Gen, v: i64) {
+    let mut sisa: i64 = ((v % 4294967296) + 4294967296) % 4294967296;
+    let mut i: i64 = 0;
+    while i < 4 {
+        nb(g, sisa % 256);
+        sisa = sisa / 256;
+        i = i + 1;
+    }
+}
+
+fn nlabel(g: &mut Gen, nama: String) {
+    g.lab_nama.push(nama);
+    g.lab_pos.push(ulen(g.code.len()));
+}
+
+fn nfix(g: &mut Gen, jenis: i64, base: i64, nama: String) {
+    g.fix_pos.push(ulen(g.code.len()));
+    g.fix_jenis.push(jenis);
+    g.fix_base.push(base);
+    g.fix_nama.push(nama);
+    nb(g, 0);
+    nb(g, 0);
+    nb(g, 0);
+    nb(g, 0);
+}
+
+fn bagi_lantai(v: i64, d: i64) -> i64 {
+    if v >= 0 {
+        return v / d;
+    }
+    return 0 - ((0 - v + d - 1) / d);
+}
+
+// --- x86-64 ---
+
+fn x86_call_label(g: &mut Gen, nama: String) {
+    nb(g, 0xe8);
+    nfix(g, 1, 0, nama);
+}
+
+fn x86_jmp(g: &mut Gen, nama: String) {
+    nb(g, 0xe9);
+    nfix(g, 1, 0, nama);
+}
+
+// cc: byte kedua opcode 0f cc (je 84, jne 85, jl 8c, jge 8d,
+// jle 8e, jg 8f).
+fn x86_jcc(g: &mut Gen, cc: i64, nama: String) {
+    nb(g, 0x0f);
+    nb(g, cc);
+    nfix(g, 1, 0, nama);
+}
+
+fn x86_cc(kondisi: String) -> i64 {
+    if kondisi == "eq" { return 0x84; }
+    if kondisi == "ne" { return 0x85; }
+    if kondisi == "lt" { return 0x8c; }
+    if kondisi == "ge" { return 0x8d; }
+    if kondisi == "le" { return 0x8e; }
+    return 0x8f;
+}
+
+fn x86_cmp_rax_0(g: &mut Gen) {
+    nbs(g, [0x48, 0x83, 0xf8, 0x00]);
+}
+
+fn x86_push_reg(g: &mut Gen, reg: i64) {
+    if reg >= 8 {
+        nb(g, 0x41);
+        nb(g, 0x50 + reg - 8);
+    } else {
+        nb(g, 0x50 + reg);
+    }
+}
+
+fn x86_pop_reg(g: &mut Gen, reg: i64) {
+    if reg >= 8 {
+        nb(g, 0x41);
+        nb(g, 0x58 + reg - 8);
+    } else {
+        nb(g, 0x58 + reg);
+    }
+}
+
+// Register argumen x86: windows rcx rdx r8 r9 (1 2 8 9),
+// macos rdi rsi rdx rcx r8 r9 (7 6 2 1 8 9).
+fn x86_reg_arg(g: &Gen, idx: i64) -> i64 {
+    if g.mode == 4 {
+        let daftar: Vec<i64> = [1, 2, 8, 9];
+        return daftar[idx];
+    }
+    let daftar: Vec<i64> = [7, 6, 2, 1, 8, 9];
+    return daftar[idx];
+}
+
+fn x86_jumlah_reg_arg(g: &Gen) -> i64 {
+    if g.mode == 4 {
+        return 4;
+    }
+    return 6;
+}
+
+// mov [rbp-disp], reg
+fn x86_simpan_reg_slot(g: &mut Gen, reg: i64, slot: i64) {
+    nb(g, 0x48 + if reg >= 8 { 4 } else { 0 });
+    nb(g, 0x89);
+    nb(g, 0x80 + (reg % 8) * 8 + 5);
+    nu32_code(g, 0 - (slot + 1) * 8);
+}
+
+fn x86_sub_rsp(g: &mut Gen, imm: i64) {
+    if imm == 0 {
+        return;
+    }
+    if imm <= 127 {
+        nbs(g, [0x48, 0x83, 0xec, imm]);
+    } else {
+        nbs(g, [0x48, 0x81, 0xec]);
+        nu32_code(g, imm);
+    }
+}
+
+fn x86_add_rsp(g: &mut Gen, imm: i64) {
+    if imm == 0 {
+        return;
+    }
+    if imm <= 127 {
+        nbs(g, [0x48, 0x83, 0xc4, imm]);
+    } else {
+        nbs(g, [0x48, 0x81, 0xc4]);
+        nu32_code(g, imm);
+    }
+}
+
+// --- AArch64 ---
+
+fn arm_kata(g: &mut Gen, kata: i64) {
+    nu32_code(g, kata);
+}
+
+fn arm_cond(kondisi: String) -> i64 {
+    if kondisi == "eq" { return 0; }
+    if kondisi == "ne" { return 1; }
+    if kondisi == "ge" { return 10; }
+    if kondisi == "lt" { return 11; }
+    if kondisi == "gt" { return 12; }
+    return 13;
+}
+
+fn arm_b(g: &mut Gen, nama: String) {
+    nfix(g, 3, 0x14000000, nama);
+}
+
+fn arm_bl(g: &mut Gen, nama: String) {
+    nfix(g, 3, 0x94000000, nama);
+}
+
+fn arm_bcond(g: &mut Gen, kondisi: String, nama: String) {
+    nfix(g, 4, 0x54000000 + arm_cond(kondisi), nama);
+}
+
+fn arm_adr(g: &mut Gen, rd: i64, nama: String) {
+    nfix(g, 5, 0x10000000 + rd, nama);
+}
+
+fn arm_mov_imm(g: &mut Gen, rd: i64, imm: i64) {
+    if imm < 0 || imm > 65535 {
+        gagal("nilai langsung AArch64 di luar jangkauan target "
+            + "native: " + to_string(imm));
+    }
+    arm_kata(g, 0xd2800000 + imm * 32 + rd);
+}
+
+fn arm_add_imm(g: &mut Gen, rd: i64, rn: i64, imm: i64) {
+    arm_kata(g, 0x91000000 + imm * 1024 + rn * 32 + rd);
+}
+
+fn arm_sub_imm(g: &mut Gen, rd: i64, rn: i64, imm: i64) {
+    arm_kata(g, 0xd1000000 + imm * 1024 + rn * 32 + rd);
+}
+
+// sub/add sp, sp, #imm dalam potongan <=4080 (kelipatan 16).
+fn arm_sp_imm(g: &mut Gen, tambah: bool, imm: i64) {
+    let mut sisa: i64 = imm;
+    while sisa > 0 {
+        let potong: i64 = if sisa > 4080 { 4080 } else { sisa };
+        if tambah {
+            arm_add_imm(g, 31, 31, potong);
+        } else {
+            arm_sub_imm(g, 31, 31, potong);
+        }
+        sisa = sisa - potong;
+    }
+}
+
+fn arm_str_sp(g: &mut Gen, rt: i64, offset: i64) {
+    if offset < 0 || offset % 8 != 0 || offset / 8 > 4095 {
+        gagal("offset slot AArch64 di luar jangkauan target native");
+    }
+    arm_kata(g, 0xf90003a0 + (offset / 8) * 1024 + rt);
+}
+
+fn arm_ldr_sp(g: &mut Gen, rt: i64, offset: i64) {
+    if offset < 0 || offset % 8 != 0 || offset / 8 > 4095 {
+        gagal("offset slot AArch64 di luar jangkauan target native");
+    }
+    arm_kata(g, 0xf94003a0 + (offset / 8) * 1024 + rt);
+}
+
+fn arm_cmp_x0_0(g: &mut Gen) {
+    arm_kata(g, 0xf100001f);
+}
+
+// --- bersama native ---
+
+fn gen_konst_native(g: &mut Gen, nilai: i64) {
+    if g.mode == 6 {
+        let mut v: i64 = nilai;
+        let mut geser: i64 = 0;
+        while geser < 4 {
+            let potong: i64 = ((v % 65536) + 65536) % 65536;
+            if geser == 0 {
+                arm_kata(g, 0xd2800000 + potong * 32);
+            } else if potong != 0 {
+                arm_kata(g, 0xf2800000 + geser * 2097152
+                    + potong * 32);
+            }
+            v = bagi_lantai(v, 65536);
+            geser = geser + 1;
+        }
+        return;
+    }
+    nbs(g, [0x48, 0xb8]);
+    let mut v: i64 = nilai;
+    let mut i: i64 = 0;
+    while i < 8 {
+        let b: i64 = ((v % 256) + 256) % 256;
+        nb(g, b);
+        v = (v - b) / 256;
+        i = i + 1;
+    }
+}
+
+fn gen_lompat_native(g: &mut Gen, nama: String) {
+    if g.mode == 6 {
+        arm_b(g, nama);
+    } else {
+        x86_jmp(g, nama);
+    }
+}
+
+fn gen_lompat_syarat_native(g: &mut Gen, kondisi: String,
+        nama: String) {
+    if g.mode == 6 {
+        arm_bcond(g, kondisi, nama);
+    } else {
+        x86_jcc(g, x86_cc(kondisi), nama);
+    }
+}
+
+fn gen_cmp_nol_native(g: &mut Gen) {
+    if g.mode == 6 {
+        arm_cmp_x0_0(g);
+    } else {
+        x86_cmp_rax_0(g);
+    }
+}
+
+fn gen_panggil_native(p: &Par, g: &mut Gen, nama: String,
+        argumen: &Vec<i64>) {
+    let n: i64 = ulen(argumen.len());
+    if g.mode == 6 {
+        let mut i: i64 = n - 1;
+        while i >= 0 {
+            gen_expr(p, g, argumen[i]);
+            arm_kata(g, 0xf81f0fe0);
+            i = i - 1;
+        }
+        let mut j: i64 = 0;
+        while j < n {
+            arm_kata(g, 0xf8400000 + 65536 + 1024 + 992 + j);
+            j = j + 1;
+        }
+        arm_bl(g, "fn_" + nama.clone());
+        return;
+    }
+    let reg_count: i64 = x86_jumlah_reg_arg(g);
+    let stack_args: i64 = if n > reg_count { n - reg_count } else { 0 };
+    let simpan_tumpukan: i64 = g.tumpukan;
+    let pad: i64 = (g.tumpukan + stack_args) % 2;
+    if pad == 1 {
+        x86_sub_rsp(g, 8);
+        g.tumpukan = g.tumpukan + 1;
+    }
+    let mut i: i64 = n - 1;
+    while i >= 0 {
+        gen_expr(p, g, argumen[i]);
+        nb(g, 0x50);
+        g.tumpukan = g.tumpukan + 1;
+        i = i - 1;
+    }
+    let mut j: i64 = 0;
+    while j < n && j < reg_count {
+        x86_pop_reg(g, x86_reg_arg(g, j));
+        g.tumpukan = g.tumpukan - 1;
+        j = j + 1;
+    }
+    if g.mode == 4 {
+        x86_sub_rsp(g, 32);
+        g.tumpukan = g.tumpukan + 4;
+    }
+    x86_call_label(g, "fn_" + nama.clone());
+    let bersih: i64 = stack_args + pad
+        + if g.mode == 4 { 4 } else { 0 };
+    x86_add_rsp(g, bersih * 8);
+    g.tumpukan = simpan_tumpukan;
+}
+
+fn gen_print_native(p: &Par, g: &mut Gen, arg: i64,
+        newline: bool) {
+    if p.node_jenis[arg] == k_str() {
+        let s: String = p.node_teks[arg].clone();
+        let idx: i64 = indeks_string(g, s.clone());
+        let panjang: i64 = ulen(chars(s.clone()).len());
+        if g.mode == 6 {
+            arm_adr(g, 1, "str" + to_string(idx));
+            arm_mov_imm(g, 2, panjang);
+            arm_bl(g, "rt_write".clone());
+        } else {
+            nbs(g, [0x48, 0x8d, 0x35]);
+            nfix(g, 1, 0, "str" + to_string(idx));
+            nb(g, 0xba);
+            nu32_code(g, panjang);
+            x86_call_label(g, "rt_print_str".clone());
+        }
+    } else {
+        gen_expr(p, g, arg);
+        if g.mode == 6 {
+            arm_bl(g, "rt_print_i64".clone());
+        } else {
+            x86_call_label(g, "rt_print_i64".clone());
+        }
+    }
+    if newline {
+        if g.mode == 6 {
+            arm_bl(g, "rt_print_nl".clone());
+        } else {
+            x86_call_label(g, "rt_print_nl".clone());
+        }
+    }
+}
+
+// Runtime cetak native. ABI internal x86: rt_write rsi=buf
+// rdx=len, rt_print_i64 rax=nilai; rbx (handle stdout PE)
+// dipertahankan dan tidak disentuh kode hasil generate.
+// AArch64: rt_write x1=buf x2=len, rt_print_i64 x0=nilai.
+fn emisi_runtime_native(g: &mut Gen) {
+    if g.mode == 6 {
+        nlabel(g, "rt_write".clone());
+        nlabel(g, "rt_print_str".clone());
+        arm_mov_imm(g, 0, 1);
+        arm_mov_imm(g, 8, 64);
+        arm_kata(g, 0xd4000001);
+        arm_kata(g, 0xd65f03c0);
+        nlabel(g, "rt_print_nl".clone());
+        arm_adr(g, 1, "str_nl".clone());
+        arm_mov_imm(g, 2, 1);
+        arm_b(g, "rt_write".clone());
+        nlabel(g, "rt_print_i64".clone());
+        arm_kata(g, 0xa9bf7bfd);
+        arm_sp_imm(g, false, 48);
+        arm_add_imm(g, 1, 31, 40);
+        arm_cmp_x0_0(g);
+        arm_bcond(g, "ge".clone(), "rt_i64_pos".clone());
+        arm_kata(g, 0xcb0003e0);
+        arm_mov_imm(g, 3, 1);
+        arm_b(g, "rt_i64_conv".clone());
+        nlabel(g, "rt_i64_pos".clone());
+        arm_mov_imm(g, 3, 0);
+        nlabel(g, "rt_i64_conv".clone());
+        arm_mov_imm(g, 4, 10);
+        nlabel(g, "rt_i64_loop".clone());
+        arm_kata(g, 0x9ac40805);
+        arm_kata(g, 0x9b0480a6);
+        arm_add_imm(g, 6, 6, 48);
+        arm_sub_imm(g, 1, 1, 1);
+        arm_kata(g, 0x39000026);
+        arm_kata(g, 0xaa0503e0);
+        arm_cmp_x0_0(g);
+        arm_bcond(g, "ne".clone(), "rt_i64_loop".clone());
+        arm_kata(g, 0xf100007f);
+        arm_bcond(g, "eq".clone(), "rt_i64_tulis".clone());
+        arm_sub_imm(g, 1, 1, 1);
+        arm_mov_imm(g, 6, 45);
+        arm_kata(g, 0x39000026);
+        nlabel(g, "rt_i64_tulis".clone());
+        arm_add_imm(g, 2, 31, 40);
+        arm_kata(g, 0xcb010042);
+        arm_bl(g, "rt_write".clone());
+        arm_sp_imm(g, true, 48);
+        arm_kata(g, 0xa8c17bfd);
+        arm_kata(g, 0xd65f03c0);
+        return;
+    }
+    nlabel(g, "rt_write".clone());
+    nlabel(g, "rt_print_str".clone());
+    nb(g, 0x55);
+    nbs(g, [0x48, 0x89, 0xe5]);
+    nbs(g, [0x48, 0x83, 0xe4, 0xf0]);
+    if g.mode == 4 {
+        x86_sub_rsp(g, 48);
+        nbs(g, [0x48, 0x89, 0xd9]);
+        nbs(g, [0x49, 0x89, 0xd0]);
+        nbs(g, [0x48, 0x89, 0xf2]);
+        nbs(g, [0x4c, 0x8d, 0x4c, 0x24, 0x28]);
+        nbs(g, [0x48, 0xc7, 0x44, 0x24, 0x20]);
+        nu32_code(g, 0);
+        nbs(g, [0xff, 0x15]);
+        nfix(g, 1, 0, "iat_WriteFile".clone());
+    } else {
+        x86_sub_rsp(g, 16);
+        nbs(g, [0x48, 0xc7, 0xc7]);
+        nu32_code(g, 1);
+        nbs(g, [0x48, 0x8b, 0x05]);
+        nfix(g, 1, 0, "got_write".clone());
+        nbs(g, [0xff, 0xd0]);
+    }
+    nbs(g, [0x48, 0x89, 0xec]);
+    nb(g, 0x5d);
+    nb(g, 0xc3);
+    nlabel(g, "rt_print_nl".clone());
+    nbs(g, [0x48, 0x8d, 0x35]);
+    nfix(g, 1, 0, "str_nl".clone());
+    nb(g, 0xba);
+    nu32_code(g, 1);
+    x86_jmp(g, "rt_write".clone());
+    nlabel(g, "rt_print_i64".clone());
+    nb(g, 0x55);
+    nbs(g, [0x48, 0x89, 0xe5]);
+    x86_sub_rsp(g, 48);
+    nbs(g, [0x48, 0x8d, 0x75, 0xf8]);
+    nbs(g, [0x4d, 0x31, 0xc0]);
+    x86_cmp_rax_0(g);
+    x86_jcc(g, x86_cc("ge".clone()), "rt_i64_conv".clone());
+    nbs(g, [0x49, 0xc7, 0xc0]);
+    nu32_code(g, 1);
+    nbs(g, [0x48, 0xf7, 0xd8]);
+    nlabel(g, "rt_i64_conv".clone());
+    nbs(g, [0x48, 0xc7, 0xc1]);
+    nu32_code(g, 10);
+    nlabel(g, "rt_i64_loop".clone());
+    nbs(g, [0x31, 0xd2]);
+    nbs(g, [0x48, 0xf7, 0xf1]);
+    nbs(g, [0x80, 0xc2, 0x30]);
+    nbs(g, [0x48, 0xff, 0xce]);
+    nbs(g, [0x88, 0x16]);
+    nbs(g, [0x48, 0x85, 0xc0]);
+    x86_jcc(g, x86_cc("ne".clone()), "rt_i64_loop".clone());
+    nbs(g, [0x49, 0x83, 0xf8, 0x00]);
+    x86_jcc(g, x86_cc("eq".clone()), "rt_i64_tulis".clone());
+    nbs(g, [0x48, 0xff, 0xce]);
+    nbs(g, [0xc6, 0x06, 0x2d]);
+    nlabel(g, "rt_i64_tulis".clone());
+    nbs(g, [0x48, 0x8d, 0x55, 0xf8]);
+    nbs(g, [0x48, 0x29, 0xf2]);
+    x86_call_label(g, "rt_write".clone());
+    nbs(g, [0x48, 0x89, 0xec]);
+    nb(g, 0x5d);
+    nb(g, 0xc3);
+}
+
+fn kondisi_dari_op(op: String) -> String {
+    if op == "==" { return "eq".clone(); }
+    if op == "!=" { return "ne".clone(); }
+    if op == "<" { return "lt".clone(); }
+    if op == ">" { return "gt".clone(); }
+    if op == "<=" { return "le".clone(); }
+    return "ge".clone();
+}
+
+fn gen_un_native(g: &mut Gen, op: String) {
+    if op == "-" {
+        if g.mode == 6 {
+            arm_kata(g, 0xcb0003e0);
+        } else {
+            nbs(g, [0x48, 0xf7, 0xd8]);
+        }
+        return;
+    }
+    if g.mode == 6 {
+        arm_cmp_x0_0(g);
+        arm_kata(g, 0x9a9f17e0);
+    } else {
+        x86_cmp_rax_0(g);
+        nbs(g, [0x0f, 0x94, 0xc0]);
+        nbs(g, [0x48, 0x0f, 0xb6, 0xc0]);
+    }
+}
+
+fn gen_bin_native(p: &Par, g: &mut Gen, node: i64, op: String) {
+    gen_expr(p, g, p.node_a[node]);
+    if g.mode == 6 {
+        arm_kata(g, 0xf81f0fe0);
+    } else {
+        nb(g, 0x50);
+        g.tumpukan = g.tumpukan + 1;
+    }
+    gen_expr(p, g, p.node_b[node]);
+    if g.mode == 6 {
+        arm_kata(g, 0xaa0003e1);
+        arm_kata(g, 0xf8400000 + 65536 + 1024 + 992);
+        if op == "+" {
+            arm_kata(g, 0x8b010000);
+        } else if op == "-" {
+            arm_kata(g, 0xcb010000);
+        } else if op == "*" {
+            arm_kata(g, 0x9b017c00);
+        } else if op == "/" || op == "%" {
+            let ltrap: String = label_baru(g, "trap".clone());
+            let lok: String = label_baru(g, "divok".clone());
+            arm_kata(g, 0xf100003f);
+            arm_bcond(g, "eq".clone(), ltrap.clone());
+            arm_kata(g, 0xb100043f);
+            arm_bcond(g, "ne".clone(), lok.clone());
+            gen_konst_native_ke_x2(g);
+            arm_kata(g, 0xeb02001f);
+            arm_bcond(g, "ne".clone(), lok.clone());
+            nlabel(g, ltrap.clone());
+            arm_kata(g, 0xd4200000);
+            nlabel(g, lok.clone());
+            if op == "/" {
+                arm_kata(g, 0x9ac10c00);
+            } else {
+                arm_kata(g, 0x9ac10c02);
+                arm_kata(g, 0x9b018040);
+            }
+        } else {
+            arm_kata(g, 0xeb01001f);
+            let cond: i64 = arm_cond(kondisi_dari_op(op.clone()));
+            let balik: i64 = if cond % 2 == 0 {
+                cond + 1
+            } else {
+                cond - 1
+            };
+            arm_kata(g, 0x9a9f0400 + balik * 4096 + 992);
+        }
+        return;
+    }
+    nbs(g, [0x48, 0x89, 0xc1]);
+    nb(g, 0x58);
+    g.tumpukan = g.tumpukan - 1;
+    if op == "+" {
+        nbs(g, [0x48, 0x01, 0xc8]);
+    } else if op == "-" {
+        nbs(g, [0x48, 0x29, 0xc8]);
+    } else if op == "*" {
+        nbs(g, [0x48, 0x0f, 0xaf, 0xc1]);
+    } else if op == "/" {
+        nbs(g, [0x48, 0x99]);
+        nbs(g, [0x48, 0xf7, 0xf9]);
+    } else if op == "%" {
+        nbs(g, [0x48, 0x99]);
+        nbs(g, [0x48, 0xf7, 0xf9]);
+        nbs(g, [0x48, 0x89, 0xd0]);
+    } else {
+        nbs(g, [0x48, 0x39, 0xc8]);
+        let mut cc: i64 = 0x9d;
+        if op == "==" { cc = 0x94; }
+        else if op == "!=" { cc = 0x95; }
+        else if op == "<" { cc = 0x9c; }
+        else if op == ">" { cc = 0x9f; }
+        else if op == "<=" { cc = 0x9e; }
+        nbs(g, [0x0f, cc, 0xc0]);
+        nbs(g, [0x48, 0x0f, 0xb6, 0xc0]);
+    }
+}
+
+// mov x2, #-9223372036854775808 (movz x2,#0 lsl 48 saja cukup:
+// bit lain nol).
+fn gen_konst_native_ke_x2(g: &mut Gen) {
+    arm_kata(g, 0xd2e00002);
+}
+
+fn gen_hubungsingkat_native(p: &Par, g: &mut Gen, node: i64,
+        op: String) {
+    let lshort: String = label_baru(g, "short".clone());
+    let lend: String = label_baru(g, "shortend".clone());
+    gen_expr(p, g, p.node_a[node]);
+    gen_cmp_nol_native(g);
+    if op == "&&" {
+        gen_lompat_syarat_native(g, "eq".clone(), lshort.clone());
+    } else {
+        gen_lompat_syarat_native(g, "ne".clone(), lshort.clone());
+    }
+    gen_expr(p, g, p.node_b[node]);
+    gen_cmp_nol_native(g);
+    if g.mode == 6 {
+        arm_kata(g, 0x9a9f07e0);
+    } else {
+        nbs(g, [0x0f, 0x95, 0xc0]);
+        nbs(g, [0x48, 0x0f, 0xb6, 0xc0]);
+    }
+    gen_lompat_native(g, lend.clone());
+    nlabel(g, lshort.clone());
+    if op == "&&" {
+        gen_nol(g);
+    } else {
+        gen_konst(g, 1);
+    }
+    nlabel(g, lend.clone());
+}
+
+fn gen_if_native(p: &Par, g: &mut Gen, node: i64, nilai: bool) {
+    let lelse: String = label_baru(g, "else".clone());
+    let lend: String = label_baru(g, "endif".clone());
+    gen_expr(p, g, p.node_a[node]);
+    gen_cmp_nol_native(g);
+    gen_lompat_syarat_native(g, "eq".clone(), lelse.clone());
+    gen_blok(p, g, p.node_b[node], nilai);
+    gen_lompat_native(g, lend.clone());
+    nlabel(g, lelse.clone());
+    if p.node_c[node] >= 0 {
+        if p.node_jenis[p.node_c[node]] == k_if() {
+            gen_if(p, g, p.node_c[node], nilai);
+        } else {
+            gen_blok(p, g, p.node_c[node], nilai);
+        }
+    } else if nilai {
+        gen_nol(g);
+    }
+    nlabel(g, lend.clone());
+}
+
+fn gen_while_native(p: &Par, g: &mut Gen, node: i64,
+        jenis: i64) {
+    let lloop: String = label_baru(g, "loop".clone());
+    let lend: String = label_baru(g, "endloop".clone());
+    nlabel(g, lloop.clone());
+    if jenis == k_while() {
+        gen_expr(p, g, p.node_a[node]);
+        gen_cmp_nol_native(g);
+        gen_lompat_syarat_native(g, "eq".clone(), lend.clone());
+    }
+    g.loop_break.push(lend.clone());
+    g.loop_cont.push(lloop.clone());
+    if jenis == k_while() {
+        gen_blok(p, g, p.node_b[node], false);
+    } else {
+        gen_blok(p, g, p.node_a[node], false);
+    }
+    g.loop_break.pop();
+    g.loop_cont.pop();
+    gen_lompat_native(g, lloop.clone());
+    nlabel(g, lend.clone());
+}
+
+fn gen_for_native(p: &Par, g: &mut Gen, node: i64,
+        slot_var: i64, slot_akhir: i64) {
+    let inklusif: bool = p.node_c[node] == 1;
+    let lloop: String = label_baru(g, "for".clone());
+    let lcont: String = label_baru(g, "forcont".clone());
+    let lend: String = label_baru(g, "endfor".clone());
+    nlabel(g, lloop.clone());
+    if g.mode == 6 {
+        arm_ldr_sp(g, 0, 16 + slot_var * 8);
+        arm_ldr_sp(g, 1, 16 + slot_akhir * 8);
+        arm_kata(g, 0xeb01001f);
+    } else {
+        gen_muat(g, slot_var);
+        nbs(g, [0x48, 0x3b, 0x85]);
+        nu32_code(g, 0 - (slot_akhir + 1) * 8);
+    }
+    gen_lompat_syarat_native(g,
+        if inklusif { "gt".clone() } else { "ge".clone() },
+        lend.clone());
+    g.loop_break.push(lend.clone());
+    g.loop_cont.push(lcont.clone());
+    gen_blok(p, g, p.node_d[node], false);
+    g.loop_break.pop();
+    g.loop_cont.pop();
+    nlabel(g, lcont.clone());
+    gen_muat(g, slot_var);
+    if g.mode == 6 {
+        arm_add_imm(g, 0, 0, 1);
+    } else {
+        nbs(g, [0x48, 0x83, 0xc0, 0x01]);
+    }
+    gen_simpan_tee(g, slot_var);
+    gen_lompat_native(g, lloop.clone());
+    nlabel(g, lend.clone());
+}
+
+// ---------- penulis format executable native ----------
+
+fn sejajar(v: i64, a: i64) -> i64 {
+    return ((v + a - 1) / a) * a;
+}
+
+fn buf_u8(buf: &mut Vec<i64>, v: i64) {
+    buf.push(((v % 256) + 256) % 256);
+}
+
+fn buf_u16(buf: &mut Vec<i64>, v: i64) {
+    buf_u8(buf, v);
+    buf_u8(buf, v / 256);
+}
+
+fn buf_u32(buf: &mut Vec<i64>, v: i64) {
+    let mut sisa: i64 = ((v % 4294967296) + 4294967296) % 4294967296;
+    let mut i: i64 = 0;
+    while i < 4 {
+        buf_u8(buf, sisa % 256);
+        sisa = sisa / 256;
+        i = i + 1;
+    }
+}
+
+fn buf_u64(buf: &mut Vec<i64>, v: i64) {
+    let mut sisa: i64 = v;
+    let mut i: i64 = 0;
+    while i < 8 {
+        let b: i64 = ((sisa % 256) + 256) % 256;
+        buf_u8(buf, b);
+        sisa = (sisa - b) / 256;
+        i = i + 1;
+    }
+}
+
+fn buf_bytes(buf: &mut Vec<i64>, bs: Vec<i64>) {
+    let mut i: usize = 0;
+    while i < bs.len() {
+        buf_u8(buf, bs[i]);
+        i = i + 1;
+    }
+}
+
+fn buf_teks(buf: &mut Vec<i64>, s: String, nul: bool) {
+    let cs: Vec<char> = chars(s);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        buf_u8(buf, kode_ascii(cs[i]));
+        i = i + 1;
+    }
+    if nul {
+        buf_u8(buf, 0);
+    }
+}
+
+// Nama section/segmen: teks dipad nol sampai lebar tetap.
+fn buf_nama_tetap(buf: &mut Vec<i64>, s: String, lebar: i64) {
+    let cs: Vec<char> = chars(s);
+    let mut i: i64 = 0;
+    while i < lebar {
+        if i < ulen(cs.len()) {
+            buf_u8(buf, kode_ascii(cs[i]));
+        } else {
+            buf_u8(buf, 0);
+        }
+        i = i + 1;
+    }
+}
+
+fn buf_pad(buf: &mut Vec<i64>, target: i64) {
+    while ulen(buf.len()) < target {
+        buf_u8(buf, 0);
+    }
+}
+
+struct BlobString {
+    bytes: Vec<i64>,
+    offset: Vec<i64>,
+    offset_nl: i64
+}
+
+// Semua literal String program + "\n" runtime, masing-masing
+// diakhiri NUL (print memakai panjang eksplisit).
+fn blob_string(g: &Gen) -> BlobString {
+    let mut bytes: Vec<i64> = Vec::new();
+    let mut offset: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < ulen(g.strings.len()) {
+        offset.push(ulen(bytes.len()));
+        buf_teks(&mut bytes, g.strings[i].clone(), true);
+        i = i + 1;
+    }
+    let offset_nl: i64 = ulen(bytes.len());
+    buf_u8(&mut bytes, 10);
+    buf_u8(&mut bytes, 0);
+    return BlobString {
+        bytes: bytes,
+        offset: offset,
+        offset_nl: offset_nl
+    };
+}
+
+fn selesaikan_fixup(g: &mut Gen, code_va: i64,
+        data_nama: &Vec<String>, data_va: &Vec<i64>) {
+    let mut f: i64 = 0;
+    while f < ulen(g.fix_pos.len()) {
+        let nama: String = g.fix_nama[f].clone();
+        let mut target: i64 = 0 - 1;
+        let mut i: i64 = 0;
+        while i < ulen(g.lab_nama.len()) {
+            if g.lab_nama[i] == nama {
+                target = code_va + g.lab_pos[i];
+            }
+            i = i + 1;
+        }
+        if target < 0 {
+            i = 0;
+            while i < ulen(data_nama.len()) {
+                if data_nama[i] == nama {
+                    target = data_va[i];
+                }
+                i = i + 1;
+            }
+        }
+        if target < 0 {
+            gagal("label native tidak dikenal: " + nama.clone());
+        }
+        let pos: i64 = g.fix_pos[f];
+        let jenis: i64 = g.fix_jenis[f];
+        let mut kata: i64 = 0;
+        if jenis == 1 {
+            kata = target - (code_va + pos + 4);
+            if kata < 0 - 2147483648 || kata > 2147483647 {
+                gagal("lompatan x86-64 native di luar jangkauan "
+                    + "rel32: " + nama.clone());
+            }
+        } else {
+            let selisih: i64 = target - (code_va + pos);
+            if jenis == 5 {
+                if selisih < 0 - 1048576 || selisih > 1048575 {
+                    gagal("adr AArch64 native di luar jangkauan "
+                        + "+-1MiB: " + nama.clone());
+                }
+                let medan: i64 = ((selisih % 2097152) + 2097152)
+                    % 2097152;
+                kata = g.fix_base[f] + (medan % 4) * 536870912
+                    + (medan / 4) * 32;
+            } else {
+                if selisih % 4 != 0 {
+                    gagal("target lompatan AArch64 native tidak "
+                        + "sejajar 4: " + nama.clone());
+                }
+                let langkah: i64 = selisih / 4;
+                if jenis == 3 {
+                    if langkah < 0 - 33554432
+                            || langkah > 33554431 {
+                        gagal("lompatan AArch64 native di luar "
+                            + "jangkauan imm26: " + nama.clone());
+                    }
+                    kata = g.fix_base[f]
+                        + ((langkah % 67108864) + 67108864)
+                            % 67108864;
+                } else {
+                    if langkah < 0 - 262144 || langkah > 262143 {
+                        gagal("lompatan bersyarat AArch64 native "
+                            + "di luar jangkauan imm19: "
+                            + nama.clone());
+                    }
+                    kata = g.fix_base[f]
+                        + (((langkah % 524288) + 524288) % 524288)
+                            * 32;
+                }
+            }
+        }
+        let mut sisa: i64 = ((kata % 4294967296) + 4294967296)
+            % 4294967296;
+        let mut b: i64 = 0;
+        while b < 4 {
+            g.code[pos + b] = sisa % 256;
+            sisa = sisa / 256;
+            b = b + 1;
+        }
+        f = f + 1;
+    }
+}
+
+fn emisi_kode_native(p: &Par, g: &mut Gen) {
+    nlabel(g, "_start".clone());
+    if g.mode == 4 {
+        x86_sub_rsp(g, 40);
+        nb(g, 0xb9);
+        nu32_code(g, 0 - 11);
+        nbs(g, [0xff, 0x15]);
+        nfix(g, 1, 0, "iat_GetStdHandle".clone());
+        nbs(g, [0x48, 0x89, 0xc3]);
+        x86_call_label(g, "fn_main".clone());
+        nbs(g, [0x31, 0xc9]);
+        nbs(g, [0xff, 0x15]);
+        nfix(g, 1, 0, "iat_ExitProcess".clone());
+        nb(g, 0xc3);
+    } else if g.mode == 5 {
+        x86_call_label(g, "fn_main".clone());
+        nbs(g, [0x31, 0xff]);
+        nbs(g, [0x48, 0x8b, 0x05]);
+        nfix(g, 1, 0, "got_exit".clone());
+        nbs(g, [0xff, 0xd0]);
+        nb(g, 0xc3);
+    } else {
+        arm_bl(g, "fn_main".clone());
+        arm_mov_imm(g, 0, 0);
+        arm_mov_imm(g, 8, 93);
+        arm_kata(g, 0xd4000001);
+        arm_kata(g, 0xd65f03c0);
+    }
+    let mut idx: i64 = 0;
+    while idx < ulen(p.fn_nama.len()) {
+        let nama: String = p.fn_nama[idx].clone();
+        let total: i64 = total_slot(p, idx);
+        gen_siap_fungsi(p, g, idx);
+        nlabel(g, "fn_" + nama.clone());
+        if g.mode == 6 {
+            if 16 + total * 8 > 32760 {
+                gagal("terlalu banyak variabel lokal untuk target "
+                    + "arm64-exe di fungsi '" + nama.clone() + "'");
+            }
+            let frame: i64 = ((16 + total * 8 + 15) / 16) * 16;
+            arm_kata(g, 0xa9bf7bfd);
+            arm_sp_imm(g, false, frame);
+            arm_add_imm(g, 29, 31, 0);
+            let mut i: i64 = 0;
+            while i < p.fn_param_jumlah[idx] {
+                arm_str_sp(g, i, 16 + i * 8);
+                i = i + 1;
+            }
+            gen_blok(p, g, p.fn_badan[idx], p.fn_ret[idx] == 1);
+            if nama == "main" {
+                arm_mov_imm(g, 0, 0);
+            }
+            nlabel(g, g.epilog.clone());
+            arm_add_imm(g, 31, 29,
+                if frame > 4080 { 4080 } else { frame });
+            if frame > 4080 {
+                arm_sp_imm(g, true, frame - 4080);
+            }
+            arm_kata(g, 0xa8c17bfd);
+            arm_kata(g, 0xd65f03c0);
+        } else {
+            let frame: i64 = ((total * 8 + 15) / 16) * 16;
+            nb(g, 0x55);
+            nbs(g, [0x48, 0x89, 0xe5]);
+            x86_sub_rsp(g, frame);
+            let reg_count: i64 = x86_jumlah_reg_arg(g);
+            let mut i: i64 = 0;
+            while i < p.fn_param_jumlah[idx] {
+                if i < reg_count {
+                    x86_simpan_reg_slot(g, x86_reg_arg(g, i), i);
+                } else {
+                    let offset: i64 = if g.mode == 4 {
+                        48 + (i - 4) * 8
+                    } else {
+                        16 + (i - 6) * 8
+                    };
+                    nbs(g, [0x48, 0x8b, 0x85]);
+                    nu32_code(g, offset);
+                    x86_simpan_reg_slot(g, 0, i);
+                }
+                i = i + 1;
+            }
+            gen_blok(p, g, p.fn_badan[idx], p.fn_ret[idx] == 1);
+            if nama == "main" {
+                nbs(g, [0x31, 0xc0]);
+            }
+            nlabel(g, g.epilog.clone());
+            nbs(g, [0x48, 0x89, 0xec]);
+            nb(g, 0x5d);
+            nb(g, 0xc3);
+        }
+        idx = idx + 1;
+    }
+    emisi_runtime_native(g);
+}
+
+// PE32+ x86-64: .text RX (kode), .rdata R (impor KERNEL32 +
+// string). Tanpa relokasi/ASLR; semua referensi RIP-relatif.
+fn tulis_pe(g: &mut Gen) -> Vec<i64> {
+    let blob: BlobString = blob_string(g);
+    let nama_impor: Vec<String> = ["GetStdHandle".clone(),
+        "WriteFile".clone(), "ExitProcess".clone()];
+    let ilt_off: i64 = 40;
+    let iat_off: i64 = 72;
+    let mut hn_off: Vec<i64> = Vec::new();
+    let mut kini: i64 = 104;
+    let mut i: i64 = 0;
+    while i < 3 {
+        hn_off.push(kini);
+        kini = kini + sejajar(2 + ulen(chars(
+            nama_impor[i].clone()).len()) + 1, 2);
+        i = i + 1;
+    }
+    let dll_off: i64 = kini;
+    kini = kini + 13;
+    let blob_off: i64 = kini;
+    let rdata_ukuran: i64 = blob_off + ulen(blob.bytes.len());
+    let code_ukuran: i64 = ulen(g.code.len());
+    let text_rva: i64 = 4096;
+    let rdata_rva: i64 = text_rva + sejajar(code_ukuran, 4096);
+    let basis: i64 = 0x140000000;
+    let mut data_nama: Vec<String> = Vec::new();
+    let mut data_va: Vec<i64> = Vec::new();
+    i = 0;
+    while i < 3 {
+        data_nama.push("iat_" + nama_impor[i].clone());
+        data_va.push(basis + rdata_rva + iat_off + i * 8);
+        i = i + 1;
+    }
+    i = 0;
+    while i < ulen(blob.offset.len()) {
+        data_nama.push("str" + to_string(i));
+        data_va.push(basis + rdata_rva + blob_off + blob.offset[i]);
+        i = i + 1;
+    }
+    data_nama.push("str_nl".clone());
+    data_va.push(basis + rdata_rva + blob_off + blob.offset_nl);
+    selesaikan_fixup(g, basis + text_rva, &data_nama, &data_va);
+
+    let text_raw: i64 = 512;
+    let text_raw_ukuran: i64 = sejajar(code_ukuran, 512);
+    let rdata_raw: i64 = text_raw + text_raw_ukuran;
+    let rdata_raw_ukuran: i64 = sejajar(rdata_ukuran, 512);
+    let mut buf: Vec<i64> = Vec::new();
+    buf_teks(&mut buf, "MZ".clone(), false);
+    buf_pad(&mut buf, 60);
+    buf_u32(&mut buf, 128);
+    buf_pad(&mut buf, 128);
+    buf_teks(&mut buf, "PE".clone(), false);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0x8664);
+    buf_u16(&mut buf, 2);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u16(&mut buf, 240);
+    buf_u16(&mut buf, 0x0022);
+    buf_u16(&mut buf, 0x20b);
+    buf_u8(&mut buf, 0);
+    buf_u8(&mut buf, 0);
+    buf_u32(&mut buf, text_raw_ukuran);
+    buf_u32(&mut buf, rdata_raw_ukuran);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, text_rva);
+    buf_u32(&mut buf, text_rva);
+    buf_u64(&mut buf, basis);
+    buf_u32(&mut buf, 4096);
+    buf_u32(&mut buf, 512);
+    buf_u16(&mut buf, 6);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 6);
+    buf_u16(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, rdata_rva + sejajar(rdata_ukuran, 4096));
+    buf_u32(&mut buf, 512);
+    buf_u32(&mut buf, 0);
+    buf_u16(&mut buf, 3);
+    buf_u16(&mut buf, 0x8100);
+    buf_u64(&mut buf, 1048576);
+    buf_u64(&mut buf, 4096);
+    buf_u64(&mut buf, 1048576);
+    buf_u64(&mut buf, 4096);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 16);
+    let mut d: i64 = 0;
+    while d < 16 {
+        if d == 1 {
+            buf_u32(&mut buf, rdata_rva);
+            buf_u32(&mut buf, 40);
+        } else if d == 12 {
+            buf_u32(&mut buf, rdata_rva + iat_off);
+            buf_u32(&mut buf, 32);
+        } else {
+            buf_u32(&mut buf, 0);
+            buf_u32(&mut buf, 0);
+        }
+        d = d + 1;
+    }
+    buf_nama_tetap(&mut buf, ".text".clone(), 8);
+    buf_u32(&mut buf, code_ukuran);
+    buf_u32(&mut buf, text_rva);
+    buf_u32(&mut buf, text_raw_ukuran);
+    buf_u32(&mut buf, text_raw);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u32(&mut buf, 0x60000020);
+    buf_nama_tetap(&mut buf, ".rdata".clone(), 8);
+    buf_u32(&mut buf, rdata_ukuran);
+    buf_u32(&mut buf, rdata_rva);
+    buf_u32(&mut buf, rdata_raw_ukuran);
+    buf_u32(&mut buf, rdata_raw);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u32(&mut buf, 0x40000040);
+    buf_pad(&mut buf, text_raw);
+    buf_bytes(&mut buf, g.code.clone());
+    buf_pad(&mut buf, rdata_raw);
+    buf_u32(&mut buf, rdata_rva + ilt_off);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, rdata_rva + dll_off);
+    buf_u32(&mut buf, rdata_rva + iat_off);
+    buf_pad(&mut buf, rdata_raw + 40);
+    i = 0;
+    while i < 3 {
+        buf_u64(&mut buf, rdata_rva + hn_off[i]);
+        i = i + 1;
+    }
+    buf_u64(&mut buf, 0);
+    i = 0;
+    while i < 3 {
+        buf_u64(&mut buf, rdata_rva + hn_off[i]);
+        i = i + 1;
+    }
+    buf_u64(&mut buf, 0);
+    i = 0;
+    while i < 3 {
+        buf_pad(&mut buf, rdata_raw + hn_off[i]);
+        buf_u16(&mut buf, 0);
+        buf_teks(&mut buf, nama_impor[i].clone(), true);
+        i = i + 1;
+    }
+    buf_pad(&mut buf, rdata_raw + dll_off);
+    buf_teks(&mut buf, "KERNEL32.dll".clone(), true);
+    buf_pad(&mut buf, rdata_raw + blob_off);
+    buf_bytes(&mut buf, blob.bytes.clone());
+    buf_pad(&mut buf, rdata_raw + rdata_raw_ukuran);
+    return buf;
+}
+
+// Mach-O 64 x86-64: __TEXT (__text+__const), __DATA (__got),
+// LC_MAIN, impor libSystem _write/_exit via bind opcode klasik.
+fn tulis_macho(g: &mut Gen) -> Vec<i64> {
+    let blob: BlobString = blob_string(g);
+    let code_ukuran: i64 = ulen(g.code.len());
+    let basis: i64 = 0x100000000;
+    let text_off: i64 = 4096;
+    let text_vmsize: i64 = sejajar(text_off + code_ukuran
+        + ulen(blob.bytes.len()), 4096);
+    let data_vmaddr: i64 = basis + text_vmsize;
+    let mut data_nama: Vec<String> = Vec::new();
+    let mut data_va: Vec<i64> = Vec::new();
+    data_nama.push("got_write".clone());
+    data_va.push(data_vmaddr);
+    data_nama.push("got_exit".clone());
+    data_va.push(data_vmaddr + 8);
+    let mut i: i64 = 0;
+    while i < ulen(blob.offset.len()) {
+        data_nama.push("str" + to_string(i));
+        data_va.push(basis + text_off + code_ukuran + blob.offset[i]);
+        i = i + 1;
+    }
+    data_nama.push("str_nl".clone());
+    data_va.push(basis + text_off + code_ukuran + blob.offset_nl);
+    selesaikan_fixup(g, basis + text_off, &data_nama, &data_va);
+
+    let mut bind: Vec<i64> = Vec::new();
+    buf_u8(&mut bind, 0x11);
+    buf_u8(&mut bind, 0x40);
+    buf_teks(&mut bind, "_write".clone(), true);
+    buf_u8(&mut bind, 0x51);
+    buf_u8(&mut bind, 0x71);
+    buf_u8(&mut bind, 0);
+    buf_u8(&mut bind, 0x90);
+    buf_u8(&mut bind, 0x40);
+    buf_teks(&mut bind, "_exit".clone(), true);
+    buf_u8(&mut bind, 0x51);
+    buf_u8(&mut bind, 0x71);
+    buf_u8(&mut bind, 8);
+    buf_u8(&mut bind, 0x90);
+    buf_u8(&mut bind, 0);
+    let bind_off: i64 = text_vmsize + 4096;
+    let symtab_off: i64 = sejajar(bind_off + ulen(bind.len()), 8);
+    let strtab_off: i64 = symtab_off + 32;
+    let indirect_off: i64 = sejajar(strtab_off + 15, 4);
+
+    let mut buf: Vec<i64> = Vec::new();
+    buf_u32(&mut buf, 0xfeedfacf);
+    buf_u32(&mut buf, 0x01000007);
+    buf_u32(&mut buf, 3);
+    buf_u32(&mut buf, 2);
+    buf_u32(&mut buf, 9);
+    buf_u32(&mut buf, 680);
+    buf_u32(&mut buf, 0x200085);
+    buf_u32(&mut buf, 0);
+    // LC_SEGMENT_64 __TEXT + __text + __const
+    buf_u32(&mut buf, 0x19);
+    buf_u32(&mut buf, 232);
+    buf_nama_tetap(&mut buf, "__TEXT".clone(), 16);
+    buf_u64(&mut buf, basis);
+    buf_u64(&mut buf, text_vmsize);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, text_vmsize);
+    buf_u32(&mut buf, 5);
+    buf_u32(&mut buf, 5);
+    buf_u32(&mut buf, 2);
+    buf_u32(&mut buf, 0);
+    buf_nama_tetap(&mut buf, "__text".clone(), 16);
+    buf_nama_tetap(&mut buf, "__TEXT".clone(), 16);
+    buf_u64(&mut buf, basis + text_off);
+    buf_u64(&mut buf, code_ukuran);
+    buf_u32(&mut buf, text_off);
+    buf_u32(&mut buf, 4);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0x80000400);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_nama_tetap(&mut buf, "__const".clone(), 16);
+    buf_nama_tetap(&mut buf, "__TEXT".clone(), 16);
+    buf_u64(&mut buf, basis + text_off + code_ukuran);
+    buf_u64(&mut buf, ulen(blob.bytes.len()));
+    buf_u32(&mut buf, text_off + code_ukuran);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    // LC_SEGMENT_64 __DATA + __got
+    buf_u32(&mut buf, 0x19);
+    buf_u32(&mut buf, 152);
+    buf_nama_tetap(&mut buf, "__DATA".clone(), 16);
+    buf_u64(&mut buf, data_vmaddr);
+    buf_u64(&mut buf, 4096);
+    buf_u64(&mut buf, text_vmsize);
+    buf_u64(&mut buf, 4096);
+    buf_u32(&mut buf, 3);
+    buf_u32(&mut buf, 3);
+    buf_u32(&mut buf, 1);
+    buf_u32(&mut buf, 0);
+    buf_nama_tetap(&mut buf, "__got".clone(), 16);
+    buf_nama_tetap(&mut buf, "__DATA".clone(), 16);
+    buf_u64(&mut buf, data_vmaddr);
+    buf_u64(&mut buf, 16);
+    buf_u32(&mut buf, text_vmsize);
+    buf_u32(&mut buf, 3);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 6);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    // LC_DYLD_INFO_ONLY
+    buf_u32(&mut buf, 0x80000022);
+    buf_u32(&mut buf, 48);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, bind_off);
+    buf_u32(&mut buf, ulen(bind.len()));
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    // LC_SYMTAB
+    buf_u32(&mut buf, 0x2);
+    buf_u32(&mut buf, 24);
+    buf_u32(&mut buf, symtab_off);
+    buf_u32(&mut buf, 2);
+    buf_u32(&mut buf, strtab_off);
+    buf_u32(&mut buf, 15);
+    // LC_DYSYMTAB
+    buf_u32(&mut buf, 0xb);
+    buf_u32(&mut buf, 80);
+    let dysym: Vec<i64> = [0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0,
+        indirect_off, 2, 0, 0, 0, 0];
+    i = 0;
+    while i < 18 {
+        buf_u32(&mut buf, dysym[i]);
+        i = i + 1;
+    }
+    // LC_LOAD_DYLINKER
+    buf_u32(&mut buf, 0xe);
+    buf_u32(&mut buf, 40);
+    buf_u32(&mut buf, 12);
+    buf_teks(&mut buf, "/usr/lib/dyld".clone(), true);
+    buf_pad(&mut buf, 32 + 232 + 152 + 48 + 24 + 80 + 40);
+    // LC_UUID
+    buf_u32(&mut buf, 0x1b);
+    buf_u32(&mut buf, 24);
+    let uuid: Vec<i64> = [0x44, 0x5a, 0x45, 0x43, 0x4b, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 1];
+    buf_bytes(&mut buf, uuid.clone());
+    // LC_LOAD_DYLIB libSystem
+    buf_u32(&mut buf, 0xc);
+    buf_u32(&mut buf, 56);
+    buf_u32(&mut buf, 24);
+    buf_u32(&mut buf, 2);
+    buf_u32(&mut buf, 0x10000);
+    buf_u32(&mut buf, 0x10000);
+    buf_teks(&mut buf, "/usr/lib/libSystem.B.dylib".clone(), true);
+    buf_pad(&mut buf, 32 + 680 - 24);
+    // LC_MAIN
+    buf_u32(&mut buf, 0x80000028);
+    buf_u32(&mut buf, 24);
+    buf_u64(&mut buf, text_off);
+    buf_u64(&mut buf, 0);
+    buf_pad(&mut buf, text_off);
+    buf_bytes(&mut buf, g.code.clone());
+    buf_bytes(&mut buf, blob.bytes.clone());
+    buf_pad(&mut buf, text_vmsize + 4096);
+    buf_bytes(&mut buf, bind.clone());
+    buf_pad(&mut buf, symtab_off);
+    buf_u32(&mut buf, 1);
+    buf_u8(&mut buf, 1);
+    buf_u8(&mut buf, 0);
+    buf_u16(&mut buf, 0x100);
+    buf_u64(&mut buf, 0);
+    buf_u32(&mut buf, 8);
+    buf_u8(&mut buf, 1);
+    buf_u8(&mut buf, 0);
+    buf_u16(&mut buf, 0x100);
+    buf_u64(&mut buf, 0);
+    buf_bytes(&mut buf, [0]);
+    buf_teks(&mut buf, "_write".clone(), true);
+    buf_teks(&mut buf, "_exit".clone(), true);
+    buf_pad(&mut buf, indirect_off);
+    buf_u32(&mut buf, 0);
+    buf_u32(&mut buf, 1);
+    return buf;
+}
+
+// ELF64 AArch64 statis: satu PT_LOAD R+X (header+kode+string),
+// PT_GNU_STACK RW, tanpa interpreter/impor.
+fn tulis_elf_arm(g: &mut Gen) -> Vec<i64> {
+    let blob: BlobString = blob_string(g);
+    let code_ukuran: i64 = ulen(g.code.len());
+    let basis: i64 = 0x400000;
+    let code_off: i64 = 176;
+    let mut data_nama: Vec<String> = Vec::new();
+    let mut data_va: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < ulen(blob.offset.len()) {
+        data_nama.push("str" + to_string(i));
+        data_va.push(basis + code_off + code_ukuran + blob.offset[i]);
+        i = i + 1;
+    }
+    data_nama.push("str_nl".clone());
+    data_va.push(basis + code_off + code_ukuran + blob.offset_nl);
+    selesaikan_fixup(g, basis + code_off, &data_nama, &data_va);
+    let total: i64 = code_off + code_ukuran + ulen(blob.bytes.len());
+    let mut buf: Vec<i64> = Vec::new();
+    buf_bytes(&mut buf, [127, 69, 76, 70, 2, 1, 1, 0]);
+    buf_pad(&mut buf, 16);
+    buf_u16(&mut buf, 2);
+    buf_u16(&mut buf, 183);
+    buf_u32(&mut buf, 1);
+    buf_u64(&mut buf, basis + code_off);
+    buf_u64(&mut buf, 64);
+    buf_u64(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u16(&mut buf, 64);
+    buf_u16(&mut buf, 56);
+    buf_u16(&mut buf, 2);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u32(&mut buf, 1);
+    buf_u32(&mut buf, 5);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, basis);
+    buf_u64(&mut buf, basis);
+    buf_u64(&mut buf, total);
+    buf_u64(&mut buf, total);
+    buf_u64(&mut buf, 4096);
+    buf_u32(&mut buf, 0x6474e551);
+    buf_u32(&mut buf, 6);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 16);
+    buf_bytes(&mut buf, g.code.clone());
+    buf_bytes(&mut buf, blob.bytes.clone());
+    return buf;
+}
+
+fn emisi_native(p: &Par, g: &mut Gen) -> Vec<i64> {
+    emisi_kode_native(p, g);
+    if g.mode == 4 {
+        return tulis_pe(g);
+    }
+    if g.mode == 5 {
+        return tulis_macho(g);
+    }
+    return tulis_elf_arm(g);
 }
 
 // --- wasm module ---
@@ -2564,8 +4528,8 @@ fn tulis_biner(path: String, bytes: &Vec<i64>) {
 fn main() {
     let a: Vec<String> = args();
     if a.len() != 4 {
-        println("pakai: target wasm|arm64|windows|macos "
-            + "<masukan.dzeck> <keluaran>");
+        println("pakai: target wasm|arm64|windows|macos|windows-exe"
+            + "|macos-exe|arm64-exe <masukan.dzeck> <keluaran>");
         exit(2);
     }
     let target: String = a[1].clone();
@@ -2578,9 +4542,16 @@ fn main() {
         mode = 2;
     } else if target == "macos" {
         mode = 3;
+    } else if target == "windows-exe" {
+        mode = 4;
+    } else if target == "macos-exe" {
+        mode = 5;
+    } else if target == "arm64-exe" {
+        mode = 6;
     } else {
         println("error: target: target tidak dikenal: " + target.clone()
-            + " (pilih wasm, arm64, windows, atau macos)");
+            + " (pilih wasm, arm64, windows, macos, windows-exe, "
+            + "macos-exe, atau arm64-exe)");
         exit(2);
     }
     let src: String = baca_berkas(a[2].clone());
@@ -2601,7 +4572,11 @@ fn main() {
         fn_param_jumlah: Vec::new(),
         fn_ret: Vec::new(),
         fn_badan: Vec::new(),
-        param_nama: Vec::new()
+        param_nama: Vec::new(),
+        st_nama: Vec::new(),
+        st_field_awal: Vec::new(),
+        st_field_jumlah: Vec::new(),
+        field_nama: Vec::new()
     };
     leks(src, &mut p);
     urai_program(&mut p);
@@ -2613,7 +4588,7 @@ fn main() {
         gagal("fn main target subset tanpa parameter dan tanpa "
             + "nilai kembalian");
     }
-    let maks_param: i64 = if mode == 1 { 8 } else { 12 };
+    let maks_param: i64 = if mode == 1 || mode == 6 { 8 } else { 12 };
     let mut idx: i64 = 0;
     while idx < ulen(p.fn_nama.len()) {
         if p.fn_param_jumlah[idx] > maks_param {
@@ -2644,11 +4619,24 @@ fn main() {
         tumpukan: 0,
         epilog: "".clone(),
         ret: 0,
-        strings: strings
+        strings: strings,
+        code: Vec::new(),
+        lab_nama: Vec::new(),
+        lab_pos: Vec::new(),
+        fix_pos: Vec::new(),
+        fix_jenis: Vec::new(),
+        fix_base: Vec::new(),
+        fix_nama: Vec::new()
     };
     if mode == 0 {
         let bytes: Vec<i64> = emisi_wasm(&p, &mut g);
         tulis_biner(a[3].clone(), &bytes);
+    } else if mode >= 4 {
+        let bytes: Vec<i64> = emisi_native(&p, &mut g);
+        tulis_biner(a[3].clone(), &bytes);
+        if chmod(a[3].clone(), 493) != 0 {
+            gagal("gagal chmod +x berkas keluaran: " + a[3].clone());
+        }
     } else {
         let asm: String = emisi_asm(&p, &mut g);
         if !write_file(a[3].clone(), asm) {

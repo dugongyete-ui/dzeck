@@ -4,7 +4,7 @@ Direktori ini berisi tiga binary Linux x86-64:
 
 | Berkas | Sumber DZECK | Peran |
 |--------|--------------|-------|
-| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (10.124 baris) | compiler DZECK |
+| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (12.807 baris) | compiler DZECK |
 | `asm-dzeck` | `tools/asm.dzeck` (2.574 baris) | assembler x86-64 DZECK |
 | `link-dzeck` | `tools/link.dzeck` (1.239 baris) | linker ELF DZECK |
 
@@ -23,6 +23,13 @@ LINK_DZECK=bootstrap/link-dzeck \
 sh scripts/rantai-dzeck.sh examples/hello.dzeck hello
 ./hello
 ```
+
+Bibit diperbarui pada kematangan batch 3 (i128/u128, rentang
+terbuka/slice, aritmetika pointer, trait default + &dyn, NLL,
+lifetime bernama): compiler lama mengompilasi sumber baru
+(genA), genA mengompilasi sumber yang sama (genB), assembly
+genA dan genB identik byte-per-byte, dan rantai dari genB
+membangun ulang ketiga binary identik dengan bibit ini.
 
 CI (`.github/workflows/ci.yml`) memakai bibit ini, bukan Rust:
 memverifikasi hash, menjalankan `scripts/paritas-test.sh`
@@ -56,9 +63,9 @@ sha256sum -c SHA256SUMS
 
 Hash yang diharapkan juga tercatat di `SHA256SUMS`:
 
-- `dzeckc-dzeck` — `7262794627702e4299188c17d8b3d7b79c9163bcbb90ed029b74760307a72d82`
-- `asm-dzeck` — `36a86d49b3f5f228619bf327d8c5f669ef25bbf80fef18276957d024f8085b98`
-- `link-dzeck` — `4ebad6c00f172ac92ac900ebd60f23be19efa7348366fe1efd42914d00b2d5e0`
+- `dzeckc-dzeck` — `1357a164b719473759469c665bb01847b4a6affe9b2d5f522815b035f8f2b845`
+- `asm-dzeck` — `f19bac2ba0421011a99e29659184aa1f5c07898beeed37ab65856d49385b5990`
+- `link-dzeck` — `a25ad840e27fcfc29fdbca42ee733815ecf8d7d5de624da62227ca1438fa56a4`
 
 Verifikasi terkuat bukan hash, melainkan membangun ulang:
 rantai dari bibit ini mengompilasi `selfhost/dzeckc.dzeck`,
@@ -70,14 +77,14 @@ dibuktikan lokal dan dijalankan di CI).
 
 - Bibit hanya untuk Linux x86-64 glibc (interpreter
   `/lib64/ld-linux-x86-64.so.2`). Platform lain masih butuh
-  bibitnya sendiri; target ARM/Wasm/Windows/macOS dari
-  compiler DZECK belum ada.
+  bibitnya sendiri; target ARM/Wasm/Windows/macOS ada
+  sebagai alat subset DZECK (`tools/target.dzeck`), tetapi
+  belum menghasilkan bibit compiler untuk platform itu dan
+  belum dijalankan di OS/CPU asli.
 - Binary terlampir adalah kepercayaan awal yang tidak bisa
   dihilangkan dari self-hosting mana pun; mitigasinya adalah
   reproduksibilitas byte-per-byte di atas, bukan klaim.
-- Compiler Rust di `compiler/` belum dihapus pada tahap ini.
-  Ia masih menyimpan fitur CLI yang belum ada di compiler
-  DZECK (frontend Python/JS/C, bindgen, target
-  Wasm/ARM/Windows/macOS, debugger). Penghapusan menunggu
-  keputusan dan pemindahan fitur itu, bukan sekadar paritas
-  bahasa inti yang sudah terbukti di sini.
+- Compiler Rust di `compiler/` sudah DIHAPUS (2026-12-22)
+  sesudah paritas terbukti dan fitur sisanya dipindahkan
+  ke tools DZECK (frontend, bindgen, target, debugger);
+  bibit di sini adalah satu-satunya binary awal.

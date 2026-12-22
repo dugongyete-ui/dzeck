@@ -1,4 +1,4 @@
-# Grammar DZECK — 2.0.0
+# Grammar DZECK — 2.1.0 (belum dirilis)
 
 Dokumen ini adalah spesifikasi grammar resmi DZECK untuk Fase 1
 (lexing + parsing), aturan semantik Fase 2 (bagian 9), dan FFI C
@@ -28,6 +28,10 @@ Type        ::= Ident                (* tipe generik: Fase 4 *)
   `fn f<T: Nama>(x: T)` ditegakkan saat monomorfisasi (E0218).
   Borrow: return referensi ke variabel lokal ditolak E0504;
   mutasi pemilik selagi pinjaman field/indeks aktif ditolak E0502.
+- Kematangan batch 3: metode default trait, `&dyn Trait`, NLL
+  dasar, lifetime bernama, `i128`/`u128` codegen, rentang
+  terbuka, slice salinan, aritmetika pointer. Detail dan batas
+  jujurnya di bagian "Kematangan bahasa (batch 3)" di akhir.
 - Fungsi bersarang belum didukung.
 
 ## 2. Blok dan pernyataan
@@ -319,8 +323,9 @@ Aturan ABI DZECK Fase 3:
   Float dicetak dengan format `%g`. Pembagian integer dengan nol
   berhenti dengan pesan `dzeck: pembagian dengan nol` dan kode
   keluar 101. Luapan integer membungkus (wrap) pada lebar tipenya.
-- Tipe `i128`/`u128` lolos pemeriksaan semantik tetapi ditolak
-  codegen dengan E0301 sampai backend mendukungnya.
+- Tipe `i128`/`u128` didukung codegen sejak kematangan batch 3
+  (terbungkus 16 byte di heap), tetapi tetap tidak boleh
+  melintasi FFI `extern "C"` (ditolak E0216).
 
 ## Struct, enum, match, generik, koleksi, modul (Fase 4)
 
@@ -396,6 +401,17 @@ fn identitas<T>(x: T) -> T { return x; }
 semuanya mengembalikan String (kecuali `csv_count` -> i64,
 `split` -> Vec<String>, `runtime_available` -> bool).
 
+Diperluas batch 4 lewat `use stdlib::jembatan;` (kode DZECK di
+atas builtin): `jembatan::perl_eval(kode)`,
+`perl_eval_arg(kode, arg)` (`$arg`), `perl_eval_json(kode)`,
+`python_eval_arg`/`js_eval_arg` (variabel `arg`),
+`python_eval_json`/`js_eval_json` (hasil teks JSON),
+`shell_eval`, `runtime_eval(bahasa, kode)`, `runtime_daftar()`.
+Terbukti jalan untuk Python/Node/Perl/shell di VM pengembangan;
+`java_eval`/`dotnet_eval` butuh jshell/dotnet di PATH dan belum
+terbukti (tidak ada di VM). Contoh:
+`examples/jembatan_runtime2.dzeck`.
+
 
 ## Closure, async, concurrency (Fase 10 + 1.2)
 
@@ -445,7 +461,95 @@ Semua tools ditulis dalam DZECK dan dibangun rantai DZECK:
   jalan di Node; arm64/windows/macos terbukti terakit clang
   menjadi objek ELF AArch64/COFF/Mach-O, belum dijalankan di
   CPU/OS asli. Fitur di luar subset ditolak exit non-nol.
-- `tools/frontend.dzeck python|js|c in out.dzeck` — subset
-  Python/JS/C diterjemahkan ke DZECK.
+- `tools/frontend.dzeck python|js|c|go|rust|java|php|ruby in
+  out.dzeck` — subset delapan bahasa diterjemahkan ke DZECK
+  (fungsi/rekursi, variabel, if/else, for rentang, while, cetak
+  satu argumen; rincian per bahasa di kepala
+  `tools/frontend.dzeck` dan `docs/KATALOG_KOMPATIBILITAS.md`).
+  Di luar subset ditolak pesan Indonesia + nomor baris.
 - `tools/bindgen.dzeck header.h out.dzeck` dan
   `tools/bindgen.dzeck --emit-header in.dzeck out.h`.
+
+## Kematangan bahasa (batch 3)
+
+Bukti: `scripts/kematangan3-test.sh` 28/28, contoh
+`examples/kematangan_bahasa.dzeck`.
+
+- **`i128`/`u128`**: nilai 128-bit terbungkus kotak heap 16 byte
+  `[lo, hi]`, bersifat Copy (kotak disalin dalam pada konteks
+  owned, bukan move). Literal desimal/heksadesimal/oktal/biner
+  penuh 128-bit, akhiran `i128`/`u128`, literal besar tanpa
+  konteks menjadi `i128` (atau `u128` bila melebihi i128),
+  luapan literal ditolak E0205. Operator `+ - * / %`, negasi,
+  perbandingan, `print`/`println`/`to_string`, pelebaran implisit
+  integer ≤64-bit, parameter/kembalian, field struct, elemen
+  Vec/Map (nilai)/Option, pola match literal. Pembagian dengan
+  nol berhenti exit 101. Luapan membungkus modulo 2^128.
+  Batas jujur: belum ada cast eksplisit (penyempitan ke i64
+  ditolak E0205), `const i128`, kunci Map i128, rentang/indeks
+  i128, dan FFI i128 ditolak dengan pesan Indonesia; belum ada
+  `parse_i128`; operasi bitwise/shift memang belum ada di bahasa.
+- **Rentang terbuka**: `for i in a..`, `..b`, `..=b`, dan `..`
+  (mulai 0 tanpa batas akhir, berhenti dengan `break`; berbeda
+  dari Rust yang tidak mengiterasi `..`). Batas kanan blok tetap
+  tidak boleh ambigu: `a.. { ... }` adalah rentang terbuka.
+- **Slice**: `v[a..b]`, `v[a..]`, `v[..b]`, `v[..=b]`, `v[..]`
+  pada Vec menghasilkan **salinan Vec baru** (elemen heap
+  di-clone), pada String salinan substring berindeks char.
+  Bukan view: mutasi sumber sesudahnya tidak mengubah slice dan
+  sebaliknya. Batas di luar rentang panic exit 101. Penugasan
+  ke slice ditolak E0212.
+- **Aritmetika pointer**: `*mut T`/`*const T` `+ n`, `- n`,
+  selisih pointer sejenis (`i64`), perbandingan pointer, indeks
+  `p[i]` baca/tulis (`*mut`), `p += n`. Skala mengikuti ukuran
+  pointee layout C untuk primitif kecil (u8/i8/bool/unit 1,
+  u16/i16 2, u32/i32/f32/char 4, selain itu slot 8 byte).
+  Pointer tambah pointer dan aritmetika referensi `&T` ditolak
+  E0205.
+- **Trait metode default**: `fn m(&self) -> T { ... }` di dalam
+  trait disintesis ke setiap `impl` yang tidak menimpanya;
+  boleh memanggil metode trait lain, boleh ditimpa impl, dan
+  dapat dipanggil lewat bound generik `T: Trait`.
+- **`&dyn Trait`**: fat pointer terbungkus `[data, vtable]`;
+  koersi dari `&T`/`&mut T` bila `T` mengimpl trait (E0218 bila
+  tidak), dispatch dinamis lewat vtable yang dibangun di heap
+  saat koersi (assembler belum mendukung relokasi `.quad`
+  label, jadi vtable bukan statis dan tidak dibebaskan).
+  Berlaku pada `let`, argumen, kembalian, elemen Vec, iterasi.
+  Batas jujur: `&mut dyn` ditolak E0212; metode `&mut self`,
+  menerima/mengembalikan `Self`, dan tipe generik ditolak untuk
+  dyn (object safety); `Box<dyn Trait>` belum ada.
+- **NLL dasar**: pinjaman yang dipegang variabel berakhir
+  sesudah pemakaian terakhir pemegangnya pada sisa blok yang
+  sama, bukan akhir lingkup; salinan referensi ikut tercatat
+  sebagai pemegang. Konservatif: pinjaman di dalam perulangan,
+  dari blok luar, tersimpan ke field/indeks/koleksi, atau tanpa
+  pemegang diketahui tetap hidup sampai akhir lingkup.
+- **Lifetime bernama**: `fn f<'a>(x: &'a T) -> &'a T` diterima
+  dan ditegakkan: referensi kembalian berlifetime `'a` harus
+  terbukti berasal dari parameter berlifetime `'a` yang sama
+  (atau `'static`), selain itu E0504. Deklarasi `<'a>` diterima;
+  pencocokan berdasarkan nama lifetime pada tipe. Batas jujur:
+  belum ada relasi outlives antar-lifetime, lifetime pada
+  struct/impl tidak ditegakkan, dan asal referensi dari hasil
+  panggilan fungsi lain tidak dapat dibuktikan sehingga
+  ditolak untuk kembalian berlifetime.
+
+## Support all (batch 4)
+
+Bukti: `scripts/support-all-test.sh` 24/24, contoh
+`examples/frontend/fib.go`, `fib.rs`, `Fib.java`, `fib.php`,
+`fib.rb` (di atas `fib.py`, `halo.js`, `halo.c` lama) dan
+`examples/jembatan_runtime2.dzeck`.
+
+- Frontend subset bertambah Go, Rust, Java, PHP, Ruby (total 8
+  bahasa). Ini penerjemah subset, bukan kompiler penuh:
+  konstruksi di luar subset (struct/class/impl/metode/generik/
+  koleksi/closure dan sejenisnya per bahasa) ditolak exit
+  non-nol dengan pesan Indonesia.
+- Jembatan runtime: Perl terbukti, argumen + hasil JSON untuk
+  Python/JS, dispatch `runtime_eval`. Java/.NET belum terbukti
+  karena interpreter-nya tidak ada di VM pengembangan.
+- `docs/KATALOG_KOMPATIBILITAS.md` diperbarui berstatus jujur
+  per bahasa/kategori: 280 entri adalah katalog visi, bukan
+  280 bahasa jalan.

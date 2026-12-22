@@ -22,7 +22,10 @@
 //
 // Batas jujur: respons chunked tidak didekode (server DZECK
 // memakai Content-Length), nama host diselesaikan lewat
-// gethostbyname libc (IPv4). https_* memakai OpenSSL sistem
+// gethostbyname libc (IPv4). Socket client diberi batas
+// tunggu kirim/terima 30 detik per operasi: server yang
+// menerima koneksi lalu diam membuat client gagal ("")
+// sesudah 30 detik, bukan menggantung selamanya. https_* memakai OpenSSL sistem
 // (libssl.so.3) yang dimuat saat runtime lewat dlopen+dlsym;
 // bila pustaka itu tidak ada, https_* mengembalikan "". https_get
 // dan https_post memverifikasi sertifikat terhadap CA sistem
@@ -464,6 +467,22 @@ fn parse_url(url: &String) -> Url {
         sah: sah };
 }
 
+// Batas tunggu kirim/terima per operasi socket client: 30
+// detik tanpa kemajuan berarti koneksi dianggap gagal (""),
+// bukan menggantung selamanya. Ini yang membuat retry di
+// pemanggil (mis. pkg) benar-benar bisa jalan saat server
+// menerima koneksi lalu diam. Batasnya per recv/send, bukan
+// total unduhan, jadi unduhan besar yang terus mengalir
+// tidak terputus. connect() sendiri masih mengikuti batas
+// bawaan sistem operasi.
+fn pasang_batas_socket(fd: i32) {
+    // SOL_SOCKET=1, SO_RCVTIMEO=20, SO_SNDTIMEO=21,
+    // timeval {detik, mikrodetik}.
+    let mut batas: Vec<i64> = [30, 0];
+    setsockopt(fd, 1, 20, &mut batas[0], 16);
+    setsockopt(fd, 1, 21, &mut batas[0], 16);
+}
+
 // Sambung TCP ke host:port; fd >= 0, atau -1 bila gagal.
 fn sambung(host: String, port: i64) -> i32 {
     let h: *mut i64 = gethostbyname(host);
@@ -488,6 +507,7 @@ fn sambung(host: String, port: i64) -> i32 {
         close(fd);
         return 0 - 1;
     }
+    pasang_batas_socket(fd);
     return fd;
 }
 
@@ -774,10 +794,8 @@ fn sambung_tls(host: String, port: i64) -> i32 {
     if fd < 0 {
         return 0 - 1;
     }
-    // Batas tunggu jawaban CONNECT 30 detik (SO_RCVTIMEO=20,
-    // SOL_SOCKET=1, timeval {detik, mikrodetik}).
-    let mut batas: Vec<i64> = [30, 0];
-    setsockopt(fd, 1, 20, &mut batas[0], 16);
+    // Batas tunggu jawaban CONNECT: sambung() sudah memasang
+    // batas kirim/terima 30 detik.
     let tujuan: String = host.clone() + ":" + to_string(port);
     let mut req: String = "CONNECT " + tujuan.clone()
         + " HTTP/1.1\r\n";
@@ -822,9 +840,8 @@ fn sambung_tls(host: String, port: i64) -> i32 {
         close(fd);
         return 0 - 1;
     }
-    // Cabut batas tunggu; TLS sesudah ini seperti sambungan biasa.
-    let mut tanpa_batas: Vec<i64> = [0, 0];
-    setsockopt(fd, 1, 20, &mut tanpa_batas[0], 16);
+    // Batas tunggu 30 detik dari sambung() tetap berlaku
+    // untuk TLS sesudah ini.
     return fd;
 }
 

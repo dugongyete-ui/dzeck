@@ -4,7 +4,7 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${1:-$ROOT/dist}"
-VERSI="${DZECK_VERSI:-2.0.0}"
+VERSI="${DZECK_VERSI:-2.1.0}"
 mkdir -p "$OUT"
 STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" \

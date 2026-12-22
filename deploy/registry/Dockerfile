@@ -12,6 +12,17 @@
 # bind 0.0.0.0. Pasang volume persisten ke /data supaya SQLite
 # (akun/paket) tidak hilang saat redeploy.
 #
+# Backup/restore: set env DZECK_REGISTRY_ADMIN_TOKEN (token
+# panjang acak, rahasia platform; JANGAN tulis nilainya di
+# Dockerfile/repo) untuk mengaktifkan GET /admin/backup dan
+# POST /admin/restore. Tanpa env itu endpoint admin nonaktif
+# (404). Ambil backup berkala dari luar container (cron +
+# curl -H "Authorization: Bearer <token>" .../admin/backup)
+# dan restore sesudah redeploy bila volume tidak persisten;
+# panduan lengkap di docs/EKOSISTEM.md. Token admin bisa
+# menimpa seluruh basis data lewat restore: hanya lewat
+# https dan jangan pernah dicetak ke log.
+#
 # Binary bibit bootstrap/ adalah Linux x86-64 glibc, jadi base
 # image wajib glibc x86-64 (Debian slim cocok; Alpine/arm64 tidak).
 

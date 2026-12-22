@@ -28,10 +28,21 @@ sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
   badan JSON tidak diakhiri newline.
 - `kerangka.dzeck` — framework: `buat` (routing berbasis
   berkas app/), `bangun` (satu binary), `dev` (hot reload).
-- `target.dzeck` — `wasm|arm64|windows|macos <in.dzeck> <out>`
-  subset i64/String literal. Wasm jalan di Node;
-  arm64/windows/macos terakit clang, belum jalan di CPU/OS asli.
-- `frontend.dzeck` — `python|js|c <in> <out.dzeck>` subset.
+- `target.dzeck` — `wasm|arm64|windows|macos|windows-exe|
+  macos-exe|arm64-exe <in.dzeck> <out>` subset i64/String
+  literal + struct sederhana/array tetap lokal. Wasm jalan di
+  Node; arm64/windows/macos assembly terakit clang;
+  windows-exe/macos-exe/arm64-exe menulis executable native
+  langsung (PE32+ KERNEL32 / Mach-O libSystem / ELF AArch64
+  statis syscall) tanpa clang/cc. Belum jalan di Windows/
+  macOS/ARM asli: bukti mock KERNEL32/libSystem di Linux +
+  simulasi instruksi ARM, `scripts/target-native-test.sh`
+  14/14. Contoh: `examples/target_native.dzeck`.
+- `frontend.dzeck` — `python|js|c|go|rust|java|php|ruby <in>
+  <out.dzeck>` subset delapan bahasa (fungsi/rekursi, variabel,
+  if/else, for rentang, while, cetak); di luar subset ditolak
+  pesan Indonesia. Contoh `examples/frontend/`, tes
+  `scripts/support-all-test.sh`.
 - `bindgen.dzeck` — `<header.h> <out.dzeck>` dan
   `--emit-header <in.dzeck> <out.h>`.
 - `pkg.dzeck` v2 (ala mooncakes.io): `login`, `publish`,

@@ -1,0 +1,160 @@
+// stdlib/jembatan.dzeck — jembatan runtime diperluas, murni DZECK.
+//
+// Pakai:
+//     use stdlib::jembatan;
+//     fn main() {
+//         println(jembatan::perl_eval("6 * 7".clone()));
+//         println(jembatan::python_eval_arg(
+//             "int(arg) * 2".clone(), "21".clone()));
+//     }
+//
+// Lapisan di atas builtin inti (python_eval/js_eval/java_eval/
+// dotnet_eval/run_command/runtime_available yang runtime assembly
+// di compiler). Yang ditambah di sini:
+// - perl_eval / perl_eval_arg / perl_eval_json: runtime Perl
+//   (interpreter perl di PATH; terbukti di VM pengembangan).
+// - python_eval_arg / js_eval_arg: satu argumen String tersedia
+//   sebagai variabel `arg` di kode yang dievaluasi.
+// - python_eval_json / js_eval_json: hasil terstruktur sebagai
+//   teks JSON (parse lanjut dengan stdlib::json / json_get).
+// - shell_eval: perintah shell lewat run_command.
+// - runtime_eval(bahasa, kode): dispatch per nama bahasa.
+// - runtime_daftar: ketersediaan runtime yang dikenal.
+//
+// Semua mengembalikan String yang sudah di-trim, "" bila runtime
+// tidak ada atau evaluasi gagal (stderr dibuang). Kode yang
+// diberikan memang dijalankan oleh interpreter tujuannya — jangan
+// teruskan input tak tepercaya sebagai kode. Argumen dan kode
+// diteruskan sebagai argv proses dengan kutip shell yang benar,
+// jadi tanda kutip di dalamnya tidak memecah perintah.
+
+pub fn kutip_shell(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "'";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+pub fn perl_eval(kode: String) -> String {
+    if !runtime_available("perl".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "perl -e 'print eval($ARGV[0])' ".clone()
+        + kutip_shell(&kode) + " 2>/dev/null"));
+}
+
+pub fn perl_eval_arg(kode: String, arg: String) -> String {
+    if !runtime_available("perl".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "perl -e 'my $arg = $ARGV[0]; print eval($ARGV[1])' ".clone()
+        + kutip_shell(&arg) + " " + kutip_shell(&kode)
+        + " 2>/dev/null"));
+}
+
+pub fn perl_eval_json(kode: String) -> String {
+    if !runtime_available("perl".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "perl -MJSON::PP -e 'print encode_json(eval($ARGV[0]))' "
+            .clone() + kutip_shell(&kode) + " 2>/dev/null"));
+}
+
+pub fn python_eval_arg(kode: String, arg: String) -> String {
+    if !runtime_available("python3".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "python3 -c 'import sys; arg = sys.argv[1]; "
+            .clone()
+        + "print(eval(sys.argv[2]))' "
+        + kutip_shell(&arg) + " " + kutip_shell(&kode)
+        + " 2>/dev/null"));
+}
+
+pub fn python_eval_json(kode: String) -> String {
+    if !runtime_available("python3".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "python3 -c 'import sys, json; "
+            .clone()
+        + "print(json.dumps(eval(sys.argv[1])))' "
+        + kutip_shell(&kode) + " 2>/dev/null"));
+}
+
+pub fn js_eval_arg(kode: String, arg: String) -> String {
+    if !runtime_available("node".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "node -e 'const arg = process.argv[1]; "
+            .clone()
+        + "console.log(eval(process.argv[2]))' "
+        + kutip_shell(&arg) + " " + kutip_shell(&kode)
+        + " 2>/dev/null"));
+}
+
+pub fn js_eval_json(kode: String) -> String {
+    if !runtime_available("node".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "node -e 'console.log(JSON.stringify(eval(process.argv[1])))' "
+            .clone() + kutip_shell(&kode) + " 2>/dev/null"));
+}
+
+pub fn shell_eval(kode: String) -> String {
+    return trim(run_command(kode));
+}
+
+// Dispatch per nama: python, js/javascript/node, perl,
+// sh/shell/bash, java, dotnet/csharp. Bahasa lain -> "".
+// java/dotnet memakai builtin java_eval/dotnet_eval yang butuh
+// jshell/dotnet di PATH; tanpa itu hasilnya "" (belum terbukti
+// di VM pengembangan yang tidak punya keduanya).
+pub fn runtime_eval(bahasa: String, kode: String) -> String {
+    if bahasa == "python" {
+        return trim(python_eval(kode));
+    }
+    if bahasa == "js" || bahasa == "javascript" || bahasa == "node" {
+        return trim(js_eval(kode));
+    }
+    if bahasa == "perl" {
+        return perl_eval(kode);
+    }
+    if bahasa == "sh" || bahasa == "shell" || bahasa == "bash" {
+        return shell_eval(kode);
+    }
+    if bahasa == "java" {
+        return trim(java_eval(kode));
+    }
+    if bahasa == "dotnet" || bahasa == "csharp" {
+        return trim(dotnet_eval(kode));
+    }
+    return "";
+}
+
+pub fn runtime_daftar() -> String {
+    return "python3=".clone()
+        + to_string(runtime_available("python3".clone()))
+        + " node=" + to_string(runtime_available("node".clone()))
+        + " perl=" + to_string(runtime_available("perl".clone()))
+        + " java=" + to_string(runtime_available("java".clone()))
+        + " dotnet=" + to_string(runtime_available("dotnet".clone()))
+        + " ruby=" + to_string(runtime_available("ruby".clone()))
+        + " php=" + to_string(runtime_available("php".clone()))
+        + " go=" + to_string(runtime_available("go".clone()));
+}

@@ -1,0 +1,29 @@
+// Jembatan runtime diperluas (batch 4): stdlib::jembatan.
+// Perl + argumen/JSON untuk Python/JS, di atas builtin inti.
+// Butuh python3, node, dan perl di PATH (ada di VM pengembangan);
+// runtime yang tidak ada menghasilkan string kosong.
+use stdlib::jembatan;
+
+fn main() {
+    println("perl: " + jembatan::perl_eval("6 * 7".clone()));
+    println("perl arg: " + jembatan::perl_eval_arg(
+        "uc($arg)".clone(), "halo dzeck".clone()));
+    println("perl json: " + jembatan::perl_eval_json(
+        "[1, 2, 3]".clone()));
+    println("python arg: " + jembatan::python_eval_arg(
+        "int(arg) * 2".clone(), "21".clone()));
+    let py_json: String = jembatan::python_eval_json(
+        "{'nama': 'Ani', 'umur': 17}".clone());
+    println("python json: " + py_json.clone());
+    println("python json umur: " + json_get(py_json, "umur".clone()));
+    println("js arg: " + jembatan::js_eval_arg(
+        "Number(arg) + 1".clone(), "41".clone()));
+    println("js json: " + jembatan::js_eval_json(
+        "[1, 2, 3].map(x => x * x)".clone()));
+    println("runtime_eval perl: " + jembatan::runtime_eval(
+        "perl".clone(), "3 * 3".clone()));
+    println("runtime_eval tak dikenal kosong: "
+        + to_string(jembatan::runtime_eval(
+            "cobol".clone(), "1".clone()) == ""));
+    println(jembatan::runtime_daftar());
+}

@@ -1,0 +1,32 @@
+// Contoh target native DZECK (subset i64/String literal +
+// struct sederhana + array tetap lokal).
+//
+// Hasilkan executable langsung dari kode DZECK, tanpa clang/cc:
+//   target windows-exe examples/target_native.dzeck halo.exe
+//   target macos-exe   examples/target_native.dzeck halo-macos
+//   target arm64-exe   examples/target_native.dzeck halo-arm64
+//   target wasm        examples/target_native.dzeck halo.wasm
+//
+// windows-exe = PE32+ x86-64 (impor KERNEL32), macos-exe =
+// Mach-O x86-64 (impor libSystem), arm64-exe = ELF AArch64
+// statis (syscall write/exit). Belum dijalankan di Windows/
+// macOS/ARM asli; bukti struktur + mock/simulasi ada di
+// scripts/target-native-test.sh.
+
+struct Titik { x: i64, y: i64 }
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    println("Halo Native");
+    println(fib(15));
+    let t: Titik = Titik { y: 4, x: 3 };
+    let mut a: [i64; 4] = [10, 20, 30, 40];
+    a[1] += t.x;
+    t.y = t.y * 10;
+    println(t.x + t.y + a[1] + a.len());
+    println(0 - 42);
+}

@@ -159,7 +159,7 @@ fi
 
 # --- 4. Target menolak fitur di luar subset ---------------------------
 cat >"$TMP/buruk_struct.dzeck" <<'EOF'
-struct Titik { x: i64, y: i64 }
+struct Titik { x: String, y: i64 }
 fn main() { println(1); }
 EOF
 printf 'fn main() { let s: String = "halo"; println(s); }\n' \
@@ -176,7 +176,7 @@ for berkas in buruk_struct buruk_string buruk_float; do
         tolak_ok=1
     fi
 done
-catat "target menolak struct/String sebagai nilai/float (exit non-nol, tanpa keluaran)" $tolak_ok
+catat "target menolak field struct String/String sebagai nilai/float (exit non-nol, tanpa keluaran)" $tolak_ok
 
 # --- 5. arm64/windows/macos: terakit clang, diperiksa file ------------
 if "$TMP/target" arm64 examples/target_wasm_arm.dzeck "$TMP/program_arm64.s" \
