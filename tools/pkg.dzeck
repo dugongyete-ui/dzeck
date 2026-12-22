@@ -1,0 +1,130 @@
+// tools/pkg.dzeck — package manager DZECK sederhana, ditulis
+// dalam DZECK. Format dzeck.toml sama dengan pkg compiler Rust.
+//
+// Pakai:
+//     pkg new <nama>          buat <nama>/dzeck.toml + <nama>/src/main.dzeck
+//     pkg add <nama> <versi>  tambah dependensi ke ./dzeck.toml
+//     pkg list                daftar dependensi ./dzeck.toml
+//
+// Direktori dibuat lewat builtin run_command (mkdir -p); sisanya
+// builtin berkas inti.
+
+fn nama_valid(nama: &String) -> bool {
+    if nama.len() == 0 {
+        return false;
+    }
+    let cs: Vec<char> = chars(nama.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        let angka: bool = c >= '0' && c <= '9';
+        if !huruf && !angka && c != '-' && c != '_' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cmd_new(nama: String) {
+    if !nama_valid(&nama) {
+        println("error: nama proyek hanya boleh huruf, angka, '-', '_': "
+            + nama);
+        exit(1);
+    }
+    if file_exists(nama.clone() + "/dzeck.toml") {
+        println("error: direktori '" + nama + "' sudah ada");
+        exit(1);
+    }
+    let buat: String = run_command("mkdir -p " + nama.clone() + "/src");
+    if buat != "" && !file_exists(nama.clone() + "/src/main.dzeck") {
+        // mkdir diam bila berhasil; kegagalan dicek lewat write_file.
+        println("catatan mkdir: " + trim(buat));
+    }
+    let toml: String = "[paket]\nnama = \"" + nama.clone()
+        + "\"\nversi = \"0.1.0\"\n\n[dependensi]\n";
+    if !write_file(nama.clone() + "/dzeck.toml", toml) {
+        println("error: gagal membuat proyek '" + nama + "'");
+        exit(1);
+    }
+    let utama: String = "fn main() {\n    println(\"Halo dari DZECK\");\n}\n";
+    if !write_file(nama.clone() + "/src/main.dzeck", utama) {
+        println("error: gagal membuat proyek '" + nama + "'");
+        exit(1);
+    }
+    println("OK: proyek '" + nama + "' dibuat (dzeck.toml + src/main.dzeck)");
+}
+
+fn cmd_add(nama: String, versi: String) {
+    let isi_opt: Option<String> = read_file("dzeck.toml");
+    if isi_opt.is_none() {
+        println("error: dzeck.toml tidak ditemukan; "
+            + "jalankan 'pkg new <nama>' dulu");
+        exit(1);
+    }
+    let mut isi: String = isi_opt.unwrap_or("");
+    let baris: Vec<String> = split(isi.clone(), "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()).starts_with(nama.clone() + " ") {
+            println("error: dependensi '" + nama
+                + "' sudah ada di dzeck.toml");
+            exit(1);
+        }
+        i = i + 1;
+    }
+    if !isi.contains("[dependensi]") {
+        isi.push_str("\n[dependensi]\n");
+    }
+    isi.push_str(nama.clone() + " = \"" + versi.clone() + "\"\n");
+    if !write_file("dzeck.toml", isi) {
+        println("error: gagal menulis dzeck.toml");
+        exit(1);
+    }
+    println("OK: dependensi " + nama + " " + versi + " ditambahkan");
+}
+
+fn cmd_list() {
+    let isi_opt: Option<String> = read_file("dzeck.toml");
+    if isi_opt.is_none() {
+        println("error: dzeck.toml tidak ditemukan");
+        exit(1);
+    }
+    let isi: String = isi_opt.unwrap_or("");
+    let baris: Vec<String> = split(isi, "\n");
+    let mut dalam_dep: bool = false;
+    let mut ada: bool = false;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with("[") {
+            dalam_dep = t == "[dependensi]";
+        } else if dalam_dep && t.contains("=") {
+            println(t);
+            ada = true;
+        }
+        i = i + 1;
+    }
+    if !ada {
+        println("(belum ada dependensi)");
+    }
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() < 2 {
+        println("pakai: pkg new <nama> | pkg add <nama> <versi> | pkg list");
+        exit(2);
+    }
+    if a[1] == "new" && a.len() > 2 {
+        cmd_new(a[2].clone());
+    } else if a[1] == "add" && a.len() > 3 {
+        cmd_add(a[2].clone(), a[3].clone());
+    } else if a[1] == "list" {
+        cmd_list();
+    } else {
+        println("pakai: pkg new <nama> | pkg add <nama> <versi> | pkg list");
+        exit(2);
+    }
+}

@@ -1,0 +1,393 @@
+// tools/lsp.dzeck — server LSP stdio dasar, ditulis dalam DZECK.
+//
+// Protokol: header Content-Length + JSON, seperti LSP biasa.
+// Metode yang ditangani:
+//     initialize                 -> balas capabilities
+//     textDocument/didOpen       -> kirim publishDiagnostics
+//     textDocument/didChange     -> kirim publishDiagnostics
+//     shutdown                   -> balas result null
+//     exit                       -> berhenti
+// Diagnostik sederhana: kurung {} () [] tidak seimbang dan kata
+// kunci salah ketik yang umum. Teks bersih -> diagnostics kosong.
+//
+// Catatan jujur: stdin dibaca byte demi byte lewat getchar
+// (FFI C) karena badan JSON tidak diakhiri newline. Isi teks
+// dibaca lewat builtin json_get yang tidak meng-unescape, jadi
+// pemindai di bawah menangani urutan \n dan \" apa adanya.
+// fflush(null) lewat FFI C memastikan respons terkirim sebelum
+// menunggu pesan berikut.
+
+extern "C" {
+    fn fflush(p: *mut i32) -> i32;
+    fn getchar() -> i32;
+}
+
+fn kirim(json: String) {
+    let n: usize = json.len();
+    print("Content-Length: " + to_string(n) + "\r\n\r\n" + json);
+    fflush(null);
+}
+
+fn ke_i64(n: usize) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        hasil = hasil + 1;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Ambil angka sesudah "Content-Length:" pada satu baris header.
+fn panjang_header(baris: &String) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut mulai: bool = false;
+    let cs: Vec<char> = chars(baris.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == ':' {
+            mulai = true;
+        } else if mulai && c >= '0' && c <= '9' {
+            hasil = hasil * 10 + parse_i64(to_string(c)).unwrap_or(0);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Kode byte -> char. Byte di luar ASCII cetak (mis. UTF-8
+// multibyte) diganti '?' — posisi diagnostik sesudahnya bisa
+// bergeser, isi JSON tetap terbaca.
+fn char_dari_kode(kode: i32) -> char {
+    if kode == 9 {
+        return '\t';
+    }
+    if kode == 10 {
+        return '\n';
+    }
+    if kode == 13 {
+        return '\r';
+    }
+    let tabel: String = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    if kode >= 32 && kode <= 126 {
+        return tabel[kode - 32];
+    }
+    return '?';
+}
+
+// Baca satu pesan LSP byte demi byte lewat getchar (FFI C),
+// karena badan JSON tidak diakhiri newline sehingga read_line
+// akan menunggu selamanya. Mengembalikan "" bila stdin habis.
+fn baca_pesan() -> String {
+    let mut panjang: i64 = 0;
+    loop {
+        let mut baris: String = "";
+        let mut dapat: bool = false;
+        loop {
+            let kode: i32 = getchar();
+            if kode < 0 {
+                break;
+            }
+            dapat = true;
+            if kode == 10 {
+                break;
+            }
+            if kode != 13 {
+                baris.push_str(to_string(char_dari_kode(kode)));
+            }
+        }
+        if !dapat {
+            return "";
+        }
+        if baris == "" {
+            break;
+        }
+        if baris.starts_with("Content-Length:") {
+            panjang = panjang_header(&baris);
+        }
+    }
+    if panjang <= 0 {
+        return "";
+    }
+    let mut isi: String = "";
+    let mut i: i64 = 0;
+    while i < panjang {
+        let kode: i32 = getchar();
+        if kode < 0 {
+            break;
+        }
+        isi.push_str(to_string(char_dari_kode(kode)));
+        i = i + 1;
+    }
+    return isi;
+}
+
+fn buat_diag(baris: i64, kolom: i64, lebar: i64, tingkat: i64,
+        pesan: String) -> String {
+    return "{\"range\":{\"start\":{\"line\":" + to_string(baris)
+        + ",\"character\":" + to_string(kolom)
+        + "},\"end\":{\"line\":" + to_string(baris)
+        + ",\"character\":" + to_string(kolom + lebar)
+        + "}},\"severity\":" + to_string(tingkat)
+        + ",\"source\":\"dzeck-lsp\",\"message\":\""
+        + json_escape(pesan) + "\"}";
+}
+
+// Saran untuk kata kunci salah ketik yang umum; "" bila bukan.
+fn saran(kata: &String) -> String {
+    if kata.clone() == "printl" || kata.clone() == "pritnln"
+            || kata.clone() == "prntln" {
+        return "println";
+    }
+    if kata.clone() == "prnt" || kata.clone() == "pritn" {
+        return "print";
+    }
+    if kata.clone() == "retrun" || kata.clone() == "retun" {
+        return "return";
+    }
+    if kata.clone() == "whlie" || kata.clone() == "whil" {
+        return "while";
+    }
+    if kata.clone() == "funn" || kata.clone() == "fnc" {
+        return "fn";
+    }
+    if kata.clone() == "lett" {
+        return "let";
+    }
+    if kata.clone() == "strcut" {
+        return "struct";
+    }
+    if kata.clone() == "matchh" {
+        return "match";
+    }
+    return "";
+}
+
+fn huruf_kata(c: char, awal: bool) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+        return true;
+    }
+    if !awal && c >= '0' && c <= '9' {
+        return true;
+    }
+    return false;
+}
+
+// Pindai teks dokumen (masih dalam bentuk escape JSON dari
+// json_get) dan bangun pesan publishDiagnostics.
+fn pesan_diagnostik(uri: &String, teks: &String) -> String {
+    let mut diag: Vec<String> = Vec::new();
+    let mut baris: i64 = 0;
+    let mut kolom: i64 = 0;
+    let mut kurawal: i64 = 0;
+    let mut kurung: i64 = 0;
+    let mut kotak: i64 = 0;
+    let mut dalam_string: bool = false;
+    let mut dalam_char: bool = false;
+    let mut dalam_komentar: bool = false;
+    let mut kata: String = "";
+    let mut kata_baris: i64 = 0;
+    let mut kata_kolom: i64 = 0;
+    let cs: Vec<char> = chars(teks.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '\\' && i + 1 < cs.len() {
+            let d: char = cs[i + 1];
+            if d == 'n' {
+                if kata != "" {
+                    let usulan: String = saran(&kata);
+                    if usulan != "" {
+                        diag.push(buat_diag(kata_baris, kata_kolom,
+                            ke_i64(kata.len()), 2,
+                            "kata kunci salah ketik: '" + kata.clone()
+                                + "', maksudnya '" + usulan + "'?"));
+                    }
+                    kata = "";
+                }
+                dalam_komentar = false;
+                baris = baris + 1;
+                kolom = 0;
+                i = i + 2;
+                continue;
+            }
+            if dalam_komentar {
+                i = i + 2;
+                continue;
+            }
+            if d == '"' {
+                dalam_string = !dalam_string;
+                kolom = kolom + 1;
+                i = i + 2;
+                continue;
+            }
+            if d == '\\' && dalam_string && i + 3 < cs.len()
+                    && cs[i + 2] == '\\' && cs[i + 3] == '"' {
+                // \" di dalam string sumber: bukan penutup string.
+                kolom = kolom + 2;
+                i = i + 4;
+                continue;
+            }
+            kolom = kolom + 1;
+            i = i + 2;
+            continue;
+        }
+        if dalam_komentar {
+            i = i + 1;
+            continue;
+        }
+        if dalam_string {
+            kolom = kolom + 1;
+            i = i + 1;
+            continue;
+        }
+        if dalam_char {
+            if c == '\'' {
+                dalam_char = false;
+            }
+            kolom = kolom + 1;
+            i = i + 1;
+            continue;
+        }
+        if c == '/' && i + 1 < cs.len() && cs[i + 1] == '/' {
+            dalam_komentar = true;
+            i = i + 2;
+            continue;
+        }
+        if c == '\'' {
+            dalam_char = true;
+            kolom = kolom + 1;
+            i = i + 1;
+            continue;
+        }
+        if huruf_kata(c, kata == "") {
+            if kata == "" {
+                kata_baris = baris;
+                kata_kolom = kolom;
+            }
+            kata.push_str(to_string(c));
+            kolom = kolom + 1;
+            i = i + 1;
+            continue;
+        }
+        if kata != "" {
+            let usulan: String = saran(&kata);
+            if usulan != "" {
+                diag.push(buat_diag(kata_baris, kata_kolom,
+                    ke_i64(kata.len()), 2,
+                    "kata kunci salah ketik: '" + kata.clone()
+                        + "', maksudnya '" + usulan + "'?"));
+            }
+            kata = "";
+        }
+        if c == '{' {
+            kurawal = kurawal + 1;
+        } else if c == '}' {
+            if kurawal == 0 {
+                diag.push(buat_diag(baris, kolom, 1, 1,
+                    "kurung '}' tanpa pasangan pembuka"));
+            } else {
+                kurawal = kurawal - 1;
+            }
+        } else if c == '(' {
+            kurung = kurung + 1;
+        } else if c == ')' {
+            if kurung == 0 {
+                diag.push(buat_diag(baris, kolom, 1, 1,
+                    "kurung ')' tanpa pasangan pembuka"));
+            } else {
+                kurung = kurung - 1;
+            }
+        } else if c == '[' {
+            kotak = kotak + 1;
+        } else if c == ']' {
+            if kotak == 0 {
+                diag.push(buat_diag(baris, kolom, 1, 1,
+                    "kurung ']' tanpa pasangan pembuka"));
+            } else {
+                kotak = kotak - 1;
+            }
+        }
+        kolom = kolom + 1;
+        i = i + 1;
+    }
+    if kata != "" {
+        let usulan: String = saran(&kata);
+        if usulan != "" {
+            diag.push(buat_diag(kata_baris, kata_kolom,
+                ke_i64(kata.len()), 2,
+                "kata kunci salah ketik: '" + kata.clone()
+                    + "', maksudnya '" + usulan + "'?"));
+        }
+    }
+    if kurawal > 0 {
+        diag.push(buat_diag(baris, 0, 1, 1,
+            "kurung '{' belum ditutup: " + to_string(kurawal)
+                + " kurung kurawal tidak seimbang"));
+    }
+    if kurung > 0 {
+        diag.push(buat_diag(baris, 0, 1, 1,
+            "kurung '(' belum ditutup: " + to_string(kurung)
+                + " kurung biasa tidak seimbang"));
+    }
+    if kotak > 0 {
+        diag.push(buat_diag(baris, 0, 1, 1,
+            "kurung '[' belum ditutup: " + to_string(kotak)
+                + " kurung kotak tidak seimbang"));
+    }
+    let mut daftar: String = "";
+    let mut j: usize = 0;
+    while j < diag.len() {
+        if j > 0 {
+            daftar.push_str(",");
+        }
+        daftar.push_str(diag[j].clone());
+        j = j + 1;
+    }
+    return "{\"jsonrpc\":\"2.0\","
+        + "\"method\":\"textDocument/publishDiagnostics\","
+        + "\"params\":{\"uri\":\"" + json_escape(uri.clone())
+        + "\",\"diagnostics\":[" + daftar + "]}}";
+}
+
+// Tangani satu pesan; false berarti server berhenti (exit).
+fn tangani(isi: String) -> bool {
+    let metode: String = json_get(isi.clone(), "method");
+    let mut id: String = json_get(isi.clone(), "id");
+    if id == "" {
+        id = "null";
+    }
+    if metode == "initialize" {
+        kirim("{\"jsonrpc\":\"2.0\",\"id\":" + id
+            + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},"
+            + "\"serverInfo\":{\"name\":\"dzeck-lsp\","
+            + "\"version\":\"0.1.0\"}}}");
+    } else if metode == "textDocument/didOpen"
+            || metode == "textDocument/didChange" {
+        let uri: String = json_get(isi.clone(), "uri");
+        let teks: String = json_get(isi, "text");
+        kirim(pesan_diagnostik(&uri, &teks));
+    } else if metode == "shutdown" {
+        kirim("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}");
+    } else if metode == "exit" {
+        return false;
+    } else if id != "null" {
+        kirim("{\"jsonrpc\":\"2.0\",\"id\":" + id
+            + ",\"error\":{\"code\":-32601,\"message\":\"metode tidak "
+            + "dikenal: " + json_escape(metode) + "\"}}");
+    }
+    return true;
+}
+
+fn main() {
+    loop {
+        let isi: String = baca_pesan();
+        if isi == "" {
+            break;
+        }
+        if !tangani(isi) {
+            break;
+        }
+    }
+}

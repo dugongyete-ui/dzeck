@@ -1,0 +1,111 @@
+// stdlib/teks.dzeck — pustaka teks murni DZECK.
+//
+// Pakai dari program lain:
+//     use stdlib::teks;
+//     fn main() {
+//         let s: String = "DZECK";
+//         println(teks::balik(&s));
+//     }
+//
+// Semua fungsi di sini kode .dzeck biasa di atas builtin inti
+// (len/push_str/to_string). Builtin inti itu sendiri tetap runtime
+// assembly di compiler; berkas ini tidak menggantikannya.
+
+// Catatan: len() String adalah jumlah byte sedangkan indeks
+// String adalah karakter, jadi pemindaian di sini lewat chars()
+// supaya aman untuk teks unicode.
+
+// Balik urutan karakter: "DZECK" -> "KCEZD".
+pub fn balik(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = cs.len();
+    while i > 0 {
+        i = i - 1;
+        hasil.push_str(to_string(cs[i]));
+    }
+    return hasil;
+}
+
+// Hitung kata yang dipisah spasi/tab/baris baru.
+// "halo  dunia DZECK" -> 3, "" -> 0.
+pub fn hitung_kata(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut total: i64 = 0;
+    let mut di_kata: bool = false;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            di_kata = false;
+        } else if !di_kata {
+            di_kata = true;
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// Hitung kemunculan satu karakter.
+pub fn hitung_huruf(s: &String, dicari: char) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == dicari {
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// Tambah karakter isi di kiri sampai selebar lebar.
+// pad_kiri(&"42", 5, '0') -> "00042". Bila sudah cukup lebar,
+// teks dikembalikan apa adanya.
+pub fn pad_kiri(s: &String, lebar: i64, isi: char) -> String {
+    let mut hasil: String = "";
+    let mut punya: i64 = 0;
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        punya = punya + 1;
+        i = i + 1;
+    }
+    while punya < lebar {
+        hasil.push_str(to_string(isi));
+        punya = punya + 1;
+    }
+    hasil.push_str(s.clone());
+    return hasil;
+}
+
+// Tambah karakter isi di kanan sampai selebar lebar.
+// pad_kanan(&"DZECK", 8, '.') -> "DZECK..."
+pub fn pad_kanan(s: &String, lebar: i64, isi: char) -> String {
+    let mut hasil: String = s.clone();
+    let mut punya: i64 = 0;
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        punya = punya + 1;
+        i = i + 1;
+    }
+    while punya < lebar {
+        hasil.push_str(to_string(isi));
+        punya = punya + 1;
+    }
+    return hasil;
+}
+
+// Ulangi teks sebanyak kali. kali <= 0 menghasilkan "".
+pub fn ulangi(s: &String, kali: i64) -> String {
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < kali {
+        hasil.push_str(s.clone());
+        i = i + 1;
+    }
+    return hasil;
+}

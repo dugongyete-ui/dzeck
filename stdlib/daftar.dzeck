@@ -1,0 +1,125 @@
+// stdlib/daftar.dzeck — pustaka daftar Vec<i64> murni DZECK.
+//
+// Pakai dari program lain:
+//     use stdlib::daftar;
+//     fn main() {
+//         let v: Vec<i64> = [10, 20, 12];
+//         println(daftar::jumlah(&v));
+//     }
+//
+// Semua fungsi di sini kode .dzeck biasa di atas builtin inti
+// (len/push/get/to_string/parse_f64). Builtin inti itu sendiri
+// tetap runtime assembly di compiler.
+
+fn ke_f64(n: i64) -> f64 {
+    return parse_f64(to_string(n)).unwrap_or(0.0);
+}
+
+// Jumlah semua elemen. Daftar kosong -> 0.
+pub fn jumlah(v: &Vec<i64>) -> i64 {
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        total = total + v[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+// Rata-rata sebagai f64. Daftar kosong -> 0.0.
+pub fn rata_rata(v: &Vec<i64>) -> f64 {
+    if v.len() == 0 {
+        return 0.0;
+    }
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return ke_f64(jumlah(v)) / ke_f64(n);
+}
+
+// Elemen terbesar. Daftar kosong -> 0.
+pub fn maks(v: &Vec<i64>) -> i64 {
+    if v.len() == 0 {
+        return 0;
+    }
+    let mut terbaik: i64 = v[0];
+    let mut i: usize = 1;
+    while i < v.len() {
+        if v[i] > terbaik {
+            terbaik = v[i];
+        }
+        i = i + 1;
+    }
+    return terbaik;
+}
+
+// Elemen terkecil. Daftar kosong -> 0.
+pub fn min(v: &Vec<i64>) -> i64 {
+    if v.len() == 0 {
+        return 0;
+    }
+    let mut terbaik: i64 = v[0];
+    let mut i: usize = 1;
+    while i < v.len() {
+        if v[i] < terbaik {
+            terbaik = v[i];
+        }
+        i = i + 1;
+    }
+    return terbaik;
+}
+
+// Daftar baru berisi elemen genap saja, urutan dipertahankan.
+pub fn saring_genap(v: &Vec<i64>) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len() {
+        if v[i] % 2 == 0 {
+            hasil.push(v[i]);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Daftar baru berisi elemen ganjil saja, urutan dipertahankan.
+pub fn saring_ganjil(v: &Vec<i64>) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len() {
+        if v[i] % 2 != 0 {
+            hasil.push(v[i]);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Salinan terurut menaik (bubble sort); daftar asal tidak berubah.
+pub fn urutkan(v: &Vec<i64>) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < v.len() {
+        hasil.push(v[i]);
+        i = i + 1;
+        n = n + 1;
+    }
+    let mut a: i64 = 0;
+    while a < n {
+        let mut b: i64 = 0;
+        while b + 1 < n {
+            if hasil[b] > hasil[b + 1] {
+                let tukar: i64 = hasil[b];
+                hasil.set(b, hasil[b + 1]);
+                hasil.set(b + 1, tukar);
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return hasil;
+}

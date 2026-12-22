@@ -1,0 +1,84 @@
+// stdlib/matematika.dzeck — pustaka matematika murni DZECK.
+//
+// Pakai dari program lain:
+//     use stdlib::matematika;
+//     fn main() {
+//         println(matematika::faktorial(5));
+//     }
+//
+// Semua fungsi di sini kode .dzeck biasa; tidak ada builtin
+// matematika yang dipakai selain aritmetika inti.
+
+fn mutlak(n: i64) -> i64 {
+    if n < 0 {
+        return 0 - n;
+    }
+    return n;
+}
+
+// Faktorial: 5 -> 120. n <= 1 -> 1.
+pub fn faktorial(n: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 2;
+    while i <= n {
+        hasil = hasil * i;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Fibonacci iteratif: fib(15) -> 610. n <= 0 -> 0.
+pub fn fib(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut a: i64 = 0;
+    let mut b: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        let c: i64 = a + b;
+        a = b;
+        b = c;
+        i = i + 1;
+    }
+    return a;
+}
+
+// Pembagi bersama terbesar (Euclid): gcd(48, 36) -> 12.
+pub fn gcd(a: i64, b: i64) -> i64 {
+    let mut x: i64 = mutlak(a);
+    let mut y: i64 = mutlak(b);
+    while y != 0 {
+        let sisa: i64 = x % y;
+        x = y;
+        y = sisa;
+    }
+    return x;
+}
+
+// Pangkat bilangan bulat: pangkat(2, 10) -> 1024.
+// Eksponen <= 0 -> 1.
+pub fn pangkat(basis: i64, eksponen: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 0;
+    while i < eksponen {
+        hasil = hasil * basis;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Uji bilangan prima sederhana (pembagi coba).
+pub fn prima(n: i64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    let mut i: i64 = 2;
+    while i * i <= n {
+        if n % i == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
