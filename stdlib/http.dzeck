@@ -28,6 +28,12 @@
 // dan https_post memverifikasi sertifikat terhadap CA sistem
 // dan nama host; https_get_tanpa_verifikasi sengaja TIDAK
 // memverifikasi (hanya untuk server lokal self-signed).
+// https_* menghormati proxy env https_proxy/HTTPS_PROXY (lalu
+// http_proxy/HTTP_PROXY) format http://user:pass@host:port:
+// sambungan dibuka ke proxy, CONNECT host:port (+ header
+// Proxy-Authorization: Basic bila ada user:pass), lalu TLS
+// seperti biasa dengan SNI/verifikasi host tujuan. no_proxy/
+// NO_PROXY (daftar koma, "*" atau akhiran domain) melewati proxy.
 
 extern "C" {
     fn socket(domain: i32, ty: i32, proto: i32) -> i32;
@@ -57,6 +63,8 @@ extern "C" {
         -> fn(i64, *mut i64, i64, i64) -> i64;
     fn memset(dst: *mut i64, c: i32, n: i64)
         -> fn(i64, i32, i64, i64) -> i64;
+    fn setsockopt(fd: i32, level: i32, nama: i32, nilai: *mut i64,
+        len: i32) -> i32;
     fn dlopen(nama: String, flags: i32) -> *mut i64;
     fn dlsym(handle: *mut i64, nama: String) -> i64;
 }
@@ -551,6 +559,275 @@ fn kirim_request_header(url: String, method: String, body: String,
     return respons;
 }
 
+
+// --- Proxy HTTPS (CONNECT tunnel) ------------------------------------
+
+struct Proxy {
+    host: String,
+    port: i64,
+    otorisasi: String,
+    ada: bool,
+    sah: bool
+}
+
+// Percent-decode tanpa mengubah '+' (userinfo proxy bukan form).
+fn dekode_persen(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut byte: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '%' && i + 2 < cs.len()
+            && nilai_hex(cs[i + 1]) >= 0 && nilai_hex(cs[i + 2]) >= 0 {
+            byte.push(nilai_hex(cs[i + 1]) * 16 + nilai_hex(cs[i + 2]));
+            i = i + 3;
+        } else {
+            let bs: Vec<i64> = byte_teks(to_string(cs[i]));
+            let mut j: usize = 0;
+            while j < bs.len() {
+                byte.push(bs[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return teks_dari_byte(byte);
+}
+
+fn base64_teks(s: String) -> String {
+    let abjad: String =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let acs: Vec<char> = chars(abjad);
+    let byte: Vec<i64> = byte_teks(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < byte.len() {
+        let b0: i64 = byte[i];
+        let mut b1: i64 = 0;
+        let mut b2: i64 = 0;
+        let mut ada1: bool = false;
+        let mut ada2: bool = false;
+        if i + 1 < byte.len() { b1 = byte[i + 1]; ada1 = true; }
+        if i + 2 < byte.len() { b2 = byte[i + 2]; ada2 = true; }
+        hasil.push_str(to_string(acs[b0 / 4]));
+        hasil.push_str(to_string(acs[(b0 % 4) * 16 + b1 / 16]));
+        if ada1 {
+            hasil.push_str(to_string(acs[(b1 % 16) * 4 + b2 / 64]));
+        } else {
+            hasil.push_str("=");
+        }
+        if ada2 {
+            hasil.push_str(to_string(acs[b2 % 64]));
+        } else {
+            hasil.push_str("=");
+        }
+        i = i + 3;
+    }
+    return hasil;
+}
+
+fn berakhir_dengan(s: &String, akhiran: String) -> bool {
+    let n: i64 = jumlah_karakter(s);
+    let m: i64 = jumlah_karakter(&akhiran);
+    if m > n {
+        return false;
+    }
+    return potong(s, n - m, n) == akhiran;
+}
+
+// Host tujuan termasuk daftar no_proxy/NO_PROXY?
+fn lewati_proxy(host: String, port: i64) -> bool {
+    let mut daftar: String = trim(env_var("no_proxy").unwrap_or(""));
+    if daftar == "" {
+        daftar = trim(env_var("NO_PROXY").unwrap_or(""));
+    }
+    if daftar == "" {
+        return false;
+    }
+    let host_kecil: String = lower(host.clone());
+    let entri: Vec<String> = split(daftar, ",");
+    let mut i: usize = 0;
+    while i < entri.len() {
+        let mut e: String = lower(trim(entri[i].clone()));
+        if e == "*" {
+            return true;
+        }
+        // Entri boleh host:port; port harus cocok bila ditulis.
+        let titik: i64 = cari(&e, ":", 0);
+        let mut cocok_port: bool = true;
+        if titik >= 0 {
+            let p: i64 = parse_i64(potong(&e, titik + 1,
+                jumlah_karakter(&e))).unwrap_or(0 - 1);
+            cocok_port = p == port;
+            e = potong(&e, 0, titik);
+        }
+        if cocok_port && e != "" {
+            if e.starts_with(".") {
+                e = potong(&e, 1, jumlah_karakter(&e));
+            }
+            if host_kecil == e || berakhir_dengan(&host_kecil, "." + e) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Proxy dari env untuk tujuan https; ada=false berarti langsung.
+// Format: http://user:pass@host:port (skema/user/pass/port
+// opsional, port bawaan 8080). Skema selain http tidak didukung:
+// sah=false agar request gagal jelas, bukan diam-diam langsung.
+fn proxy_dari_env(host: String, port: i64) -> Proxy {
+    let kosong: Proxy = Proxy { host: "", port: 0, otorisasi: "",
+        ada: false, sah: true };
+    if lewati_proxy(host, port) {
+        return kosong;
+    }
+    let mut mentah: String = trim(env_var("https_proxy").unwrap_or(""));
+    if mentah == "" {
+        mentah = trim(env_var("HTTPS_PROXY").unwrap_or(""));
+    }
+    if mentah == "" {
+        mentah = trim(env_var("http_proxy").unwrap_or(""));
+    }
+    if mentah == "" {
+        mentah = trim(env_var("HTTP_PROXY").unwrap_or(""));
+    }
+    if mentah == "" {
+        return kosong;
+    }
+    let mut sisa: String = mentah.clone();
+    if sisa.starts_with("http://") {
+        sisa = potong(&sisa, 7, jumlah_karakter(&sisa));
+    } else if sisa.contains("://") {
+        return Proxy { host: "", port: 0, otorisasi: "",
+            ada: true, sah: false };
+    }
+    // Buang path di belakang host:port bila ada.
+    let garis: i64 = cari(&sisa, "/", 0);
+    if garis >= 0 {
+        sisa = potong(&sisa, 0, garis);
+    }
+    // Userinfo sampai '@' terakhir (pass boleh mengandung '@'
+    // ter-encode; '@' mentah terakhir adalah pemisah host).
+    let mut otorisasi: String = "";
+    let mut hostport: String = sisa.clone();
+    let mut at: i64 = 0 - 1;
+    let mut pos: i64 = 0;
+    loop {
+        let ketemu: i64 = cari(&sisa, "@", pos);
+        if ketemu < 0 {
+            break;
+        }
+        at = ketemu;
+        pos = ketemu + 1;
+    }
+    if at >= 0 {
+        let userinfo: String = dekode_persen(potong(&sisa, 0, at));
+        if userinfo != "" {
+            otorisasi = base64_teks(userinfo);
+        }
+        hostport = potong(&sisa, at + 1, jumlah_karakter(&sisa));
+    }
+    let mut phost: String = hostport.clone();
+    let mut pport: i64 = 8080;
+    if hostport.starts_with("[") {
+        // Host IPv6 [..]:port; sambung() IPv4 saja, jadi ini
+        // hanya mengurai bentuknya, sambungan bisa gagal.
+        let tutup: i64 = cari(&hostport, "]", 0);
+        if tutup < 0 {
+            return Proxy { host: "", port: 0, otorisasi: "",
+                ada: true, sah: false };
+        }
+        phost = potong(&hostport, 1, tutup);
+        if jumlah_karakter(&hostport) > tutup + 2 {
+            pport = parse_i64(potong(&hostport, tutup + 2,
+                jumlah_karakter(&hostport))).unwrap_or(0 - 1);
+        }
+    } else {
+        let titik: i64 = cari(&hostport, ":", 0);
+        if titik >= 0 {
+            phost = potong(&hostport, 0, titik);
+            pport = parse_i64(potong(&hostport, titik + 1,
+                jumlah_karakter(&hostport))).unwrap_or(0 - 1);
+        }
+    }
+    if phost == "" || pport <= 0 || pport > 65535 {
+        return Proxy { host: "", port: 0, otorisasi: "",
+            ada: true, sah: false };
+    }
+    return Proxy { host: phost, port: pport, otorisasi: otorisasi,
+        ada: true, sah: true };
+}
+
+// Sambung ke host tujuan, lewat CONNECT tunnel proxy env bila
+// terpasang. fd siap untuk TLS, atau -1 bila gagal/proxy menolak.
+fn sambung_tls(host: String, port: i64) -> i32 {
+    let proxy: Proxy = proxy_dari_env(host.clone(), port);
+    if !proxy.ada {
+        return sambung(host, port);
+    }
+    if !proxy.sah {
+        return 0 - 1;
+    }
+    let fd: i32 = sambung(proxy.host.clone(), proxy.port);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    // Batas tunggu jawaban CONNECT 30 detik (SO_RCVTIMEO=20,
+    // SOL_SOCKET=1, timeval {detik, mikrodetik}).
+    let mut batas: Vec<i64> = [30, 0];
+    setsockopt(fd, 1, 20, &mut batas[0], 16);
+    let tujuan: String = host.clone() + ":" + to_string(port);
+    let mut req: String = "CONNECT " + tujuan.clone()
+        + " HTTP/1.1\r\n";
+    req.push_str("Host: " + tujuan + "\r\n");
+    if proxy.otorisasi != "" {
+        req.push_str("Proxy-Authorization: Basic "
+            + proxy.otorisasi.clone() + "\r\n");
+    }
+    req.push_str("Proxy-Connection: keep-alive\r\n\r\n");
+    let total: i64 = strlen(req.clone());
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let sisa: String = potong(&req, terkirim, jumlah_karakter(&req));
+        let n: i64 = send(fd, sisa.clone(), strlen(sisa), 0);
+        if n <= 0 {
+            close(fd);
+            return 0 - 1;
+        }
+        terkirim = terkirim + n;
+    }
+    // Baca kepala jawaban byte demi byte sampai CRLFCRLF agar
+    // byte TLS sesudahnya tidak ikut terkonsumsi.
+    let mut kepala: String = "";
+    loop {
+        let mut buf: Vec<i64> = [0, 0];
+        let n: i64 = recv(fd, &mut buf[0], 1, 0);
+        if n <= 0 {
+            close(fd);
+            return 0 - 1;
+        }
+        kepala.push_str(strndup(&mut buf[0], 1));
+        if berakhir_dengan(&kepala, "\r\n\r\n")
+            || berakhir_dengan(&kepala, "\n\n") {
+            break;
+        }
+        if jumlah_karakter(&kepala) > 16384 {
+            close(fd);
+            return 0 - 1;
+        }
+    }
+    if status_dari_respons(&kepala) != 200 {
+        close(fd);
+        return 0 - 1;
+    }
+    // Cabut batas tunggu; TLS sesudah ini seperti sambungan biasa.
+    let mut tanpa_batas: Vec<i64> = [0, 0];
+    setsockopt(fd, 1, 20, &mut tanpa_batas[0], 16);
+    return fd;
+}
+
 // Request https:// lewat OpenSSL sistem (libssl.so.3) yang dimuat
 // dlopen lalu simbolnya diambil dlsym dan dibungkus env closure
 // DZECK [ptr_fungsi, 0] agar bisa dipanggil sebagai nilai fn.
@@ -637,7 +914,7 @@ fn kirim_request_tls_header(url: String, method: String, body: String,
     let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
         memcpy(&mut env_ctx_bebas[0], null, 0);
 
-    let fd: i32 = sambung(u.host.clone(), u.port);
+    let fd: i32 = sambung_tls(u.host.clone(), u.port);
     if fd < 0 {
         return "";
     }

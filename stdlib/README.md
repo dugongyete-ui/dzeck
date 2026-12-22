@@ -51,7 +51,11 @@ menyebut jalur-jalur itu.
   `url_decode`, `respon_json/teks/html`, dan client `http_get`/
   `http_post`, `https_get`/`https_post` terverifikasi, dan
   `kirim_dengan_header` (mis. Authorization Bearer) dengan
-  `status_dari_respons`/`body_dari_respons`.
+  `status_dari_respons`/`body_dari_respons`. Client HTTPS
+  menghormati proxy env `https_proxy`/`HTTPS_PROXY` (lalu
+  `http_proxy`/`HTTP_PROXY`) format `http://user:pass@host:port`
+  lewat CONNECT tunnel + Proxy-Authorization Basic, dengan
+  `no_proxy`/`NO_PROXY` untuk melewati proxy.
 
 - `sha256.dzeck` — SHA-256 murni DZECK: `hex(teks)` 64 digit
   heksadesimal. Aritmetika per bit (tanpa operator bitwise),
