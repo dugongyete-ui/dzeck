@@ -1,0 +1,652 @@
+// stdlib/ws.dzeck — server WebSocket (RFC 6455) dasar, murni
+// DZECK + FFI socket libc. SHA1 dan base64 ditulis dalam DZECK
+// sendiri (tanpa operator bitwise: AND/OR/XOR/rotasi dihitung
+// aritmetika per bit), dipakai untuk Sec-WebSocket-Accept.
+//
+//     use stdlib::ws;
+//     fn handler(pesan: String) -> String {
+//         return "DZECK: " + upper(pesan);
+//     }
+//     fn main() { ws::ws_serve(18082, handler); }
+//
+// ws_serve melayani satu klien pada satu waktu: handshake 101,
+// frame teks -> handler -> frame teks balasan, ping -> pong,
+// close -> balas close lalu terima klien berikutnya.
+//
+// Batas jujur: frame terfragmentasi (FIN=0 / opcode 0) dan frame
+// biner (opcode 2) ditolak dengan close 1003; payload teks yang
+// mengandung byte NUL terpotong di NUL pertama (String DZECK
+// NUL-terminated); payload maksimum 16 MiB per frame; tanpa TLS
+// (wss:// belum ada); satu klien pada satu waktu (tanpa thread).
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, nama: i32, nilai: *mut i64,
+        len: i32) -> i32;
+    fn bind(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn listen(fd: i32, antre: i32) -> i32;
+    fn accept(fd: i32, addr: *mut i64, len: *mut i64) -> i32;
+    fn send(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn strncpy(dst: *mut i64, src: String, n: i64) -> *mut i64;
+}
+
+// --- Byte <-> teks ----------------------------------------------------
+
+// Panjang Vec<i64> sebagai i64 (DZECK tidak punya cast `as`).
+fn panjang(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Byte UTF-8 dari teks. Kata buffer bisa negatif (byte tinggi),
+// jadi byte dikeluarkan lewat sisa modulo yang dikoreksi.
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    strncpy(&mut buf[0], s, n);
+    return byte_dari_kata(buf, n);
+}
+
+// Geser kanan logis 8 bit pada kata 64-bit bertanda: hasil
+// mewakili nilai tak bertanda kata/256 (byte teratas jadi nol).
+fn geser_kanan_byte(kata: i64) -> i64 {
+    let sisa: i64 = kata % 256;
+    if kata >= 0 {
+        return (kata - sisa) / 256;
+    }
+    if sisa < 0 {
+        return kata / 256 - 1 + 72057594037927936;
+    }
+    return kata / 256 + 72057594037927936;
+}
+
+// n byte pertama dari kata-kata buffer (little-endian per kata).
+fn byte_dari_kata(buf: Vec<i64>, n: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            kata = geser_kanan_byte(kata);
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+// Kata-kata buffer dari daftar byte (untuk send/strndup).
+fn kata_dari_byte(byte: Vec<i64>) -> Vec<i64> {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < byte.len() {
+        if n % 8 == 0 {
+            buf.push(0);
+        }
+        let mut pengali: i64 = 1;
+        let mut geser: i64 = 0;
+        while geser < n % 8 {
+            pengali = pengali * 256;
+            geser = geser + 1;
+        }
+        let lama: i64 = buf[n / 8];
+        buf.set(n / 8, lama + byte[i] * pengali);
+        i = i + 1;
+        n = n + 1;
+    }
+    if buf.len() == 0 {
+        buf.push(0);
+    }
+    return buf;
+}
+
+fn teks_dari_byte(byte: Vec<i64>) -> String {
+    let n: i64 = panjang(&byte);
+    let mut buf: Vec<i64> = kata_dari_byte(byte);
+    return strndup(&mut buf[0], n);
+}
+
+// --- Operasi bit 32-bit secara aritmetika ----------------------------
+// DZECK tidak punya operator bitwise/shift, jadi AND/XOR/rotasi
+// dihitung per bit dengan kali/bagi pangkat dua. Nilai selalu
+// 0..4294967295 dan dimask dengan % 4294967296.
+
+fn pangkat_dua(n: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        hasil = hasil * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// mode: 0 = AND, 1 = OR, 2 = XOR.
+fn bit32(a: i64, b: i64, mode: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 32 {
+        let ba: i64 = x % 2;
+        let bb: i64 = y % 2;
+        let mut bit: i64 = 0;
+        if mode == 0 && ba == 1 && bb == 1 {
+            bit = 1;
+        }
+        if mode == 1 && (ba == 1 || bb == 1) {
+            bit = 1;
+        }
+        if mode == 2 && ba != bb {
+            bit = 1;
+        }
+        hasil = hasil + bit * pangkat;
+        x = x / 2;
+        y = y / 2;
+        pangkat = pangkat * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn dan32(a: i64, b: i64) -> i64 {
+    return bit32(a, b, 0);
+}
+
+fn xor32(a: i64, b: i64) -> i64 {
+    return bit32(a, b, 2);
+}
+
+fn bukan32(a: i64) -> i64 {
+    return 4294967295 - a;
+}
+
+fn rotl32(a: i64, n: i64) -> i64 {
+    let kiri: i64 = (a * pangkat_dua(n)) % 4294967296;
+    let kanan: i64 = a / pangkat_dua(32 - n);
+    return kiri + kanan;
+}
+
+fn tambah32(a: i64, b: i64) -> i64 {
+    return (a + b) % 4294967296;
+}
+
+// --- SHA1 (FIPS 180-1) ------------------------------------------------
+
+fn sha1_byte(masukan: Vec<i64>) -> Vec<i64> {
+    let mut pesan: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < masukan.len() {
+        pesan.push(masukan[i]);
+        i = i + 1;
+    }
+    let panjang_bit: i64 = panjang(&pesan) * 8;
+    pesan.push(128);
+    while panjang(&pesan) % 64 != 56 {
+        pesan.push(0);
+    }
+    // Panjang bit 64-bit big-endian di 8 byte terakhir.
+    let mut sisa_bit: i64 = panjang_bit;
+    let mut ekor: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut e: i64 = 7;
+    while e >= 0 {
+        ekor.set(e, sisa_bit % 256);
+        sisa_bit = sisa_bit / 256;
+        e = e - 1;
+    }
+    let mut j: usize = 0;
+    while j < ekor.len() {
+        pesan.push(ekor[j]);
+        j = j + 1;
+    }
+
+    let mut h: Vec<i64> = [
+        1732584193, 4023233417, 2562383102, 271733878, 3285377520
+    ];
+    let mut blok: i64 = 0;
+    while blok * 64 < panjang(&pesan) {
+        let mut w: Vec<i64> = Vec::new();
+        let mut t: i64 = 0;
+        while t < 16 {
+            let dasar: i64 = blok * 64 + t * 4;
+            w.push(pesan[dasar] * 16777216 + pesan[dasar + 1] * 65536
+                + pesan[dasar + 2] * 256 + pesan[dasar + 3]);
+            t = t + 1;
+        }
+        while t < 80 {
+            let campur: i64 = xor32(xor32(w[t - 3], w[t - 8]),
+                xor32(w[t - 14], w[t - 16]));
+            w.push(rotl32(campur, 1));
+            t = t + 1;
+        }
+        let mut a: i64 = h[0];
+        let mut b: i64 = h[1];
+        let mut c: i64 = h[2];
+        let mut d: i64 = h[3];
+        let mut e2: i64 = h[4];
+        t = 0;
+        while t < 80 {
+            let mut f: i64 = 0;
+            let mut k: i64 = 0;
+            if t < 20 {
+                f = xor32(dan32(b, c), dan32(bukan32(b), d));
+                k = 1518500249;
+            } else if t < 40 {
+                f = xor32(xor32(b, c), d);
+                k = 1859775393;
+            } else if t < 60 {
+                f = xor32(xor32(dan32(b, c), dan32(b, d)), dan32(c, d));
+                k = 2400959708;
+            } else {
+                f = xor32(xor32(b, c), d);
+                k = 3395469782;
+            }
+            let mut temp: i64 = tambah32(rotl32(a, 5), f);
+            temp = tambah32(temp, e2);
+            temp = tambah32(temp, k);
+            temp = tambah32(temp, w[t]);
+            e2 = d;
+            d = c;
+            c = rotl32(b, 30);
+            b = a;
+            a = temp;
+            t = t + 1;
+        }
+        h.set(0, tambah32(h[0], a));
+        h.set(1, tambah32(h[1], b));
+        h.set(2, tambah32(h[2], c));
+        h.set(3, tambah32(h[3], d));
+        h.set(4, tambah32(h[4], e2));
+        blok = blok + 1;
+    }
+
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut m: usize = 0;
+    while m < h.len() {
+        let nilai: i64 = h[m];
+        hasil.push(nilai / 16777216);
+        hasil.push((nilai / 65536) % 256);
+        hasil.push((nilai / 256) % 256);
+        hasil.push(nilai % 256);
+        m = m + 1;
+    }
+    return hasil;
+}
+
+// SHA1 teks sebagai hex huruf kecil 40 karakter.
+// sha1_hex("abc") = "a9993e364706816aba3e25717850c26c9cd0d89d".
+pub fn sha1_hex(s: String) -> String {
+    let digest: Vec<i64> = sha1_byte(byte_teks(s));
+    let hex: String = "0123456789abcdef";
+    let hcs: Vec<char> = chars(hex);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < digest.len() {
+        hasil.push_str(to_string(hcs[digest[i] / 16]));
+        hasil.push_str(to_string(hcs[digest[i] % 16]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Base64 (RFC 4648) ------------------------------------------------
+
+fn base64_byte(byte: Vec<i64>) -> String {
+    let abjad: String =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let acs: Vec<char> = chars(abjad);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < byte.len() {
+        let b0: i64 = byte[i];
+        let mut b1: i64 = 0;
+        let mut b2: i64 = 0;
+        let mut ada1: bool = false;
+        let mut ada2: bool = false;
+        if i + 1 < byte.len() {
+            b1 = byte[i + 1];
+            ada1 = true;
+        }
+        if i + 2 < byte.len() {
+            b2 = byte[i + 2];
+            ada2 = true;
+        }
+        hasil.push_str(to_string(acs[b0 / 4]));
+        hasil.push_str(to_string(acs[(b0 % 4) * 16 + b1 / 16]));
+        if ada1 {
+            hasil.push_str(to_string(acs[(b1 % 16) * 4 + b2 / 64]));
+        } else {
+            hasil.push_str("=");
+        }
+        if ada2 {
+            hasil.push_str(to_string(acs[b2 % 64]));
+        } else {
+            hasil.push_str("=");
+        }
+        i = i + 3;
+    }
+    return hasil;
+}
+
+// Base64 teks. base64_encode("Man") = "TWFu".
+pub fn base64_encode(s: String) -> String {
+    return base64_byte(byte_teks(s));
+}
+
+// --- Socket: baca/kirim byte tepat ------------------------------------
+
+// Baca tepat n byte; hasil lebih pendek bila koneksi tutup/gagal.
+fn baca_tepat(fd: i32, n: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    while panjang(&hasil) < n {
+        let sisa: i64 = n - panjang(&hasil);
+        let mut buf: Vec<i64> = Vec::new();
+        let mut i: i64 = 0;
+        while i * 8 < sisa + 8 {
+            buf.push(0);
+            i = i + 1;
+        }
+        let dapat: i64 = recv(fd, &mut buf[0], sisa, 0);
+        if dapat <= 0 {
+            break;
+        }
+        let byte: Vec<i64> = byte_dari_kata(buf, dapat);
+        let mut j: usize = 0;
+        while j < byte.len() {
+            hasil.push(byte[j]);
+            j = j + 1;
+        }
+    }
+    return hasil;
+}
+
+fn kirim_byte(fd: i32, byte: Vec<i64>) -> bool {
+    let total: i64 = panjang(&byte);
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let mut sisa: Vec<i64> = Vec::new();
+        let mut i: i64 = terkirim;
+        while i < total {
+            sisa.push(byte[i]);
+            i = i + 1;
+        }
+        let mut buf: Vec<i64> = kata_dari_byte(sisa);
+        let n: i64 = send(fd, &mut buf[0], total - terkirim, 0);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn kirim_teks(fd: i32, teks: String) -> bool {
+    return kirim_byte(fd, byte_teks(teks));
+}
+
+// --- Handshake ---------------------------------------------------------
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Baca request handshake sampai baris kosong (byte demi byte agar
+// frame pertama klien tidak ikut tertelan). "" bila gagal/kepanjangan.
+fn baca_handshake(fd: i32) -> String {
+    let mut byte: Vec<i64> = Vec::new();
+    loop {
+        if byte.len() >= 16384 {
+            return "";
+        }
+        let satu: Vec<i64> = baca_tepat(fd, 1);
+        if satu.len() < 1 {
+            return "";
+        }
+        byte.push(satu[0]);
+        let n: i64 = panjang(&byte);
+        if n >= 4 && byte[n - 4] == 13 && byte[n - 3] == 10
+            && byte[n - 2] == 13 && byte[n - 1] == 10 {
+            break;
+        }
+        if n >= 2 && byte[n - 2] == 10 && byte[n - 1] == 10 {
+            break;
+        }
+    }
+    return teks_dari_byte(byte);
+}
+
+fn kunci_websocket(request: &String) -> String {
+    let baris: Vec<String> = split(request.clone(), "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        let kecil: String = lower(bersih.clone());
+        if kecil.starts_with("sec-websocket-key:") {
+            return trim(potong(&bersih, 18, jumlah_karakter(&bersih)));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// --- Frame -------------------------------------------------------------
+
+fn kirim_frame(fd: i32, opcode: i64, payload: Vec<i64>) -> bool {
+    let mut byte: Vec<i64> = Vec::new();
+    byte.push(128 + opcode);
+    let ukuran: i64 = panjang(&payload);
+    if ukuran < 126 {
+        byte.push(ukuran);
+    } else if ukuran < 65536 {
+        byte.push(126);
+        byte.push(ukuran / 256);
+        byte.push(ukuran % 256);
+    } else {
+        byte.push(127);
+        let mut sisa: i64 = ukuran;
+        let mut ekor: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+        let mut e: i64 = 7;
+        while e >= 0 {
+            ekor.set(e, sisa % 256);
+            sisa = sisa / 256;
+            e = e - 1;
+        }
+        let mut j: usize = 0;
+        while j < ekor.len() {
+            byte.push(ekor[j]);
+            j = j + 1;
+        }
+    }
+    let mut i: usize = 0;
+    while i < payload.len() {
+        byte.push(payload[i]);
+        i = i + 1;
+    }
+    return kirim_byte(fd, byte);
+}
+
+fn kirim_close(fd: i32, kode: i64) {
+    let mut payload: Vec<i64> = Vec::new();
+    payload.push(kode / 256);
+    payload.push(kode % 256);
+    kirim_frame(fd, 8, payload);
+}
+
+// Layani satu klien sampai close/gagal; pemanggil menutup fd.
+fn layani(fd: i32, handler: fn(String) -> String) {
+    let request: String = baca_handshake(fd);
+    if request == "" {
+        return;
+    }
+    let kunci: String = kunci_websocket(&request);
+    if kunci == "" {
+        kirim_teks(fd, "HTTP/1.1 400 Bad Request\r\n"
+            + "Connection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+    let terima: String = base64_byte(sha1_byte(byte_teks(
+        kunci + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+    let balasan: String = "HTTP/1.1 101 Switching Protocols\r\n"
+        + "Upgrade: websocket\r\n"
+        + "Connection: Upgrade\r\n"
+        + "Sec-WebSocket-Accept: " + terima + "\r\n\r\n";
+    if !kirim_teks(fd, balasan) {
+        return;
+    }
+    loop {
+        let kepala: Vec<i64> = baca_tepat(fd, 2);
+        if kepala.len() < 2 {
+            break;
+        }
+        let fin: i64 = kepala[0] / 128;
+        let opcode: i64 = kepala[0] % 16;
+        let bermask: i64 = kepala[1] / 128;
+        let mut ukuran: i64 = kepala[1] % 128;
+        if ukuran == 126 {
+            let ext: Vec<i64> = baca_tepat(fd, 2);
+            if ext.len() < 2 {
+                break;
+            }
+            ukuran = ext[0] * 256 + ext[1];
+        } else if ukuran == 127 {
+            let ext: Vec<i64> = baca_tepat(fd, 8);
+            if ext.len() < 8 {
+                break;
+            }
+            // Tolak payload raksasa: 4 byte tinggi harus nol dan
+            // total tidak lebih dari 16 MiB.
+            if ext[0] != 0 || ext[1] != 0 || ext[2] != 0 || ext[3] != 0 {
+                kirim_close(fd, 1009);
+                break;
+            }
+            ukuran = ext[4] * 16777216 + ext[5] * 65536
+                + ext[6] * 256 + ext[7];
+        }
+        if ukuran > 16777216 {
+            kirim_close(fd, 1009);
+            break;
+        }
+        let mut mask: Vec<i64> = [0, 0, 0, 0];
+        if bermask == 1 {
+            mask = baca_tepat(fd, 4);
+            if mask.len() < 4 {
+                break;
+            }
+        }
+        let mut payload: Vec<i64> = baca_tepat(fd, ukuran);
+        if panjang(&payload) < ukuran {
+            break;
+        }
+        if bermask == 1 {
+            let mut i: i64 = 0;
+            while i < ukuran {
+                payload.set(i, xor32(payload[i], mask[i % 4]));
+                i = i + 1;
+            }
+        }
+        if fin == 0 || opcode == 0 {
+            // Fragmentasi belum didukung (batas jujur di kepala berkas).
+            kirim_close(fd, 1003);
+            break;
+        }
+        if opcode == 1 {
+            let pesan: String = teks_dari_byte(payload);
+            let jawaban: String = handler(pesan);
+            if !kirim_frame(fd, 1, byte_teks(jawaban)) {
+                break;
+            }
+        } else if opcode == 9 {
+            if !kirim_frame(fd, 10, payload) {
+                break;
+            }
+        } else if opcode == 10 {
+            // Pong dari klien: abaikan.
+        } else if opcode == 8 {
+            kirim_frame(fd, 8, payload);
+            break;
+        } else {
+            // Biner (2) dan opcode tak dikenal ditolak.
+            kirim_close(fd, 1003);
+            break;
+        }
+    }
+}
+
+// Server WebSocket di port (semua antarmuka), satu klien pada satu
+// waktu, berjalan selamanya. handler menerima teks pesan dan
+// mengembalikan teks balasan. Bila socket/bind/listen gagal,
+// fungsi langsung kembali (pesan dicetak ke stdout).
+pub fn ws_serve(port: i64, handler: fn(String) -> String) {
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        println("ws_serve: socket gagal");
+        return;
+    }
+    // SO_REUSEADDR agar port bisa langsung dipakai ulang.
+    let mut ya: Vec<i64> = [1];
+    setsockopt(fd, 1, 2, &mut ya[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [2 + port_be * 65536, 0];
+    if bind(fd, &mut alamat[0], 16) != 0 {
+        println("ws_serve: bind port " + to_string(port) + " gagal");
+        close(fd);
+        return;
+    }
+    if listen(fd, 16) != 0 {
+        println("ws_serve: listen gagal");
+        close(fd);
+        return;
+    }
+    loop {
+        let klien: i32 = accept(fd, null, null);
+        if klien < 0 {
+            continue;
+        }
+        layani(klien, handler);
+        close(klien);
+    }
+}

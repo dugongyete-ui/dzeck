@@ -1,0 +1,609 @@
+// stdlib/web.dzeck — pembantu web di atas http_serve: berkas statis,
+// respons dengan header tambahan/Set-Cookie, upload multipart, dan
+// session dalam memori proses. Murni DZECK + FFI libc.
+//
+//     use stdlib::http;
+//     use stdlib::web;
+//     fn handler(request: String) -> String {
+//         let req: http::Permintaan = http::parse(&request);
+//         if req.path.starts_with("/statis/") {
+//             // path sesudah "/statis/" diteruskan relatif ke dir.
+//             return web::sajikan_statis("statis", sisa_path);
+//         }
+//         if req.method == "POST" && req.path == "/login" {
+//             let token: String =
+//                 web::sesi_buat(http::form_param(&req, "nama"));
+//             return web::respon_cookie(200, "application/json",
+//                 "{\"status\":\"ok\"}", web::cookie_sesi(token));
+//         }
+//         ...
+//     }
+//
+// Catatan modul: berkas ini sengaja tidak mengekspos tipe
+// http::Permintaan. Rename modul compiler membuat tipe itu di dalam
+// web berbeda nama dari tipe di program pemakai (web__http__... vs
+// http__...), jadi upload menerima body + content-type sebagai
+// String, atau request mentah lewat upload_dari_request().
+//
+// Batas jujur:
+// - String DZECK adalah char* berakhir NUL: isi berkas/upload biner
+//   yang mengandung byte NUL terpotong di NUL pertama, dan byte
+//   bukan UTF-8 sah bisa berubah saat melewati parser teks.
+//   sajikan_statis/upload cocok untuk teks (html/css/js/json/txt).
+// - Session disimpan di environ proses (setenv/getenv) karena
+//   DZECK belum punya global mut: hilang saat proses restart,
+//   tidak dibagi antar proses, dan nama session terlihat oleh
+//   proses anak yang di-spawn server. Token 128-bit dari
+//   getrandom(2) Linux + nomor urut; bukan pengganti session
+//   store produksi (tanpa kedaluwarsa, tanpa rotasi).
+// - Upload hanya mengambil bagian berkas pertama dari multipart;
+//   nama berkas disanitasi ke ASCII aman (huruf lain jadi "_").
+
+extern "C" {
+    fn strlen(s: String) -> i64;
+    fn setenv(nama: String, nilai: String, timpa: i32) -> i32;
+    fn getenv(nama: String) -> *mut i64;
+    fn unsetenv(nama: String) -> i32;
+    fn strdup(s: *mut i64) -> String;
+    fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn memchr(s: i64, c: i64, n: i64) -> i64;
+    fn realpath(path: String, buf: *mut i64) -> *mut i64;
+    fn stat(path: String, buf: *mut i64) -> i32;
+    fn mkdir(path: String, mode: i32) -> i32;
+}
+
+// --- Util teks internal ----------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+// Indeks karakter pertama pola di s mulai dari posisi dari;
+// -1 bila tidak ketemu.
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn berakhiran(s: &String, akhiran: String) -> bool {
+    let total: i64 = jumlah_karakter(s);
+    let lebar: i64 = jumlah_karakter(&akhiran);
+    if lebar > total {
+        return false;
+    }
+    return potong(s, total - lebar, total) == akhiran;
+}
+
+// Buang CR/LF supaya nilai dari pemakai tidak bisa menyuntikkan
+// header respons tambahan.
+fn bersih_header(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] != '\r' && cs[i] != '\n' {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn status_teks(status: i64) -> String {
+    if status == 200 { return "OK"; }
+    if status == 201 { return "Created"; }
+    if status == 204 { return "No Content"; }
+    if status == 301 { return "Moved Permanently"; }
+    if status == 302 { return "Found"; }
+    if status == 304 { return "Not Modified"; }
+    if status == 400 { return "Bad Request"; }
+    if status == 401 { return "Unauthorized"; }
+    if status == 403 { return "Forbidden"; }
+    if status == 404 { return "Not Found"; }
+    if status == 405 { return "Method Not Allowed"; }
+    if status == 409 { return "Conflict"; }
+    if status == 422 { return "Unprocessable Entity"; }
+    if status == 500 { return "Internal Server Error"; }
+    return "Status";
+}
+
+// Ekstensi sesudah titik terakhir ("gaya.css" -> "css"); "" bila
+// tidak ada titik atau titiknya di awal (".gitignore").
+fn ekstensi_dari(nama: &String) -> String {
+    let cs: Vec<char> = chars(nama.clone());
+    let mut titik: i64 = 0 - 1;
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == '.' {
+            titik = n;
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    if titik <= 0 {
+        return "";
+    }
+    return lower(potong(nama, titik + 1, jumlah_karakter(nama)));
+}
+
+// --- Content-Type ------------------------------------------------------
+
+// Content-Type dari ekstensi: terima "css", ".css", atau nama
+// berkas "gaya.css". Tidak dikenal -> application/octet-stream.
+pub fn content_type(ekstensi: String) -> String {
+    let mut e: String = lower(trim(ekstensi));
+    if e.starts_with(".") {
+        e = potong(&e, 1, jumlah_karakter(&e));
+    }
+    if cari(&e, ".", 0) >= 0 {
+        let dari_nama: String = ekstensi_dari(&e);
+        e = dari_nama;
+    }
+    if e == "html" || e == "htm" { return "text/html; charset=utf-8"; }
+    if e == "css" { return "text/css; charset=utf-8"; }
+    if e == "js" || e == "mjs" {
+        return "text/javascript; charset=utf-8";
+    }
+    if e == "json" { return "application/json"; }
+    if e == "txt" || e == "md" { return "text/plain; charset=utf-8"; }
+    if e == "xml" { return "application/xml"; }
+    if e == "csv" { return "text/csv; charset=utf-8"; }
+    if e == "png" { return "image/png"; }
+    if e == "jpg" || e == "jpeg" { return "image/jpeg"; }
+    if e == "gif" { return "image/gif"; }
+    if e == "svg" { return "image/svg+xml"; }
+    if e == "webp" { return "image/webp"; }
+    if e == "ico" { return "image/x-icon"; }
+    if e == "pdf" { return "application/pdf"; }
+    if e == "wasm" { return "application/wasm"; }
+    if e == "mp3" { return "audio/mpeg"; }
+    if e == "mp4" { return "video/mp4"; }
+    if e == "woff" { return "font/woff"; }
+    if e == "woff2" { return "font/woff2"; }
+    if e == "zip" { return "application/zip"; }
+    if e == "gz" { return "application/gzip"; }
+    return "application/octet-stream";
+}
+
+// --- Respons -----------------------------------------------------------
+
+// Respons HTTP/1.1 lengkap dengan header tambahan (masing-masing
+// "Nama: nilai" tanpa CRLF; baris tanpa titik dua dilewati, CR/LF
+// dibuang). Content-Length adalah panjang body dalam byte.
+pub fn respon(status: i64, tipe_konten: String, body: String,
+        header_tambahan: Vec<String>) -> String {
+    let mut hasil: String = "HTTP/1.1 " + to_string(status) + " "
+        + status_teks(status) + "\r\n";
+    hasil.push_str("Content-Type: " + bersih_header(tipe_konten)
+        + "\r\n");
+    hasil.push_str("Content-Length: "
+        + to_string(strlen(body.clone())) + "\r\n");
+    hasil.push_str("Connection: close\r\n");
+    let mut i: usize = 0;
+    while i < header_tambahan.len() {
+        let baris: String = bersih_header(header_tambahan[i].clone());
+        if cari(&baris, ":", 0) > 0 {
+            hasil.push_str(baris);
+            hasil.push_str("\r\n");
+        }
+        i = i + 1;
+    }
+    hasil.push_str("\r\n");
+    hasil.push_str(body);
+    return hasil;
+}
+
+// Respons tanpa header tambahan.
+pub fn respon_sederhana(status: i64, tipe_konten: String,
+        body: String) -> String {
+    let kosong: Vec<String> = Vec::new();
+    return respon(status, tipe_konten, body, kosong);
+}
+
+// Respons dengan satu header Set-Cookie (nilai cookie lengkap,
+// mis. dari cookie_sesi(token)).
+pub fn respon_cookie(status: i64, tipe_konten: String, body: String,
+        cookie: String) -> String {
+    let header: Vec<String> = ["Set-Cookie: " + cookie];
+    return respon(status, tipe_konten, body, header);
+}
+
+// Nilai Set-Cookie untuk token session: HttpOnly + Path=/.
+pub fn cookie_sesi(token: String) -> String {
+    return "sesi=" + bersih_header(token) + "; HttpOnly; Path=/";
+}
+
+// --- Berkas statis -----------------------------------------------------
+
+fn path_nyata(path: String) -> String {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 512 {
+        buf.push(0);
+        i = i + 1;
+    }
+    let p: *mut i64 = realpath(path, &mut buf[0]);
+    if p == null {
+        return "";
+    }
+    return strdup(p);
+}
+
+// True bila path adalah berkas reguler (bukan direktori/soket/dll).
+fn berkas_reguler(path: String) -> bool {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 32 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if stat(path, &mut buf[0]) != 0 {
+        return false;
+    }
+    // st_mode di offset 24 pada struct stat x86-64; S_IFREG = 8
+    // sesudah (mode % 65536) / 4096 (tanpa operator bitwise).
+    let mode: i64 = buf[3] % 4294967296;
+    return (mode % 65536) / 4096 == 8;
+}
+
+fn gabung_path(dir: String, nama: String) -> String {
+    let mut basis: String = dir.clone();
+    while jumlah_karakter(&basis) > 1 && berakhiran(&basis, "/") {
+        basis = potong(&basis, 0, jumlah_karakter(&basis) - 1);
+    }
+    if basis == "" {
+        return nama;
+    }
+    if basis == "/" {
+        return "/" + nama;
+    }
+    return basis + "/" + nama;
+}
+
+// Sajikan berkas teks dari dir. path_request relatif terhadap dir
+// (mis. "gaya.css" atau "sub/app.js"), biasanya sisa path sesudah
+// awalan rute seperti "/statis/". Path absolut, segmen "..", segmen
+// kosong ("a//b"), dan backslash ditolak 403; symlink yang keluar
+// dari dir juga 403 (dicek lewat realpath); berkas tidak ada atau
+// bukan berkas reguler 404. Tidak ada index direktori otomatis.
+pub fn sajikan_statis(dir: String, path_request: String) -> String {
+    if path_request.clone() == "" {
+        return respon_sederhana(404, "text/plain; charset=utf-8",
+            "404 tidak ditemukan\n");
+    }
+    if path_request.starts_with("/") || path_request.contains("\\") {
+        return respon_sederhana(403, "text/plain; charset=utf-8",
+            "403 dilarang\n");
+    }
+    let segmen: Vec<String> = split(path_request.clone(), "/");
+    let mut i: usize = 0;
+    while i < segmen.len() {
+        if segmen[i] == ".." || segmen[i] == "" {
+            return respon_sederhana(403, "text/plain; charset=utf-8",
+                "403 dilarang\n");
+        }
+        i = i + 1;
+    }
+    let dir_nyata: String = path_nyata(dir.clone());
+    if dir_nyata == "" {
+        return respon_sederhana(404, "text/plain; charset=utf-8",
+            "404 tidak ditemukan\n");
+    }
+    let berkas_nyata: String =
+        path_nyata(gabung_path(dir, path_request.clone()));
+    if berkas_nyata == "" {
+        return respon_sederhana(404, "text/plain; charset=utf-8",
+            "404 tidak ditemukan\n");
+    }
+    if dir_nyata.clone() != "/" && berkas_nyata.clone() != dir_nyata
+            && !berkas_nyata.starts_with(dir_nyata.clone() + "/") {
+        return respon_sederhana(403, "text/plain; charset=utf-8",
+            "403 dilarang\n");
+    }
+    if !berkas_reguler(berkas_nyata.clone()) {
+        return respon_sederhana(404, "text/plain; charset=utf-8",
+            "404 tidak ditemukan\n");
+    }
+    let isi_opt: Option<String> = read_file(berkas_nyata);
+    if isi_opt.is_none() {
+        return respon_sederhana(404, "text/plain; charset=utf-8",
+            "404 tidak ditemukan\n");
+    }
+    return respon_sederhana(200,
+        content_type(ekstensi_dari(&path_request)),
+        isi_opt.unwrap_or(""));
+}
+
+// --- Upload multipart --------------------------------------------------
+
+// Nama berkas aman: basename saja (buang direktori / dan \), hanya
+// [A-Za-z0-9._-] yang dipertahankan, karakter lain jadi "_", nama
+// berawal titik diberi awalan "_". "" bila tidak ada nama layak.
+fn nama_aman(mentah: String) -> String {
+    let cs: Vec<char> = chars(mentah.clone());
+    let mut mulai: i64 = 0;
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == '/' || cs[i] == '\\' {
+            mulai = n + 1;
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    let dasar: String = potong(&mentah, mulai, jumlah_karakter(&mentah));
+    let dcs: Vec<char> = chars(dasar.clone());
+    let mut hasil: String = "";
+    i = 0;
+    while i < dcs.len() {
+        let c: char = dcs[i];
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '.' || c == '-'
+                || c == '_' {
+            hasil.push_str(to_string(c));
+        } else {
+            hasil.push_str("_");
+        }
+        i = i + 1;
+    }
+    if hasil.clone() == "" || hasil.clone() == "."
+            || hasil.clone() == ".." {
+        return "";
+    }
+    if hasil.starts_with(".") {
+        hasil = "_" + hasil;
+    }
+    return hasil;
+}
+
+fn boundary_dari(tipe_konten: &String) -> String {
+    let rendah: String = lower(tipe_konten.clone());
+    let pos: i64 = cari(&rendah, "boundary=", 0);
+    if pos < 0 {
+        return "";
+    }
+    let mut akhir: i64 = jumlah_karakter(tipe_konten);
+    let titik_koma: i64 = cari(tipe_konten, ";", pos + 9);
+    if titik_koma >= 0 {
+        akhir = titik_koma;
+    }
+    let mut b: String = trim(potong(tipe_konten, pos + 9, akhir));
+    if jumlah_karakter(&b) > 1 && b.starts_with("\"")
+            && berakhiran(&b, "\"") {
+        b = potong(&b, 1, jumlah_karakter(&b) - 1);
+    }
+    return b;
+}
+
+// Simpan bagian berkas pertama dari body multipart/form-data ke
+// dir (dibuat satu tingkat bila belum ada) dengan nama aman.
+// Mengembalikan nama tersimpan, atau "" bila body/content-type
+// bukan multipart, tidak ada filename, atau penulisan gagal.
+// CRLF tepat sebelum boundary penutup adalah pemisah multipart,
+// jadi isi yang memang berakhir CRLF kehilangan satu CRLF itu.
+pub fn upload_simpan(body: String, tipe_konten: String,
+        dir: String) -> String {
+    if !lower(tipe_konten.clone()).contains("multipart/form-data") {
+        return "";
+    }
+    let boundary: String = boundary_dari(&tipe_konten);
+    if boundary.clone() == "" {
+        return "";
+    }
+    let pos_nama: i64 = cari(&body, "filename=\"", 0);
+    if pos_nama < 0 {
+        return "";
+    }
+    let akhir_nama: i64 = cari(&body, "\"", pos_nama + 10);
+    if akhir_nama < 0 {
+        return "";
+    }
+    let nama: String = nama_aman(potong(&body, pos_nama + 10,
+        akhir_nama));
+    if nama.clone() == "" {
+        return "";
+    }
+    let mut awal_isi: i64 = cari(&body, "\r\n\r\n", akhir_nama);
+    let mut lebar: i64 = 4;
+    if awal_isi < 0 {
+        awal_isi = cari(&body, "\n\n", akhir_nama);
+        lebar = 2;
+    }
+    if awal_isi < 0 {
+        return "";
+    }
+    awal_isi = awal_isi + lebar;
+    let mut akhir_isi: i64 =
+        cari(&body, "\r\n--" + boundary.clone(), awal_isi);
+    if akhir_isi < 0 {
+        akhir_isi = cari(&body, "\n--" + boundary.clone(), awal_isi);
+    }
+    if akhir_isi < 0 {
+        return "";
+    }
+    let isi: String = potong(&body, awal_isi, akhir_isi);
+    mkdir(dir.clone(), 511);
+    if !write_file(gabung_path(dir, nama.clone()), isi) {
+        return "";
+    }
+    return nama;
+}
+
+// Seperti upload_simpan, tetapi mengambil body + content-type dari
+// request mentah handler (tanpa perlu parse http lebih dulu).
+pub fn upload_dari_request(request: &String, dir: String) -> String {
+    let mut batas: i64 = cari(request, "\r\n\r\n", 0);
+    let mut lebar: i64 = 4;
+    if batas < 0 {
+        batas = cari(request, "\n\n", 0);
+        lebar = 2;
+    }
+    if batas < 0 {
+        return "";
+    }
+    let kepala: String = potong(request, 0, batas);
+    let body: String = potong(request, batas + lebar,
+        jumlah_karakter(request));
+    let baris: Vec<String> = split(kepala, "\n");
+    let mut tipe_konten: String = "";
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if lower(bersih.clone()).starts_with("content-type:") {
+            tipe_konten = trim(potong(&bersih, 13,
+                jumlah_karakter(&bersih)));
+        }
+        i = i + 1;
+    }
+    return upload_simpan(body, tipe_konten, dir);
+}
+
+// --- Session dalam memori proses ---------------------------------------
+
+fn ambil_env(nama: String) -> String {
+    let p: *mut i64 = getenv(nama);
+    if p == null {
+        return "";
+    }
+    // strdup: nilai environ milik libc, tidak boleh di-drop DZECK.
+    return strdup(p);
+}
+
+fn token_sah(token: &String) -> bool {
+    let cs: Vec<char> = chars(token.clone());
+    if cs.len() < 8 || cs.len() > 128 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Byte ke-offset dari buffer mentah. DZECK tidak punya operator
+// bitwise dan pembagian u64-nya bertanda, jadi nilai byte dicari
+// lewat memchr satu byte.
+fn byte_pada(alamat: i64, offset: i64) -> i64 {
+    let mut c: i64 = 0;
+    while c < 256 {
+        if memchr(alamat + offset, c, 1) == alamat + offset {
+            return c;
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
+fn hex2(n: i64) -> String {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut hasil: String = to_string(cs[n / 16]);
+    hasil.push_str(to_string(cs[n % 16]));
+    return hasil;
+}
+
+// Buat session untuk nama dan kembalikan tokennya ("" bila nama
+// kosong atau penyimpanan gagal). Token hex 128-bit dari
+// getrandom + nomor urut proses supaya tidak pernah berulang.
+pub fn sesi_buat(nama: String) -> String {
+    if nama.clone() == "" {
+        return "";
+    }
+    let urutan: i64 =
+        parse_i64(ambil_env("DZECK_SESI_URUTAN")).unwrap_or(0) + 1;
+    setenv("DZECK_SESI_URUTAN", to_string(urutan), 1);
+    let mut buf: Vec<i64> = [0, 0];
+    let terbaca: i64 = getrandom(&mut buf[0], 16, 0);
+    let mut token: String = "";
+    if terbaca == 16 {
+        let alamat: i64 = &mut buf[0] + 0;
+        let mut offset: i64 = 0;
+        while offset < 16 {
+            token.push_str(hex2(byte_pada(alamat, offset)));
+            offset = offset + 1;
+        }
+    } else {
+        // Cadangan bila getrandom tidak tersedia: waktu + urutan.
+        // Lebih lemah (tertebak), hanya supaya session tetap jalan.
+        let mut nilai: i64 = time_ms() + urutan * 1000003;
+        let mut i: i64 = 0;
+        while i < 8 {
+            token.push_str(hex2(nilai % 256));
+            nilai = nilai / 256;
+            i = i + 1;
+        }
+    }
+    token.push_str("u");
+    token.push_str(to_string(urutan));
+    if setenv("DZECK_SESI_" + token.clone(), nama, 1) != 0 {
+        return "";
+    }
+    return token;
+}
+
+// Nama pemilik token; "" bila token tidak dikenal/tidak sah.
+pub fn sesi_nama(token: String) -> String {
+    if !token_sah(&token) {
+        return "";
+    }
+    return ambil_env("DZECK_SESI_" + token);
+}
+
+// Hapus session; true bila sebelumnya ada.
+pub fn sesi_hapus(token: String) -> bool {
+    if !token_sah(&token) {
+        return false;
+    }
+    let ada: bool = ambil_env("DZECK_SESI_" + token.clone()) != "";
+    unsetenv("DZECK_SESI_" + token);
+    return ada;
+}

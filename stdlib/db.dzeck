@@ -1,0 +1,350 @@
+// stdlib/db.dzeck — lapisan SQLite di atas builtin sqlite_exec:
+// escape string yang aman, migrasi berversi, query builder, dan
+// sisip (insert) ter-escape. Murni DZECK.
+//
+//     use stdlib::db;
+//     fn main() {
+//         let basis: db::Db = db::buka("produk.db");
+//         let versi: i64 = db::migrasi(&basis, [
+//             "CREATE TABLE IF NOT EXISTS produk ("
+//             + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+//             + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+//         ]);
+//         db::sisip(&basis, "produk", ["nama", "harga"],
+//             ["Kopi Tubruk", "15000"]);
+//         let hasil: String = db::pilih(&basis, "produk",
+//                 ["id", "nama", "harga"])
+//             .where_eq_angka("id", 1)
+//             .urut("id", "ASC")
+//             .batas(10)
+//             .jalankan();
+//         println(hasil);   // baris "id|nama|harga" per baris
+//     }
+//
+// Batas jujur:
+// - sqlite_exec membuka koneksi baru per panggilan dan tidak
+//   melaporkan error SQL (hasil "" bisa berarti kosong atau
+//   gagal). Migrasi/sisip karena itu tidak bisa membuktikan
+//   keberhasilan; versi migrasi tetap dicatat sesudah SQL
+//   dijalankan. Tulis SQL migrasi yang idempoten sebisa mungkin.
+// - Nilai sisip/where_eq selalu dikutip sebagai teks. Kolom
+//   INTEGER SQLite mengubah '15000' menjadi integer lewat type
+//   affinity, tetapi kolom tanpa affinity menyimpan teks.
+// - Nama tabel/kolom tidak bisa di-escape sebagai literal, jadi
+//   divalidasi ketat ([A-Za-z0-9_], kolom juga boleh ekspresi
+//   sederhana seperti COUNT(*) / MAX(id)); nama tidak sah membuat
+//   sisip/builder menolak menjalankan SQL.
+// - Hasil query format sqlite_exec: kolom dipisah "|", baris
+//   dipisah "\n", NULL jadi teks kosong. Nilai yang mengandung
+//   "|" atau newline tidak bisa dibedakan dari pemisah.
+
+// Pegangan basis data: hanya path berkas SQLite.
+pub struct Db {
+    pub path: String
+}
+
+pub fn buka(path: String) -> Db {
+    return Db { path: path };
+}
+
+// Jalankan SQL mentah; hasil format sqlite_exec ("" bila kosong
+// atau gagal, keduanya tidak terbedakan).
+pub fn jalankan(db: &Db, sql: String) -> String {
+    return sqlite_exec(db.path.clone(), sql);
+}
+
+// Satu nilai tunggal (baris pertama, ter-trim) dari query, mis.
+// SELECT COUNT(*) atau SELECT MAX(id). "" bila tidak ada baris.
+pub fn nilai_tunggal(db: &Db, sql: String) -> String {
+    let hasil: String = jalankan(db, sql);
+    let baris: Vec<String> = split(hasil, "\n");
+    if baris.len() == 0 {
+        return "";
+    }
+    return trim(baris[0].clone());
+}
+
+// --- Escape ------------------------------------------------------------
+
+// Escape teks untuk literal SQL: kutip tunggal digandakan
+// (O'Brien -> O''Brien). Tanpa kutip luar; pakai kutip() untuk
+// literal lengkap.
+pub fn escape(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\'' {
+            hasil.push_str("''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Literal teks SQL lengkap: '...' dengan isi ter-escape.
+pub fn kutip(s: &String) -> String {
+    return "'" + escape(s) + "'";
+}
+
+// --- Validasi identifier -----------------------------------------------
+
+fn identifier_sah(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || c == '_';
+        let digit: bool = c >= '0' && c <= '9';
+        if i == 0 && !huruf {
+            return false;
+        }
+        if !huruf && !digit {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Kolom boleh identifier, "*", atau ekspresi sederhana tanpa
+// pemisah pernyataan/kutip (COUNT(*), MAX(id), produk.nama).
+fn kolom_sah(nama: &String) -> bool {
+    if nama.clone() == "*" {
+        return true;
+    }
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let boleh: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '.' || c == '(' || c == ')'
+            || c == '*' || c == ' ' || c == ',';
+        if !boleh {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// --- Migrasi -----------------------------------------------------------
+
+// Terapkan migrasi yang belum jalan, berurutan dari daftar
+// (daftar[0] = versi 1, daftar[1] = versi 2, ...). Versi yang
+// sudah diterapkan dicatat di tabel _migrasi(versi), jadi
+// memanggil migrasi() lagi dengan daftar sama tidak menjalankan
+// ulang. Tiap migrasi dibungkus BEGIN/COMMIT bersama pencatatan
+// versinya; jangan membuka transaksi sendiri di dalam SQL
+// migrasi. Mengembalikan versi akhir yang tercatat.
+pub fn migrasi(db: &Db, daftar_sql: Vec<String>) -> i64 {
+    jalankan(db, "CREATE TABLE IF NOT EXISTS _migrasi ("
+        + "versi INTEGER PRIMARY KEY);");
+    let mut saat_ini: i64 = parse_i64(nilai_tunggal(db,
+        "SELECT COALESCE(MAX(versi), 0) FROM _migrasi;"))
+        .unwrap_or(0);
+    let mut i: usize = 0;
+    let mut versi: i64 = 0;
+    while i < daftar_sql.len() {
+        versi = versi + 1;
+        if versi > saat_ini {
+            jalankan(db, "BEGIN; " + daftar_sql[i].clone()
+                + " INSERT INTO _migrasi (versi) VALUES ("
+                + to_string(versi) + "); COMMIT;");
+            saat_ini = versi;
+        }
+        i = i + 1;
+    }
+    return saat_ini;
+}
+
+// --- Sisip -------------------------------------------------------------
+
+// INSERT INTO tabel (kolom...) VALUES ('nilai', ...) dengan semua
+// nilai ter-escape. Mengembalikan hasil sqlite_exec (biasanya "");
+// "" juga dikembalikan tanpa menjalankan apa pun bila nama
+// tabel/kolom tidak sah atau jumlah kolom != jumlah nilai.
+pub fn sisip(db: &Db, tabel: String, kolom: Vec<String>,
+        nilai: Vec<String>) -> String {
+    if !identifier_sah(&tabel) || kolom.len() == 0
+            || kolom.len() != nilai.len() {
+        return "";
+    }
+    let mut sql: String = "INSERT INTO " + tabel + " (";
+    let mut i: usize = 0;
+    while i < kolom.len() {
+        if !identifier_sah(&kolom[i]) {
+            return "";
+        }
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(kolom[i].clone());
+        i = i + 1;
+    }
+    sql.push_str(") VALUES (");
+    i = 0;
+    while i < nilai.len() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(kutip(&nilai[i]));
+        i = i + 1;
+    }
+    sql.push_str(");");
+    return jalankan(db, sql);
+}
+
+// --- Query builder -----------------------------------------------------
+
+// Query SELECT yang dibangun bertahap; semua metode mengembalikan
+// Query baru sehingga bisa dirangkai. sql() memberi teks SQL,
+// jalankan() mengeksekusinya (hasil format sqlite_exec).
+pub struct Query {
+    pub db_path: String,
+    pub tabel: String,
+    pub kolom: Vec<String>,
+    pub syarat: Vec<String>,
+    pub urut_kolom: String,
+    pub urut_arah: String,
+    pub batas_n: i64,
+    pub sah: bool
+}
+
+impl Query {
+    // WHERE kolom = 'nilai' (teks ter-escape).
+    fn where_eq(self, kolom: String, nilai: String) -> Query {
+        let mut q: Query = self.clone();
+        if !identifier_sah(&kolom) {
+            q.sah = false;
+            return q;
+        }
+        q.syarat.push(kolom + " = " + kutip(&nilai));
+        return q;
+    }
+
+    // Sama dengan where_eq, nama eksplisit untuk nilai teks.
+    fn where_eq_teks(self, kolom: String, nilai: String) -> Query {
+        return self.where_eq(kolom, nilai);
+    }
+
+    // WHERE kolom = angka (tanpa kutip).
+    fn where_eq_angka(self, kolom: String, nilai: i64) -> Query {
+        let mut q: Query = self.clone();
+        if !identifier_sah(&kolom) {
+            q.sah = false;
+            return q;
+        }
+        q.syarat.push(kolom + " = " + to_string(nilai));
+        return q;
+    }
+
+    // ORDER BY kolom ASC|DESC (arah lain dianggap ASC).
+    fn urut(self, kolom: String, arah: String) -> Query {
+        let mut q: Query = self.clone();
+        if !identifier_sah(&kolom) {
+            q.sah = false;
+            return q;
+        }
+        q.urut_kolom = kolom;
+        if upper(trim(arah)) == "DESC" {
+            q.urut_arah = "DESC";
+        } else {
+            q.urut_arah = "ASC";
+        }
+        return q;
+    }
+
+    // LIMIT n; n <= 0 berarti tanpa batas.
+    fn batas(self, n: i64) -> Query {
+        let mut q: Query = self.clone();
+        if n > 0 {
+            q.batas_n = n;
+        } else {
+            q.batas_n = 0;
+        }
+        return q;
+    }
+
+    // Teks SQL lengkap; "" bila ada nama tidak sah di builder.
+    fn sql(self) -> String {
+        if !self.sah || !identifier_sah(&self.tabel) {
+            return "";
+        }
+        let mut hasil: String = "SELECT ";
+        if self.kolom.len() == 0 {
+            hasil.push_str("*");
+        } else {
+            let mut i: usize = 0;
+            while i < self.kolom.len() {
+                if !kolom_sah(&self.kolom[i]) {
+                    return "";
+                }
+                if i > 0 {
+                    hasil.push_str(", ");
+                }
+                hasil.push_str(self.kolom[i].clone());
+                i = i + 1;
+            }
+        }
+        hasil.push_str(" FROM ");
+        hasil.push_str(self.tabel.clone());
+        if self.syarat.len() > 0 {
+            hasil.push_str(" WHERE ");
+            let mut i: usize = 0;
+            while i < self.syarat.len() {
+                if i > 0 {
+                    hasil.push_str(" AND ");
+                }
+                hasil.push_str(self.syarat[i].clone());
+                i = i + 1;
+            }
+        }
+        if self.urut_kolom.clone() != "" {
+            hasil.push_str(" ORDER BY ");
+            hasil.push_str(self.urut_kolom.clone());
+            hasil.push_str(" ");
+            hasil.push_str(self.urut_arah.clone());
+        }
+        if self.batas_n > 0 {
+            hasil.push_str(" LIMIT ");
+            hasil.push_str(to_string(self.batas_n));
+        }
+        hasil.push_str(";");
+        return hasil;
+    }
+
+    // Eksekusi query; "" bila SQL tidak sah atau hasil kosong.
+    fn jalankan(self) -> String {
+        let teks_sql: String = self.clone().sql();
+        if teks_sql == "" {
+            return "";
+        }
+        return sqlite_exec(self.db_path.clone(), teks_sql);
+    }
+}
+
+// Mulai query SELECT kolom... FROM tabel. Kolom kosong berarti *.
+pub fn pilih(db: &Db, tabel: String, kolom: Vec<String>) -> Query {
+    let syarat: Vec<String> = Vec::new();
+    return Query {
+        db_path: db.path.clone(),
+        tabel: tabel,
+        kolom: kolom,
+        syarat: syarat,
+        urut_kolom: "",
+        urut_arah: "ASC",
+        batas_n: 0,
+        sah: true
+    };
+}

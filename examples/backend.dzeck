@@ -11,24 +11,16 @@
 //   rute lain                    -> 404 JSON
 //
 // Handler memakai parser stdlib::http (method/path/query/header/
-// body terstruktur) dan stdlib::json, bukan contains() mentah.
+// body terstruktur), stdlib::json, dan stdlib::db (migrasi skema
+// berversi + query builder + sisip ter-escape), bukan contains()
+// mentah atau SQL rakitan tangan.
 
 use stdlib::http;
 use stdlib::json;
+use stdlib::db;
 
-fn escape_sql(s: &String) -> String {
-    let cs: Vec<char> = chars(s.clone());
-    let mut hasil: String = "";
-    let mut i: usize = 0;
-    while i < cs.len() {
-        if cs[i] == '\'' {
-            hasil.push_str("''");
-        } else {
-            hasil.push_str(to_string(cs[i]));
-        }
-        i = i + 1;
-    }
-    return hasil;
+fn basis() -> db::Db {
+    return db::buka("produk.db");
 }
 
 fn produk_json(id: i64, nama: String, harga: i64) -> json::Json {
@@ -52,8 +44,11 @@ fn baris_ke_produk(baris: String) -> json::Json {
 }
 
 fn daftar_produk() -> String {
-    let hasil: String = sqlite_exec("produk.db",
-        "SELECT id, nama, harga FROM produk ORDER BY id;");
+    let b: db::Db = basis();
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga"])
+        .urut("id", "ASC")
+        .jalankan();
     let mut daftar: json::Json = json::array_kosong();
     let baris: Vec<String> = split(hasil, "\n");
     let mut i: usize = 0;
@@ -70,9 +65,11 @@ fn daftar_produk() -> String {
 }
 
 fn satu_produk(id: i64) -> String {
-    let hasil: String = sqlite_exec("produk.db",
-        "SELECT id, nama, harga FROM produk WHERE id = "
-        + to_string(id) + ";");
+    let b: db::Db = basis();
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga"])
+        .where_eq_angka("id", id)
+        .jalankan();
     let baris: Vec<String> = split(hasil, "\n");
     if baris.len() == 0 || trim(baris[0].clone()) == "" {
         return "";
@@ -114,12 +111,11 @@ fn handler(request: String) -> String {
                 return http::respon_json(400,
                     "{\"error\":\"nama dan harga positif wajib diisi\"}");
             }
-            sqlite_exec("produk.db",
-                "INSERT INTO produk (nama, harga) VALUES ('"
-                + escape_sql(&nama) + "', " + to_string(harga) + ");");
-            let id_baru: String = trim(sqlite_exec("produk.db",
-                "SELECT MAX(id) FROM produk;"));
-            let id: i64 = parse_i64(id_baru).unwrap_or(0);
+            let b: db::Db = basis();
+            db::sisip(&b, "produk", ["nama", "harga"],
+                [nama.clone(), to_string(harga)]);
+            let id: i64 = parse_i64(db::nilai_tunggal(&b,
+                "SELECT MAX(id) FROM produk;")).unwrap_or(0);
             return http::respon_json(201,
                 json::stringify(produk_json(id, nama, harga)));
         }
@@ -135,16 +131,21 @@ fn main() {
     if argumen.len() > 1 {
         port = parse_i64(argumen[1].clone()).unwrap_or(18080);
     }
-    sqlite_exec("produk.db",
+    let b: db::Db = basis();
+    // Skema produk sebagai migrasi versi 1; aman dijalankan ulang
+    // dan aman di atas produk.db lama yang belum punya _migrasi.
+    db::migrasi(&b, [
         "CREATE TABLE IF NOT EXISTS produk ("
         + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);");
-    let jumlah: String = trim(sqlite_exec("produk.db",
-        "SELECT COUNT(*) FROM produk;"));
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    let jumlah: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM produk;");
     if jumlah == "0" {
-        sqlite_exec("produk.db",
-            "INSERT INTO produk (nama, harga) VALUES "
-            + "('Kopi Tubruk', 15000), ('Teh Manis', 8000);");
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
     }
     println("Backend DZECK di http://127.0.0.1:" + to_string(port));
     http_serve(port, handler);

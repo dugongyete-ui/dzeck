@@ -4,7 +4,7 @@ Direktori ini berisi tiga binary Linux x86-64:
 
 | Berkas | Sumber DZECK | Peran |
 |--------|--------------|-------|
-| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (9.420 baris) | compiler DZECK |
+| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (10.124 baris) | compiler DZECK |
 | `asm-dzeck` | `tools/asm.dzeck` (2.574 baris) | assembler x86-64 DZECK |
 | `link-dzeck` | `tools/link.dzeck` (1.239 baris) | linker ELF DZECK |
 
@@ -54,9 +54,9 @@ sha256sum -c SHA256SUMS
 
 Hash yang diharapkan juga tercatat di `SHA256SUMS`:
 
-- `dzeckc-dzeck` — `539a983489d755bbedb1a3f220bb4e6cf9c7877576de88b14776037833155dc8`
-- `asm-dzeck` — `028ff5f5cfe80bc2eb82233126d89316be741dc8592425b050569391c66f07af`
-- `link-dzeck` — `7ae9d9e9430fd0596c81f5619260760252a198010c093b414ce4320b82ea6ab0`
+- `dzeckc-dzeck` — `7262794627702e4299188c17d8b3d7b79c9163bcbb90ed029b74760307a72d82`
+- `asm-dzeck` — `36a86d49b3f5f228619bf327d8c5f669ef25bbf80fef18276957d024f8085b98`
+- `link-dzeck` — `4ebad6c00f172ac92ac900ebd60f23be19efa7348366fe1efd42914d00b2d5e0`
 
 Verifikasi terkuat bukan hash, melainkan membangun ulang:
 rantai dari bibit ini mengompilasi `selfhost/dzeckc.dzeck`,

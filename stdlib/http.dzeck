@@ -18,10 +18,16 @@
 //     let respons: String = http::http_get("http://127.0.0.1:8080/api/halo");
 //     println(http::status_dari_respons(&respons));
 //     println(http::body_dari_respons(&respons));
+//     let aman: String = http::https_get("https://example.com/");
 //
-// Batas jujur: client hanya http:// (belum TLS/https), respons
-// chunked tidak didekode (server DZECK memakai Content-Length),
-// nama host diselesaikan lewat gethostbyname libc.
+// Batas jujur: respons chunked tidak didekode (server DZECK
+// memakai Content-Length), nama host diselesaikan lewat
+// gethostbyname libc (IPv4). https_* memakai OpenSSL sistem
+// (libssl.so.3) yang dimuat saat runtime lewat dlopen+dlsym;
+// bila pustaka itu tidak ada, https_* mengembalikan "". https_get
+// dan https_post memverifikasi sertifikat terhadap CA sistem
+// dan nama host; https_get_tanpa_verifikasi sengaja TIDAK
+// memverifikasi (hanya untuk server lokal self-signed).
 
 extern "C" {
     fn socket(domain: i32, ty: i32, proto: i32) -> i32;
@@ -32,9 +38,27 @@ extern "C" {
     fn strlen(s: String) -> i64;
     fn strndup(s: *mut i64, n: i64) -> String;
     fn gethostbyname(nama: String) -> *mut i64;
-    fn memcpy(dst: *mut i64, src: *mut i64, n: i64) -> *mut i64;
-    fn strncpy(dst: *mut i64, src: String, n: i64) -> *mut i64;
-    fn memmove(dst: *mut i64, src: i64, n: i64) -> *mut i64;
+    // memcpy/memmove/strncpy/mempcpy/memset di bawah mengembalikan
+    // argumen pertamanya; di sini tipe kembaliannya sengaja dinyatakan
+    // sebagai tipe fn agar alamat env closure [ptr_fungsi, 0] bisa
+    // diubah jadi nilai fungsi bertipe (DZECK tidak punya cast).
+    // Itu perlu untuk memanggil OpenSSL lewat dlsym: linker DZECK
+    // menautkan BIND_NOW dengan DT_NEEDED tetap (libc/libm/
+    // libpthread/libdl), jadi simbol libssl tidak bisa di-extern
+    // langsung -- program akan gagal muat sebelum main. Lewat
+    // dlopen+dlsym, https_* mengembalikan "" bila libssl absen.
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn mempcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, *mut i64, i64, i64) -> i64;
+    fn memset(dst: *mut i64, c: i32, n: i64)
+        -> fn(i64, i32, i64, i64) -> i64;
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
 }
 
 // Request HTTP yang sudah diurai. Nama header disimpan huruf
@@ -142,10 +166,22 @@ fn byte_teks(s: String) -> Vec<i64> {
         let mut kata: i64 = buf[q / 8];
         let mut geser: i64 = 0;
         while geser < q % 8 {
-            kata = kata / 256;
+            // Geser kanan logis 8 bit pada kata bertanda.
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
             geser = geser + 1;
         }
-        hasil.push(kata % 256);
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
         q = q + 1;
     }
     return hasil;
@@ -381,16 +417,24 @@ struct Url {
     host: String,
     port: i64,
     path: String,
+    tls: bool,
     sah: bool
 }
 
 fn parse_url(url: &String) -> Url {
     let mut sisa: String = url.clone();
-    if sisa.starts_with("http://") {
+    let mut tls: bool = false;
+    let mut port_bawaan: i64 = 80;
+    if sisa.starts_with("https://") {
+        sisa = potong(&sisa, 8, jumlah_karakter(&sisa));
+        tls = true;
+        port_bawaan = 443;
+    } else if sisa.starts_with("http://") {
         sisa = potong(&sisa, 7, jumlah_karakter(&sisa));
     } else {
-        // https:// dan skema lain belum didukung client ini.
-        return Url { host: "", port: 0, path: "", sah: false };
+        // Skema lain tidak didukung client ini.
+        return Url { host: "", port: 0, path: "", tls: false,
+            sah: false };
     }
     let garis: i64 = cari(&sisa, "/", 0);
     let mut hostport: String = sisa.clone();
@@ -400,26 +444,23 @@ fn parse_url(url: &String) -> Url {
         path = potong(&sisa, garis, jumlah_karakter(&sisa));
     }
     let mut host: String = hostport.clone();
-    let mut port: i64 = 80;
+    let mut port: i64 = port_bawaan;
     let titik: i64 = cari(&hostport, ":", 0);
     if titik >= 0 {
         host = potong(&hostport, 0, titik);
         port = parse_i64(potong(&hostport, titik + 1,
-            jumlah_karakter(&hostport))).unwrap_or(80);
+            jumlah_karakter(&hostport))).unwrap_or(port_bawaan);
     }
     let sah: bool = host != "";
-    return Url { host: host, port: port, path: path, sah: sah };
+    return Url { host: host, port: port, path: path, tls: tls,
+        sah: sah };
 }
 
-fn kirim_request(url: String, method: String, body: String,
-        content_type: String) -> String {
-    let u: Url = parse_url(&url);
-    if !u.sah {
-        return "";
-    }
-    let h: *mut i64 = gethostbyname(u.host.clone());
+// Sambung TCP ke host:port; fd >= 0, atau -1 bila gagal.
+fn sambung(host: String, port: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
     if h == null {
-        return "";
+        return 0 - 1;
     }
     let mut ent: Vec<i64> = [0, 0, 0, 0];
     memcpy(&mut ent[0], h, 32);
@@ -427,20 +468,25 @@ fn kirim_request(url: String, method: String, body: String,
     memmove(&mut daftar[0], ent[3], 16);
     let mut alamat_ip: Vec<i64> = [0];
     memmove(&mut alamat_ip[0], daftar[0], 4);
-    let port_be: i64 = (u.port % 256) * 256 + u.port / 256;
+    let port_be: i64 = (port % 256) * 256 + port / 256;
     let mut alamat: Vec<i64> = [
         2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0
     ];
     let fd: i32 = socket(2, 1, 0);
     if fd < 0 {
-        return "";
+        return 0 - 1;
     }
     if connect(fd, &mut alamat[0], 16) != 0 {
         close(fd);
-        return "";
+        return 0 - 1;
     }
-    let mut req: String = method.clone() + " " + u.path + " HTTP/1.1\r\n";
-    req.push_str("Host: " + u.host + ":" + to_string(u.port) + "\r\n");
+    return fd;
+}
+
+fn buat_request(host: String, port: i64, path: String,
+        method: String, body: String, content_type: String) -> String {
+    let mut req: String = method.clone() + " " + path + " HTTP/1.1\r\n";
+    req.push_str("Host: " + host + ":" + to_string(port) + "\r\n");
     req.push_str("Connection: close\r\n");
     if content_type != "" {
         req.push_str("Content-Type: " + content_type + "\r\n");
@@ -451,6 +497,22 @@ fn kirim_request(url: String, method: String, body: String,
     }
     req.push_str("\r\n");
     req.push_str(body);
+    return req;
+}
+
+fn kirim_request(url: String, method: String, body: String,
+        content_type: String) -> String {
+    let u: Url = parse_url(&url);
+    // Client polos hanya http://; https:// lewat https_*.
+    if !u.sah || u.tls {
+        return "";
+    }
+    let fd: i32 = sambung(u.host.clone(), u.port);
+    if fd < 0 {
+        return "";
+    }
+    let req: String = buat_request(u.host.clone(), u.port,
+        u.path.clone(), method, body, content_type);
     let total: i64 = strlen(req.clone());
     let mut terkirim: i64 = 0;
     while terkirim < total {
@@ -480,7 +542,166 @@ fn kirim_request(url: String, method: String, body: String,
     return respons;
 }
 
+// Request https:// lewat OpenSSL sistem (libssl.so.3) yang dimuat
+// dlopen lalu simbolnya diambil dlsym dan dibungkus env closure
+// DZECK [ptr_fungsi, 0] agar bisa dipanggil sebagai nilai fn.
+// verifikasi=true memeriksa rantai sertifikat ke CA bawaan sistem
+// DAN nama host cocok; verifikasi=false menerima sertifikat apa
+// pun (self-signed lokal). Mengembalikan "" bila URL bukan https,
+// libssl/simbolnya tidak ada, sambungan atau handshake gagal, atau
+// verifikasi gagal.
+fn kirim_request_tls(url: String, method: String, body: String,
+        content_type: String, verifikasi: bool) -> String {
+    let u: Url = parse_url(&url);
+    if !u.sah || !u.tls {
+        return "";
+    }
+    // RTLD_NOW (2) | RTLD_GLOBAL (256).
+    let pustaka: *mut i64 = dlopen("libssl.so.3", 258);
+    if pustaka == null {
+        return "";
+    }
+    // Env closure per fungsi OpenSSL; harus hidup selama pemanggilan,
+    // jadi dideklarasikan di lingkup fungsi ini.
+    let mut env_metode: Vec<i64> = [dlsym(pustaka, "TLS_client_method"), 0];
+    let mut env_ctx_baru: Vec<i64> = [dlsym(pustaka, "SSL_CTX_new"), 0];
+    let mut env_ca: Vec<i64> = [
+        dlsym(pustaka, "SSL_CTX_set_default_verify_paths"), 0];
+    let mut env_ssl_baru: Vec<i64> = [dlsym(pustaka, "SSL_new"), 0];
+    let mut env_set_fd: Vec<i64> = [dlsym(pustaka, "SSL_set_fd"), 0];
+    let mut env_ctrl: Vec<i64> = [dlsym(pustaka, "SSL_ctrl"), 0];
+    let mut env_set_verify: Vec<i64> = [dlsym(pustaka, "SSL_set_verify"), 0];
+    let mut env_set_host: Vec<i64> = [dlsym(pustaka, "SSL_set1_host"), 0];
+    let mut env_connect: Vec<i64> = [dlsym(pustaka, "SSL_connect"), 0];
+    let mut env_hasil_verify: Vec<i64> = [
+        dlsym(pustaka, "SSL_get_verify_result"), 0];
+    let mut env_write: Vec<i64> = [dlsym(pustaka, "SSL_write"), 0];
+    let mut env_read: Vec<i64> = [dlsym(pustaka, "SSL_read"), 0];
+    let mut env_shutdown: Vec<i64> = [dlsym(pustaka, "SSL_shutdown"), 0];
+    let mut env_ssl_bebas: Vec<i64> = [dlsym(pustaka, "SSL_free"), 0];
+    let mut env_ctx_bebas: Vec<i64> = [dlsym(pustaka, "SSL_CTX_free"), 0];
+    if env_metode[0] == 0 || env_ctx_baru[0] == 0 || env_ca[0] == 0
+        || env_ssl_baru[0] == 0 || env_set_fd[0] == 0 || env_ctrl[0] == 0
+        || env_set_verify[0] == 0 || env_set_host[0] == 0
+        || env_connect[0] == 0 || env_hasil_verify[0] == 0
+        || env_write[0] == 0 || env_read[0] == 0 || env_shutdown[0] == 0
+        || env_ssl_bebas[0] == 0 || env_ctx_bebas[0] == 0 {
+        return "";
+    }
+    // Ubah alamat env jadi nilai fn bertipe lewat fungsi libc yang
+    // mengembalikan argumen pertamanya (menyalin 0 byte).
+    let tls_metode: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_metode[0], null, 0);
+    let ctx_baru: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_ctx_baru[0], null, 0);
+    let ctx_ca: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_ca[0], null, 0);
+    let ssl_baru: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_ssl_baru[0], null, 0);
+    let ssl_set_fd: fn(i64, i32, i64, i64) -> i64 =
+        memset(&mut env_set_fd[0], 0, 0);
+    let ssl_ctrl: fn(i64, i64, i64, String) -> i64 =
+        strncpy(&mut env_ctrl[0], "", 0);
+    let ssl_set_verify: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_set_verify[0], null, 0);
+    let ssl_set_host: fn(i64, String, i64, i64) -> i64 =
+        memmove(&mut env_set_host[0], 0, 0);
+    let ssl_connect: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_connect[0], null, 0);
+    let ssl_hasil_verify: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_hasil_verify[0], null, 0);
+    let ssl_write: fn(i64, String, i64, i64) -> i64 =
+        memmove(&mut env_write[0], 0, 0);
+    let ssl_read: fn(i64, *mut i64, i64, i64) -> i64 =
+        mempcpy(&mut env_read[0], null, 0);
+    let ssl_shutdown: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_shutdown[0], null, 0);
+    let ssl_bebas: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_ssl_bebas[0], null, 0);
+    let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_ctx_bebas[0], null, 0);
+
+    let fd: i32 = sambung(u.host.clone(), u.port);
+    if fd < 0 {
+        return "";
+    }
+    let ctx: i64 = ctx_baru(tls_metode(0, 0, 0, 0), 0, 0, 0);
+    if ctx == 0 {
+        close(fd);
+        return "";
+    }
+    if verifikasi {
+        ctx_ca(ctx, 0, 0, 0);
+    }
+    let ssl: i64 = ssl_baru(ctx, 0, 0, 0);
+    if ssl == 0 {
+        ctx_bebas(ctx, 0, 0, 0);
+        close(fd);
+        return "";
+    }
+    ssl_set_fd(ssl, fd, 0, 0);
+    // SNI: SSL_set_tlsext_host_name = SSL_ctrl(ssl, 55, 0, host).
+    ssl_ctrl(ssl, 55, 0, u.host.clone());
+    if verifikasi {
+        // SSL_VERIFY_PEER = 1, tanpa callback khusus; nama host
+        // diperiksa terhadap sertifikat lewat SSL_set1_host.
+        ssl_set_verify(ssl, 1, 0, 0);
+        ssl_set_host(ssl, u.host.clone(), 0, 0);
+    }
+    if ssl_connect(ssl, 0, 0, 0) != 1 {
+        ssl_bebas(ssl, 0, 0, 0);
+        ctx_bebas(ctx, 0, 0, 0);
+        return "";
+    }
+    if verifikasi && ssl_hasil_verify(ssl, 0, 0, 0) != 0 {
+        // 0 = X509_V_OK; selain itu sertifikat tidak tepercaya.
+        ssl_shutdown(ssl, 0, 0, 0);
+        ssl_bebas(ssl, 0, 0, 0);
+        ctx_bebas(ctx, 0, 0, 0);
+        return "";
+    }
+    let req: String = buat_request(u.host.clone(), u.port,
+        u.path.clone(), method, body, content_type);
+    let total: i64 = strlen(req.clone());
+    let mut terkirim: i64 = 0;
+    let mut gagal: bool = false;
+    while terkirim < total {
+        let sisa: String = potong(&req, terkirim, jumlah_karakter(&req));
+        let n: i64 = ssl_write(ssl, sisa.clone(), strlen(sisa), 0);
+        if n <= 0 {
+            gagal = true;
+            break;
+        }
+        terkirim = terkirim + n;
+    }
+    let mut respons: String = "";
+    if !gagal {
+        loop {
+            let mut buf: Vec<i64> = Vec::new();
+            let mut i: i64 = 0;
+            while i < 1024 {
+                buf.push(0);
+                i = i + 1;
+            }
+            let n: i64 = ssl_read(ssl, &mut buf[0], 8192, 0);
+            if n <= 0 {
+                break;
+            }
+            respons.push_str(strndup(&mut buf[0], n));
+        }
+    }
+    ssl_shutdown(ssl, 0, 0, 0);
+    // SSL_free ikut menutup fd (BIO socket BIO_CLOSE dari SSL_set_fd).
+    ssl_bebas(ssl, 0, 0, 0);
+    ctx_bebas(ctx, 0, 0, 0);
+    if gagal {
+        return "";
+    }
+    return respons;
+}
+
 // GET http://... -> respons mentah lengkap ("" bila gagal).
+// URL https:// di sini mengembalikan ""; pakai https_get.
 // Ambil status/body dengan status_dari_respons/body_dari_respons.
 pub fn http_get(url: String) -> String {
     return kirim_request(url, "GET", "", "");
@@ -490,6 +711,26 @@ pub fn http_get(url: String) -> String {
 pub fn http_post(url: String, body: String,
         content_type: String) -> String {
     return kirim_request(url, "POST", body, content_type);
+}
+
+// GET https://... dengan verifikasi sertifikat + nama host
+// -> respons mentah lengkap ("" bila gagal/tidak tepercaya).
+pub fn https_get(url: String) -> String {
+    return kirim_request_tls(url, "GET", "", "", true);
+}
+
+// POST https://... terverifikasi, dengan body dan content-type
+// -> respons mentah lengkap ("" bila gagal/tidak tepercaya).
+pub fn https_post(url: String, body: String,
+        content_type: String) -> String {
+    return kirim_request_tls(url, "POST", body, content_type, true);
+}
+
+// GET https://... TANPA verifikasi sertifikat. Hanya untuk server
+// lokal/development bersertifikat self-signed; jangan pakai ke
+// internet karena siapa pun bisa menyamar jadi server tujuan.
+pub fn https_get_tanpa_verifikasi(url: String) -> String {
+    return kirim_request_tls(url, "GET", "", "", false);
 }
 
 // Kode status dari respons mentah; 0 bila tidak terbaca.

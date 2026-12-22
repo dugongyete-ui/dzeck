@@ -1,0 +1,130 @@
+// Website DZECK: statis + login session + upload + body besar.
+//
+// Jalankan:  ./web [port]            (bawaan 18081)
+// Direktori statis: env DZECK_STATIS (bawaan "statis")
+// Direktori upload: env DZECK_UPLOAD (bawaan "upload")
+//
+//   GET  /                  -> halaman HTML sederhana
+//   GET  /statis/<berkas>   -> berkas dari DZECK_STATIS (403 untuk
+//                              traversal ../, 404 bila tidak ada)
+//   POST /login             -> form nama=...; Set-Cookie sesi=...;
+//                              HttpOnly; Path=/
+//   GET  /profil            -> 200 {"nama":...} bila cookie sesi
+//                              sah, 401 bila tidak
+//   POST /upload            -> multipart/form-data, berkas pertama
+//                              disimpan ke DZECK_UPLOAD,
+//                              200 {"berkas":"<nama tersimpan>"}
+//   POST /besar             -> 200 {"panjang":N} panjang body byte
+//   rute/metode lain        -> 404 JSON
+//
+// Session disimpan di memori proses (stdlib::web), jadi login
+// hilang saat server restart. Body biner ber-NUL terpotong karena
+// String DZECK char* berakhir NUL.
+
+use stdlib::http;
+use stdlib::json;
+use stdlib::web;
+
+fn env_atau(nama: String, bawaan: String) -> String {
+    let nilai: Option<String> = env_var(nama);
+    if nilai.is_some() {
+        let isi: String = nilai.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return bawaan;
+}
+
+// Sisa path sesudah awalan ("/statis/gaya.css" -> "gaya.css").
+fn sisa_path(path: &String, awalan: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let acs: Vec<char> = chars(awalan);
+    let mut hasil: String = "";
+    let mut i: usize = acs.len();
+    while i < cs.len() {
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn json_satu(kunci: String, nilai: String) -> String {
+    let mut objek: json::Json = json::objek_kosong();
+    objek = json::tambah_field(objek, kunci, json::dari_teks(nilai));
+    return json::stringify(objek);
+}
+
+fn handler(request: String) -> String {
+    let req: http::Permintaan = http::parse(&request);
+    if req.method == "GET" && req.path == "/" {
+        return web::respon_sederhana(200,
+            "text/html; charset=utf-8",
+            "<!DOCTYPE html><html lang=\"id\"><head>"
+            + "<meta charset=\"utf-8\"><title>DZECK Web</title>"
+            + "</head><body><h1>Halo dari DZECK Web</h1>"
+            + "<p>Statis, session, dan upload dilayani bahasa DZECK.</p>"
+            + "<form method=\"post\" action=\"/login\">"
+            + "<label>Nama <input name=\"nama\"></label>"
+            + "<button type=\"submit\">Masuk</button></form>"
+            + "<form method=\"post\" action=\"/upload\" "
+            + "enctype=\"multipart/form-data\">"
+            + "<input type=\"file\" name=\"berkas\">"
+            + "<button type=\"submit\">Unggah</button></form>"
+            + "</body></html>");
+    }
+    if req.method == "GET" && req.path.starts_with("/statis/") {
+        let berkas: String = sisa_path(&req.path, "/statis/");
+        return web::sajikan_statis(env_atau("DZECK_STATIS", "statis"),
+            berkas);
+    }
+    if req.method == "POST" && req.path == "/login" {
+        let nama: String = http::form_param(&req, "nama");
+        if nama == "" {
+            return http::respon_json(400,
+                "{\"error\":\"nama wajib diisi\"}");
+        }
+        let token: String = web::sesi_buat(nama.clone());
+        if token == "" {
+            return http::respon_json(500,
+                "{\"error\":\"gagal membuat sesi\"}");
+        }
+        return web::respon_cookie(200, "application/json",
+            json_satu("nama", nama), web::cookie_sesi(token));
+    }
+    if req.method == "GET" && req.path == "/profil" {
+        let nama: String = web::sesi_nama(http::cookie(&req, "sesi"));
+        if nama == "" {
+            return http::respon_json(401,
+                "{\"error\":\"belum masuk\"}");
+        }
+        return http::respon_json(200, json_satu("nama", nama));
+    }
+    if req.method == "POST" && req.path == "/upload" {
+        let nama: String = web::upload_simpan(req.body.clone(),
+            http::header(&req, "content-type"),
+            env_atau("DZECK_UPLOAD", "upload"));
+        if nama == "" {
+            return http::respon_json(400,
+                "{\"error\":\"upload gagal atau bukan multipart\"}");
+        }
+        return http::respon_json(200, json_satu("berkas", nama));
+    }
+    if req.method == "POST" && req.path == "/besar" {
+        // req.body.len() adalah panjang byte (strlen), bukan
+        // jumlah karakter.
+        return http::respon_json(200,
+            "{\"panjang\":" + to_string(req.body.len()) + "}");
+    }
+    return http::respon_json(404, "{\"error\":\"rute tidak ditemukan\"}");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18081;
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(18081);
+    }
+    println("DZECK Web di http://127.0.0.1:" + to_string(port));
+    http_serve(port, handler);
+}

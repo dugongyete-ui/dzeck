@@ -1,0 +1,23 @@
+// Contoh server WebSocket DZECK (stdlib::ws).
+//
+// Jalankan:  ./websocket [port]      (bawaan 18082)
+// Klien mengirim frame teks, server membalas teks huruf besar
+// berawalan "DZECK: ", mis. "halo" -> "DZECK: HALO".
+// Ping dibalas pong, close ditutup bersih, lalu server menerima
+// klien berikutnya (satu klien pada satu waktu).
+
+use stdlib::ws;
+
+fn handler(pesan: String) -> String {
+    return "DZECK: " + upper(pesan);
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18082;
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(18082);
+    }
+    println("WebSocket DZECK di ws://127.0.0.1:" + to_string(port));
+    ws::ws_serve(port, handler);
+}
