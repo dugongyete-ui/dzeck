@@ -36,14 +36,14 @@ fn main() {
 <div class="card"><h3>Native &amp; cepat</h3><p>Backend x86-64, assembler, dan linker ELF milik DZECK sendiri. Rantai kompilasi tanpa cc, satu binary, tanpa runtime tambahan.</p></div>
 <div class="card"><h3>Aman</h3><p>Ownership dan borrowing seperti Rust, diagnostik jelas berbahasa Indonesia.</p></div>
 <div class="card"><h3>Universal</h3><p>FFI C, jembatan Python/JavaScript/JVM/.NET, frontend Python/JS/C, target WebAssembly, ARM64, Windows, macOS.</p></div>
-<div class="card"><h3>Web bawaan</h3><p>Server HTTP dan SQLite langsung dari standard library. Buat website dan API tanpa framework luar.</p></div>
+<div class="card"><h3>Web bawaan</h3><p>HTTP terstruktur, JSON, HTTPS, WebSocket, SQLite, framework routing berbasis berkas + SSR + hot reload, registry paket online.</p></div>
 <div class="card"><h3>Vibe coding</h3><p>Berkas llms.txt membuat AI langsung bisa menulis DZECK yang benar.</p></div>
-<div class="card"><h3>Self-hosting paritas inti</h3><p>Compiler, assembler, linker, stdlib, dan tools ditulis dalam DZECK; rantai tanpa cc/Rust mengompilasi semua contoh resmi dan membangun dirinya lagi identik byte-per-byte. Bibit binary awal terlampir di bootstrap/. Bootstrap Rust belum dihapus karena masih menyimpan frontend/target lain, jadi proyek belum 100% murni DZECK.</p></div>
+<div class="card"><h3>Self-hosting paritas inti</h3><p>Compiler, assembler, linker, stdlib, dan tools ditulis dalam DZECK; rantai tanpa cc/Rust mengompilasi semua contoh resmi dan membangun dirinya lagi identik byte-per-byte. Bibit binary awal terlampir di bootstrap/. Frontend/bindgen/target kini tools DZECK subset teruji (Wasm jalan di Node; ARM64/Windows/macOS terakit, belum jalan di CPU/OS asli). Bootstrap Rust belum dihapus, jadi proyek belum 100% murni DZECK.</p></div>
 </div>
 <pre><code>fn main() {
     let basis: i64 = 100;
     let geser: fn(i64) -> i64 = |x| x + basis;
     println(geser(23)); // 123
 }</code></pre>
-<footer>DZECK 1.3.0 · Lisensi MIT · Dibuat oleh dzeck</footer>
+<footer>DZECK 2.0.0 · Lisensi MIT · Dibuat oleh dzeck</footer>
 </div></body></html>

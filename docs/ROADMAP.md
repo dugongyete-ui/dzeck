@@ -69,3 +69,24 @@ framework, jangkauan platform) berjalan di atas rantai murni.
   klaim 280 bahasa langsung bekerja sekaligus.
 - Sistem operasi dan prosesor berada di luar proyek; yang dikejar
   100% murni adalah seluruh kode proyek DZECK itu sendiri.
+
+## Tahap 1-5 (sesudah 1.3.0, menuju 2.0.0)
+
+1. **Kejujuran dan bukti** — SELESAI, CI hijau.
+2. **Self-hosting penuh inti** — SELESAI paritas inti:
+   compiler+assembler+linker+stdlib+tools DZECK, rantai tanpa
+   cc/Rust, paritas 39/39 di CI murni.
+3. **Backend seperti Python** — SELESAI subset teruji:
+   HTTP terstruktur, JSON penuh, client http/https, statis,
+   upload, session, query builder+migrasi, WebSocket,
+   registry online (backend 12/12, backend2 15/15,
+   registry 15/15).
+4. **Framework seperti Next.js** — SELESAI subset teruji:
+   routing berbasis berkas, SSR, middleware, API routes,
+   hot reload, satu binary (kerangka 19/19).
+5. **Jangkauan** — SELESAI sebagian jujur: Wasm subset jalan
+   di Node; ARM64/Windows/macOS subset terakit clang menjadi
+   objek, belum dijalankan di CPU/OS asli; Termux belum
+   terbukti di perangkat (docs/TERMUX_ARM64.md); rilis 2.0.0.
+   Penghapusan bootstrap Rust menunggu keputusan sesudah
+   bukti ini; debugger interaktif belum dipindahkan.

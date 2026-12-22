@@ -1,4 +1,4 @@
-# Grammar DZECK — Fase 1–3
+# Grammar DZECK — 2.0.0
 
 Dokumen ini adalah spesifikasi grammar resmi DZECK untuk Fase 1
 (lexing + parsing), aturan semantik Fase 2 (bagian 9), dan FFI C
@@ -390,3 +390,57 @@ fn identitas<T>(x: T) -> T { return x; }
 `csv_field`, `csv_count`, `split`, `trim`, `upper`, `lower` —
 semuanya mengembalikan String (kecuali `csv_count` -> i64,
 `split` -> Vec<String>, `runtime_available` -> bool).
+
+
+## Closure, async, concurrency (Fase 10 + 1.2)
+
+```dzeck
+let basis: i64 = 100;
+let geser: fn(i64) -> i64 = |x| x + basis;
+let kali: fn(i64) -> i64 = |x: i64| -> i64 { return x * 2; };
+async fn hitung(n: i64) -> i64 { return n * n; }
+let tugas: i64 = hitung(7);
+println(await tugas); // 49
+```
+
+- Closure `|param| expr` atau `|param: T| -> R { ... }` menangkap
+  variabel bebas lingkungannya; nilainya bertipe `fn(A) -> B` dan
+  dapat dipanggil serta diteruskan sebagai callback.
+- `async fn` berjalan di thread; `await` menunggu hasilnya (i64).
+- `thread_spawn(fn(i64) -> i64, i64)`, `thread_join`,
+  `mutex_lock`/`mutex_unlock`, `sleep_ms`, `time_ms`, `assert`,
+  `panic`.
+- Operator majemuk `+= -= *= /= %=` tersedia.
+- Blok `unsafe { ... }` untuk operasi pointer mentah FFI.
+
+## HTTP, SQLite, stdlib kode .dzeck (1.3 + Tahap 3-4)
+
+- Builtin: `http_serve(port, handler)`, `http_response(status,
+  content_type, body)`, `sqlite_exec(db, sql)`.
+- `use stdlib::<modul>;` memuat `stdlib/<modul>.dzeck`:
+  teks, daftar, matematika, json (parser+serializer penuh),
+  http (parser request terstruktur, client http/https),
+  web (statis, upload, session), db (query builder + migrasi),
+  ws (WebSocket), kerangka (framework routing/SSR/middleware).
+- Batas jujur: String berakhir NUL sehingga data biner ber-NUL
+  terpotong; builtin inti masih runtime assembly di compiler,
+  stdlib `.dzeck` adalah lapisan di atasnya.
+
+## Tools dan target (Tahap 5, 2.0.0)
+
+Semua tools ditulis dalam DZECK dan dibangun rantai DZECK:
+
+- `tools/fmt.dzeck`, `tools/pkg.dzeck` (new/add/list +
+  publish/install registry online lewat HTTP),
+  `tools/lsp.dzeck`, `tools/kerangka.dzeck` (routing berbasis
+  berkas, hot reload, bangun satu binary),
+  `tools/asm.dzeck`, `tools/link.dzeck`.
+- `tools/target.dzeck wasm|arm64|windows|macos in.dzeck out` —
+  subset i64/String literal/fungsi/alur kendali. Wasm terbukti
+  jalan di Node; arm64/windows/macos terbukti terakit clang
+  menjadi objek ELF AArch64/COFF/Mach-O, belum dijalankan di
+  CPU/OS asli. Fitur di luar subset ditolak exit non-nol.
+- `tools/frontend.dzeck python|js|c in out.dzeck` — subset
+  Python/JS/C diterjemahkan ke DZECK.
+- `tools/bindgen.dzeck header.h out.dzeck` dan
+  `tools/bindgen.dzeck --emit-header in.dzeck out.h`.

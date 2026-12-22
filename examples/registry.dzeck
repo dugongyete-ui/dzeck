@@ -1,0 +1,333 @@
+// Registry paket DZECK: server sederhana murni DZECK di atas
+// stdlib http (parser request + client), json, dan db (SQLite).
+//
+// Jalankan:  ./registry [port]       (bawaan 18090)
+// Basis data: env DZECK_REGISTRY_DB, bawaan registry.db di
+// direktori kerja saat ini.
+//
+//   GET  /                        -> {"status":"ok",...}
+//   POST /publish                 -> terbitkan paket, body JSON
+//                                    payload pkg (lihat di bawah);
+//                                    201, 409 bila nama+versi sudah
+//                                    ada (versi tidak bisa ditimpa)
+//   GET  /paket/<nama>/<versi>    -> payload JSON paket itu,
+//                                    404 bila tidak ada
+//   GET  /daftar                  -> {"paket":[{"nama":..,
+//                                    "versi":..}, ...]}
+//   rute lain                     -> 404 JSON; metode salah -> 405
+//
+// Payload (sama dengan tools/pkg.dzeck):
+//     {"nama":"hitung","versi":"0.1.0","berkas":[
+//        {"path":"dzeck.toml","isi":"..."},
+//        {"path":"src/lib.dzeck","isi":"..."}]}
+// Path berkas hanya boleh dzeck.toml, README.md, atau
+// src/<modul>.dzeck datar; nama paket harus identifier DZECK sah,
+// versi charset [0-9A-Za-z.+-] diawali digit. Payload disimpan
+// dikanonikkan (di-parse lalu di-stringify ulang) sebagai satu
+// baris JSON di SQLite, jadi GET mengembalikan bentuk yang sama
+// persis untuk pkg install.
+//
+// Batas jujur: TIDAK ada autentikasi/otorisasi — siapa pun yang
+// bisa menghubungi server bisa menerbitkan nama+versi baru
+// (menimpa versi yang sudah ada ditolak 409, tetapi nama belum
+// dimiliki siapa pun). Tidak ada tanda tangan/checksum, tidak ada
+// rentang versi/semver (install meminta versi persis), berkas
+// hanya teks (biner/ber-NUL tidak didukung String DZECK), body
+// publish dibatasi 8 MiB di sini (http_serve sendiri 64 MiB),
+// dan server melayani request berurutan satu per satu.
+
+use stdlib::http;
+use stdlib::json;
+use stdlib::db;
+
+fn basis() -> db::Db {
+    let mut path: String = "registry.db";
+    let dari_env: Option<String> = env_var("DZECK_REGISTRY_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    return db::buka(path);
+}
+
+// --- Validasi (aturan sama dengan tools/pkg.dzeck) --------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn berakhir(s: &String, akhiran: String) -> bool {
+    let n: i64 = jumlah_karakter(s);
+    let m: i64 = jumlah_karakter(&akhiran);
+    if m > n {
+        return false;
+    }
+    return potong(s, n - m, n) == akhiran;
+}
+
+fn nama_paket_valid(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || c == '_';
+        let angka: bool = c >= '0' && c <= '9';
+        if i == 0 && !huruf {
+            return false;
+        }
+        if !huruf && !angka {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn versi_valid(versi: &String) -> bool {
+    let cs: Vec<char> = chars(versi.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        let angka: bool = c >= '0' && c <= '9';
+        if i == 0 && !angka {
+            return false;
+        }
+        if !huruf && !angka && c != '.' && c != '-' && c != '+' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn path_berkas_valid(path: &String) -> bool {
+    if path.clone() == "dzeck.toml" || path.clone() == "README.md" {
+        return true;
+    }
+    if !path.starts_with("src/") || !berakhir(path, ".dzeck") {
+        return false;
+    }
+    let nama_berkas: String = potong(path, 4, jumlah_karakter(path) - 6);
+    return nama_paket_valid(&nama_berkas);
+}
+
+fn error_json(status: i64, pesan: String) -> String {
+    let mut e: json::Json = json::objek_kosong();
+    e = json::tambah_field(e, "error", json::dari_teks(pesan));
+    return http::respon_json(status, json::stringify(e));
+}
+
+// --- Handler ------------------------------------------------------------
+
+fn tangani_publish(body: String) -> String {
+    if body.len() > 8388608 {
+        return error_json(413, "payload melebihi 8 MiB");
+    }
+    if !json::valid(&body) {
+        return error_json(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&body);
+    let nama: String = json::sebagai_teks(json::field(&data, "nama"));
+    let versi: String = json::sebagai_teks(json::field(&data, "versi"));
+    if !nama_paket_valid(&nama) {
+        return error_json(400,
+            "nama paket harus identifier DZECK sah: '" + nama + "'");
+    }
+    if !versi_valid(&versi) {
+        return error_json(400, "versi tidak sah: '" + versi + "'");
+    }
+    let berkas: json::Json = json::field(&data, "berkas");
+    let jumlah: i64 = json::panjang(&berkas);
+    if json::jenis(&berkas) != "array" || jumlah == 0 {
+        return error_json(400, "payload tidak punya daftar berkas");
+    }
+    // Validasi + kanonikkan: bangun ulang payload hanya dari field
+    // yang dikenal, supaya yang tersimpan satu baris JSON bersih.
+    let mut berkas_bersih: json::Json = json::array_kosong();
+    let mut ada_toml: bool = false;
+    let mut ada_lib: bool = false;
+    let mut n: i64 = 0;
+    while n < jumlah {
+        let item: json::Json = json::indeks(&berkas, n);
+        let path: String = json::sebagai_teks(json::field(&item, "path"));
+        let isi: json::Json = json::field(&item, "isi");
+        if !path_berkas_valid(&path) {
+            return error_json(400,
+                "path berkas tidak sah: '" + path + "'");
+        }
+        if json::jenis(&isi) != "teks" {
+            return error_json(400,
+                "isi berkas harus teks: '" + path + "'");
+        }
+        if path == "dzeck.toml" { ada_toml = true; }
+        if path == "src/lib.dzeck" { ada_lib = true; }
+        let mut item_bersih: json::Json = json::objek_kosong();
+        item_bersih = json::tambah_field(item_bersih, "path",
+            json::dari_teks(path));
+        item_bersih = json::tambah_field(item_bersih, "isi",
+            json::dari_teks(json::sebagai_teks(isi)));
+        berkas_bersih = json::tambah_array(berkas_bersih, item_bersih);
+        n = n + 1;
+    }
+    if !ada_toml || !ada_lib {
+        return error_json(400,
+            "payload wajib berisi dzeck.toml dan src/lib.dzeck");
+    }
+    let mut payload: json::Json = json::objek_kosong();
+    payload = json::tambah_field(payload, "nama",
+        json::dari_teks(nama.clone()));
+    payload = json::tambah_field(payload, "versi",
+        json::dari_teks(versi.clone()));
+    payload = json::tambah_field(payload, "berkas", berkas_bersih);
+    let tersimpan: String = json::stringify(payload);
+
+    let b: db::Db = basis();
+    let sudah: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM paket WHERE nama = " + db::kutip(&nama)
+        + " AND versi = " + db::kutip(&versi) + ";");
+    if sudah != "0" && sudah != "" {
+        return error_json(409, "paket " + nama + " " + versi
+            + " sudah diterbitkan; naikkan versi");
+    }
+    db::sisip(&b, "paket", ["nama", "versi", "payload"],
+        [nama.clone(), versi.clone(), tersimpan]);
+    // sqlite_exec tidak melaporkan error; buktikan tersimpan.
+    let bukti: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM paket WHERE nama = " + db::kutip(&nama)
+        + " AND versi = " + db::kutip(&versi) + ";");
+    if bukti != "1" {
+        return error_json(500, "gagal menyimpan paket ke basis data");
+    }
+    let mut ok: json::Json = json::objek_kosong();
+    ok = json::tambah_field(ok, "status", json::dari_teks("diterbitkan"));
+    ok = json::tambah_field(ok, "nama", json::dari_teks(nama));
+    ok = json::tambah_field(ok, "versi", json::dari_teks(versi));
+    return http::respon_json(201, json::stringify(ok));
+}
+
+fn tangani_ambil(nama: String, versi: String) -> String {
+    if !nama_paket_valid(&nama) || !versi_valid(&versi) {
+        return error_json(400, "nama/versi tidak sah");
+    }
+    let b: db::Db = basis();
+    // Payload satu baris JSON; nilai_tunggal mengambil baris
+    // pertama utuh (termasuk '|' di dalam isi berkas).
+    let payload: String = db::nilai_tunggal(&b,
+        "SELECT payload FROM paket WHERE nama = " + db::kutip(&nama)
+        + " AND versi = " + db::kutip(&versi) + ";");
+    if payload == "" {
+        return error_json(404, "paket " + nama + " " + versi
+            + " tidak ditemukan");
+    }
+    return http::respon_json(200, payload);
+}
+
+fn tangani_daftar() -> String {
+    let b: db::Db = basis();
+    let hasil: String = db::jalankan(&b,
+        "SELECT nama, versi FROM paket ORDER BY nama, versi;");
+    let mut daftar: json::Json = json::array_kosong();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t != "" {
+            let kolom: Vec<String> = split(t, "|");
+            if kolom.len() >= 2 {
+                let mut item: json::Json = json::objek_kosong();
+                item = json::tambah_field(item, "nama",
+                    json::dari_teks(kolom[0].clone()));
+                item = json::tambah_field(item, "versi",
+                    json::dari_teks(kolom[1].clone()));
+                daftar = json::tambah_array(daftar, item);
+            }
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "paket", daftar);
+    return http::respon_json(200, json::stringify(bungkus));
+}
+
+fn handler(request: String) -> String {
+    let req: http::Permintaan = http::parse(&request);
+    if req.path == "/" {
+        if req.method != "GET" {
+            return error_json(405, "metode tidak didukung");
+        }
+        return http::respon_json(200,
+            "{\"status\":\"ok\",\"layanan\":\"registry DZECK\"}");
+    }
+    if req.path == "/publish" {
+        if req.method != "POST" {
+            return error_json(405, "pakai POST /publish");
+        }
+        return tangani_publish(req.body.clone());
+    }
+    if req.path == "/daftar" {
+        if req.method != "GET" {
+            return error_json(405, "pakai GET /daftar");
+        }
+        return tangani_daftar();
+    }
+    if req.path.starts_with("/paket/") {
+        if req.method != "GET" {
+            return error_json(405, "pakai GET /paket/<nama>/<versi>");
+        }
+        let bagian: Vec<String> = split(req.path.clone(), "/");
+        // ["", "paket", nama, versi]
+        if bagian.len() != 4 {
+            return error_json(404, "rute tidak ditemukan");
+        }
+        return tangani_ambil(bagian[2].clone(), bagian[3].clone());
+    }
+    return error_json(404, "rute tidak ditemukan");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18090;
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(18090);
+    }
+    let b: db::Db = basis();
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS paket ("
+        + "nama TEXT NOT NULL, versi TEXT NOT NULL, "
+        + "payload TEXT NOT NULL, PRIMARY KEY (nama, versi));"
+    ]);
+    println("Registry DZECK di http://127.0.0.1:" + to_string(port));
+    http_serve(port, handler);
+}

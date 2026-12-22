@@ -4,6 +4,39 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [2.0.0] — 2026-12-22
+
+### Ditambahkan
+
+- Self-hosting paritas inti: compiler, assembler, linker,
+  stdlib lapisan atas, dan tools ditulis dalam DZECK; rantai
+  kompilasi tanpa `cc`/Rust dari bibit `bootstrap/`, CI DZECK
+  murni hijau (paritas 39/39).
+- Backend seperti Python: HTTP terstruktur, JSON penuh,
+  HTTP/HTTPS client, file statis, upload, session, query
+  builder + migrasi SQLite, WebSocket (backend 12/12,
+  backend2 15/15).
+- Framework seperti Next.js: routing berbasis berkas, SSR
+  template, middleware, API routes, hot reload, deploy satu
+  binary, contoh situs + tutorial (kerangka 19/19).
+- Registry paket online: `pkg publish`/`pkg install` lewat
+  HTTP + server registry contoh dalam DZECK (registry 15/15).
+- Target dari alat DZECK: Wasm subset jalan di Node;
+  ARM64/Windows/macOS subset terakit clang menjadi objek
+  ELF AArch64/COFF/Mach-O (belum dijalankan di CPU/OS asli).
+- Frontend Python/JS/C subset dan bindgen/emit-header dalam
+  DZECK (target 20/20).
+- Dokumentasi Termux/ARM64 yang jujur soal bukti.
+
+### Batas yang diketahui
+
+- `compiler/` Rust belum dihapus (keputusan sesudah bukti
+  2.0.0); proyek belum 100% murni selama Rust masih ada.
+- Bibit bootstrap hanya Linux x86-64 glibc; ARM64/Termux
+  belum terbukti di perangkat.
+- Registry tanpa auth/tanda tangan; versi persis saja.
+- Data biner ber-NUL terpotong (String berakhir NUL).
+
 ## [1.3.0] — 2026-12-22
 
 ### Ditambahkan

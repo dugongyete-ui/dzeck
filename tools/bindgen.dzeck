@@ -1,0 +1,1043 @@
+// tools/bindgen.dzeck — generator binding FFI, ditulis dalam DZECK.
+//
+// Pakai:
+//     bindgen <header.h> <keluaran.dzeck>
+//         Deklarasi fungsi C sederhana menjadi blok extern "C" DZECK.
+//     bindgen --emit-header <masukan.dzeck> <keluaran.h>
+//         Fungsi pub DZECK menjadi prototipe C dzeck_<nama>.
+//
+// Subset header C yang didukung:
+// - prototipe fungsi: tipe dasar C (void/char/short/int/long/
+//   long long/float/double/bool, varian unsigned/signed,
+//   size_t/ssize_t, intN_t/uintN_t), pointer ke tipe dasar
+//   (char * menjadi String, void * dan pointer opaque lain
+//   menjadi *mut unit), parameter tanpa nama, variadic "...",
+//   dan parameter pointer fungsi sederhana
+//   `int (*cmp)(const void *, const void *)`.
+// - typedef sederhana `typedef <tipe> <nama>;` menjadi alias tipe.
+// - komentar // dan /* */, baris preprocessor (#include, #pragma,
+//   #ifndef, #define, ...) dibuang; definisi struct/enum/union
+//   dan deklarasi maju struct/enum dilewati (isinya tidak
+//   diterjemahkan).
+// Di luar subset ditolak dengan pesan Indonesia dan exit non-nol,
+// bukan diterjemahkan salah diam-diam: variabel extern, struct
+// yang dioper by-value, tipe tak dikenal bukan pointer, array,
+// typedef pointer fungsi, definisi fungsi di header.
+//
+// Subset --emit-header: fungsi `pub fn` tingkat atas non-generik
+// (main dilewati). Tipe DZECK dipetakan ke C; String menjadi
+// const char *, Vec/Map/Option menjadi void *, tipe bernama
+// tak dikenal menjadi `struct <Nama> *` (pointer opaque, sah
+// sebagai deklarasi maju di C).
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+struct Pasangan {
+    a: String,
+    b: String
+}
+
+fn gagal(pesan: String) {
+    let s: String = "error: bindgen: " + pesan + "\n";
+    write(2, s.clone(), s.len());
+    exit(1);
+}
+
+fn ulen(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+fn potong(s: String) -> String {
+    return trim(s);
+}
+
+fn adalah_huruf(c: char) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+fn adalah_angka(c: char) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+fn adalah_ident(s: &String) -> bool {
+    let cs: Vec<char> = chars(s.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    if !adalah_huruf(cs[0]) {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < cs.len() {
+        if !adalah_huruf(cs[i]) && !adalah_angka(cs[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Substring dari Vec<char> indeks [awal, akhir).
+fn sub_chars(cs: &Vec<char>, awal: i64, akhir: i64) -> String {
+    let mut hasil: String = "";
+    let mut i: i64 = awal;
+    while i < akhir {
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Indeks kemunculan pertama jarum di s, atau -1.
+fn cari(s: &String, jarum: String) -> i64 {
+    let a: Vec<char> = chars(s.clone());
+    let b: Vec<char> = chars(jarum);
+    let na: i64 = ulen(a.len());
+    let nb: i64 = ulen(b.len());
+    if nb == 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i + nb <= na {
+        let mut cocok: bool = true;
+        let mut j: i64 = 0;
+        while j < nb {
+            if a[i + j] != b[j] {
+                cocok = false;
+            }
+            j = j + 1;
+        }
+        if cocok {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn diawali_kata(s: &String, kata: String) -> bool {
+    let t: String = potong(s.clone());
+    if !t.starts_with(kata.clone()) {
+        return false;
+    }
+    let cs: Vec<char> = chars(t);
+    let n: i64 = ulen(chars(kata).len());
+    if ulen(cs.len()) == n {
+        return true;
+    }
+    let c: char = cs[n];
+    return !adalah_huruf(c) && !adalah_angka(c);
+}
+
+// Pisah teks menjadi kata-kata (spasi/tab/newline/CR pemisah).
+fn kata_kata(s: &String) -> Vec<String> {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: Vec<String> = Vec::new();
+    let mut kini: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if kini != "" {
+                hasil.push(kini.clone());
+                kini = "";
+            }
+        } else {
+            kini.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    if kini != "" {
+        hasil.push(kini);
+    }
+    return hasil;
+}
+
+fn gabung(v: &Vec<String>, awal: i64, akhir: i64, sep: String) -> String {
+    let mut hasil: String = "";
+    let mut i: i64 = awal;
+    while i < akhir {
+        if i > awal {
+            hasil.push_str(sep.clone());
+        }
+        hasil.push_str(v[i].clone());
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Pisah pada koma tingkat terluar (kurung () [] <> dihitung).
+fn pisah_koma(s: &String) -> Vec<String> {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: Vec<String> = Vec::new();
+    let mut kini: String = "";
+    let mut dalam: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '(' || c == '[' || c == '<' {
+            dalam = dalam + 1;
+        } else if c == ')' || c == ']' || c == '>' {
+            dalam = dalam - 1;
+        }
+        if c == ',' && dalam == 0 {
+            hasil.push(potong(kini.clone()));
+            kini = "";
+        } else {
+            kini.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    if potong(kini.clone()) != "" {
+        hasil.push(potong(kini));
+    }
+    return hasil;
+}
+
+// ---------- pemetaan tipe C -> DZECK ----------
+
+fn tipe_dasar_c(t: String) -> String {
+    // Kembalikan "" bila tidak dikenal.
+    if t == "void" { return "unit"; }
+    if t == "char" || t == "signed char" { return "i8"; }
+    if t == "unsigned char" { return "u8"; }
+    if t == "short" || t == "short int" || t == "signed short" { return "i16"; }
+    if t == "unsigned short" || t == "unsigned short int" { return "u16"; }
+    if t == "int" || t == "signed" || t == "signed int" { return "i32"; }
+    if t == "unsigned" || t == "unsigned int" { return "u32"; }
+    if t == "long" || t == "long int" || t == "signed long" { return "i64"; }
+    if t == "unsigned long" || t == "unsigned long int" { return "u64"; }
+    if t == "long long" || t == "long long int" { return "i64"; }
+    if t == "unsigned long long" || t == "unsigned long long int" { return "u64"; }
+    if t == "float" { return "f32"; }
+    if t == "double" { return "f64"; }
+    if t == "bool" || t == "_Bool" { return "bool"; }
+    if t == "size_t" { return "usize"; }
+    if t == "ssize_t" || t == "ptrdiff_t" || t == "intptr_t" { return "isize"; }
+    if t == "uintptr_t" { return "usize"; }
+    if t == "int8_t" { return "i8"; }
+    if t == "int16_t" { return "i16"; }
+    if t == "int32_t" { return "i32"; }
+    if t == "int64_t" { return "i64"; }
+    if t == "uint8_t" { return "u8"; }
+    if t == "uint16_t" { return "u16"; }
+    if t == "uint32_t" { return "u32"; }
+    if t == "uint64_t" { return "u64"; }
+    return "";
+}
+
+fn kata_tipe_c(k: String) -> bool {
+    let daftar: Vec<String> = ["const", "unsigned", "signed", "long",
+        "short", "int", "char", "void", "float", "double", "bool",
+        "_Bool", "size_t", "ssize_t", "ptrdiff_t", "intptr_t",
+        "uintptr_t", "int8_t", "int16_t", "int32_t", "int64_t",
+        "uint8_t", "uint16_t", "uint32_t", "uint64_t", "struct",
+        "enum", "union", "volatile", "restrict"];
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if daftar[i] == k {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Petakan tipe C (boleh berpointer) ke tipe DZECK.
+// alias_nama/alias_tipe: typedef sederhana yang sudah dibaca
+// (alias_tipe sudah dalam bentuk DZECK).
+fn tipe_c_ke_dzeck(tipe: String, alias_nama: &Vec<String>,
+        alias_tipe: &Vec<String>) -> String {
+    let cs: Vec<char> = chars(tipe.clone());
+    let mut bintang: i64 = 0;
+    let mut tanpa_bintang: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '*' {
+            bintang = bintang + 1;
+            tanpa_bintang.push_str(" ");
+        } else {
+            tanpa_bintang.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    let kata: Vec<String> = kata_kata(&tanpa_bintang);
+    let mut ada_const: bool = false;
+    let mut inti: Vec<String> = Vec::new();
+    let mut j: usize = 0;
+    while j < kata.len() {
+        if kata[j] == "const" || kata[j] == "volatile"
+                || kata[j] == "restrict" {
+            if kata[j] == "const" {
+                ada_const = true;
+            }
+        } else {
+            inti.push(kata[j].clone());
+        }
+        j = j + 1;
+    }
+    if inti.len() == 0 {
+        gagal("tipe C kosong atau hanya kualifikasi: '" + tipe + "'");
+    }
+    // enum X by-value adalah int di C.
+    if inti[0] == "enum" && bintang == 0 {
+        return "i32";
+    }
+    if inti[0] == "struct" || inti[0] == "union" {
+        if bintang == 0 {
+            gagal("struct/union C by-value belum didukung bindgen "
+                + "subset: '" + tipe + "'");
+        }
+        let mut hasil: String = "*mut unit";
+        let mut k: i64 = 1;
+        while k < bintang {
+            hasil = "*mut " + hasil;
+            k = k + 1;
+        }
+        return hasil;
+    }
+    let dasar_teks: String = gabung(&inti, 0, ulen(inti.len()), " ");
+    let mut dasar: String = tipe_dasar_c(dasar_teks.clone());
+    if dasar == "" && inti.len() == 1 {
+        let mut k: usize = 0;
+        while k < alias_nama.len() {
+            if alias_nama[k] == inti[0] {
+                dasar = alias_tipe[k].clone();
+            }
+            k = k + 1;
+        }
+    }
+    if dasar == "" {
+        if bintang > 0 {
+            // Pointer ke tipe tak dikenal: opaque.
+            let mut hasil: String = "*mut unit";
+            let mut k: i64 = 1;
+            while k < bintang {
+                hasil = "*mut " + hasil;
+                k = k + 1;
+            }
+            return hasil;
+        }
+        gagal("tipe C tidak dikenal bindgen subset: '" + tipe
+            + "' (tambah typedef sederhana atau pakai tipe dasar)");
+    }
+    if bintang == 0 {
+        return dasar;
+    }
+    if dasar == "i8" && bintang == 1 {
+        // char * (termasuk const char *) adalah String DZECK.
+        return "String";
+    }
+    let mut hasil: String = dasar;
+    let mut k: i64 = 0;
+    while k < bintang {
+        if k == bintang - 1 && ada_const {
+            hasil = "*const " + hasil;
+        } else {
+            hasil = "*mut " + hasil;
+        }
+        k = k + 1;
+    }
+    return hasil;
+}
+
+// Pisahkan deklarasi `tipe nama` / `tipe *nama` menjadi (tipe, nama).
+// Nama kosong bila deklarasi hanya tipe.
+fn pisah_tipe_nama(decl: String) -> Pasangan {
+    let d: String = potong(decl);
+    // Jadikan '*' kata tersendiri agar mudah diurai.
+    let cs: Vec<char> = chars(d.clone());
+    let mut berjarak: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '*' {
+            berjarak.push_str(" * ");
+        } else {
+            berjarak.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    let kata: Vec<String> = kata_kata(&berjarak);
+    let n: i64 = ulen(kata.len());
+    if n == 0 {
+        return Pasangan { a: "", b: "" };
+    }
+    let terakhir: String = kata[n - 1].clone();
+    if n >= 2 && terakhir != "*" && adalah_ident(&terakhir)
+            && !kata_tipe_c(terakhir.clone()) {
+        // Pastikan bukan `struct Foo` / `enum Foo` tanpa nama:
+        // itu dua kata dan kata pertama struct/enum/union.
+        if !(n == 2 && (kata[0] == "struct" || kata[0] == "enum"
+                || kata[0] == "union")) {
+            let tipe: String = gabung(&kata, 0, n - 1, " ");
+            return Pasangan { a: tipe, b: terakhir };
+        }
+    }
+    return Pasangan { a: gabung(&kata, 0, n, " "), b: "" };
+}
+
+// Satu parameter C menjadi `nama: Tipe` DZECK; "" untuk void/kosong.
+fn param_dzeck(param: String, idx: i64, alias_nama: &Vec<String>,
+        alias_tipe: &Vec<String>) -> String {
+    let p: String = potong(param);
+    if p == "" || p == "void" {
+        return "";
+    }
+    if p == "..." {
+        return "...";
+    }
+    if p.contains("[") {
+        gagal("parameter array C belum didukung bindgen subset: '"
+            + p + "'");
+    }
+    // Pointer fungsi: `int (*cmp)(const void *, const void *)`.
+    let posisi: i64 = cari(&p, "(*".clone());
+    if posisi >= 0 {
+        let cs: Vec<char> = chars(p.clone());
+        let n: i64 = ulen(cs.len());
+        let mut tutup: i64 = posisi + 2;
+        while tutup < n && cs[tutup] != ')' {
+            tutup = tutup + 1;
+        }
+        if tutup >= n {
+            gagal("parameter pointer fungsi tidak lengkap: '" + p + "'");
+        }
+        let mut nama: String = potong(sub_chars(&cs, posisi + 2, tutup));
+        if nama == "" {
+            nama = "arg" + to_string(idx);
+        }
+        let ret_c: String = potong(sub_chars(&cs, 0, posisi));
+        let ret: String = tipe_c_ke_dzeck(ret_c, alias_nama, alias_tipe);
+        let sisa: String = potong(sub_chars(&cs, tutup + 1, n));
+        let scs0: Vec<char> = chars(sisa.clone());
+        if !sisa.starts_with("(") || scs0.len() == 0
+                || scs0[ulen(scs0.len()) - 1] != ')' {
+            gagal("parameter pointer fungsi tidak lengkap: '" + p + "'");
+        }
+        let scs: Vec<char> = chars(sisa.clone());
+        let dalam: String = sub_chars(&scs, 1, ulen(scs.len()) - 1);
+        let bagian: Vec<String> = pisah_koma(&dalam);
+        let mut tipe_params: Vec<String> = Vec::new();
+        let mut i: i64 = 0;
+        while i < ulen(bagian.len()) {
+            if potong(bagian[i].clone()) != "void"
+                    && potong(bagian[i].clone()) != "" {
+                let tn: Pasangan = pisah_tipe_nama(bagian[i].clone());
+                tipe_params.push(tipe_c_ke_dzeck(tn.a.clone(), alias_nama,
+                    alias_tipe));
+            }
+            i = i + 1;
+        }
+        return nama + ": fn("
+            + gabung(&tipe_params, 0, ulen(tipe_params.len()), ", ")
+            + ") -> " + ret;
+    }
+    let tn: Pasangan = pisah_tipe_nama(p.clone());
+    let mut nama: String = tn.b.clone();
+    if nama == "" {
+        nama = "arg" + to_string(idx);
+    }
+    let tipe: String = tipe_c_ke_dzeck(tn.a.clone(), alias_nama, alias_tipe);
+    return nama + ": " + tipe;
+}
+
+// Buang komentar dan baris preprocessor dari header C.
+fn bersihkan_header(src: String) -> String {
+    let cs: Vec<char> = chars(src);
+    let n: i64 = ulen(cs.len());
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    let mut awal_baris: bool = true;
+    while i < n {
+        let c: char = cs[i];
+        if awal_baris && c == '#' {
+            while i < n && cs[i] != '\n' {
+                i = i + 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < n && cs[i + 1] == '/' {
+            while i < n && cs[i] != '\n' {
+                i = i + 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < n && cs[i + 1] == '*' {
+            i = i + 2;
+            while i + 1 < n && !(cs[i] == '*' && cs[i + 1] == '/') {
+                if cs[i] == '\n' {
+                    hasil.push_str("\n");
+                }
+                i = i + 1;
+            }
+            i = i + 2;
+            hasil.push_str(" ");
+            continue;
+        }
+        hasil.push_str(to_string(c));
+        if c == '\n' {
+            awal_baris = true;
+        } else if c != ' ' && c != '\t' && c != '\r' {
+            awal_baris = false;
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn bindgen(header: String) -> String {
+    let bersih: String = bersihkan_header(header);
+    // Pisah deklarasi pada ';' di luar kurung kurawal.
+    let cs: Vec<char> = chars(bersih);
+    let n: i64 = ulen(cs.len());
+    let mut deklarasi: Vec<String> = Vec::new();
+    let mut kini: String = "";
+    let mut dalam_kurawal: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        if c == '{' {
+            dalam_kurawal = dalam_kurawal + 1;
+        } else if c == '}' {
+            dalam_kurawal = dalam_kurawal - 1;
+        }
+        if c == ';' && dalam_kurawal == 0 {
+            deklarasi.push(kini.clone());
+            kini = "";
+        } else {
+            kini.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    if potong(kini.clone()) != "" {
+        gagal("deklarasi terakhir header tidak diakhiri ';': '"
+            + potong(kini) + "'");
+    }
+
+    let mut alias_nama: Vec<String> = Vec::new();
+    let mut alias_tipe: Vec<String> = Vec::new();
+    let mut out: String = "// Binding DZECK dihasilkan tools/bindgen.dzeck "
+        + "dari header C.\n// Periksa tipe pointer/struct sebelum dipakai."
+        + "\n\nextern \"C\" {\n";
+    let mut jumlah: i64 = 0;
+    let mut d: i64 = 0;
+    while d < ulen(deklarasi.len()) {
+        let mut decl: String = potong(deklarasi[d].clone());
+        d = d + 1;
+        if decl == "" {
+            continue;
+        }
+        if diawali_kata(&decl, "typedef".clone()) {
+            if decl.contains("{") {
+                // typedef struct/enum { ... } Nama; isinya dilewati,
+                // nama menjadi alias opaque *mut unit bila dipakai
+                // sebagai pointer; by-value tetap ditolak.
+                let kata: Vec<String> = kata_kata(&decl);
+                let nama: String = kata[ulen(kata.len()) - 1].clone();
+                if adalah_ident(&nama) {
+                    alias_nama.push(nama);
+                    alias_tipe.push("*mut unit".clone());
+                }
+                continue;
+            }
+            if decl.contains("(") {
+                gagal("typedef pointer fungsi belum didukung bindgen "
+                    + "subset: '" + decl + "'");
+            }
+            let kata: Vec<String> = kata_kata(&decl);
+            let sisa: String = gabung(&kata, 1, ulen(kata.len()), " ");
+            let tn: Pasangan = pisah_tipe_nama(sisa);
+            if tn.b == "" {
+                gagal("typedef tanpa nama alias: '" + decl + "'");
+            }
+            let tipe: String = tipe_c_ke_dzeck(tn.a.clone(), &alias_nama,
+                &alias_tipe);
+            alias_nama.push(tn.b.clone());
+            alias_tipe.push(tipe);
+            continue;
+        }
+        if decl.contains("{") {
+            if diawali_kata(&decl, "struct".clone())
+                    || diawali_kata(&decl, "enum".clone())
+                    || diawali_kata(&decl, "union".clone()) {
+                continue;
+            }
+            gagal("definisi fungsi/badan di header belum didukung "
+                + "bindgen subset: '" + decl + "'");
+        }
+        if diawali_kata(&decl, "struct".clone())
+                || diawali_kata(&decl, "enum".clone())
+                || diawali_kata(&decl, "union".clone()) {
+            if !decl.contains("(") {
+                continue;
+            }
+        }
+        if diawali_kata(&decl, "extern".clone()) {
+            let kata: Vec<String> = kata_kata(&decl);
+            decl = gabung(&kata, 1, ulen(kata.len()), " ");
+            if !decl.contains("(") {
+                gagal("variabel extern C belum didukung bindgen "
+                    + "subset: '" + decl + "'");
+            }
+        }
+        if decl.contains("=") {
+            gagal("deklarasi dengan nilai awal belum didukung bindgen "
+                + "subset: '" + decl + "'");
+        }
+        if !decl.contains("(") {
+            gagal("deklarasi bukan prototipe fungsi belum didukung "
+                + "bindgen subset: '" + decl + "'");
+        }
+        // Kepala (tipe kembali + nama), parameter, ekor.
+        let dcs: Vec<char> = chars(decl.clone());
+        let dn: i64 = ulen(dcs.len());
+        let mut buka: i64 = 0;
+        while buka < dn && dcs[buka] != '(' {
+            buka = buka + 1;
+        }
+        let mut dalam: i64 = 0;
+        let mut tutup: i64 = buka;
+        while tutup < dn {
+            if dcs[tutup] == '(' {
+                dalam = dalam + 1;
+            } else if dcs[tutup] == ')' {
+                dalam = dalam - 1;
+                if dalam == 0 {
+                    break;
+                }
+            }
+            tutup = tutup + 1;
+        }
+        if tutup >= dn {
+            gagal("prototipe tidak lengkap: '" + decl + "'");
+        }
+        let ekor: String = potong(sub_chars(&dcs, tutup + 1, dn));
+        if ekor != "" {
+            gagal("ekor prototipe belum didukung bindgen subset: '"
+                + decl + "'");
+        }
+        let kepala: String = potong(sub_chars(&dcs, 0, buka));
+        let tn: Pasangan = pisah_tipe_nama(kepala.clone());
+        if tn.b == "" || !adalah_ident(&tn.b) {
+            gagal("nama fungsi C tidak terbaca: '" + decl + "'");
+        }
+        if tn.b == "if" || tn.b == "while" || tn.b == "sizeof"
+                || tn.b == "return" {
+            gagal("nama fungsi C tidak valid: '" + tn.b.clone() + "'");
+        }
+        let params_teks: String = sub_chars(&dcs, buka + 1, tutup);
+        let bagian: Vec<String> = pisah_koma(&params_teks);
+        let mut params: Vec<String> = Vec::new();
+        let mut p: i64 = 0;
+        while p < ulen(bagian.len()) {
+            let hasil: String = param_dzeck(bagian[p].clone(), p,
+                &alias_nama, &alias_tipe);
+            if hasil == "..." && p != ulen(bagian.len()) - 1 {
+                gagal("variadic '...' harus parameter terakhir: '"
+                    + decl + "'");
+            }
+            if hasil != "" {
+                params.push(hasil);
+            }
+            p = p + 1;
+        }
+        let ret: String = tipe_c_ke_dzeck(tn.a.clone(), &alias_nama, &alias_tipe);
+        out.push_str("    fn " + tn.b.clone() + "("
+            + gabung(&params, 0, ulen(params.len()), ", ") + ")");
+        if ret != "unit" {
+            out.push_str(" -> " + ret);
+        }
+        out.push_str(";\n");
+        jumlah = jumlah + 1;
+    }
+    if jumlah == 0 {
+        gagal("tidak ada prototipe fungsi C yang didukung di header");
+    }
+    out.push_str("}\n");
+    return out;
+}
+
+// ---------- --emit-header: DZECK -> header C ----------
+
+// Petakan tipe DZECK ke C. nama dipakai untuk pointer fungsi.
+fn tipe_dzeck_ke_c(tipe: String, nama: String) -> String {
+    let t: String = potong(tipe);
+    if t.starts_with("&mut ") {
+        let cs: Vec<char> = chars(t.clone());
+        let dalam: String = sub_chars(&cs, 5, ulen(cs.len()));
+        return tipe_dzeck_ke_c(dalam, "".clone()) + " *";
+    }
+    if t.starts_with("&") {
+        let cs: Vec<char> = chars(t.clone());
+        let dalam: String = sub_chars(&cs, 1, ulen(cs.len()));
+        return tipe_dzeck_ke_c(dalam, "".clone()) + " *";
+    }
+    if t.starts_with("*mut ") {
+        let cs: Vec<char> = chars(t.clone());
+        let dalam: String = sub_chars(&cs, 5, ulen(cs.len()));
+        return tipe_dzeck_ke_c(dalam, "".clone()) + " *";
+    }
+    if t.starts_with("*const ") {
+        let cs: Vec<char> = chars(t.clone());
+        let dalam: String = sub_chars(&cs, 7, ulen(cs.len()));
+        return "const " + tipe_dzeck_ke_c(dalam, "".clone()) + " *";
+    }
+    if t.starts_with("fn(") {
+        // fn(A, B) -> R  menjadi  R (*nama)(A_c, B_c)
+        let cs: Vec<char> = chars(t.clone());
+        let n: i64 = ulen(cs.len());
+        let mut dalam_kurung: i64 = 0;
+        let mut tutup: i64 = 2;
+        while tutup < n {
+            if cs[tutup] == '(' {
+                dalam_kurung = dalam_kurung + 1;
+            } else if cs[tutup] == ')' {
+                dalam_kurung = dalam_kurung - 1;
+                if dalam_kurung == 0 {
+                    break;
+                }
+            }
+            tutup = tutup + 1;
+        }
+        let params_teks: String = sub_chars(&cs, 3, tutup);
+        let bagian: Vec<String> = pisah_koma(&params_teks);
+        let mut params: Vec<String> = Vec::new();
+        let mut i: i64 = 0;
+        while i < ulen(bagian.len()) {
+            params.push(tipe_dzeck_ke_c(bagian[i].clone(), "".clone()));
+            i = i + 1;
+        }
+        let sisa: String = potong(sub_chars(&cs, tutup + 1, n));
+        let mut ret: String = "void";
+        if sisa.starts_with("->") {
+            let scs: Vec<char> = chars(sisa.clone());
+            ret = tipe_dzeck_ke_c(sub_chars(&scs, 2, ulen(scs.len())),
+                "".clone());
+        }
+        let mut ps: String = gabung(&params, 0, ulen(params.len()), ", ");
+        if ps == "" {
+            ps = "void";
+        }
+        if nama == "" {
+            return ret + " (*)(" + ps + ")";
+        }
+        return ret + " (*" + nama + ")(" + ps + ")";
+    }
+    // Nama dasar sebelum '<' atau '['.
+    let cs: Vec<char> = chars(t.clone());
+    let mut dasar: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() && adalah_huruf(cs[i]) || i < cs.len()
+            && adalah_angka(cs[i]) {
+        dasar.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    if dasar == "i8" { return "signed char"; }
+    if dasar == "i16" { return "short"; }
+    if dasar == "i32" { return "int"; }
+    if dasar == "i64" || dasar == "isize" { return "long long"; }
+    if dasar == "u8" { return "unsigned char"; }
+    if dasar == "u16" { return "unsigned short"; }
+    if dasar == "u32" { return "unsigned int"; }
+    if dasar == "u64" || dasar == "usize" { return "unsigned long long"; }
+    if dasar == "f32" { return "float"; }
+    if dasar == "f64" { return "double"; }
+    if dasar == "bool" { return "int"; }
+    if dasar == "char" { return "int"; }
+    if dasar == "String" { return "const char *"; }
+    if dasar == "unit" { return "void"; }
+    if dasar == "Vec" || dasar == "Map" || dasar == "Option" {
+        return "void *";
+    }
+    if dasar == "" {
+        gagal("tipe DZECK tidak terbaca untuk header C: '" + t + "'");
+    }
+    return "struct " + dasar + " *";
+}
+
+// Keadaan pemindai sumber DZECK untuk --emit-header.
+struct Pindai {
+    cs: Vec<char>,
+    n: i64,
+    i: i64
+}
+
+fn pindai_lewat_spasi(p: &mut Pindai) {
+    let mut lanjut: bool = true;
+    while lanjut {
+        lanjut = false;
+        while p.i < p.n && (p.cs[p.i] == ' ' || p.cs[p.i] == '\t'
+                || p.cs[p.i] == '\n' || p.cs[p.i] == '\r') {
+            p.i = p.i + 1;
+        }
+        if p.i + 1 < p.n && p.cs[p.i] == '/' && p.cs[p.i + 1] == '/' {
+            while p.i < p.n && p.cs[p.i] != '\n' {
+                p.i = p.i + 1;
+            }
+            lanjut = true;
+        } else if p.i + 1 < p.n && p.cs[p.i] == '/'
+                && p.cs[p.i + 1] == '*' {
+            p.i = p.i + 2;
+            while p.i + 1 < p.n
+                    && !(p.cs[p.i] == '*' && p.cs[p.i + 1] == '/') {
+                p.i = p.i + 1;
+            }
+            p.i = p.i + 2;
+            lanjut = true;
+        }
+    }
+}
+
+// Baca kata berikutnya bila ada; "" bila bukan huruf.
+fn pindai_kata(p: &mut Pindai) -> String {
+    pindai_lewat_spasi(p);
+    let mut hasil: String = "";
+    while p.i < p.n && (adalah_huruf(p.cs[p.i])
+            || adalah_angka(p.cs[p.i])) {
+        hasil.push_str(to_string(p.cs[p.i]));
+        p.i = p.i + 1;
+    }
+    return hasil;
+}
+
+fn pindai_intip_kata(p: &mut Pindai) -> String {
+    let simpan: i64 = p.i;
+    let kata: String = pindai_kata(p);
+    p.i = simpan;
+    return kata;
+}
+
+// Lewati string/char literal mulai dari tanda kutip di p.i.
+fn pindai_lewat_literal(p: &mut Pindai) {
+    let kutip: char = p.cs[p.i];
+    p.i = p.i + 1;
+    while p.i < p.n && p.cs[p.i] != kutip {
+        if p.cs[p.i] == '\\' {
+            p.i = p.i + 1;
+        }
+        p.i = p.i + 1;
+    }
+    if p.i < p.n {
+        p.i = p.i + 1;
+    }
+}
+
+// Lewati blok { ... } seimbang; p.i harus di '{' atau sebelumnya.
+fn pindai_lewat_blok(p: &mut Pindai) {
+    while p.i < p.n && p.cs[p.i] != '{' && p.cs[p.i] != ';' {
+        if p.cs[p.i] == '"' || p.cs[p.i] == '\'' {
+            pindai_lewat_literal(p);
+        } else {
+            p.i = p.i + 1;
+        }
+    }
+    if p.i < p.n && p.cs[p.i] == ';' {
+        p.i = p.i + 1;
+        return;
+    }
+    let mut dalam: i64 = 0;
+    while p.i < p.n {
+        let c: char = p.cs[p.i];
+        if c == '"' || c == '\'' {
+            pindai_lewat_literal(p);
+            continue;
+        }
+        if c == '/' && p.i + 1 < p.n
+                && (p.cs[p.i + 1] == '/' || p.cs[p.i + 1] == '*') {
+            pindai_lewat_spasi(p);
+            continue;
+        }
+        if c == '{' {
+            dalam = dalam + 1;
+        } else if c == '}' {
+            dalam = dalam - 1;
+            p.i = p.i + 1;
+            if dalam == 0 {
+                return;
+            }
+            continue;
+        }
+        p.i = p.i + 1;
+    }
+}
+
+fn emit_header(src: String) -> String {
+    let cs: Vec<char> = chars(src);
+    let mut p: Pindai = Pindai { cs: cs, n: 0, i: 0 };
+    p.n = ulen(p.cs.len());
+    let mut out: String = "/* Header C dihasilkan tools/bindgen.dzeck "
+        + "--emit-header dari kode DZECK. */\n#pragma once\n\n";
+    let mut jumlah: i64 = 0;
+    while p.i < p.n {
+        pindai_lewat_spasi(&mut p);
+        if p.i >= p.n {
+            break;
+        }
+        let kata: String = pindai_intip_kata(&mut p);
+        if kata == "pub" {
+            pindai_kata(&mut p);
+            let berikut: String = pindai_intip_kata(&mut p);
+            if berikut != "fn" {
+                // pub struct/enum/mod/... lewati bloknya.
+                pindai_lewat_blok(&mut p);
+                continue;
+            }
+            pindai_kata(&mut p);
+            let nama: String = pindai_kata(&mut p);
+            if nama == "" {
+                gagal("nama fungsi pub tidak terbaca");
+            }
+            pindai_lewat_spasi(&mut p);
+            if p.i < p.n && p.cs[p.i] == '<' {
+                gagal("fungsi pub generik belum didukung --emit-header "
+                    + "subset: '" + nama + "'");
+            }
+            if p.i >= p.n || p.cs[p.i] != '(' {
+                gagal("tanda tangan fungsi pub tidak lengkap: '"
+                    + nama + "'");
+            }
+            // Parameter sampai ')' seimbang.
+            let awal_params: i64 = p.i + 1;
+            let mut dalam: i64 = 0;
+            while p.i < p.n {
+                if p.cs[p.i] == '(' {
+                    dalam = dalam + 1;
+                } else if p.cs[p.i] == ')' {
+                    dalam = dalam - 1;
+                    if dalam == 0 {
+                        break;
+                    }
+                }
+                p.i = p.i + 1;
+            }
+            let params_teks: String = sub_chars(&p.cs, awal_params, p.i);
+            if p.i < p.n {
+                p.i = p.i + 1;
+            }
+            // Tipe kembali opsional sampai '{' atau ';'.
+            let mut ret_teks: String = "";
+            pindai_lewat_spasi(&mut p);
+            if p.i + 1 < p.n && p.cs[p.i] == '-' && p.cs[p.i + 1] == '>' {
+                p.i = p.i + 2;
+                let awal_ret: i64 = p.i;
+                let mut dalam_sudut: i64 = 0;
+                while p.i < p.n {
+                    let c: char = p.cs[p.i];
+                    if c == '<' {
+                        dalam_sudut = dalam_sudut + 1;
+                    } else if c == '>' {
+                        dalam_sudut = dalam_sudut - 1;
+                    } else if (c == '{' || c == ';')
+                            && dalam_sudut == 0 {
+                        break;
+                    }
+                    p.i = p.i + 1;
+                }
+                ret_teks = potong(sub_chars(&p.cs, awal_ret, p.i));
+            }
+            let ada_badan: bool = p.i < p.n && p.cs[p.i] == '{';
+            if ada_badan {
+                pindai_lewat_blok(&mut p);
+            } else if p.i < p.n && p.cs[p.i] == ';' {
+                p.i = p.i + 1;
+                // Deklarasi tanpa badan (extern) bukan definisi pub.
+                continue;
+            }
+            if nama == "main" {
+                continue;
+            }
+            let bagian: Vec<String> = pisah_koma(&params_teks);
+            let mut params: Vec<String> = Vec::new();
+            let mut k: i64 = 0;
+            while k < ulen(bagian.len()) {
+                let param: String = potong(bagian[k].clone());
+                k = k + 1;
+                if param == "" || param == "self" || param == "&self"
+                        || param == "&mut self" {
+                    continue;
+                }
+                if param == "..." {
+                    gagal("parameter variadic DZECK belum didukung "
+                        + "--emit-header subset: '" + nama + "'");
+                }
+                let titik: i64 = cari(&param, ":".clone());
+                if titik < 0 {
+                    gagal("parameter tanpa tipe: '" + param + "'");
+                }
+                let pcs: Vec<char> = chars(param.clone());
+                let mut nama_p: String = potong(sub_chars(&pcs, 0, titik));
+                let tipe_p: String = potong(sub_chars(&pcs, titik + 1,
+                    ulen(pcs.len())));
+                if nama_p.starts_with("mut ") {
+                    let ncs: Vec<char> = chars(nama_p.clone());
+                    nama_p = potong(sub_chars(&ncs, 4, ulen(ncs.len())));
+                }
+                let tipe_c: String = tipe_dzeck_ke_c(tipe_p,
+                    nama_p.clone());
+                if tipe_c.contains("(*" + nama_p.clone() + ")") {
+                    params.push(tipe_c);
+                } else {
+                    params.push(tipe_c + " " + nama_p);
+                }
+            }
+            let mut ret_c: String = "void";
+            if ret_teks != "" {
+                ret_c = tipe_dzeck_ke_c(ret_teks, "".clone());
+            }
+            let mut ps: String = gabung(&params, 0, ulen(params.len()),
+                ", ");
+            if ps == "" {
+                ps = "void";
+            }
+            out.push_str(ret_c + " dzeck_" + nama + "(" + ps + ");\n");
+            jumlah = jumlah + 1;
+        } else if kata == "fn" || kata == "struct" || kata == "enum"
+                || kata == "impl" || kata == "extern" || kata == "trait"
+                || kata == "mod" {
+            pindai_kata(&mut p);
+            pindai_lewat_blok(&mut p);
+        } else if p.cs[p.i] == '"' || p.cs[p.i] == '\'' {
+            pindai_lewat_literal(&mut p);
+        } else {
+            p.i = p.i + 1;
+        }
+    }
+    if jumlah == 0 {
+        gagal("tidak ada fungsi pub DZECK untuk --emit-header");
+    }
+    return out;
+}
+
+fn baca_berkas(path: String) -> String {
+    let isi: Option<String> = read_file(path.clone());
+    if isi.is_none() {
+        gagal("tidak dapat membaca berkas: " + path);
+    }
+    return isi.unwrap_or("");
+}
+
+fn tulis_berkas(path: String, isi: String) {
+    if !write_file(path.clone(), isi) {
+        gagal("tidak dapat menulis berkas: " + path);
+    }
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() == 4 && a[1] == "--emit-header" {
+        let hasil: String = emit_header(baca_berkas(a[2].clone()));
+        tulis_berkas(a[3].clone(), hasil);
+        println("OK: header C ditulis ke " + a[3].clone());
+    } else if a.len() == 3 && a[1] != "--emit-header" {
+        let hasil: String = bindgen(baca_berkas(a[1].clone()));
+        tulis_berkas(a[2].clone(), hasil);
+        println("OK: binding DZECK ditulis ke " + a[2].clone());
+    } else {
+        println("pakai: bindgen <header.h> <keluaran.dzeck>");
+        println("       bindgen --emit-header <masukan.dzeck> "
+            + "<keluaran.h>");
+        exit(2);
+    }
+}

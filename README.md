@@ -39,11 +39,11 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 | 10 | Concurrency/async, package manager, formatter, LSP, debugger | **SELESAI** (0.10.0) |
 | 11 | Pengujian produksi, stabilisasi, dokumentasi, rilis DZECK 1.0 | **SELESAI** (1.0.0) |
 
-> **Jujur soal status (Tahap 2, sesudah 1.3.0):** compiler,
+> **Jujur soal status (2.0.0, Tahap 1-5):** compiler,
 > assembler, linker, standard library lapisan atas, dan tools
 > kini ditulis dalam DZECK sendiri dan rantai kompilasinya
 > berjalan **tanpa `cc` dan tanpa Rust**:
-> `selfhost/dzeckc.dzeck` (9.420 baris; enum/match, impl, Map,
+> `selfhost/dzeckc.dzeck` (10.124 baris; enum/match, impl, Map,
 > generik, modul, FFI, closure, async, HTTP, SQLite, cek
 > semantik/type checker, ownership/borrowing, drop otomatis),
 > `tools/asm.dzeck` (assembler x86-64), `tools/link.dzeck`
@@ -58,8 +58,10 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > bangun ulang identik byte-per-byte) dan CI memakainya tanpa
 > Rust. Rust di `compiler/` **belum dihapus**: ia tinggal
 > bootstrap awal sekaligus penyimpan fitur CLI yang belum ada
-> di compiler DZECK (frontend Python/JS/C, bindgen, target
-> Wasm/ARM/Windows/macOS, debugger). Jadi bahasa inti sudah
+> di compiler DZECK. Frontend Python/JS/C, bindgen, dan target
+> Wasm/ARM/Windows/macOS kini sudah dipindahkan ke tools DZECK
+> (subset teruji, lihat di bawah); debugger interaktif belum.
+> Jadi bahasa inti sudah
 > paritas dan murni, tetapi proyek **belum 100% murni DZECK**
 > selama `compiler/` Rust masih ada. Batas lain yang jujur:
 > assembler hanya subset assembly keluaran backend DZECK
@@ -68,7 +70,15 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > libc/libm/libpthread/libdl; builtin inti stdlib (print,
 > berkas, HTTP, SQLite) masih runtime assembly di compiler,
 > `stdlib/*.dzeck` adalah lapisan DZECK di atasnya; target
-> selain Linux x86-64 dari compiler DZECK belum ada.
+> selain Linux x86-64 masih subset alat target: Wasm jalan di
+> Node, ARM64/Windows/macOS terakit clang menjadi objek, belum
+> dijalankan di CPU/OS asli; ARM64/Termux belum terbukti di
+> perangkat (docs/TERMUX_ARM64.md). Backend (HTTP terstruktur,
+> JSON, HTTPS, statis/upload/session, WebSocket), framework
+> routing berbasis berkas + SSR + hot reload + satu binary,
+> dan registry paket online sudah ada dan teruji
+> (backend 12/12, backend2 15/15, kerangka 19/19,
+> registry 15/15, target 20/20).
 
 ## Contoh kode
 
