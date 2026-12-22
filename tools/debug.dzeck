@@ -1,0 +1,301 @@
+// tools/debug.dzeck — debugger DZECK, ditulis dalam DZECK.
+// Pengganti `dzeckc debug` bootstrap Rust (kompilasi+jalankan+
+// laporan exit), ditambah mode jejak dan breakpoint sederhana.
+//
+// Pakai:
+//     debug <berkas.dzeck>                 kompilasi rantai DZECK, jalankan, laporkan
+//     debug <berkas.dzeck> --jejak         sisipkan cetak "[jejak] baris N"
+//     debug <berkas.dzeck> --break <N>     berhenti sebelum baris N (Enter lanjut)
+//     debug <berkas.dzeck> --jejak --break 5 --break 9
+//
+// Rantai dicari dari env DZECKC_DZECK/ASM_DZECK/LINK_DZECK, lalu
+// folder bootstrap/ relatif cwd, lalu folder executable ini
+// (../bootstrap dan folder yang sama), terakhir nama di PATH.
+//
+// Batas jujur: BUKAN debugger interaktif penuh. Tidak ada ptrace,
+// tidak ada inspect variabel/step mesin. Jejak/breakpoint bekerja
+// dengan menyisipkan println/read_line ke salinan sumber sebelum
+// baris pernyataan (baris sesudah ';', '{', atau '}'), jadi
+// baris lanjutan ekspresi multi-baris tidak dijejak, dan nomor
+// baris mengacu berkas asli. Panic DZECK dikenali dari exit 101,
+// sinyal dari exit shell > 128.
+
+extern "C" {
+    fn _exit(kode: i64);
+    fn fflush(aliran: *mut i64) -> i32;
+}
+
+fn kutip(s: String) -> String {
+    // Kutip shell aman: '...' dengan ' menjadi '\'' .
+    let mut hasil: String = "'";
+    let cs: Vec<char> = chars(s);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+fn ada_berkas(p: String) -> bool {
+    return file_exists(p);
+}
+
+fn cari_alat(env_nama: String, nama: String, dir_exe: String) -> String {
+    let dari_env: Option<String> = env_var(env_nama);
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    if ada_berkas("bootstrap/" + nama.clone()) {
+        return "bootstrap/" + nama;
+    }
+    if dir_exe != "" && ada_berkas(dir_exe.clone() + "/" + nama.clone()) {
+        return dir_exe + "/" + nama;
+    }
+    if dir_exe != "" && ada_berkas(dir_exe.clone() + "/../bootstrap/" + nama.clone()) {
+        return dir_exe + "/../bootstrap/" + nama;
+    }
+    return nama;
+}
+
+fn dir_dari(path: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut i: usize = cs.len();
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            let mut hasil: String = "";
+            let mut j: usize = 0;
+            while j < i {
+                hasil.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            if hasil == "" {
+                return "/";
+            }
+            return hasil;
+        }
+    }
+    return "";
+}
+
+// Jalankan perintah shell, kembalikan [keluaran, kode_exit_teks].
+fn jalan(perintah: String, tmp: String) -> Vec<String> {
+    let log: String = tmp.clone() + "/keluaran.log";
+    let kode: String = tmp.clone() + "/kode.txt";
+    run_command(perintah + " > " + kutip(log.clone()) + " 2>&1; echo $? > "
+        + kutip(kode.clone()));
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(read_file(log).unwrap_or(""));
+    hasil.push(trim(read_file(kode).unwrap_or("-1")));
+    return hasil;
+}
+
+fn berakhir_dengan(s: &String, akhiran: String) -> bool {
+    let t: String = trim(s.clone());
+    let cs: Vec<char> = chars(t);
+    let ca: Vec<char> = chars(akhiran);
+    if ca.len() > cs.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < ca.len() {
+        if cs[cs.len() - ca.len() + i] != ca[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Sisipkan jejak/breakpoint ke salinan sumber. Hanya sebelum baris
+// yang tampak awal pernyataan: baris sebelumnya (bukan kosong/
+// komentar) berakhir ';', '{', atau '}', dan baris ini tidak
+// diawali '}', "else", atau komentar.
+fn instrumentasi(sumber: String, jejak: bool, breaks: Vec<i64>) -> String {
+    let baris: Vec<String> = split(sumber, "\n");
+    let mut hasil: String = "";
+    let mut prev_akhir: String = "{";
+    let mut kedalaman: i64 = 0;
+    let mut i: usize = 0;
+    let mut nomor: i64 = 0;
+    while i < baris.len() {
+        nomor = nomor + 1;
+        let bersih: String = trim(baris[i].clone());
+        let awal_pernyataan: bool = kedalaman >= 1 && bersih != ""
+            && !bersih.starts_with("}")
+            && !bersih.starts_with("else")
+            && !bersih.starts_with("//")
+            && (prev_akhir == ";" || prev_akhir == "{" || prev_akhir == "}");
+        if awal_pernyataan {
+            let mut b: usize = 0;
+            while b < breaks.len() {
+                if breaks[b] == nomor {
+                    hasil.push_str("println(\"[break] berhenti sebelum baris "
+                        + to_string(nomor)
+                        + " — tekan Enter untuk lanjut\");\n");
+                    hasil.push_str("let _lanjut_debug: String = read_line();\n");
+                }
+                b = b + 1;
+            }
+            if jejak {
+                hasil.push_str("println(\"[jejak] baris " + to_string(nomor)
+                    + "\");\n");
+            }
+        }
+        hasil.push_str(baris[i].clone());
+        hasil.push_str("\n");
+        // Kedalaman kurung kasar (abaikan kurung dalam string;
+        // cukup untuk membedakan tingkat atas vs dalam fungsi).
+        if !bersih.starts_with("//") {
+            let cs_baris: Vec<char> = chars(bersih.clone());
+            let mut k: usize = 0;
+            while k < cs_baris.len() {
+                if cs_baris[k] == '{' {
+                    kedalaman = kedalaman + 1;
+                } else if cs_baris[k] == '}' {
+                    kedalaman = kedalaman - 1;
+                }
+                k = k + 1;
+            }
+        }
+        if bersih != "" && !bersih.starts_with("//") {
+            if berakhir_dengan(&bersih, ";") {
+                prev_akhir = ";";
+            } else if berakhir_dengan(&bersih, "{") {
+                prev_akhir = "{";
+            } else if berakhir_dengan(&bersih, "}") {
+                prev_akhir = "}";
+            } else {
+                prev_akhir = "lain";
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn pakai() {
+    println("pakai: debug <berkas.dzeck> [--jejak] [--break <baris>]...");
+    println("  kompilasi lewat rantai DZECK, jalankan, laporkan exit code.");
+    println("  --jejak        cetak [jejak] baris N sebelum tiap pernyataan");
+    println("  --break <N>    berhenti sebelum baris N, Enter untuk lanjut");
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() < 2 {
+        pakai();
+        exit(2);
+    }
+    let sumber_path: String = a[1].clone();
+    let mut jejak: bool = false;
+    let mut breaks: Vec<i64> = Vec::new();
+    let mut i: usize = 2;
+    while i < a.len() {
+        if a[i] == "--jejak" {
+            jejak = true;
+        } else if a[i] == "--break" && i + 1 < a.len() {
+            i = i + 1;
+            let n: Option<i64> = parse_i64(a[i].clone());
+            if n.is_none() {
+                println("error: --break butuh nomor baris, dapat: " + a[i].clone());
+                exit(2);
+            }
+            breaks.push(n.unwrap_or(0));
+        } else {
+            println("error: argumen tidak dikenal: " + a[i].clone());
+            pakai();
+            exit(2);
+        }
+        i = i + 1;
+    }
+
+    let sumber_opt: Option<String> = read_file(sumber_path.clone());
+    if sumber_opt.is_none() {
+        println("error: berkas tidak ditemukan: " + sumber_path);
+        exit(1);
+    }
+    let sumber: String = sumber_opt.unwrap_or("");
+
+    let dir_exe: String = dir_dari(a[0].clone());
+    let dzeckc: String = cari_alat("DZECKC_DZECK", "dzeckc-dzeck", dir_exe.clone());
+    let asm: String = cari_alat("ASM_DZECK", "asm-dzeck", dir_exe.clone());
+    let link: String = cari_alat("LINK_DZECK", "link-dzeck", dir_exe.clone());
+
+    let tmp: String = trim(run_command("mktemp -d"));
+    let mut masukan: String = sumber_path.clone();
+    if jejak || breaks.len() > 0 {
+        masukan = tmp.clone() + "/sumber-jejak.dzeck";
+        // Salinan di tmp: modul/stdlib relatif berkas asli bisa
+        // hilang; salin juga penunjuk stdlib lewat env bila ada.
+        if !write_file(masukan.clone(), instrumentasi(sumber, jejak, breaks)) {
+            println("error: gagal menulis sumber jejak ke " + masukan);
+            exit(1);
+        }
+        println("[debug] mode jejak/breakpoint: sumber diinstrumentasi (nomor baris = berkas asli)");
+    }
+
+    println("[debug] kompilasi " + sumber_path.clone() + " lewat rantai DZECK...");
+    let tahap1: Vec<String> = jalan(kutip(dzeckc) + " " + kutip(masukan.clone())
+        + " " + kutip(tmp.clone() + "/program.s"), tmp.clone());
+    if tahap1[1] != "0" {
+        print(tahap1[0].clone());
+        println("[debug] kompilasi GAGAL (dzeckc-dzeck exit " + tahap1[1].clone() + ")");
+        run_command("rm -rf " + kutip(tmp));
+        exit(1);
+    }
+    let tahap2: Vec<String> = jalan(kutip(asm) + " " + kutip(tmp.clone() + "/program.s")
+        + " " + kutip(tmp.clone() + "/program.o"), tmp.clone());
+    if tahap2[1] != "0" {
+        print(tahap2[0].clone());
+        println("[debug] rakit GAGAL (asm-dzeck exit " + tahap2[1].clone() + ")");
+        run_command("rm -rf " + kutip(tmp));
+        exit(1);
+    }
+    let tahap3: Vec<String> = jalan(kutip(link) + " " + kutip(tmp.clone() + "/program.o")
+        + " " + kutip(tmp.clone() + "/program"), tmp.clone());
+    if tahap3[1] != "0" {
+        print(tahap3[0].clone());
+        println("[debug] taut GAGAL (link-dzeck exit " + tahap3[1].clone() + ")");
+        run_command("rm -rf " + kutip(tmp));
+        exit(1);
+    }
+    run_command("chmod +x " + kutip(tmp.clone() + "/program"));
+
+    println("[debug] jalankan program:");
+    println("--- keluaran program ---");
+    // Stdin diteruskan (breakpoint read_line, program baca stdin);
+    // keluaran ditangkap agar laporan exit rapi sesudahnya.
+    let hasil: Vec<String> = jalan(kutip(tmp.clone() + "/program")
+        + " < /dev/stdin", tmp.clone());
+    print(hasil[0].clone());
+    println("--- akhir keluaran ---");
+    let kode: i64 = parse_i64(hasil[1].clone()).unwrap_or(-1);
+    run_command("rm -rf " + kutip(tmp));
+
+    if kode == 0 {
+        println("[debug] program selesai normal, exit code 0");
+        exit(0);
+    } else if kode == 101 {
+        println("[debug] program PANIC (exit code 101) — lihat pesan panic di keluaran di atas");
+        exit(101);
+    } else if kode > 128 {
+        println("[debug] program mati oleh sinyal " + to_string(kode - 128)
+            + " (exit shell " + to_string(kode) + ")");
+        fflush(null);
+        _exit(kode);
+    } else {
+        println("[debug] program selesai dengan exit code " + to_string(kode));
+        fflush(null);
+        _exit(kode);
+    }
+}

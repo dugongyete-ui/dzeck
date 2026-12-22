@@ -1,0 +1,16 @@
+Package: dzeck
+Version: 2.0.0
+Section: devel
+Priority: optional
+Architecture: amd64
+Maintainer: dzeck <dugongyete-ui@users.noreply.github.com>
+Depends: libc6, libsqlite3-0, libssl3
+Homepage: https://dugongyete-ui.github.io/dzeck/
+Description: Bahasa pemrograman DZECK (compiler+assembler+linker DZECK)
+ DZECK adalah bahasa pemrograman self-hosting: compiler,
+ assembler, linker, stdlib, dan tools ditulis dalam DZECK.
+ Paket ini memasang rantai bootstrap Linux x86-64 ke /usr/bin
+ dan stdlib/tools/examples ke /usr/share/dzeck.
+ .
+ Batas jujur: paket ini BELUM masuk repo apt resmi
+ Debian/Ubuntu; pasang manual dengan dpkg -i / apt install ./dzeck_2.0.0_amd64.deb.
