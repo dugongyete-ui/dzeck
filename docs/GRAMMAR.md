@@ -23,6 +23,11 @@ Type        ::= Ident                (* tipe generik: Fase 4 *)
 
 - Item tingkat atas adalah fungsi dan blok `extern` (Fase 3).
   `struct`, `enum`, `trait`, `impl` adalah kata kunci cadangan.
+- Trait sederhana (Fase C batch 2): `trait Nama { fn m(&self) -> T; }`,
+  `impl Nama for Tipe { fn m(&self) -> T { ... } }`, bound generik
+  `fn f<T: Nama>(x: T)` ditegakkan saat monomorfisasi (E0218).
+  Borrow: return referensi ke variabel lokal ditolak E0504;
+  mutasi pemilik selagi pinjaman field/indeks aktif ditolak E0502.
 - Fungsi bersarang belum didukung.
 
 ## 2. Blok dan pernyataan

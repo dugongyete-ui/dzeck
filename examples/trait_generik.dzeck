@@ -1,0 +1,45 @@
+// Trait sederhana + bound generik + borrow yang aman.
+// tampil<T: Sapa> hanya menerima tipe yang mengimpl Sapa;
+// bound ditegakkan saat monomorfisasi (E0218 bila tidak).
+trait Sapa {
+    fn sapa(&self) -> i64;
+    fn tambah(&self, n: i64) -> i64;
+}
+
+struct Orang { umur: i64 }
+impl Sapa for Orang {
+    fn sapa(&self) -> i64 { return self.umur; }
+    fn tambah(&self, n: i64) -> i64 { return self.umur + n; }
+}
+
+struct Robot { baterai: i64 }
+impl Sapa for Robot {
+    fn sapa(&self) -> i64 { return self.baterai * 2; }
+    fn tambah(&self, n: i64) -> i64 { return self.baterai + n; }
+}
+
+fn tampil<T: Sapa>(x: T) -> i64 {
+    return x.sapa() + x.tambah(1);
+}
+
+// Mengembalikan pinjaman dari parameter boleh; mengembalikan
+// referensi ke variabel lokal ditolak E0504.
+fn pinjam_param(x: &i64) -> &i64 { return x; }
+fn pinjam_field(s: &Orang) -> &i64 { return &s.umur; }
+
+fn main() {
+    let o: Orang = Orang { umur: 41 };
+    let r: Robot = Robot { baterai: 10 };
+    println(tampil(o));
+    println(tampil(r));
+    let n: i64 = 7;
+    println(*pinjam_param(&n));
+    let o2: Orang = Orang { umur: 9 };
+    println(*pinjam_field(&o2));
+    // Pinjaman indeks berakhir di akhir blok; sesudah itu
+    // Vec boleh dimutasi lagi (push dapat realokasi).
+    let mut w: Vec<i64> = [5, 6];
+    { let p: &i64 = &w[0]; println(*p); }
+    w.push(7);
+    println(w[2]);
+}

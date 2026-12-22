@@ -6,6 +6,32 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
 ## [Belum dirilis] — 2026-12-22
 
+### Diperbaiki / Ditambahkan (Fase C kematangan batch 2)
+
+- Bug compiler: panggilan 8 argumen langsung di dalam
+  `vec.push(...)` merusak argumen ke-7/8 (pad penyelarasan
+  `sub rsp, 8` disisipkan sesudah argumen stack, menggeser
+  offset System V). Pad kini dihitung dari push luar yang
+  masih hidup dan ditaruh sebelum argumen stack; kedalaman
+  stack sesudah cleanup argumen juga diperbaiki.
+- Borrow checker diperkuat: mengembalikan referensi ke
+  variabel lokal (langsung, lewat variabel referensi, field
+  lokal, atau ekspresi ekor) ditolak E0504; mutasi pemilik
+  (`push`/`pop`/`set`/`insert`/`remove`/`push_str`, metode
+  `&mut`, penugasan field/indeks) selagi pinjaman
+  field/indeks aktif ditolak E0502 karena dapat dangling
+  (mis. Vec realokasi). Mengembalikan pinjaman dari
+  parameter/field parameter tetap boleh dan kini benar
+  secara codegen (tidak ikut dideref).
+- Trait sederhana: `trait Nama { fn m(&self) -> T; }`,
+  `impl Nama for Tipe { ... }` (metode hilang/berlebih/
+  tanda tangan beda/impl ganda ditolak), dan bound generik
+  `fn f<T: Nama>(...)` ditegakkan saat monomorfisasi
+  (E0218 bila tipe tidak mengimpl trait); metode trait
+  dapat dipanggil pada parameter generik berbatas.
+  Contoh: `examples/trait_generik.dzeck`; tes:
+  `scripts/kematangan2-test.sh` 15/15.
+
 ### Dihapus
 
 - Bootstrap Rust (`compiler/`, `Cargo.toml`, `Cargo.lock`)

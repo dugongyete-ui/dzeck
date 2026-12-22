@@ -755,11 +755,12 @@ fn ruang_dari(ruangs: &Vec<Ruang>, idx: i64) -> i64 {
     return terbaik;
 }
 
-// Catatan: hasil buat_simbol wajib diikat ke variabel dulu
-// sebelum simbols.push(...). Panggilan delapan argumen langsung
-// di dalam push(...) terbukti merusak argumen ketujuh dan
-// kedelapan (idx/ruang) pada compiler saat ini; diikat dulu
-// hasilnya benar.
+// Catatan: hasil buat_simbol diikat ke variabel dulu sebelum
+// simbols.push(...) agar mudah dibaca. Bug lama panggilan
+// delapan argumen langsung di dalam push(...) yang merusak
+// argumen ketujuh/kedelapan sudah diperbaiki di compiler
+// (pad penyelarasan stack sebelum argumen stack); regresinya
+// di scripts/kematangan2-test.sh.
 fn buat_simbol(nama: String, jenis: String, tanda: String,
         baris: i64, kolom: i64, akhir: i64, idx: i64,
         ruang: i64) -> Simbol {

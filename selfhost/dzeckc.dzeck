@@ -58,6 +58,7 @@ fn k_use() -> i32 { return 53; }
 fn k_extern() -> i32 { return 54; }
 fn k_closure() -> i32 { return 55; }
 fn k_await() -> i32 { return 56; }
+fn k_trait() -> i32 { return 57; }
 
 struct Token { kind: i32, text: String, num: i64 }
 struct Node { kind: i32, name: String, extra: String, num: i64, kids: Vec<Node> }
@@ -65,6 +66,10 @@ struct StructDef { name: String, fields: Vec<String>, ftys: Vec<String>, tparams
 struct FnDef { name: String, ret: String, ptys: Vec<String> }
 struct EnumDef { name: String, variants: Vec<String>, payloads: Vec<String>, tparams: String }
 struct MethodDef { owner: String, name: String, ret: String, ptys: Vec<String>, has_self: i32, tparams: String }
+// Trait sederhana: sigs entri "nama|ret|pty1;pty2" (pty termasuk
+// self bertipe "Self"/"&Self"/"&mut Self" sebagaimana tertulis).
+struct TraitDef { name: String, sigs: Vec<String> }
+struct TraitImplDef { trait_name: String, owner: String }
 struct Var { name: String, ty: String, slot: i32, flag: i32, alias: i32 }
 struct Parser { toks: Vec<Token>, pos: usize }
 struct Gen {
@@ -72,6 +77,8 @@ struct Gen {
     structs: Vec<StructDef>,
     enums: Vec<EnumDef>,
     methods: Vec<MethodDef>,
+    traits: Vec<TraitDef>,
+    trait_impls: Vec<TraitImplDef>,
     templates: Vec<Node>,
     pending: Vec<Node>,
     closure_seq: i32,
@@ -619,12 +626,29 @@ fn parse_item(p: &mut Parser) -> Node {
         }
         return n;
     }
+    if accept(p, "trait") {
+        let mut n: Node = node(k_trait(), expect_ident(p));
+        expect(p, "{");
+        while !accept(p, "}") {
+            accept(p, "pub");
+            expect(p, "fn");
+            n.kids.push(parse_trait_fn(p));
+        }
+        return n;
+    }
     if accept(p, "impl") {
         let tparams: String = skip_generics(p);
-        let owner: String = expect_ident(p);
+        let pertama: String = expect_ident(p);
+        let mut trait_name: String = "";
+        let mut owner: String = pertama.clone();
+        if accept(p, "for") {
+            trait_name = pertama;
+            owner = expect_ident(p);
+        }
         skip_generics(p);
         let mut n: Node = node(k_impl(), owner.clone());
-        n.extra = tparams;
+        // extra impl: "Trait|T,U" (trait kosong untuk impl biasa).
+        n.extra = trait_name + "|" + tparams;
         expect(p, "{");
         while !accept(p, "}") {
             accept(p, "pub");
@@ -640,6 +664,45 @@ fn parse_item(p: &mut Parser) -> Node {
     return node(k_program(), "");
 }
 
+// Tanda tangan metode trait: fn nama(&self, x: T) -> R;
+fn parse_trait_fn(p: &mut Parser) -> Node {
+    let mut n: Node = node(k_fn(), expect_ident(p));
+    n.extra = "unit";
+    expect(p, "(");
+    while !accept(p, ")") {
+        if peek_sym(p) == "self" {
+            advance(p);
+            let mut param: Node = node(k_param(), "self");
+            param.extra = "Self";
+            param.num = 4;
+            n.kids.push(param);
+        } else if peek_sym(p) == "&" {
+            advance(p);
+            let mut param: Node = node(k_param(), "self");
+            param.num = 4;
+            param.extra = "&Self";
+            if accept(p, "mut") {
+                param.num = 5;
+                param.extra = "&mut Self";
+            }
+            expect(p, "self");
+            n.kids.push(param);
+        } else {
+            let mut param: Node = node(k_param(), "");
+            if accept(p, "mut") { param.num = 1; }
+            param.name = expect_ident(p);
+            expect(p, ":");
+            param.extra = parse_type(p);
+            n.kids.push(param);
+        }
+        accept(p, ",");
+    }
+    if accept(p, "->") { n.extra = parse_type(p); }
+    expect(p, ";");
+    n.kids.push(node(k_block(), ""));
+    return n;
+}
+
 fn parse_fn_item(p: &mut Parser, owner: String) -> Node {
     let nama_dasar: String = expect_ident(p);
     let mut nama: String = nama_dasar.clone();
@@ -650,12 +713,20 @@ fn parse_fn_item(p: &mut Parser, owner: String) -> Node {
             if params != "<" { params.push_str(","); }
             params.push_str(expect_ident(p));
             if accept(p, ":") {
-                // Bound trait dilewati: baca nama trait (mungkin path).
-                expect_ident(p);
-                while accept(p, "::") { expect_ident(p); }
+                // Bound trait disimpan di nama: T:Trait1+Trait2.
+                params.push_str(":");
+                params.push_str(expect_ident(p));
+                while accept(p, "::") {
+                    params.push_str("::");
+                    params.push_str(expect_ident(p));
+                }
                 while accept(p, "+") {
-                    expect_ident(p);
-                    while accept(p, "::") { expect_ident(p); }
+                    params.push_str("+");
+                    params.push_str(expect_ident(p));
+                    while accept(p, "::") {
+                        params.push_str("::");
+                        params.push_str(expect_ident(p));
+                    }
                 }
             }
             accept(p, ",");
@@ -1953,12 +2024,16 @@ fn collect_free(g: &Gen, n: &Node, bound: &Vec<String>, hasil: &mut Vec<String>)
 
 struct SVar {
     name: String, ty: String, mutable: i32, init: i32,
-    moved: i32, alias: i32, kind: i32, depth: i32
+    moved: i32, alias: i32, kind: i32, depth: i32,
+    // Asal referensi: "lokal:<nama>", "param", atau "" (tak diketahui).
+    origin: String
 }
-struct SBorrow { name: String, mutable: i32, depth: i32 }
+// kind pinjaman: 0 variabel, 1 field, 2 indeks.
+struct SBorrow { name: String, mutable: i32, depth: i32, kind: i32 }
 struct Sem {
     vars: Vec<SVar>, borrows: Vec<SBorrow>, depth: i32, loops: i32,
-    ret: String, fname: String, tparams: Vec<String>
+    ret: String, fname: String, tparams: Vec<String>,
+    bounds: Vec<String>, body_depth: i32
 }
 
 fn sem_error(code: String, pesan: String) {
@@ -2209,7 +2284,8 @@ fn sem_declare(s: &mut Sem, nama: String, ty: String, mutable: i32,
     }
     s.vars.push(SVar {
         name: nama, ty: ty, mutable: mutable, init: init,
-        moved: 0, alias: alias, kind: kind, depth: s.depth
+        moved: 0, alias: alias, kind: kind, depth: s.depth,
+        origin: ""
     });
 }
 
@@ -2284,6 +2360,90 @@ fn sem_root_name(n: &Node) -> String {
         return sem_root_name(&n.kids[0]);
     }
     return "";
+}
+
+// Asal nilai referensi untuk cek return: meminjam variabel lokal
+// (let/for/pola match) tidak boleh keluar fungsi (E0504);
+// meminjam parameter/self/konstanta boleh.
+fn sem_ref_origin(s: &Sem, n: &Node) -> String {
+    if n.kind == k_unary() && (n.name == "&" || n.name == "&mut") {
+        let akar: String = sem_root_name(&n.kids[0]);
+        if akar == "" { return "lokal:?"; }
+        let vi: i32 = sem_find(s, &akar);
+        if vi < 0 { return ""; }
+        let v: &SVar = &s.vars[to_usize(vi)];
+        if v.kind == 1 || v.kind == 4 || v.kind == 2 {
+            return "param";
+        }
+        if is_ref(&v.ty) { return v.origin.clone(); }
+        return "lokal:" + akar;
+    }
+    if n.kind == k_var() {
+        let vi: i32 = sem_find(s, &n.name);
+        if vi >= 0 && is_ref(&s.vars[to_usize(vi)].ty) {
+            return s.vars[to_usize(vi)].origin.clone();
+        }
+        return "";
+    }
+    if n.kind == k_if() && n.kids.len() > 2 {
+        let a: String = sem_ref_origin(s, &n.kids[1]);
+        if a.starts_with("lokal:") { return a; }
+        return sem_ref_origin(s, &n.kids[2]);
+    }
+    if n.kind == k_block() && n.kids.len() > 0 {
+        let akhir: &Node = &n.kids[n.kids.len() - 1];
+        if akhir.kind == k_exprstmt() && akhir.kids.len() > 0 {
+            return sem_ref_origin(s, &akhir.kids[0]);
+        }
+        return sem_ref_origin(s, akhir);
+    }
+    if n.kind == k_match() {
+        let mut i: usize = 1;
+        while i < n.kids.len() {
+            let a: String = sem_ref_origin(s, &n.kids[i].kids[1]);
+            if a.starts_with("lokal:") { return a; }
+            i = i + 1;
+        }
+        return "";
+    }
+    return "";
+}
+
+fn sem_check_return_ref(s: &Sem, n: &Node) {
+    if !is_ref(&s.ret) { return; }
+    let asal: String = sem_ref_origin(s, n);
+    if asal.starts_with("lokal:") {
+        let mut nama: String = "";
+        let mut i: usize = 6;
+        while i < asal.len() {
+            nama.push_str(to_string(asal[i]));
+            i = i + 1;
+        }
+        sem_error("E0504", "tidak dapat mengembalikan referensi ke variabel lokal '"
+            + nama + "' dari fungsi '" + s.fname.clone()
+            + "': variabel itu mati di akhir fungsi sehingga referensinya dangling; kembalikan nilai owned atau pinjam dari parameter");
+    }
+}
+
+// Mutasi pemilik selagi ada pinjaman aktif ditolak (E0502),
+// terutama pinjaman indeks/field: push/pop/insert dapat
+// realokasi sehingga pinjaman menjadi dangling.
+fn sem_check_no_borrow(s: &Sem, target: &Node, aksi: String) {
+    let akar: String = sem_root_name(target);
+    if akar == "" { return; }
+    let mut i: usize = 0;
+    while i < s.borrows.len() {
+        if s.borrows[i].name == akar.clone() {
+            let mut jenis: String = "variabel";
+            if s.borrows[i].kind == 1 { jenis = "field"; }
+            if s.borrows[i].kind == 2 { jenis = "indeks"; }
+            sem_error("E0502", "tidak dapat " + aksi
+                + " pada '" + akar.clone()
+                + "' selagi ada pinjaman " + jenis
+                + " aktif: mutasi dapat membuat pinjaman itu dangling (mis. Vec realokasi saat push); akhiri pinjaman dulu atau clone nilainya");
+        }
+        i = i + 1;
+    }
 }
 
 fn sem_check_mutable_root(s: &Sem, n: &Node, aksi: String) {
@@ -2384,6 +2544,9 @@ fn sem_block(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             && stmt.num == 0 {
             if is_ref(&expected) {
                 hasil = sem_expr(g, s, &stmt.kids[0], expected.clone());
+                if s.depth == s.body_depth {
+                    sem_check_return_ref(s, &stmt.kids[0]);
+                }
             } else {
                 hasil = sem_expr_move(g, s, &stmt.kids[0], expected.clone());
             }
@@ -2429,7 +2592,14 @@ fn sem_stmt(g: &Gen, s: &mut Sem, n: &Node) {
         if n.num == 2 { kind = 2; }
         let mut init: i32 = 0;
         if n.kids.len() > 0 { init = 1; }
+        let asal: String = if n.kids.len() > 0 {
+            sem_ref_origin(s, &n.kids[0])
+        } else { "" };
         sem_declare(s, n.name.clone(), ty, mutable, init, 0, kind);
+        if asal != "" {
+            let vi: i32 = sem_find(s, &n.name);
+            s.vars[to_usize(vi)].origin = asal;
+        }
         return;
     }
     if n.kind == k_return() {
@@ -2441,6 +2611,7 @@ fn sem_stmt(g: &Gen, s: &mut Sem, n: &Node) {
             } else {
                 ty = sem_expr_move(g, s, &n.kids[0], ret_now.clone());
             }
+            sem_check_return_ref(s, &n.kids[0]);
             if !sem_assignable(s, &ty, &ret_now) {
                 sem_error("E0210", "'return' pada fungsi '" + s.fname.clone()
                     + "' mengembalikan " + ty + ", diduga " + s.ret.clone());
@@ -2760,6 +2931,10 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
         let vi2: i32 = sem_find(s, &target.name);
         s.vars[to_usize(vi2)].init = 1;
         s.vars[to_usize(vi2)].moved = 0;
+        if is_ref(&ty) {
+            s.vars[to_usize(vi2)].origin =
+                sem_ref_origin(s, &n.kids[1]);
+        }
         return vt;
     }
     if target.kind == k_field() {
@@ -2767,6 +2942,7 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
         let bty: String = base_ty(&bty_raw);
         let fty: String = sem_field_ty(g, s, &bty, &target.name);
         sem_check_mutable_root(s, &target.kids[0], "penugasan field");
+        sem_check_no_borrow(s, &target.kids[0], "menugaskan field");
         let vt: String = sem_expr_move(g, s, &n.kids[1], fty.clone());
         sem_expect(s, &vt, &fty,
             "penugasan field '" + target.name.clone() + "'");
@@ -2781,6 +2957,7 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
                 + ity);
         }
         sem_check_mutable_root(s, &target.kids[0], "penugasan indeks");
+        sem_check_no_borrow(s, &target.kids[0], "menugaskan indeks");
         let mut ety: String = "!";
         if bty.starts_with("Vec<") {
             ety = elem_ty(&bty);
@@ -3029,6 +3206,8 @@ fn sem_call(g: &Gen, s: &mut Sem, n: &Node) -> String {
             targs.push(ganti);
             i = i + 1;
         }
+        let bounds_t: Vec<String> = generic_bounds_of(&template.name);
+        sem_check_bounds(g, s, nama.clone(), &bounds_t, &tparams, &targs);
         s.tparams = simpan_tp;
         return subst_all(&template.extra, &tparams, &targs);
     }
@@ -3076,8 +3255,283 @@ fn generic_params_of(nama: &String) -> Vec<String> {
         }
         i = i + 1;
     }
-    return split_csv(&dalam_teks);
+    let mentah: Vec<String> = split_csv(&dalam_teks);
+    let mut hasil: Vec<String> = Vec::new();
+    i = 0;
+    while i < mentah.len() {
+        let mut kata: String = "";
+        let mut j: usize = 0;
+        while j < mentah[i].len() && mentah[i][j] != ':' {
+            kata.push_str(to_string(mentah[i][j]));
+            j = j + 1;
+        }
+        hasil.push(kata);
+        i = i + 1;
+    }
+    return hasil;
 }
+
+// Bound trait dari nama generik: entri "T=Trait1+Trait2".
+fn generic_bounds_of(nama: &String) -> Vec<String> {
+    let mut dalam_teks: String = "";
+    let mut dalam: bool = false;
+    let mut i: usize = 0;
+    while i < nama.len() {
+        if nama[i] == '<' {
+            dalam = true;
+        } else if nama[i] == '>' {
+            dalam = false;
+        } else if dalam {
+            dalam_teks.push_str(to_string(nama[i]));
+        }
+        i = i + 1;
+    }
+    let mentah: Vec<String> = split_csv(&dalam_teks);
+    let mut hasil: Vec<String> = Vec::new();
+    i = 0;
+    while i < mentah.len() {
+        let mut j: usize = 0;
+        while j < mentah[i].len() && mentah[i][j] != ':' {
+            j = j + 1;
+        }
+        if j < mentah[i].len() {
+            let mut entri: String = "";
+            let mut k: usize = 0;
+            while k < mentah[i].len() {
+                if k == j {
+                    entri.push_str("=");
+                } else {
+                    entri.push_str(to_string(mentah[i][k]));
+                }
+                k = k + 1;
+            }
+            hasil.push(entri);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// extra node impl berbentuk "Trait|T,U".
+fn impl_trait_of(item: &Node) -> String {
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < item.extra.len() && item.extra[i] != '|' {
+        hasil.push_str(to_string(item.extra[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+fn impl_tparams_of(item: &Node) -> String {
+    let mut hasil: String = "";
+    let mut sesudah: bool = false;
+    let mut i: usize = 0;
+    while i < item.extra.len() {
+        if sesudah {
+            hasil.push_str(to_string(item.extra[i]));
+        }
+        if item.extra[i] == '|' { sesudah = true; }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn find_trait(g: &Gen, nama: &String) -> i32 {
+    let mut i: usize = 0;
+    while i < g.traits.len() {
+        if g.traits[i].name == nama.clone() { return to_i32(i); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn trait_terpenuhi(g: &Gen, owner: &String, trait_name: &String) -> bool {
+    let mut i: usize = 0;
+    while i < g.trait_impls.len() {
+        if g.trait_impls[i].owner == owner.clone()
+            && g.trait_impls[i].trait_name == trait_name.clone() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Tegakkan bound saat monomorfisasi: tiap T=Trait1+Trait2 dengan
+// targ konkret wajib punya impl Trait untuk tipe itu (E0218).
+// Targ yang masih parameter generik pemanggil dilewati.
+fn sem_check_bounds(g: &Gen, s: &Sem, nama_fn: String,
+                    bounds: &Vec<String>, tparams: &Vec<String>,
+                    targs: &Vec<String>) {
+    let mut i: usize = 0;
+    while i < bounds.len() {
+        let entri: String = bounds[i].clone();
+        let mut param: String = "";
+        let mut daftar: String = "";
+        let mut sesudah: bool = false;
+        let mut j: usize = 0;
+        while j < entri.len() {
+            if entri[j] == '=' {
+                sesudah = true;
+            } else if sesudah {
+                daftar.push_str(to_string(entri[j]));
+            } else {
+                param.push_str(to_string(entri[j]));
+            }
+            j = j + 1;
+        }
+        let mut targ: String = "";
+        j = 0;
+        while j < tparams.len() && j < targs.len() {
+            if tparams[j] == param.clone() { targ = targs[j].clone(); }
+            j = j + 1;
+        }
+        let mut masih_generik: bool = targ == "" || targ == "!";
+        j = 0;
+        while j < s.tparams.len() {
+            if s.tparams[j] == targ.clone() { masih_generik = true; }
+            j = j + 1;
+        }
+        if !masih_generik {
+            let owner: String = ty_base(&targ);
+            let mut trait_name: String = "";
+            j = 0;
+            while j <= daftar.len() {
+                if j == daftar.len() || daftar[j] == '+' {
+                    if trait_name != ""
+                        && !trait_terpenuhi(g, &owner, &trait_name) {
+                        sem_error("E0218", "tipe " + targ.clone()
+                            + " tidak memenuhi bound trait '"
+                            + trait_name.clone() + "' untuk parameter '"
+                            + param.clone() + "' pada fungsi '"
+                            + nama_fn.clone() + "'; tambahkan impl "
+                            + trait_name.clone() + " for " + owner);
+                    }
+                    trait_name = "";
+                } else {
+                    trait_name.push_str(to_string(daftar[j]));
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+fn sig_part(sig: &String, ke_minta: usize) -> String {
+    let mut hasil: String = "";
+    let mut ke: usize = 0;
+    let mut i: usize = 0;
+    while i < sig.len() {
+        if sig[i] == '|' {
+            if ke == ke_minta { return hasil; }
+            ke = ke + 1;
+            hasil = "";
+        } else {
+            hasil.push_str(to_string(sig[i]));
+        }
+        i = i + 1;
+    }
+    if ke == ke_minta { return hasil; }
+    return "";
+}
+
+fn split_semicolon(teks: &String) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    if teks.clone() == "" { return hasil; }
+    let mut kata: String = "";
+    let mut dalam: i32 = 0;
+    let mut i: usize = 0;
+    while i < teks.len() {
+        let c: char = teks[i];
+        if c == '<' || c == '(' { dalam = dalam + 1; }
+        if c == '>' || c == ')' { dalam = dalam - 1; }
+        if c == ';' && dalam == 0 {
+            hasil.push(kata.clone());
+            kata = "";
+        } else {
+            kata.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    hasil.push(kata);
+    return hasil;
+}
+
+// Panggilan metode pada T berbatas trait. "" bila T tanpa bound
+// (perilaku lama: tipe buram), error bila bound ada tetapi trait
+// tidak menyediakan metode itu.
+fn sem_trait_method(g: &Gen, s: &mut Sem, n: &Node,
+                    rty: &String, m: &String) -> String {
+    let mut ada_bound: bool = false;
+    let mut i: usize = 0;
+    while i < s.bounds.len() {
+        let entri: String = s.bounds[i].clone();
+        let mut param: String = "";
+        let mut daftar: String = "";
+        let mut sesudah: bool = false;
+        let mut j: usize = 0;
+        while j < entri.len() {
+            if entri[j] == '=' {
+                sesudah = true;
+            } else if sesudah {
+                daftar.push_str(to_string(entri[j]));
+            } else {
+                param.push_str(to_string(entri[j]));
+            }
+            j = j + 1;
+        }
+        if param == rty.clone() {
+            ada_bound = true;
+            let mut trait_name: String = "";
+            j = 0;
+            while j <= daftar.len() {
+                if j == daftar.len() || daftar[j] == '+' {
+                    let ti: i32 = find_trait(g, &trait_name);
+                    if ti >= 0 {
+                        let mut k: usize = 0;
+                        while k < g.traits[to_usize(ti)].sigs.len() {
+                            let sig: String =
+                                g.traits[to_usize(ti)].sigs[k].clone();
+                            if sig_part(&sig, 0) == m.clone() {
+                                let ptys_teks: String = sig_part(&sig, 2);
+                                let ptys_sig: Vec<String> =
+                                    split_semicolon(&ptys_teks);
+                                let mut ptys: Vec<String> = Vec::new();
+                                let mut q: usize = 1;
+                                while q < ptys_sig.len() {
+                                    let self_ty: String = "Self";
+                                    ptys.push(subst_ty(&ptys_sig[q],
+                                        &self_ty, rty));
+                                    q = q + 1;
+                                }
+                                sem_args(g, s, n, 1, &ptys,
+                                    "metode trait '" + m.clone() + "'",
+                                    1, false);
+                                let self_ty2: String = "Self";
+                                let ret_sig: String = sig_part(&sig, 1);
+                                return subst_ty(&ret_sig,
+                                    &self_ty2, rty);
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    trait_name = "";
+                } else {
+                    trait_name.push_str(to_string(daftar[j]));
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if ada_bound {
+        sem_error("E0201", "parameter generik '" + rty.clone()
+            + "' dengan bound trait-nya tidak memiliki metode '"
+            + m.clone() + "'");
+    }
+    return "";
+}
+
 fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
     let recv_raw: String = sem_expr(g, s, &n.kids[0], "");
     let rty: String = base_ty(&recv_raw);
@@ -3101,6 +3555,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         if m == "push_str" {
             sem_check_mutable_root(s, &n.kids[0], "push_str");
+            sem_check_no_borrow(s, &n.kids[0], "memanggil 'push_str'");
             let ptys: Vec<String> = ["String"];
             sem_args(g, s, n, 1, &ptys, "metode 'push_str'", 1, false);
             return "String";
@@ -3111,12 +3566,14 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         let ety: String = elem_ty(&rty);
         if m == "push" {
             sem_check_mutable_root(s, &n.kids[0], "push");
+            sem_check_no_borrow(s, &n.kids[0], "memanggil 'push'");
             let ptys: Vec<String> = [ety];
             sem_args(g, s, n, 1, &ptys, "metode 'push'", 1, false);
             return "unit";
         }
         if m == "pop" {
             sem_check_mutable_root(s, &n.kids[0], "pop");
+            sem_check_no_borrow(s, &n.kids[0], "memanggil 'pop'");
             let kosong: Vec<String> = Vec::new();
             sem_args(g, s, n, 1, &kosong, "metode 'pop'", 1, false);
             return "Option<" + ety + ">";
@@ -3134,6 +3591,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         if m == "set" {
             sem_check_mutable_root(s, &n.kids[0], "set");
+            sem_check_no_borrow(s, &n.kids[0], "memanggil 'set'");
             let ptys: Vec<String> = ["i64", ety];
             sem_args(g, s, n, 1, &ptys, "metode 'set'", 1, false);
             return "unit";
@@ -3157,6 +3615,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         if m == "insert" {
             sem_check_mutable_root(s, &n.kids[0], "insert");
+            sem_check_no_borrow(s, &n.kids[0], "memanggil 'insert'");
             let ptys: Vec<String> = [kty, vty];
             sem_args(g, s, n, 1, &ptys, "metode 'insert'", 1, false);
             return "unit";
@@ -3173,6 +3632,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         if m == "remove" {
             sem_check_mutable_root(s, &n.kids[0], "remove");
+            sem_check_no_borrow(s, &n.kids[0], "memanggil 'remove'");
             let ptys: Vec<String> = [kty];
             sem_args(g, s, n, 1, &ptys, "metode 'remove'", 0, false);
             return "bool";
@@ -3209,6 +3669,8 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         if g.methods[to_usize(mi)].has_self == 2 {
             sem_check_mutable_root(s, &n.kids[0], "metode '" + m.clone() + "'");
+            sem_check_no_borrow(s, &n.kids[0],
+                "memanggil metode &mut '" + m.clone() + "'");
         }
         let tp_teks: String = g.methods[to_usize(mi)].tparams.clone();
         let tparams: Vec<String> = split_csv(&tp_teks);
@@ -3222,7 +3684,7 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         let ret_mentah: String = g.methods[to_usize(mi)].ret.clone();
         let atys: Vec<String> = sem_args(g, s, n, 1, &ptys,
-            "metode '" + m + "'", 1, false);
+            "metode '" + m.clone() + "'", 1, false);
         let mut targs: Vec<String> = recv_args.clone();
         i = targs.len();
         while i < tparams.len() {
@@ -3237,7 +3699,20 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             targs.push(ganti);
             i = i + 1;
         }
+        let kunci_m: String = b.clone() + "__" + m.clone();
+        let ti_m: i32 = find_template(g, &kunci_m);
+        if ti_m >= 0 {
+            let bounds_m: Vec<String> =
+                generic_bounds_of(&g.templates[to_usize(ti_m)].name);
+            sem_check_bounds(g, s, m.clone(), &bounds_m,
+                &tparams, &targs);
+        }
         return subst_all(&ret_mentah, &tparams, &targs);
+    }
+    // Metode trait pada parameter generik berbatas: T: Trait.
+    if ty_has_tparam(&rty, &s.tparams) {
+        let hasil_trait: String = sem_trait_method(g, s, n, &rty, &m);
+        if hasil_trait != "" { return hasil_trait; }
     }
     if rty == "!" || ty_has_tparam(&rty, &s.tparams) {
         let mut i: usize = 1;
@@ -3579,8 +4054,12 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             }
             let mut mut_flag: i32 = 0;
             if mutable { mut_flag = 1; }
+            let mut bkind: i32 = 0;
+            if n.kids[0].kind == k_field() { bkind = 1; }
+            if n.kids[0].kind == k_index() { bkind = 2; }
             s.borrows.push(SBorrow {
-                name: akar, mutable: mut_flag, depth: s.depth
+                name: akar, mutable: mut_flag, depth: s.depth,
+                kind: bkind
             });
             if mutable { return "&mut " + oty; }
             return "&" + oty;
@@ -3700,12 +4179,15 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         }
         let simpan_ret: String = s.ret.clone();
         let simpan_loops: i32 = s.loops;
+        let simpan_bd: i32 = s.body_depth;
         s.ret = n.extra.clone();
         s.loops = 0;
+        s.body_depth = s.depth + 1;
         let body_ty: String = sem_block(g, s, &n.kids[n.kids.len() - 1],
             n.extra.clone());
         s.ret = simpan_ret;
         s.loops = simpan_loops;
+        s.body_depth = simpan_bd;
         if n.extra != "unit"
             && !sem_assignable(s, &body_ty, &n.extra)
             && !sem_definitely_returns(&n.kids[n.kids.len() - 1]) {
@@ -3902,10 +4384,12 @@ fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
     hasil.push_str(">");
     return hasil;
 }
-fn sem_check_fn(g: &Gen, n: &Node, tparams: Vec<String>) {
+fn sem_check_fn(g: &Gen, n: &Node, tparams: Vec<String>,
+                bounds: Vec<String>) {
     let mut s: Sem = Sem {
         vars: Vec::new(), borrows: Vec::new(), depth: 0, loops: 0,
-        ret: n.extra.clone(), fname: n.name.clone(), tparams: tparams
+        ret: n.extra.clone(), fname: n.name.clone(), tparams: tparams,
+        bounds: bounds, body_depth: 0
     };
     sem_push(&mut s);
     let mut i: usize = 0;
@@ -3916,15 +4400,18 @@ fn sem_check_fn(g: &Gen, n: &Node, tparams: Vec<String>) {
             if param.num == 5 { mutable = 1; }
             sem_declare(&mut s, "self", param.extra.clone(),
                 mutable, 1, 1, 4);
+            s.vars[s.vars.len() - 1].origin = "param";
         } else {
             let mut mutable: i32 = 0;
             if param.num == 1 { mutable = 1; }
             sem_declare(&mut s, param.name.clone(),
                 param.extra.clone(), mutable, 1, 0, 1);
+            s.vars[s.vars.len() - 1].origin = "param";
         }
         i = i + 1;
     }
     let body: &Node = &n.kids[n.kids.len() - 1];
+    s.body_depth = s.depth + 1;
     let body_ty: String = sem_block(g, &mut s, body, n.extra.clone());
     sem_pop(&mut s);
     if n.extra != "unit" && !sem_assignable(&s, &body_ty, &n.extra)
@@ -3935,7 +4422,152 @@ fn sem_check_fn(g: &Gen, n: &Node, tparams: Vec<String>) {
     }
 }
 
+// Validasi trait: definisi ganda, impl untuk trait tak dikenal,
+// impl ganda, metode trait hilang/berlebih/tanda tangan beda.
+fn sem_check_traits(g: &Gen, prog: &Node) {
+    let mut i: usize = 0;
+    while i < prog.kids.len() {
+        let item: &Node = &prog.kids[i];
+        if item.kind == k_trait() {
+            let mut j: usize = 0;
+            let mut hitung: i32 = 0;
+            while j < g.traits.len() {
+                if g.traits[j].name == item.name.clone() {
+                    hitung = hitung + 1;
+                }
+                j = j + 1;
+            }
+            if hitung > 1 {
+                sem_error("E0203", "trait '" + item.name.clone()
+                    + "' didefinisikan lebih dari sekali");
+            }
+            // Metode trait ganda.
+            j = 0;
+            while j < item.kids.len() {
+                let mut k: usize = j + 1;
+                while k < item.kids.len() {
+                    if item.kids[k].name == item.kids[j].name.clone() {
+                        sem_error("E0203", "metode trait '"
+                            + item.kids[j].name.clone()
+                            + "' didefinisikan lebih dari sekali");
+                    }
+                    k = k + 1;
+                }
+                j = j + 1;
+            }
+        }
+        if item.kind == k_impl() && impl_trait_of(item) != "" {
+            let trait_name: String = impl_trait_of(item);
+            let ti: i32 = find_trait(g, &trait_name);
+            if ti < 0 {
+                sem_error("E0204", "trait '" + trait_name.clone()
+                    + "' tidak terdefinisi");
+            }
+            let mut j: usize = 0;
+            let mut hitung: i32 = 0;
+            while j < g.trait_impls.len() {
+                if g.trait_impls[j].trait_name == trait_name.clone()
+                    && g.trait_impls[j].owner == item.name.clone() {
+                    hitung = hitung + 1;
+                }
+                j = j + 1;
+            }
+            if hitung > 1 {
+                sem_error("E0203", "impl " + trait_name.clone()
+                    + " for " + item.name.clone()
+                    + " didefinisikan lebih dari sekali");
+            }
+            // Setiap metode trait wajib ada dengan tanda tangan sama.
+            let sigs: Vec<String> = g.traits[to_usize(ti)].sigs.clone();
+            j = 0;
+            while j < sigs.len() {
+                let nama_m: String = sig_part(&sigs[j], 0);
+                let ret_m: String = sig_part(&sigs[j], 1);
+                let ptys_teks_m: String = sig_part(&sigs[j], 2);
+                let ptys_m: Vec<String> =
+                    split_semicolon(&ptys_teks_m);
+                let mut ketemu: i32 = 0 - 1;
+                let mut k: usize = 0;
+                while k < item.kids.len() {
+                    let dasar: String = generic_base(&item.kids[k].name);
+                    let mut nama_impl: String = "";
+                    let mut q: usize = item.name.len() + 2;
+                    while q < dasar.len() {
+                        nama_impl.push_str(to_string(dasar[q]));
+                        q = q + 1;
+                    }
+                    if nama_impl == nama_m.clone() {
+                        ketemu = to_i32(k);
+                    }
+                    k = k + 1;
+                }
+                if ketemu < 0 {
+                    sem_error("E0218", "impl " + trait_name.clone()
+                        + " for " + item.name.clone()
+                        + " kekurangan metode trait '" + nama_m.clone() + "'");
+                }
+                let metode: &Node = &item.kids[to_usize(ketemu)];
+                if metode.extra != ret_m.clone() {
+                    sem_error("E0205", "metode trait '" + nama_m.clone()
+                        + "' harus mengembalikan " + ret_m.clone()
+                        + ", ditemukan " + metode.extra.clone());
+                }
+                if metode.kids.len() - 1 != ptys_m.len() {
+                    sem_error("E0208", "metode trait '" + nama_m.clone()
+                        + "' menerima " + to_string(ptys_m.len())
+                        + " parameter (termasuk self), ditemukan "
+                        + to_string(metode.kids.len() - 1));
+                }
+                let mut q: usize = 0;
+                while q < ptys_m.len() {
+                    let mut dugaan: String = ptys_m[q].clone();
+                    if dugaan == "Self" || dugaan == "&Self"
+                        || dugaan == "&mut Self" {
+                        dugaan = item.name.clone();
+                    }
+                    if metode.kids[q].extra != dugaan.clone() {
+                        sem_error("E0205", "parameter metode trait '"
+                            + nama_m.clone() + "' diduga " + dugaan
+                            + ", ditemukan "
+                            + metode.kids[q].extra.clone());
+                    }
+                    q = q + 1;
+                }
+                j = j + 1;
+            }
+            // Metode berlebih di impl trait ditolak.
+            j = 0;
+            while j < item.kids.len() {
+                let dasar: String = generic_base(&item.kids[j].name);
+                let mut nama_impl: String = "";
+                let mut q: usize = item.name.len() + 2;
+                while q < dasar.len() {
+                    nama_impl.push_str(to_string(dasar[q]));
+                    q = q + 1;
+                }
+                let mut ada: bool = false;
+                let mut k: usize = 0;
+                while k < sigs.len() {
+                    if sig_part(&sigs[k], 0) == nama_impl.clone() {
+                        ada = true;
+                    }
+                    k = k + 1;
+                }
+                if !ada {
+                    sem_error("E0201", "metode '" + nama_impl
+                        + "' bukan bagian trait " + trait_name.clone()
+                        + "; pindahkan ke impl " + item.name.clone()
+                        + " biasa");
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
 fn sem_check_program(g: &Gen, prog: &Node) {
+    sem_check_traits(g, prog);
     // Deklarasi ganda tingkat atas + kewajiban main.
     let mut nama_tipe: Vec<String> = Vec::new();
     let mut nama_fn: Vec<String> = Vec::new();
@@ -4047,10 +4679,12 @@ fn sem_check_program(g: &Gen, prog: &Node) {
     while i < prog.kids.len() {
         let item: &Node = &prog.kids[i];
         if item.kind == k_fn() {
-            sem_check_fn(g, item, generic_params_of(&item.name));
+            sem_check_fn(g, item, generic_params_of(&item.name),
+                generic_bounds_of(&item.name));
         }
         if item.kind == k_impl() {
-            let impl_tp: Vec<String> = split_csv(&item.extra);
+            let impl_tp_teks: String = impl_tparams_of(item);
+            let impl_tp: Vec<String> = split_csv(&impl_tp_teks);
             let mut j: usize = 0;
             while j < item.kids.len() {
                 let metode: &Node = &item.kids[j];
@@ -4062,7 +4696,8 @@ fn sem_check_program(g: &Gen, prog: &Node) {
                     tparams.push(metode_tp[k].clone());
                     k = k + 1;
                 }
-                sem_check_fn(g, metode, tparams);
+                sem_check_fn(g, metode, tparams,
+                    generic_bounds_of(&metode.name));
                 j = j + 1;
             }
         }
@@ -4070,7 +4705,7 @@ fn sem_check_program(g: &Gen, prog: &Node) {
             let mut s: Sem = Sem {
                 vars: Vec::new(), borrows: Vec::new(), depth: 0,
                 loops: 0, ret: "unit", fname: item.name.clone(),
-                tparams: Vec::new()
+                tparams: Vec::new(), bounds: Vec::new(), body_depth: 0
             };
             let vt: String = sem_expr(g, &mut s, &item.kids[0],
                 item.extra.clone());
@@ -4522,7 +5157,8 @@ fn emit_helpers(g: &mut Gen) {
 fn gen_program(prog: &Node) -> String {
     let mut g: Gen = Gen {
         out: Vec::new(), structs: Vec::new(), enums: Vec::new(),
-        methods: Vec::new(), templates: Vec::new(), pending: Vec::new(), closure_seq: 0,
+        methods: Vec::new(), traits: Vec::new(), trait_impls: Vec::new(),
+        templates: Vec::new(), pending: Vec::new(), closure_seq: 0,
         instances: Vec::new(), fns: Vec::new(),
         vars: Vec::new(), consts: Vec::new(), strs: Vec::new(), floats: Vec::new(),
         loops: Vec::new(), loop_break_marks: Vec::new(),
@@ -4558,7 +5194,33 @@ fn gen_program(prog: &Node) -> String {
             }
             g.enums.push(ed);
         }
+        if item.kind == k_trait() {
+            let mut td: TraitDef = TraitDef {
+                name: item.name.clone(), sigs: Vec::new()
+            };
+            let mut j: usize = 0;
+            while j < item.kids.len() {
+                let m: &Node = &item.kids[j];
+                let mut sig: String = m.name.clone() + "|"
+                    + m.extra.clone() + "|";
+                let mut q: usize = 0;
+                while q + 1 < m.kids.len() {
+                    if q > 0 { sig.push_str(";"); }
+                    sig.push_str(m.kids[q].extra.clone());
+                    q = q + 1;
+                }
+                td.sigs.push(sig);
+                j = j + 1;
+            }
+            g.traits.push(td);
+        }
         if item.kind == k_impl() {
+            let trait_impl: String = impl_trait_of(item);
+            if trait_impl != "" {
+                g.trait_impls.push(TraitImplDef {
+                    trait_name: trait_impl, owner: item.name.clone()
+                });
+            }
             let mut j: usize = 0;
             while j < item.kids.len() {
                 let m: &Node = &item.kids[j];
@@ -4571,7 +5233,7 @@ fn gen_program(prog: &Node) -> String {
                 let mut md: MethodDef = MethodDef {
                     owner: item.name.clone(), name: nama_metode,
                     ret: m.extra.clone(), ptys: Vec::new(), has_self: 0,
-                    tparams: item.extra.clone()
+                    tparams: impl_tparams_of(item)
                 };
                 let metode_tp: Vec<String> = generic_params_of(&m.name);
                 let mut tp_i: usize = 0;
@@ -4590,7 +5252,7 @@ fn gen_program(prog: &Node) -> String {
                     q = q + 1;
                 }
                 g.methods.push(md);
-                if item.extra != "" || is_generic_name(&m.name) {
+                if impl_tparams_of(item) != "" || is_generic_name(&m.name) {
                     // Metode generik: monomorfisasi saat dipanggil.
                     g.templates.push(clone_node(m));
                 }
@@ -4662,7 +5324,7 @@ fn gen_program(prog: &Node) -> String {
         if prog.kids[i].kind == k_impl() {
             let mut j: usize = 0;
             while j < prog.kids[i].kids.len() {
-                if prog.kids[i].extra == ""
+                if impl_tparams_of(&prog.kids[i]) == ""
                     && !is_generic_name(&prog.kids[i].kids[j].name) {
                     gen_fn(&mut g, &prog.kids[i].kids[j]);
                     gen_instances(&mut g);
@@ -4782,7 +5444,13 @@ fn gen_block(g: &mut Gen, n: &Node, mode: i32) -> String {
         if i + 1 == n.kids.len() && stmt.kind == k_exprstmt()
             && stmt.num == 0 && mode == 2 && g.ret != "unit" {
             ekor_selesai = true;
-            hasil_ty = gen_owned(g, &stmt.kids[0]);
+            if is_ref(&g.ret) {
+                g.hint = g.ret.clone();
+                hasil_ty = gen_expr(g, &stmt.kids[0]);
+                g.hint = "";
+            } else {
+                hasil_ty = gen_owned(g, &stmt.kids[0]);
+            }
             ins(g, "push rax");
             emit_drops_from(g, 0);
             ins(g, "pop rax");
@@ -4790,7 +5458,11 @@ fn gen_block(g: &mut Gen, n: &Node, mode: i32) -> String {
         } else if i + 1 == n.kids.len() && stmt.kind == k_exprstmt()
             && stmt.num == 0 && mode == 1 {
             ekor_selesai = true;
-            hasil_ty = gen_owned(g, &stmt.kids[0]);
+            if is_ref(&g.hint) {
+                hasil_ty = gen_expr(g, &stmt.kids[0]);
+            } else {
+                hasil_ty = gen_owned(g, &stmt.kids[0]);
+            }
             ins(g, "push rax");
             emit_drops_from(g, simpan);
             ins(g, "pop rax");
@@ -4852,7 +5524,9 @@ fn gen_stmt(g: &mut Gen, n: &Node) {
         if n.kids.len() > 0 {
             let ret_now: String = g.ret.clone();
             if is_ref(&ret_now) {
+                g.hint = ret_now.clone();
                 gen_expr(g, &n.kids[0]);
+                g.hint = "";
             } else {
                 gen_owned(g, &n.kids[0]);
             }
@@ -4931,8 +5605,15 @@ fn finish_call_args(g: &mut Gen, total: usize) -> i32 {
         j = j - 1;
         ins(g, "pop " + regs[j].clone());
     }
+    // Pad penyelarasan wajib SEBELUM argumen stack dan harus
+    // memperhitungkan push luar yang masih hidup (mis. penerima
+    // metode saat argumennya panggilan 8 argumen di dalam
+    // vec.push(...)). Pad sesudah argumen stack (sub rsp, 8 di
+    // emit_call) menggeser argumen ke-7 dst dari offset System V.
+    // Sesudah pop argumen, g.depth = push luar yang masih hidup.
+    let luar: i32 = g.depth;
     let mut pad: i32 = 0;
-    if extra % 2 == 1 {
+    if (luar + to_i32(extra)) % 2 != 0 {
         ins(g, "push 0");
         pad = 1;
     }
@@ -4948,6 +5629,7 @@ fn finish_call_args(g: &mut Gen, total: usize) -> i32 {
 fn cleanup_call_args(g: &mut Gen) {
     if g.call_bytes > 0 {
         ins(g, "add rsp, " + to_string(g.call_bytes));
+        g.depth = g.depth - g.call_bytes / 8;
         g.call_bytes = 0;
     }
 }
@@ -5032,6 +5714,11 @@ fn gen_expr(g: &mut Gen, n: &Node) -> String {
         if vi >= 0 {
             let v: Var = clone_var(&g.vars[to_usize(vi)]);
             ins(g, "mov rax, QWORD PTR [rbp-" + slot_off(v.slot) + "]");
+            if is_ref(&v.ty) && is_ref(&g.hint) {
+                // Konteks mengharapkan referensi (return &T, let
+                // r: &T, argumen &T): jangan deref.
+                return v.ty.clone();
+            }
             if is_ref(&v.ty) {
                 ins(g, "mov rax, QWORD PTR [rax]");
                 let bty: String = base_ty(&v.ty);
@@ -5555,6 +6242,16 @@ fn clone_var(v: &Var) -> Var {
 }
 
 fn gen_addr(g: &mut Gen, n: &Node) -> String {
+    // Hint konteks &T tidak boleh bocor ke basis field/indeks:
+    // basis referensi harus dideref dulu sebelum alamat field.
+    let hint_simpan: String = g.hint.clone();
+    g.hint = "";
+    let hasil: String = gen_addr_dalam(g, n);
+    g.hint = hint_simpan;
+    return hasil;
+}
+
+fn gen_addr_dalam(g: &mut Gen, n: &Node) -> String {
     if n.kind == k_var() {
         let vi: i32 = find_var(g, &n.name);
         let v: Var = clone_var(&g.vars[to_usize(vi)]);
@@ -5852,10 +6549,19 @@ fn gen_assign(g: &mut Gen, n: &Node) -> String {
         let vi: i32 = find_var(g, &target.name);
         let v: Var = clone_var(&g.vars[to_usize(vi)]);
         let mut ty: String = "";
-        if is_ref(&v.ty) && n.kids[1].kind == k_unary()
-            && (n.kids[1].name == "&" || n.kids[1].name == "&mut") {
+        let mut rhs_ref: bool = n.kids[1].kind == k_unary()
+            && (n.kids[1].name == "&" || n.kids[1].name == "&mut");
+        if n.kids[1].kind == k_var() {
+            let rvi: i32 = find_var(g, &n.kids[1].name);
+            if rvi >= 0 && is_ref(&g.vars[to_usize(rvi)].ty) {
+                rhs_ref = true;
+            }
+        }
+        if is_ref(&v.ty) && rhs_ref {
             // Rebind referensi ke alamat baru.
+            g.hint = v.ty.clone();
             let ty2: String = gen_expr(g, &n.kids[1]);
+            g.hint = "";
             ins(g, "mov QWORD PTR [rbp-" + slot_off(v.slot) + "], rax");
             return ty2;
         }
@@ -6838,27 +7544,9 @@ fn gen_call(g: &mut Gen, n: &Node) -> String {
             qi = qi + 1;
         }
         let atys: Vec<String> = gen_args_pushed(g, n, 0, &ptys_t, 1);
-        // Parameter generik dari nama template f<T> atau f<K,V>.
-        let mut params: Vec<String> = Vec::new();
-        let mut kata: String = "";
-        let mut dalam: bool = false;
-        let mut c: usize = 0;
-        while c < template.name.len() {
-            let ch: char = template.name[c];
-            if ch == '<' {
-                dalam = true;
-            } else if ch == '>' {
-                if kata != "" { params.push(kata.clone()); }
-                kata = "";
-                dalam = false;
-            } else if dalam && ch == ',' {
-                params.push(kata.clone());
-                kata = "";
-            } else if dalam {
-                kata.push_str(to_string(ch));
-            }
-            c = c + 1;
-        }
+        // Parameter generik dari nama template f<T: Bound> (bound
+        // sudah ditegakkan semantik; di sini nama bersihnya saja).
+        let params: Vec<String> = generic_params_of(&template.name);
         let mut inst: Node = clone_node(&template);
         let mut mangled: String = n.name.clone();
         let mut pi: usize = 0;
