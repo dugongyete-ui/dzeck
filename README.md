@@ -41,8 +41,8 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 | 10 | Concurrency/async, package manager, formatter, LSP, debugger | **SELESAI** (0.10.0) |
 | 11 | Pengujian produksi, stabilisasi, dokumentasi, rilis DZECK 1.0 | **SELESAI** (1.0.0) |
 
-> **Jujur soal status (2.1.0 belum dirilis; artefak `dist/`
-> masih 2.0.0, Tahap 1-5 + penyempurnaan batch 1-4):** compiler,
+> **Jujur soal status (2.1.0 dirilis 2026-12-22, Tahap 1-5
+> + penyempurnaan batch 1-4):** compiler,
 > assembler, linker, standard library lapisan atas, dan tools
 > kini ditulis dalam DZECK sendiri dan rantai kompilasinya
 > berjalan **tanpa `cc` dan tanpa Rust**:
@@ -95,7 +95,7 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > (backend 12/12, backend2 15/15, kerangka 19/19,
 > registry 15/15, target 20/20, target native 14/14).
 
-### Penyempurnaan batch 1-4 (menuju 2.1.0, belum dirilis)
+### Penyempurnaan batch 1-4 (2.1.0, dirilis 2026-12-22)
 
 1. **Keandalan registry** — endpoint admin backup/restore
    snapshot SQLite (token env, tanpa token nonaktif),
@@ -155,7 +155,7 @@ terkonfirmasi, handler terserialisasi satu mutex, belum
 verifikasi email/reset token/rate-limit/pencabutan token,
 paket lama tanpa namespace masih bisa terbit tanpa token;
 String berakhir NUL (data biner ber-NUL terpotong);
-artefak `dist/` masih 2.0.0 sampai rilis 2.1.0 dibangun.
+artefak `dist/` 2.1.0 dibangun `scripts/rilis.sh 2.1.0`.
 
 ## Online publik
 

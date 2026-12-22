@@ -4,13 +4,15 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
-## [2.1.0] — 2026-12-22 (belum dirilis)
+## [2.1.0] — 2026-12-22
 
 Naik minor dari 2.0.0 karena batch 1-4 menambah fitur
 (keandalan registry, target native, kematangan bahasa,
-support all). Artefak `dist/` masih 2.0.0 sampai
-`scripts/rilis.sh 2.1.0` dijalankan dan diunggah; entri
-ini belum berarti rilis publik 2.1.0 sudah tersedia.
+support all). Dirilis lokal 2026-12-22: artefak 2.1.0
+dibangun `scripts/rilis.sh 2.1.0` ke `dist/` +
+`SHA256SUMS` (tar.gz sumber, .deb amd64 fungsional,
+.deb aarch64 struktur-saja, zip Windows struktur,
+tarball macOS struktur).
 
 ### Diperbaiki / diverifikasi (integrasi batch 5)
 
@@ -34,10 +36,10 @@ ini belum berarti rilis publik 2.1.0 sudah tersedia.
   aritmetika referensi (`&x + n`) kini ditolak E0205;
   gunakan pointer `*mut T` untuk aritmetika pointer.
 - README, ROADMAP, CHANGELOG, dan `docs/index.html`
-  diselaraskan: ringkasan batch 1-4, versi 2.1.0 belum
-  dirilis, batas tersisa di bawah.
+  diselaraskan: ringkasan batch 1-4, versi 2.1.0 dirilis
+  2026-12-22, batas tersisa di bawah.
 
-### Batas yang diketahui (2.1.0 belum dirilis)
+### Batas yang diketahui (2.1.0)
 
 - Bibit bootstrap hanya Linux x86-64 glibc; assembler/
   linker subset Linux x86-64; builtin inti stdlib masih
@@ -58,7 +60,6 @@ ini belum berarti rilis publik 2.1.0 sudah tersedia.
   mutex, belum verifikasi email/reset token/rate-limit/
   pencabutan token.
 - String berakhir NUL; data biner ber-NUL terpotong.
-- Artefak `dist/` masih 2.0.0.
 
 ### Ditambahkan (support all batch 4)
 
