@@ -1,0 +1,105 @@
+// Contoh media/kompresi DZECK: png + arsip (gzip/tar/zip).
+//
+//   ./media    (menulis media.png, media.zip, media.tar.gz
+//               di direktori kerja, lalu membacanya lagi)
+//
+// Semuanya murni DZECK (stdlib/png.dzeck + stdlib/arsip.dzeck
+// di atas stdlib/bytes.dzeck): DEFLATE, CRC32, chunk PNG,
+// header tar/zip — tanpa libpng/libz/libarchive. Berkas
+// hasilnya bisa dibuka alat lain (Python zlib/gzip/tarfile/
+// zipfile, penampil gambar), dan sebaliknya baca()/
+// zip_baca()/tar_baca()/gzip_decode() membaca keluaran
+// alat lain, termasuk PNG palet/interlace dan zip deflate.
+
+use stdlib::arsip;
+use stdlib::bytes;
+use stdlib::png;
+
+fn bool_teks(b: bool) -> String {
+    if b {
+        return "true";
+    }
+    return "false";
+}
+
+fn main() {
+    // --- PNG: gradien RGB 32x24 dibuat + dibaca lagi -------
+    let mut piksel: bytes::Bytes = bytes::baru();
+    let mut y: i64 = 0;
+    while y < 24 {
+        let mut x: i64 = 0;
+        while x < 32 {
+            piksel.push(x * 8);
+            piksel.push(y * 10);
+            piksel.push((x + y) * 4);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let gambar: bytes::Hasil = png::buat(32, 24, 3, &piksel);
+    println("png.galat=[" + gambar.galat.clone() + "]");
+    println("png.panjang=" + to_string(gambar.data.panjang()));
+    println("png.tulis=" + bool_teks(
+        gambar.data.tulis_ke_berkas("media.png")));
+    let baca_png: png::HasilGambar = png::baca(&gambar.data);
+    println("png.baca=" + to_string(baca_png.gambar.lebar)
+        + "x" + to_string(baca_png.gambar.tinggi)
+        + " kanal=" + to_string(baca_png.gambar.kanal));
+    println("png.sama=" + bool_teks(
+        baca_png.gambar.piksel.sama(&piksel)));
+
+    // --- gzip + zlib ---------------------------------------
+    let teks: String =
+        "DZECK DZECK DZECK bahasa program murni DZECK. "
+        + "DZECK DZECK DZECK bahasa program murni DZECK.";
+    let data: bytes::Bytes = bytes::dari_string(&teks);
+    let gz: bytes::Hasil = arsip::gzip_encode(&data, "halo.txt");
+    println("gzip.panjang=" + to_string(gz.data.panjang())
+        + " dari " + to_string(data.panjang()));
+    let gz_balik: bytes::Hasil = arsip::gzip_decode(&gz.data);
+    println("gzip.isi=" + gz_balik.data.ke_string());
+    println("crc32=" + to_string(arsip::crc32(&data)));
+
+    // --- zip: teks, direktori, biner ber-NUL ----------------
+    let mut zip: arsip::PembuatZip = arsip::zip_pembuat();
+    zip.tambah_teks("halo.txt", teks.clone());
+    zip.tambah_direktori("folder");
+    let mut biner: bytes::Bytes = bytes::baru();
+    biner.push(0);
+    biner.push(255);
+    biner.push(0);
+    biner.push(1);
+    zip.tambah("folder/data.bin", &biner);
+    let zip_hasil: bytes::Hasil = zip.buat();
+    println("zip.panjang="
+        + to_string(zip_hasil.data.panjang()));
+    println("zip.tulis=" + bool_teks(
+        zip_hasil.data.tulis_ke_berkas("media.zip")));
+    let zip_baca: arsip::HasilZip =
+        arsip::zip_baca(&zip_hasil.data);
+    println("zip.jumlah=" + to_string(zip_baca.jumlah()));
+    println("zip.nama0=" + zip_baca.nama[0].clone());
+    println("zip.biner=" + zip_baca.data_ke(2).hex());
+
+    // --- tar.gz: tar ustar lalu gzip ------------------------
+    let mut tar: arsip::PembuatTar = arsip::tar_pembuat();
+    tar.tambah_teks("halo.txt", teks.clone());
+    tar.tambah("gambar.png", &gambar.data);
+    let tar_hasil: bytes::Hasil = tar.buat();
+    let targz: bytes::Hasil =
+        arsip::gzip_encode(&tar_hasil.data, "media.tar");
+    println("tar.panjang="
+        + to_string(tar_hasil.data.panjang()));
+    println("targz.panjang="
+        + to_string(targz.data.panjang()));
+    println("targz.tulis=" + bool_teks(
+        targz.data.tulis_ke_berkas("media.tar.gz")));
+    let tar_balik: bytes::Hasil =
+        arsip::gzip_decode(&targz.data);
+    let tar_baca: arsip::HasilTar =
+        arsip::tar_baca(&tar_balik.data);
+    println("tar.jumlah=" + to_string(tar_baca.jumlah()));
+    println("tar.nama1=" + tar_baca.nama[1].clone());
+    println("tar.png_sama=" + bool_teks(
+        tar_baca.data_ke(1).sama(&gambar.data)));
+}

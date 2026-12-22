@@ -1,0 +1,438 @@
+// stdlib/jwt.dzeck — JSON Web Token HS256 (RFC 7519 +
+// RFC 7515) murni DZECK di atas stdlib/auth (HMAC-SHA256),
+// stdlib/base64 (base64url tanpa padding), stdlib/json.
+//
+//     use stdlib::jwt;
+//     // Kunci minimal 32 byte dari env/berkas rahasia,
+//     // jangan ditulis di kode sumber:
+//     let hasil: jwt::Hasil =
+//         jwt::buat_dengan_exp(kunci, "ani", 3600);
+//     // hasil.token dikirim ke klien (Authorization: Bearer)
+//     let periksa: jwt::Hasil =
+//         jwt::verifikasi(kunci, token_dari_klien);
+//     if periksa.galat == "" {
+//         let subjek: String =
+//             jwt::klaim_teks(&periksa, "sub");
+//     }
+//
+// Ketat dengan sengaja (galat berbahasa Indonesia):
+// - Hanya alg "HS256" persis; "none", HS384/512, RS256,
+//   dan variasi huruf ditolak. typ bila ada wajib "JWT".
+// - Payload wajib objek JSON dengan exp (detik Unix)
+//   bilangan bulat; token kedaluwarsa ditolak, nbf di
+//   masa depan ditolak, iat di masa depan ditolak
+//   (toleransi jam bisa diatur di verifikasi_pada()).
+// - Kunci wajib minimal 32 byte (RFC 7518: kunci HS256
+//   sekurang-kurangnya sepanjang keluaran hash).
+// - Tanda tangan wajib tepat 32 byte dan dibandingkan
+//   waktu-konstan; kunci JSON ganda di header/payload
+//   ditolak (menghindari beda tafsir antar-parser).
+// - Segmen wajib base64url; padding "=" yang benar
+//   diterima demi interoperabilitas, whitespace tidak.
+//
+// Batas jujur: hanya HS256 (simetris) — siapa pun yang
+// memegang kunci bisa membuat token, jadi kunci adalah
+// rahasia server, bukan untuk klien publik. Tidak ada
+// JWK/JWKS, kid, enkripsi (JWE), atau pencabutan token:
+// token sah sampai exp, jadi buat exp pendek dan
+// sediakan jalur refresh/session bila perlu cabut.
+// String DZECK berakhir NUL: kunci teks terpotong di NUL
+// pertama (pakai bentuk *_byte untuk kunci biner).
+
+use stdlib::auth;
+use stdlib::base64;
+use stdlib::bytes;
+use stdlib::json;
+
+/// Hasil buat/verifikasi JWT. galat "" berarti sah:
+/// buat* mengisi token, verifikasi* mengisi payload
+/// (JSON apa adanya dari token). Bila galat terisi,
+/// token/payload kosong dan pesan galatnya berbahasa
+/// Indonesia siap dicatat/ditampilkan generik.
+pub struct Hasil {
+    pub token: String,
+    pub payload: String,
+    pub galat: String
+}
+
+fn gagal(pesan: String) -> Hasil {
+    return Hasil { token: "", payload: "", galat: pesan };
+}
+
+fn jumlah_byte(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn byte_teks(s: &String) -> Vec<i64> {
+    let b: bytes::Bytes = bytes::dari_string(s);
+    return b.ke_daftar();
+}
+
+fn galat_kunci(kunci: &Vec<i64>) -> String {
+    if jumlah_byte(kunci) < 32 {
+        return "kunci JWT minimal 32 byte";
+    }
+    return "";
+}
+
+// Kunci JSON ganda? (parser mengambil yang terakhir;
+// token yang ambigu ditolak saja.)
+fn ada_kunci_ganda(objek: &json::Json) -> bool {
+    let daftar: Vec<String> = json::kunci(objek);
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        let mut j: usize = i + 1;
+        while j < daftar.len() {
+            if daftar[i] == daftar[j] {
+                return true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Nilai klaim tanggal numerik (exp/nbf/iat): bilangan
+// bulat JSON tanpa pecahan/eksponen. Mengembalikan
+// [ada(0/1), nilai, sah(0/1)].
+fn klaim_tanggal(objek: &json::Json, nama: String) -> Vec<i64> {
+    let nilai: json::Json = json::field(objek, nama);
+    if json::jenis(&nilai) == "null" {
+        return [0, 0, 1];
+    }
+    if json::jenis(&nilai) != "angka" {
+        return [1, 0, 0];
+    }
+    let teks: String = json::sebagai_teks(nilai);
+    let cs: Vec<char> = chars(teks.clone());
+    let mut i: usize = 0;
+    if cs.len() > 0 && cs[0] == '-' {
+        i = 1;
+    }
+    if i >= cs.len() {
+        return [1, 0, 0];
+    }
+    while i < cs.len() {
+        if cs[i] < '0' || cs[i] > '9' {
+            return [1, 0, 0];
+        }
+        i = i + 1;
+    }
+    // parse_i64 gagal (luapan) -> tidak sah; 0 yang sah
+    // tetap terbaca sebagai 0.
+    let terurai: Option<i64> = parse_i64(teks);
+    if terurai.is_none() {
+        return [1, 0, 0];
+    }
+    return [1, terurai.unwrap_or(0), 1];
+}
+
+// Periksa payload objek + exp/nbf/iat terhadap waktu.
+// sekarang < 0 berarti hanya periksa bentuk (buat()).
+fn galat_payload(payload: &String, sekarang: i64,
+        toleransi: i64) -> String {
+    if !json::valid(payload) {
+        return "payload JWT bukan JSON yang sah";
+    }
+    let objek: json::Json = json::parse(payload);
+    if json::jenis(&objek) != "objek" {
+        return "payload JWT wajib objek JSON";
+    }
+    if ada_kunci_ganda(&objek) {
+        return "payload JWT memuat kunci JSON ganda";
+    }
+    let exp: Vec<i64> = klaim_tanggal(&objek, "exp");
+    if exp[0] == 0 {
+        return "payload JWT wajib memuat exp";
+    }
+    if exp[2] == 0 {
+        return "klaim exp JWT wajib bilangan bulat detik Unix";
+    }
+    let nbf: Vec<i64> = klaim_tanggal(&objek, "nbf");
+    if nbf[2] == 0 {
+        return "klaim nbf JWT wajib bilangan bulat detik Unix";
+    }
+    let iat: Vec<i64> = klaim_tanggal(&objek, "iat");
+    if iat[2] == 0 {
+        return "klaim iat JWT wajib bilangan bulat detik Unix";
+    }
+    if sekarang >= 0 {
+        if sekarang > exp[1] + toleransi {
+            return "token JWT sudah kedaluwarsa";
+        }
+        if nbf[0] == 1 && sekarang + toleransi < nbf[1] {
+            return "token JWT belum berlaku (nbf)";
+        }
+        if iat[0] == 1 && iat[1] > sekarang + toleransi {
+            return "token JWT diterbitkan di masa depan (iat)";
+        }
+    }
+    return "";
+}
+
+fn segmen_dari_teks(s: &String) -> String {
+    let b: bytes::Bytes = bytes::dari_string(s);
+    return base64::encode_url(&b);
+}
+
+fn segmen_dari_byte(byte: Vec<i64>) -> String {
+    let b: bytes::Bytes = bytes::dari_daftar(&byte);
+    return base64::encode_url(&b);
+}
+
+/// Buat JWT HS256 dari payload JSON (wajib objek dengan
+/// exp bilangan bulat) dan kunci biner minimal 32 byte.
+/// Header selalu {"alg":"HS256","typ":"JWT"}.
+pub fn buat_byte(kunci: Vec<i64>, payload: String) -> Hasil {
+    let galat: String = galat_kunci(&kunci);
+    if galat.clone() != "" {
+        return gagal(galat);
+    }
+    let galat_isi: String = galat_payload(&payload, 0 - 1, 0);
+    if galat_isi.clone() != "" {
+        return gagal(galat_isi);
+    }
+    let kepala: String = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+    let masukan: String = segmen_dari_teks(&kepala) + "."
+        + segmen_dari_teks(&payload);
+    let tanda: Vec<i64> =
+        auth::hmac_sha256_byte(kunci, byte_teks(&masukan));
+    return Hasil {
+        token: masukan + "." + segmen_dari_byte(tanda),
+        payload: payload,
+        galat: ""
+    };
+}
+
+/// Seperti buat_byte(), kunci teks (byte UTF-8-nya,
+/// minimal 32 byte).
+pub fn buat(kunci: String, payload: String) -> Hasil {
+    return buat_byte(byte_teks(&kunci), payload);
+}
+
+/// Buat JWT berisi sub + iat sekarang + exp sekarang +
+/// ttl_detik. ttl wajib positif; subjek wajib terisi.
+pub fn buat_dengan_exp(kunci: String, subjek: String,
+        ttl_detik: i64) -> Hasil {
+    if trim(subjek.clone()) == "" {
+        return gagal("subjek JWT wajib diisi");
+    }
+    if ttl_detik <= 0 {
+        return gagal("ttl JWT wajib positif (detik)");
+    }
+    let sekarang: i64 = time_ms() / 1000;
+    let mut objek: json::Json = json::objek_kosong();
+    objek = json::tambah_field(objek, "sub",
+        json::dari_teks(subjek));
+    objek = json::tambah_field(objek, "iat",
+        json::dari_bulat(sekarang));
+    objek = json::tambah_field(objek, "exp",
+        json::dari_bulat(sekarang + ttl_detik));
+    return buat(kunci, json::stringify(objek));
+}
+
+// Dekode satu segmen base64url ketat: tanpa whitespace,
+// tanpa karakter di luar abjad URL. Hasil bytes::Hasil
+// dengan galat Indonesia dari stdlib/base64.
+fn dekode_segmen(segmen: &String, nama: String) -> bytes::Hasil {
+    let cs: Vec<char> = chars(segmen.clone());
+    if cs.len() == 0 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "segmen " + nama + " JWT kosong"
+        };
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            return bytes::Hasil {
+                data: bytes::baru(),
+                galat: "segmen " + nama
+                    + " JWT mengandung spasi"
+            };
+        }
+        i = i + 1;
+    }
+    let hasil: bytes::Hasil = base64::decode_url(segmen);
+    if hasil.galat != "" {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "segmen " + nama + " JWT bukan "
+                + "base64url yang sah: " + hasil.galat.clone()
+        };
+    }
+    return hasil;
+}
+
+fn teks_dari_hasil(hasil: &bytes::Hasil, nama: String) -> Hasil {
+    let teks: Option<String> = hasil.data.ke_string_utuh();
+    if teks.is_none() {
+        return gagal("segmen " + nama
+            + " JWT memuat byte 0x00");
+    }
+    return Hasil {
+        token: "",
+        payload: teks.unwrap_or(""),
+        galat: ""
+    };
+}
+
+// Perbandingan byte waktu-konstan.
+fn sama_konstan_byte(a: &Vec<i64>, b: &Vec<i64>) -> bool {
+    let mut beda: i64 = 0;
+    if a.len() != b.len() {
+        beda = 1;
+    }
+    let mut i: usize = 0;
+    while i < a.len() || i < b.len() {
+        let mut x: i64 = 0;
+        let mut y: i64 = 0;
+        if i < a.len() { x = a[i]; }
+        if i < b.len() { y = b[i]; }
+        beda = beda + (x - y) * (x - y);
+        i = i + 1;
+    }
+    return beda == 0;
+}
+
+/// Verifikasi JWT HS256 pada waktu tertentu (detik
+/// Unix) dengan toleransi selisih jam detik (>= 0;
+/// negatif diperlakukan 0). Deterministik untuk tes.
+/// Urutan periksa: bentuk, header/alg, tanda tangan,
+/// baru payload + exp/nbf/iat — payload token yang
+/// tanda tangannya salah tidak pernah dipercaya.
+pub fn verifikasi_pada_byte(kunci: Vec<i64>, token: String,
+        sekarang_detik: i64, toleransi_detik: i64) -> Hasil {
+    let galat: String = galat_kunci(&kunci);
+    if galat.clone() != "" {
+        return gagal(galat);
+    }
+    let bagian: Vec<String> = split(trim(token), ".");
+    if bagian.len() != 3 {
+        return gagal("token JWT wajib tiga segmen "
+            + "dipisah titik");
+    }
+    // Header + alg.
+    let kepala_byte: bytes::Hasil =
+        dekode_segmen(&bagian[0], "header");
+    if kepala_byte.galat != "" {
+        return gagal(kepala_byte.galat.clone());
+    }
+    let kepala_hasil: Hasil =
+        teks_dari_hasil(&kepala_byte, "header");
+    if kepala_hasil.galat != "" {
+        return kepala_hasil;
+    }
+    let kepala: String = kepala_hasil.payload.clone();
+    if !json::valid(&kepala) {
+        return gagal("header JWT bukan JSON yang sah");
+    }
+    let kepala_objek: json::Json = json::parse(&kepala);
+    if json::jenis(&kepala_objek) != "objek" {
+        return gagal("header JWT wajib objek JSON");
+    }
+    if ada_kunci_ganda(&kepala_objek) {
+        return gagal("header JWT memuat kunci JSON ganda");
+    }
+    let alg: json::Json = json::field(&kepala_objek, "alg");
+    if json::jenis(&alg) != "teks"
+            || json::sebagai_teks(alg) != "HS256" {
+        return gagal("alg JWT wajib HS256");
+    }
+    let typ: json::Json = json::field(&kepala_objek, "typ");
+    if json::jenis(&typ) != "null"
+            && (json::jenis(&typ) != "teks"
+                || json::sebagai_teks(typ) != "JWT") {
+        return gagal("typ JWT wajib JWT bila ada");
+    }
+    // Tanda tangan atas dua segmen pertama apa adanya.
+    let tanda_byte: bytes::Hasil =
+        dekode_segmen(&bagian[2], "tanda tangan");
+    if tanda_byte.galat != "" {
+        return gagal(tanda_byte.galat.clone());
+    }
+    let tanda: Vec<i64> = tanda_byte.data.ke_daftar();
+    if jumlah_byte(&tanda) != 32 {
+        return gagal("tanda tangan JWT wajib 32 byte");
+    }
+    let masukan: String = bagian[0].clone() + "."
+        + bagian[1].clone();
+    let diharapkan: Vec<i64> =
+        auth::hmac_sha256_byte(kunci, byte_teks(&masukan));
+    if !sama_konstan_byte(&tanda, &diharapkan) {
+        return gagal("tanda tangan JWT tidak sah");
+    }
+    // Payload baru dipercaya sesudah tanda tangan sah.
+    let payload_byte: bytes::Hasil =
+        dekode_segmen(&bagian[1], "payload");
+    if payload_byte.galat != "" {
+        return gagal(payload_byte.galat.clone());
+    }
+    let payload_hasil: Hasil =
+        teks_dari_hasil(&payload_byte, "payload");
+    if payload_hasil.galat != "" {
+        return payload_hasil;
+    }
+    let payload: String = payload_hasil.payload.clone();
+    let mut toleransi: i64 = toleransi_detik;
+    if toleransi < 0 {
+        toleransi = 0;
+    }
+    let galat_isi: String =
+        galat_payload(&payload, sekarang_detik, toleransi);
+    if galat_isi.clone() != "" {
+        return gagal(galat_isi);
+    }
+    return Hasil { token: "", payload: payload, galat: "" };
+}
+
+/// Seperti verifikasi_pada_byte(), kunci teks.
+pub fn verifikasi_pada(kunci: String, token: String,
+        sekarang_detik: i64, toleransi_detik: i64) -> Hasil {
+    return verifikasi_pada_byte(byte_teks(&kunci), token,
+        sekarang_detik, toleransi_detik);
+}
+
+/// Verifikasi JWT HS256 terhadap waktu sekarang,
+/// toleransi jam 60 detik.
+pub fn verifikasi(kunci: String, token: String) -> Hasil {
+    return verifikasi_pada(kunci, token, time_ms() / 1000, 60);
+}
+
+/// Klaim teks dari Hasil verifikasi yang sah; "" bila
+/// hasil bergalat, klaim tidak ada, atau bukan teks.
+pub fn klaim_teks(hasil: &Hasil, nama: String) -> String {
+    if hasil.galat != "" {
+        return "";
+    }
+    let objek: json::Json = json::parse(&hasil.payload);
+    let nilai: json::Json = json::field(&objek, nama);
+    if json::jenis(&nilai) != "teks" {
+        return "";
+    }
+    return json::sebagai_teks(nilai);
+}
+
+/// Klaim bilangan bulat dari Hasil verifikasi yang sah;
+/// bawaan bila hasil bergalat, klaim tidak ada, atau
+/// bukan bilangan bulat.
+pub fn klaim_bulat(hasil: &Hasil, nama: String,
+        bawaan: i64) -> i64 {
+    if hasil.galat != "" {
+        return bawaan;
+    }
+    let objek: json::Json = json::parse(&hasil.payload);
+    let tanggal: Vec<i64> = klaim_tanggal(&objek, nama);
+    if tanggal[0] == 0 || tanggal[2] == 0 {
+        return bawaan;
+    }
+    return tanggal[1];
+}

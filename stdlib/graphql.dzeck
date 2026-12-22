@@ -1,0 +1,1876 @@
+// stdlib/graphql.dzeck — server GraphQL subset murni DZECK
+// di atas stdlib::json: query/mutation dengan resolver peta
+// (nama bidang akar -> fungsi resolver), tanpa SDL/skema.
+//
+//     use stdlib::graphql;
+//     use stdlib::json;
+//
+//     fn sapa(argumen: json::Json) -> json::Json {
+//         let nama: String =
+//             graphql::arg_teks(&argumen, "nama", "dunia");
+//         return json::dari_teks("halo " + nama);
+//     }
+//     fn pengguna(argumen: json::Json) -> json::Json {
+//         let mut u: json::Json = json::objek_kosong();
+//         u = json::tambah_field(u, "id", json::dari_bulat(1));
+//         u = json::tambah_field(u, "nama",
+//             json::dari_teks("Ani"));
+//         return u;
+//     }
+//     fn main() {
+//         let mut skema: graphql::Skema = graphql::baru();
+//         skema.daftar_query("sapa", sapa);
+//         skema.daftar_query("pengguna", pengguna);
+//         println(skema.eksekusi_sederhana(
+//             "{ sapa(nama: \"DZECK\") pengguna { id nama } }"));
+//         // {"data":{"sapa":"halo DZECK",
+//         //  "pengguna":{"id":1,"nama":"Ani"}}}
+//     }
+//
+// Cara kerja: bidang akar (Query/Mutation) dipanggil lewat
+// resolver terdaftar dengan argumennya sebagai satu objek
+// json::Json. Bidang bersarang dibaca dari objek json::Json
+// yang dikembalikan resolver (atau elemen array-nya), jadi
+// resolver cukup mengembalikan data utuh dan sub-pilihan
+// klien yang menyaring bidangnya, persis pola resolver
+// GraphQL umumnya.
+//
+// Didukung:
+// - Operasi query/mutation bernama/tanpa nama dan bentuk
+//   singkat "{ ... }"; memilih operasi lewat nama operasi
+//   bila dokumen berisi lebih dari satu.
+// - Variabel $nama dengan definisi ($id: ID! = 1), nilai
+//   dari objek variabel JSON; variabel wajib yang hilang
+//   adalah galat permintaan.
+// - Argumen bulat/angka/teks (termasuk block string
+//   """...""")/bool/null/enum (dibaca sebagai teks)/
+//   daftar/objek masukan, dan variabel di dalamnya.
+// - Alias (namaLain: bidang), bidang bersarang, array
+//   objek, penggabungan bidang beralias sama (termasuk
+//   lewat fragmen), __typename ("Query"/"Mutation" di
+//   akar, "Objek" di bawahnya).
+// - Fragmen bernama (...Nama), fragmen sebaris
+//   (... on Tipe { ... }; kondisi tipe diabaikan karena
+//   tidak ada skema tipe, jadi isinya selalu diterapkan),
+//   direktif @skip(if:)/@include(if:) pada bidang dan
+//   sebaran fragmen.
+// - Galat mengikuti bentuk GraphQL-over-HTTP: galat
+//   sintaks/permintaan -> {"errors":[{message,locations}]}
+//   status 400; galat bidang (bidang tidak dikenal, kunci
+//   objek tidak ada, sub-pilihan pada skalar, variabel
+//   argumen hilang) -> bidang itu null, bidang lain tetap
+//   jalan, {"data":...,"errors":[{message,path}]} status
+//   200. Semua pesan galat berbahasa Indonesia; kunci
+//   JSON-nya (data/errors/message/path/locations) baku
+//   GraphQL.
+//
+// Batas jujur subset ini:
+// - Tanpa SDL: definisi type/schema/scalar/enum/input/
+//   interface/union/extend/directive ditolak galat jelas,
+//   tidak ada validasi tipe argumen/variabel terhadap
+//   skema (tipe pada definisi variabel hanya dibaca untuk
+//   tanda wajib "!"), tidak ada introspeksi __schema/
+//   __type selain __typename.
+// - Subscription tidak didukung (galat jelas).
+// - Resolver adalah fn biasa fn(json::Json) -> json::Json
+//   (bukan closure penangkap keadaan per permintaan;
+//   keadaan bersama lewat berkas/basis data/global
+//   proses), tidak menerima konteks/induk, dan panic di
+//   resolver tidak tertangkap.
+// - Bidang bersarang yang kuncinya tidak ada di objek
+//   hasil resolver adalah galat + null (bukan null diam),
+//   supaya salah ketik nama bidang ketahuan; objek
+//   ber sub-pilihan kosong atau skalar ber sub-pilihan
+//   juga galat.
+// - Kedalaman sub-pilihan/sebaran fragmen dibatasi 64;
+//   fragmen melingkar ditolak.
+
+use stdlib::json;
+
+extern "C" {
+    // Sama persis dengan stdlib::json untuk membangun
+    // String dari byte UTF-8 hasil escape \uXXXX.
+    fn strndup(s: *mut i64, n: i64) -> String;
+}
+
+// --- Skema resolver ----------------------------------------------------
+
+// Satu entri peta resolver. Dibungkus struct karena
+// Vec<fn(...)> langsung ditolak compiler saat push/set
+// (pola yang sama dengan kerangka::Rute).
+pub struct Resolver {
+    pub nama: String,
+    pub fungsi: fn(json::Json) -> json::Json
+}
+
+// Peta resolver akar: nama bidang Query dan Mutation ke
+// fungsi resolvernya. Urutan pendaftaran tidak penting;
+// mendaftarkan nama yang sama mengganti resolver lama.
+pub struct Skema {
+    pub query: Vec<Resolver>,
+    pub mutasi: Vec<Resolver>
+}
+
+// Hasil eksekusi: status HTTP yang disarankan (200/400)
+// dan badan JSON-nya.
+pub struct Hasil {
+    pub status: i64,
+    pub json: String
+}
+
+// Skema kosong tanpa resolver.
+pub fn baru() -> Skema {
+    return Skema { query: Vec::new(),
+        mutasi: Vec::new() };
+}
+
+impl Skema {
+    // Daftarkan resolver bidang Query akar.
+    pub fn daftar_query(&mut self, nama: String,
+            resolver: fn(json::Json) -> json::Json) {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.query.len() {
+            if self.query[i].nama == nama.clone() {
+                self.query.set(n, Resolver {
+                    nama: nama.clone(), fungsi: resolver });
+                return;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        self.query.push(Resolver { nama: nama,
+            fungsi: resolver });
+    }
+
+    // Daftarkan resolver bidang Mutation akar.
+    pub fn daftar_mutasi(&mut self, nama: String,
+            resolver: fn(json::Json) -> json::Json) {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.mutasi.len() {
+            if self.mutasi[i].nama == nama.clone() {
+                self.mutasi.set(n, Resolver {
+                    nama: nama.clone(), fungsi: resolver });
+                return;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        self.mutasi.push(Resolver { nama: nama,
+            fungsi: resolver });
+    }
+
+    // Eksekusi dokumen GraphQL; variabel adalah objek
+    // json::Json (atau json::kosong() bila tidak ada) dan
+    // nama_operasi "" berarti operasi satu-satunya/tanpa
+    // nama. Mengembalikan Hasil { status, json }.
+    pub fn eksekusi(&self, query: String,
+            variabel: json::Json,
+            nama_operasi: String) -> Hasil {
+        return eksekusi_dokumen(&self, query, variabel,
+            nama_operasi);
+    }
+
+    // Bentuk ringkas: hanya teks JSON hasilnya, tanpa
+    // variabel dan tanpa nama operasi.
+    pub fn eksekusi_sederhana(&self, query: String) -> String {
+        let hasil: Hasil = self.eksekusi(query,
+            json::kosong(), "");
+        return hasil.json.clone();
+    }
+
+    // Tangani badan permintaan GraphQL-over-HTTP
+    // {"query": "...", "variables": {...},
+    //  "operationName": "..."} -> Hasil { status, json }.
+    // Badan bukan JSON / query hilang / variables bukan
+    // objek adalah galat 400 berbahasa Indonesia.
+    pub fn tangani_body(&self, body: String) -> Hasil {
+        let teks: String = body.clone();
+        if !json::valid(&teks) {
+            return Hasil { status: 400, json: galat_permintaan(
+                "badan permintaan bukan JSON yang sah", 0, 0) };
+        }
+        let akar: json::Json = json::parse(&teks);
+        if json::jenis(&akar) != "objek" {
+            return Hasil { status: 400, json: galat_permintaan(
+                "badan permintaan harus objek JSON berisi "
+                + "'query'", 0, 0) };
+        }
+        let q: json::Json = json::field(&akar, "query");
+        if json::jenis(&q) != "teks" {
+            return Hasil { status: 400, json: galat_permintaan(
+                "field 'query' wajib berupa teks dokumen "
+                + "GraphQL", 0, 0) };
+        }
+        let mut variabel: json::Json = json::field(&akar,
+            "variables");
+        if json::jenis(&variabel) == "null" {
+            variabel = json::kosong();
+        } else if json::jenis(&variabel) != "objek" {
+            return Hasil { status: 400, json: galat_permintaan(
+                "field 'variables' harus objek JSON", 0, 0) };
+        }
+        let nama_op: json::Json =
+            json::field(&akar, "operationName");
+        let mut nama: String = "";
+        if json::jenis(&nama_op) == "teks" {
+            nama = json::sebagai_teks(nama_op);
+        } else if json::jenis(&nama_op) != "null" {
+            return Hasil { status: 400, json: galat_permintaan(
+                "field 'operationName' harus teks", 0, 0) };
+        }
+        return self.eksekusi(json::sebagai_teks(q), variabel,
+            nama);
+    }
+
+    // Seperti tangani_body tetapi mengembalikan respons
+    // HTTP lengkap siap kirim dari handler kerangka/server
+    // (Content-Type application/json).
+    pub fn respons_http(&self, body: String) -> String {
+        let hasil: Hasil = self.tangani_body(body);
+        let mut alasan: String = "OK";
+        if hasil.status == 400 {
+            alasan = "Bad Request";
+        }
+        return "HTTP/1.1 " + to_string(hasil.status) + " "
+            + alasan
+            + "\r\nContent-Type: application/json; "
+            + "charset=utf-8\r\nContent-Length: "
+            + to_string(hasil.json.len())
+            + "\r\nConnection: close\r\n\r\n" + hasil.json.clone();
+    }
+}
+
+// --- Pembantu argumen resolver -----------------------------------------
+// argumen adalah objek argumen bidang; nilai bawaan dipakai
+// bila argumen tidak diberikan atau jenisnya tidak cocok.
+
+pub fn ada_arg(argumen: &json::Json, nama: String) -> bool {
+    let kunci: Vec<String> = json::kunci(argumen);
+    let mut i: usize = 0;
+    while i < kunci.len() {
+        if kunci[i] == nama.clone() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn arg_teks(argumen: &json::Json, nama: String,
+        bawaan: String) -> String {
+    let v: json::Json = json::field(argumen, nama);
+    if json::jenis(&v) == "teks" {
+        return json::sebagai_teks(v);
+    }
+    return bawaan;
+}
+
+pub fn arg_bulat(argumen: &json::Json, nama: String,
+        bawaan: i64) -> i64 {
+    let v: json::Json = json::field(argumen, nama);
+    if json::jenis(&v) == "angka" {
+        return json::sebagai_bulat(v);
+    }
+    return bawaan;
+}
+
+pub fn arg_angka(argumen: &json::Json, nama: String,
+        bawaan: f64) -> f64 {
+    let v: json::Json = json::field(argumen, nama);
+    if json::jenis(&v) == "angka" {
+        return json::sebagai_angka(v);
+    }
+    return bawaan;
+}
+
+pub fn arg_bool(argumen: &json::Json, nama: String,
+        bawaan: bool) -> bool {
+    let v: json::Json = json::field(argumen, nama);
+    if json::jenis(&v) == "bool" {
+        return json::sebagai_bool(v);
+    }
+    return bawaan;
+}
+
+// Periksa sintaks dokumen saja: "" bila sah, pesan galat
+// Indonesia berbaris/kolom bila tidak.
+pub fn urai(query: String) -> String {
+    let dok: Dokumen = urai_dokumen(query);
+    if dok.galat.clone() == "" {
+        return "";
+    }
+    return "baris " + to_string(dok.baris) + " kolom "
+        + to_string(dok.kolom) + ": " + dok.galat.clone();
+}
+
+// --- AST -----------------------------------------------------------------
+
+struct Token {
+    jenis: String,
+    teks: String,
+    baris: i64,
+    kolom: i64
+}
+
+struct Nilai {
+    // bulat|angka|teks|bool|null|enum|variabel|daftar|objek
+    jenis: String,
+    teks: String,
+    kunci: Vec<String>,
+    item: Vec<Nilai>
+}
+
+struct Bidang {
+    // bidang|sebar|inline
+    jenis: String,
+    alias: String,
+    nama: String,
+    arg_nama: Vec<String>,
+    arg_nilai: Vec<Nilai>,
+    dir_nama: Vec<String>,
+    dir_if: Vec<Nilai>,
+    anak: Vec<Bidang>
+}
+
+struct Operasi {
+    jenis: String,
+    nama: String,
+    var_nama: Vec<String>,
+    var_bawaan: Vec<Nilai>,
+    var_ada_bawaan: Vec<bool>,
+    var_wajib: Vec<bool>,
+    bidang: Vec<Bidang>
+}
+
+struct Fragmen {
+    nama: String,
+    bidang: Vec<Bidang>
+}
+
+struct Dokumen {
+    operasi: Vec<Operasi>,
+    fragmen: Vec<Fragmen>,
+    galat: String,
+    baris: i64,
+    kolom: i64
+}
+
+struct Pengurai {
+    token: Vec<Token>,
+    pos: usize,
+    galat: String,
+    baris: i64,
+    kolom: i64
+}
+
+fn nilai_kosong() -> Nilai {
+    return Nilai { jenis: "null", teks: "",
+        kunci: Vec::new(), item: Vec::new() };
+}
+
+fn bidang_kosong() -> Bidang {
+    return Bidang { jenis: "bidang", alias: "", nama: "",
+        arg_nama: Vec::new(), arg_nilai: Vec::new(),
+        dir_nama: Vec::new(), dir_if: Vec::new(),
+        anak: Vec::new() };
+}
+
+// --- Leksikal --------------------------------------------------------------
+
+fn karakter_dari_kode(kode: i64) -> String {
+    let mut b0: i64 = 63;
+    let mut b1: i64 = 0;
+    let mut b2: i64 = 0;
+    let mut b3: i64 = 0;
+    let mut n: i64 = 1;
+    if kode >= 0 && kode < 128 {
+        b0 = kode;
+        n = 1;
+    } else if kode >= 128 && kode < 2048 {
+        b0 = 192 + kode / 64;
+        b1 = 128 + kode % 64;
+        n = 2;
+    } else if kode >= 2048 && kode < 65536 {
+        b0 = 224 + kode / 4096;
+        b1 = 128 + (kode / 64) % 64;
+        b2 = 128 + kode % 64;
+        n = 3;
+    } else if kode >= 65536 && kode < 1114112 {
+        b0 = 240 + kode / 262144;
+        b1 = 128 + (kode / 4096) % 64;
+        b2 = 128 + (kode / 64) % 64;
+        b3 = 128 + kode % 64;
+        n = 4;
+    }
+    let mut buf: Vec<i64> =
+        [b0 + b1 * 256 + b2 * 65536 + b3 * 16777216];
+    return strndup(&mut buf[0], n);
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+struct HasilLeksikal {
+    token: Vec<Token>,
+    galat: String,
+    baris: i64,
+    kolom: i64
+}
+
+fn galat_leksikal(pesan: String, baris: i64,
+        kolom: i64) -> HasilLeksikal {
+    return HasilLeksikal { token: Vec::new(), galat: pesan,
+        baris: baris, kolom: kolom };
+}
+
+// Block string GraphQL: buang indentasi bersama terkecil
+// dan baris kosong di awal/akhir.
+fn rapikan_block_string(mentah: String) -> String {
+    let baris: Vec<String> = split(mentah, "\n");
+    let mut indent_min: i64 = 0 - 1;
+    let mut i: usize = 1;
+    while i < baris.len() {
+        let cs: Vec<char> = chars(baris[i].clone());
+        let mut indent: i64 = 0;
+        let mut j: usize = 0;
+        let mut kosong: bool = true;
+        while j < cs.len() {
+            if cs[j] == ' ' || cs[j] == '\t' {
+                if kosong { indent = indent + 1; }
+            } else {
+                kosong = false;
+            }
+            j = j + 1;
+        }
+        if !kosong
+                && (indent_min < 0 || indent < indent_min) {
+            indent_min = indent;
+        }
+        i = i + 1;
+    }
+    let mut hasil_baris: Vec<String> = Vec::new();
+    i = 0;
+    while i < baris.len() {
+        let mut satu: String = baris[i].clone();
+        if i > 0 && indent_min > 0 {
+            let cs: Vec<char> = chars(satu.clone());
+            let mut potong: i64 = 0;
+            let mut sisa: String = "";
+            let mut j: usize = 0;
+            while j < cs.len() {
+                if potong < indent_min
+                        && (cs[j] == ' ' || cs[j] == '\t') {
+                    potong = potong + 1;
+                } else {
+                    sisa.push_str(to_string(cs[j]));
+                }
+                j = j + 1;
+            }
+            satu = sisa;
+        }
+        hasil_baris.push(satu);
+        i = i + 1;
+    }
+    let mut awal: usize = 0;
+    let mut akhir: usize = hasil_baris.len();
+    while awal < akhir
+            && trim(hasil_baris[awal].clone()) == "" {
+        awal = awal + 1;
+    }
+    while akhir > awal
+            && trim(hasil_baris[akhir - 1].clone()) == "" {
+        akhir = akhir - 1;
+    }
+    let mut terpilih: Vec<String> = Vec::new();
+    let mut k: usize = awal;
+    while k < akhir {
+        terpilih.push(hasil_baris[k].clone());
+        k = k + 1;
+    }
+    return join(terpilih, "\n");
+}
+
+fn leksikal(query: String) -> HasilLeksikal {
+    let cs: Vec<char> = chars(query);
+    let mut token: Vec<Token> = Vec::new();
+    let mut i: usize = 0;
+    let mut baris: i64 = 1;
+    let mut kolom: i64 = 1;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '\n' {
+            baris = baris + 1;
+            kolom = 1;
+            i = i + 1;
+        } else if c == ' ' || c == '\t' || c == '\r'
+                || c == ',' {
+            // Koma tidak bermakna di GraphQL.
+            kolom = kolom + 1;
+            i = i + 1;
+        } else if c == '#' {
+            while i < cs.len() && cs[i] != '\n' {
+                i = i + 1;
+                kolom = kolom + 1;
+            }
+        } else if c == '.' && i + 2 < cs.len()
+                && cs[i + 1] == '.' && cs[i + 2] == '.' {
+            token.push(Token { jenis: "sebar", teks: "...",
+                baris: baris, kolom: kolom });
+            i = i + 3;
+            kolom = kolom + 3;
+        } else if c == '{' || c == '}' || c == '(' || c == ')'
+                || c == '[' || c == ']' || c == ':' || c == '='
+                || c == '@' || c == '$' || c == '!'
+                || c == '|' || c == '&' {
+            token.push(Token { jenis: "tanda",
+                teks: to_string(c), baris: baris,
+                kolom: kolom });
+            i = i + 1;
+            kolom = kolom + 1;
+        } else if c == '_' || (c >= 'A' && c <= 'Z')
+                || (c >= 'a' && c <= 'z') {
+            let awal_kolom: i64 = kolom;
+            let mut nama: String = "";
+            while i < cs.len()
+                    && (cs[i] == '_' || (cs[i] >= 'A'
+                        && cs[i] <= 'Z')
+                        || (cs[i] >= 'a' && cs[i] <= 'z')
+                        || (cs[i] >= '0' && cs[i] <= '9')) {
+                nama.push_str(to_string(cs[i]));
+                i = i + 1;
+                kolom = kolom + 1;
+            }
+            token.push(Token { jenis: "nama", teks: nama,
+                baris: baris, kolom: awal_kolom });
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            let awal_kolom: i64 = kolom;
+            let mut teks: String = "";
+            let mut pecahan: bool = false;
+            if c == '-' {
+                teks.push_str("-");
+                i = i + 1;
+                kolom = kolom + 1;
+                if i >= cs.len()
+                        || cs[i] < '0' || cs[i] > '9' {
+                    return galat_leksikal(
+                        "diharapkan digit sesudah '-' pada "
+                        + "angka", baris, awal_kolom);
+                }
+            }
+            if cs[i] == '0' {
+                teks.push_str("0");
+                i = i + 1;
+                kolom = kolom + 1;
+                if i < cs.len() && cs[i] >= '0'
+                        && cs[i] <= '9' {
+                    return galat_leksikal(
+                        "angka tidak boleh berawalan nol "
+                        + "berlebih", baris, awal_kolom);
+                }
+            } else {
+                while i < cs.len() && cs[i] >= '0'
+                        && cs[i] <= '9' {
+                    teks.push_str(to_string(cs[i]));
+                    i = i + 1;
+                    kolom = kolom + 1;
+                }
+            }
+            if i < cs.len() && cs[i] == '.'
+                    && i + 1 < cs.len() && cs[i + 1] >= '0'
+                    && cs[i + 1] <= '9' {
+                pecahan = true;
+                teks.push_str(".");
+                i = i + 1;
+                kolom = kolom + 1;
+                while i < cs.len() && cs[i] >= '0'
+                        && cs[i] <= '9' {
+                    teks.push_str(to_string(cs[i]));
+                    i = i + 1;
+                    kolom = kolom + 1;
+                }
+            }
+            if i < cs.len() && (cs[i] == 'e' || cs[i] == 'E') {
+                pecahan = true;
+                teks.push_str(to_string(cs[i]));
+                i = i + 1;
+                kolom = kolom + 1;
+                if i < cs.len()
+                        && (cs[i] == '+' || cs[i] == '-') {
+                    teks.push_str(to_string(cs[i]));
+                    i = i + 1;
+                    kolom = kolom + 1;
+                }
+                if i >= cs.len() || cs[i] < '0'
+                        || cs[i] > '9' {
+                    return galat_leksikal(
+                        "diharapkan digit pada eksponen "
+                        + "angka", baris, awal_kolom);
+                }
+                while i < cs.len() && cs[i] >= '0'
+                        && cs[i] <= '9' {
+                    teks.push_str(to_string(cs[i]));
+                    i = i + 1;
+                    kolom = kolom + 1;
+                }
+            }
+            if i < cs.len()
+                    && (cs[i] == '_' || (cs[i] >= 'A'
+                        && cs[i] <= 'Z')
+                        || (cs[i] >= 'a' && cs[i] <= 'z')
+                        || cs[i] == '.') {
+                return galat_leksikal(
+                    "angka diikuti karakter tidak sah '"
+                    + to_string(cs[i]) + "'", baris, kolom);
+            }
+            let mut jenis: String = "bulat";
+            if pecahan { jenis = "angka"; }
+            token.push(Token { jenis: jenis, teks: teks,
+                baris: baris, kolom: awal_kolom });
+        } else if c == '"' {
+            let awal_baris: i64 = baris;
+            let awal_kolom: i64 = kolom;
+            if i + 2 < cs.len() && cs[i + 1] == '"'
+                    && cs[i + 2] == '"' {
+                // Block string """..."""
+                i = i + 3;
+                kolom = kolom + 3;
+                let mut mentah: String = "";
+                let mut tertutup: bool = false;
+                while i < cs.len() {
+                    if cs[i] == '\\' && i + 3 < cs.len()
+                            && cs[i + 1] == '"'
+                            && cs[i + 2] == '"'
+                            && cs[i + 3] == '"' {
+                        mentah.push_str("\"\"\"");
+                        i = i + 4;
+                        kolom = kolom + 4;
+                    } else if cs[i] == '"' && i + 2 < cs.len()
+                            && cs[i + 1] == '"'
+                            && cs[i + 2] == '"' {
+                        i = i + 3;
+                        kolom = kolom + 3;
+                        tertutup = true;
+                        break;
+                    } else {
+                        mentah.push_str(to_string(cs[i]));
+                        if cs[i] == '\n' {
+                            baris = baris + 1;
+                            kolom = 1;
+                        } else {
+                            kolom = kolom + 1;
+                        }
+                        i = i + 1;
+                    }
+                }
+                if !tertutup {
+                    return galat_leksikal(
+                        "block string tidak ditutup",
+                        awal_baris, awal_kolom);
+                }
+                token.push(Token { jenis: "teks",
+                    teks: rapikan_block_string(mentah),
+                    baris: awal_baris, kolom: awal_kolom });
+            } else {
+                i = i + 1;
+                kolom = kolom + 1;
+                let mut teks: String = "";
+                let mut tertutup: bool = false;
+                while i < cs.len() {
+                    let d: char = cs[i];
+                    if d == '"' {
+                        i = i + 1;
+                        kolom = kolom + 1;
+                        tertutup = true;
+                        break;
+                    }
+                    if d == '\n' || d == '\r' {
+                        return galat_leksikal(
+                            "string tidak ditutup sebelum "
+                            + "akhir baris", awal_baris,
+                            awal_kolom);
+                    }
+                    if d == '\\' {
+                        if i + 1 >= cs.len() {
+                            return galat_leksikal(
+                                "escape string tidak lengkap",
+                                baris, kolom);
+                        }
+                        let e: char = cs[i + 1];
+                        i = i + 2;
+                        kolom = kolom + 2;
+                        if e == '"' {
+                            teks.push_str("\"");
+                        } else if e == '\\' {
+                            teks.push_str("\\");
+                        } else if e == '/' {
+                            teks.push_str("/");
+                        } else if e == 'b' {
+                            teks.push_str("\u{8}");
+                        } else if e == 'f' {
+                            teks.push_str("\u{c}");
+                        } else if e == 'n' {
+                            teks.push_str("\n");
+                        } else if e == 'r' {
+                            teks.push_str("\r");
+                        } else if e == 't' {
+                            teks.push_str("\t");
+                        } else if e == 'u' {
+                            let mut kode: i64 = 0;
+                            let mut q: i64 = 0;
+                            while q < 4 {
+                                if i >= cs.len()
+                                        || nilai_hex(cs[i]) < 0 {
+                                    return galat_leksikal(
+                                        "escape \\u harus "
+                                        + "diikuti 4 digit "
+                                        + "heksadesimal",
+                                        baris, kolom);
+                                }
+                                kode = kode * 16
+                                    + nilai_hex(cs[i]);
+                                i = i + 1;
+                                kolom = kolom + 1;
+                                q = q + 1;
+                            }
+                            // Pasangan surrogate.
+                            if kode >= 55296 && kode < 56320
+                                    && i + 5 < cs.len()
+                                    && cs[i] == '\\'
+                                    && cs[i + 1] == 'u' {
+                                let mut rendah: i64 = 0;
+                                let mut sah: bool = true;
+                                let mut r: i64 = 0;
+                                let mut idx: usize = i + 2;
+                                while r < 4 {
+                                    let h: i64 =
+                                        nilai_hex(cs[idx]);
+                                    if h < 0 { sah = false; }
+                                    rendah = rendah * 16 + h;
+                                    idx = idx + 1;
+                                    r = r + 1;
+                                }
+                                if sah && rendah >= 56320
+                                        && rendah < 57344 {
+                                    kode = 65536
+                                        + (kode - 55296) * 1024
+                                        + (rendah - 56320);
+                                    i = i + 6;
+                                    kolom = kolom + 6;
+                                }
+                            }
+                            teks.push_str(
+                                karakter_dari_kode(kode));
+                        } else {
+                            return galat_leksikal(
+                                "escape string tidak dikenal "
+                                + "'\\" + to_string(e) + "'",
+                                baris, kolom - 2);
+                        }
+                    } else if d < ' ' && d != '\t' {
+                        return galat_leksikal(
+                            "karakter kontrol mentah di "
+                            + "dalam string", baris, kolom);
+                    } else {
+                        teks.push_str(to_string(d));
+                        i = i + 1;
+                        kolom = kolom + 1;
+                    }
+                }
+                if !tertutup {
+                    return galat_leksikal(
+                        "string tidak ditutup", awal_baris,
+                        awal_kolom);
+                }
+                token.push(Token { jenis: "teks", teks: teks,
+                    baris: awal_baris, kolom: awal_kolom });
+            }
+        } else {
+            return galat_leksikal(
+                "karakter tidak dikenal '" + to_string(c)
+                + "' dalam dokumen GraphQL", baris, kolom);
+        }
+    }
+    token.push(Token { jenis: "akhir", teks: "",
+        baris: baris, kolom: kolom });
+    return HasilLeksikal { token: token, galat: "",
+        baris: 0, kolom: 0 };
+}
+
+// --- Pengurai --------------------------------------------------------------
+
+fn intip(p: &Pengurai) -> Token {
+    if p.pos < p.token.len() {
+        return p.token[p.pos].clone();
+    }
+    return Token { jenis: "akhir", teks: "", baris: 0,
+        kolom: 0 };
+}
+
+fn maju(p: &mut Pengurai) -> Token {
+    let t: Token = intip(p);
+    if p.pos < p.token.len() {
+        p.pos = p.pos + 1;
+    }
+    return t;
+}
+
+fn gagal(p: &mut Pengurai, pesan: String) {
+    if p.galat.clone() == "" {
+        let t: Token = intip(p);
+        p.galat = pesan;
+        p.baris = t.baris;
+        p.kolom = t.kolom;
+    }
+}
+
+fn adalah_tanda(p: &Pengurai, tanda: String) -> bool {
+    let t: Token = intip(p);
+    return t.jenis == "tanda" && t.teks == tanda;
+}
+
+fn makan_tanda(p: &mut Pengurai, tanda: String) -> bool {
+    if adalah_tanda(p, tanda) {
+        maju(p);
+        return true;
+    }
+    return false;
+}
+
+fn harap_tanda(p: &mut Pengurai, tanda: String) -> bool {
+    if makan_tanda(p, tanda.clone()) {
+        return true;
+    }
+    let t: Token = intip(p);
+    let mut ditemukan: String = t.teks.clone();
+    if t.jenis == "akhir" {
+        ditemukan = "akhir dokumen";
+    }
+    gagal(p, "diharapkan '" + tanda + "', ditemukan '"
+        + ditemukan + "'");
+    return false;
+}
+
+fn urai_nilai(p: &mut Pengurai, boleh_variabel: bool) -> Nilai {
+    let t: Token = intip(p);
+    if t.jenis == "bulat" || t.jenis == "angka"
+            || t.jenis == "teks" {
+        maju(p);
+        return Nilai { jenis: t.jenis.clone(),
+            teks: t.teks.clone(), kunci: Vec::new(),
+            item: Vec::new() };
+    }
+    if t.jenis == "nama" {
+        maju(p);
+        if t.teks == "true" || t.teks == "false" {
+            return Nilai { jenis: "bool",
+                teks: t.teks.clone(), kunci: Vec::new(),
+                item: Vec::new() };
+        }
+        if t.teks == "null" {
+            return nilai_kosong();
+        }
+        return Nilai { jenis: "enum", teks: t.teks.clone(),
+            kunci: Vec::new(), item: Vec::new() };
+    }
+    if adalah_tanda(p, "$") {
+        if !boleh_variabel {
+            gagal(p, "variabel tidak diperbolehkan sebagai "
+                + "nilai bawaan variabel");
+            return nilai_kosong();
+        }
+        maju(p);
+        let nama: Token = intip(p);
+        if nama.jenis != "nama" {
+            gagal(p, "diharapkan nama variabel sesudah '$'");
+            return nilai_kosong();
+        }
+        maju(p);
+        return Nilai { jenis: "variabel",
+            teks: nama.teks.clone(), kunci: Vec::new(),
+            item: Vec::new() };
+    }
+    if makan_tanda(p, "[") {
+        let mut item: Vec<Nilai> = Vec::new();
+        while !adalah_tanda(p, "]") {
+            if intip(p).jenis == "akhir" {
+                gagal(p, "daftar nilai tidak ditutup ']'");
+                break;
+            }
+            item.push(urai_nilai(p, boleh_variabel));
+            if p.galat.clone() != "" { break; }
+        }
+        harap_tanda(p, "]");
+        return Nilai { jenis: "daftar", teks: "",
+            kunci: Vec::new(), item: item };
+    }
+    if makan_tanda(p, "{") {
+        let mut kunci: Vec<String> = Vec::new();
+        let mut item: Vec<Nilai> = Vec::new();
+        while !adalah_tanda(p, "}") {
+            let k: Token = intip(p);
+            if k.jenis != "nama" {
+                gagal(p, "diharapkan nama field objek "
+                    + "masukan");
+                break;
+            }
+            maju(p);
+            let mut q: usize = 0;
+            while q < kunci.len() {
+                if kunci[q] == k.teks.clone() {
+                    gagal(p, "field objek masukan '"
+                        + k.teks.clone() + "' ganda");
+                }
+                q = q + 1;
+            }
+            harap_tanda(p, ":");
+            kunci.push(k.teks.clone());
+            item.push(urai_nilai(p, boleh_variabel));
+            if p.galat.clone() != "" { break; }
+        }
+        harap_tanda(p, "}");
+        return Nilai { jenis: "objek", teks: "",
+            kunci: kunci, item: item };
+    }
+    gagal(p, "diharapkan nilai (angka, teks, bool, null, "
+        + "enum, variabel, daftar, atau objek), ditemukan '"
+        + t.teks.clone() + "'");
+    return nilai_kosong();
+}
+
+struct Argumen {
+    nama: Vec<String>,
+    nilai: Vec<Nilai>
+}
+
+fn urai_argumen(p: &mut Pengurai) -> Argumen {
+    let mut hasil: Argumen = Argumen { nama: Vec::new(),
+        nilai: Vec::new() };
+    if !makan_tanda(p, "(") {
+        return hasil;
+    }
+    if adalah_tanda(p, ")") {
+        gagal(p, "daftar argumen tidak boleh kosong");
+    }
+    while !adalah_tanda(p, ")") {
+        let k: Token = intip(p);
+        if k.jenis != "nama" {
+            gagal(p, "diharapkan nama argumen");
+            break;
+        }
+        maju(p);
+        let mut q: usize = 0;
+        while q < hasil.nama.len() {
+            if hasil.nama[q] == k.teks.clone() {
+                gagal(p, "argumen '" + k.teks.clone()
+                    + "' ganda");
+            }
+            q = q + 1;
+        }
+        harap_tanda(p, ":");
+        hasil.nama.push(k.teks.clone());
+        hasil.nilai.push(urai_nilai(p, true));
+        if p.galat.clone() != "" { break; }
+    }
+    harap_tanda(p, ")");
+    return hasil;
+}
+
+// Direktif @skip/@include saja; yang lain galat jelas.
+// Hasil ditempelkan ke bidang lewat parameter keluar.
+fn urai_direktif(p: &mut Pengurai, b: &mut Bidang) {
+    while makan_tanda(p, "@") {
+        let nama: Token = intip(p);
+        if nama.jenis != "nama" {
+            gagal(p, "diharapkan nama direktif sesudah '@'");
+            return;
+        }
+        maju(p);
+        if nama.teks != "skip" && nama.teks != "include" {
+            gagal(p, "direktif '@" + nama.teks.clone()
+                + "' tidak didukung subset GraphQL ini "
+                + "(hanya @skip dan @include)");
+            return;
+        }
+        let arg: Argumen = urai_argumen(p);
+        let mut if_nilai: Nilai = nilai_kosong();
+        let mut ada_if: bool = false;
+        let mut i: usize = 0;
+        while i < arg.nama.len() {
+            if arg.nama[i] == "if" {
+                if_nilai = arg.nilai[i].clone();
+                ada_if = true;
+            } else {
+                gagal(p, "direktif '@" + nama.teks.clone()
+                    + "' hanya menerima argumen 'if', "
+                    + "bukan '" + arg.nama[i].clone() + "'");
+                return;
+            }
+            i = i + 1;
+        }
+        if !ada_if {
+            gagal(p, "direktif '@" + nama.teks.clone()
+                + "' wajib berargumen if: <bool>");
+            return;
+        }
+        b.dir_nama.push(nama.teks.clone());
+        b.dir_if.push(if_nilai);
+    }
+}
+
+fn urai_pilihan(p: &mut Pengurai) -> Vec<Bidang> {
+    let mut hasil: Vec<Bidang> = Vec::new();
+    if !harap_tanda(p, "{") {
+        return hasil;
+    }
+    if adalah_tanda(p, "}") {
+        gagal(p, "himpunan pilihan tidak boleh kosong");
+    }
+    while !adalah_tanda(p, "}") {
+        if intip(p).jenis == "akhir" {
+            gagal(p, "himpunan pilihan tidak ditutup '}'");
+            break;
+        }
+        hasil.push(urai_bidang(p));
+        if p.galat.clone() != "" { break; }
+    }
+    harap_tanda(p, "}");
+    return hasil;
+}
+
+fn urai_bidang(p: &mut Pengurai) -> Bidang {
+    let mut b: Bidang = bidang_kosong();
+    if intip(p).jenis == "sebar" {
+        maju(p);
+        let t: Token = intip(p);
+        if t.jenis == "nama" && t.teks == "on" {
+            maju(p);
+            let tipe: Token = intip(p);
+            if tipe.jenis != "nama" {
+                gagal(p, "diharapkan nama tipe sesudah "
+                    + "'... on'");
+                return b;
+            }
+            maju(p);
+            b.jenis = "inline";
+            b.nama = tipe.teks.clone();
+            urai_direktif(p, &mut b);
+            b.anak = urai_pilihan(p);
+            return b;
+        }
+        if t.jenis != "nama" {
+            gagal(p, "diharapkan nama fragmen atau 'on' "
+                + "sesudah '...'");
+            return b;
+        }
+        maju(p);
+        b.jenis = "sebar";
+        b.nama = t.teks.clone();
+        urai_direktif(p, &mut b);
+        return b;
+    }
+    let pertama: Token = intip(p);
+    if pertama.jenis != "nama" {
+        gagal(p, "diharapkan nama bidang, ditemukan '"
+            + pertama.teks.clone() + "'");
+        return b;
+    }
+    maju(p);
+    b.nama = pertama.teks.clone();
+    b.alias = pertama.teks.clone();
+    if makan_tanda(p, ":") {
+        let kedua: Token = intip(p);
+        if kedua.jenis != "nama" {
+            gagal(p, "diharapkan nama bidang sesudah alias "
+                + "'" + pertama.teks.clone() + ":'");
+            return b;
+        }
+        maju(p);
+        b.alias = pertama.teks.clone();
+        b.nama = kedua.teks.clone();
+    }
+    let arg: Argumen = urai_argumen(p);
+    b.arg_nama = arg.nama.clone();
+    b.arg_nilai = arg.nilai.clone();
+    urai_direktif(p, &mut b);
+    if adalah_tanda(p, "{") {
+        b.anak = urai_pilihan(p);
+    }
+    return b;
+}
+
+// Tipe definisi variabel: Nama | [Tipe], akhiran ! berarti
+// wajib di tingkat terluar. Nama tipe tidak divalidasi
+// (tanpa skema), hanya bentuknya.
+fn urai_tipe(p: &mut Pengurai) -> bool {
+    if makan_tanda(p, "[") {
+        urai_tipe(p);
+        harap_tanda(p, "]");
+    } else {
+        let t: Token = intip(p);
+        if t.jenis != "nama" {
+            gagal(p, "diharapkan nama tipe variabel");
+            return false;
+        }
+        maju(p);
+    }
+    return makan_tanda(p, "!");
+}
+
+fn urai_dokumen(query: String) -> Dokumen {
+    let leks: HasilLeksikal = leksikal(query);
+    if leks.galat.clone() != "" {
+        return Dokumen { operasi: Vec::new(),
+            fragmen: Vec::new(), galat: leks.galat.clone(),
+            baris: leks.baris, kolom: leks.kolom };
+    }
+    let mut p: Pengurai = Pengurai { token: leks.token.clone(),
+        pos: 0, galat: "", baris: 0, kolom: 0 };
+    let mut operasi: Vec<Operasi> = Vec::new();
+    let mut fragmen: Vec<Fragmen> = Vec::new();
+    while intip(&p).jenis != "akhir" {
+        if adalah_tanda(&p, "{") {
+            let bidang: Vec<Bidang> = urai_pilihan(&mut p);
+            operasi.push(Operasi { jenis: "query", nama: "",
+                var_nama: Vec::new(), var_bawaan: Vec::new(),
+                var_ada_bawaan: Vec::new(),
+                var_wajib: Vec::new(), bidang: bidang });
+        } else if intip(&p).jenis == "nama" {
+            let kata: Token = maju(&mut p);
+            if kata.teks == "query" || kata.teks == "mutation" {
+                let mut op: Operasi = Operasi {
+                    jenis: kata.teks.clone(), nama: "",
+                    var_nama: Vec::new(),
+                    var_bawaan: Vec::new(),
+                    var_ada_bawaan: Vec::new(),
+                    var_wajib: Vec::new(),
+                    bidang: Vec::new() };
+                if intip(&p).jenis == "nama" {
+                    op.nama = maju(&mut p).teks.clone();
+                }
+                if makan_tanda(&mut p, "(") {
+                    if adalah_tanda(&p, ")") {
+                        gagal(&mut p, "definisi variabel "
+                            + "tidak boleh kosong");
+                    }
+                    while !adalah_tanda(&p, ")") {
+                        harap_tanda(&mut p, "$");
+                        let vn: Token = intip(&p);
+                        if vn.jenis != "nama" {
+                            gagal(&mut p, "diharapkan nama "
+                                + "variabel");
+                            break;
+                        }
+                        maju(&mut p);
+                        let mut q: usize = 0;
+                        while q < op.var_nama.len() {
+                            if op.var_nama[q] == vn.teks.clone() {
+                                gagal(&mut p, "variabel '$"
+                                    + vn.teks.clone()
+                                    + "' didefinisikan ganda");
+                            }
+                            q = q + 1;
+                        }
+                        harap_tanda(&mut p, ":");
+                        let wajib: bool = urai_tipe(&mut p);
+                        let mut bawaan: Nilai = nilai_kosong();
+                        let mut ada_bawaan: bool = false;
+                        if makan_tanda(&mut p, "=") {
+                            bawaan = urai_nilai(&mut p, false);
+                            ada_bawaan = true;
+                            if wajib {
+                                gagal(&mut p, "variabel wajib "
+                                    + "'$" + vn.teks.clone()
+                                    + "' tidak boleh bernilai "
+                                    + "bawaan");
+                            }
+                        }
+                        if adalah_tanda(&p, "@") {
+                            gagal(&mut p, "direktif pada "
+                                + "definisi variabel tidak "
+                                + "didukung subset ini");
+                            break;
+                        }
+                        op.var_nama.push(vn.teks.clone());
+                        op.var_bawaan.push(bawaan);
+                        op.var_ada_bawaan.push(ada_bawaan);
+                        op.var_wajib.push(wajib);
+                        if p.galat.clone() != "" { break; }
+                    }
+                    harap_tanda(&mut p, ")");
+                }
+                if adalah_tanda(&p, "@") {
+                    gagal(&mut p, "direktif pada operasi "
+                        + "tidak didukung subset ini");
+                }
+                op.bidang = urai_pilihan(&mut p);
+                operasi.push(op);
+            } else if kata.teks == "fragment" {
+                let nama: Token = intip(&p);
+                if nama.jenis != "nama" || nama.teks == "on" {
+                    gagal(&mut p, "diharapkan nama fragmen");
+                    break;
+                }
+                maju(&mut p);
+                let on: Token = intip(&p);
+                if on.jenis != "nama" || on.teks != "on" {
+                    gagal(&mut p, "diharapkan 'on' sesudah "
+                        + "nama fragmen");
+                    break;
+                }
+                maju(&mut p);
+                let tipe: Token = intip(&p);
+                if tipe.jenis != "nama" {
+                    gagal(&mut p, "diharapkan nama tipe "
+                        + "fragmen sesudah 'on'");
+                    break;
+                }
+                maju(&mut p);
+                if adalah_tanda(&p, "@") {
+                    gagal(&mut p, "direktif pada definisi "
+                        + "fragmen tidak didukung subset ini");
+                }
+                let mut q: usize = 0;
+                while q < fragmen.len() {
+                    if fragmen[q].nama == nama.teks.clone() {
+                        gagal(&mut p, "fragmen '"
+                            + nama.teks.clone()
+                            + "' didefinisikan ganda");
+                    }
+                    q = q + 1;
+                }
+                let bidang: Vec<Bidang> = urai_pilihan(&mut p);
+                fragmen.push(Fragmen {
+                    nama: nama.teks.clone(), bidang: bidang });
+            } else if kata.teks == "subscription" {
+                p.galat = "subscription tidak didukung "
+                    + "subset GraphQL ini";
+                p.baris = kata.baris;
+                p.kolom = kata.kolom;
+                break;
+            } else {
+                p.galat = "definisi '" + kata.teks.clone()
+                    + "' tidak didukung subset GraphQL ini "
+                    + "(tanpa SDL: hanya query, mutation, "
+                    + "dan fragment)";
+                p.baris = kata.baris;
+                p.kolom = kata.kolom;
+                break;
+            }
+        } else {
+            let t: Token = intip(&p);
+            gagal(&mut p, "diharapkan operasi query/mutation "
+                + "atau fragmen, ditemukan '" + t.teks.clone()
+                + "'");
+            break;
+        }
+        if p.galat.clone() != "" { break; }
+    }
+    if p.galat.clone() == "" && operasi.len() == 0 {
+        p.galat = "dokumen GraphQL tidak berisi operasi";
+        p.baris = 1;
+        p.kolom = 1;
+    }
+    return Dokumen { operasi: operasi, fragmen: fragmen,
+        galat: p.galat.clone(), baris: p.baris,
+        kolom: p.kolom };
+}
+
+// --- Eksekusi --------------------------------------------------------------
+
+fn galat_permintaan(pesan: String, baris: i64,
+        kolom: i64) -> String {
+    let mut e: json::Json = json::objek_kosong();
+    e = json::tambah_field(e, "message",
+        json::dari_teks(pesan));
+    if baris > 0 {
+        let mut lok: json::Json = json::objek_kosong();
+        lok = json::tambah_field(lok, "line",
+            json::dari_bulat(baris));
+        lok = json::tambah_field(lok, "column",
+            json::dari_bulat(kolom));
+        let mut daftar: json::Json = json::array_kosong();
+        daftar = json::tambah_array(daftar, lok);
+        e = json::tambah_field(e, "locations", daftar);
+    }
+    let mut daftar_galat: json::Json = json::array_kosong();
+    daftar_galat = json::tambah_array(daftar_galat, e);
+    let mut akar: json::Json = json::objek_kosong();
+    akar = json::tambah_field(akar, "errors", daftar_galat);
+    return json::stringify(akar);
+}
+
+fn tambah_galat_bidang(daftar: &mut Vec<json::Json>,
+        pesan: String, jalur: Vec<json::Json>) {
+    let mut e: json::Json = json::objek_kosong();
+    e = json::tambah_field(e, "message",
+        json::dari_teks(pesan));
+    let mut path: json::Json = json::array_kosong();
+    let mut i: usize = 0;
+    while i < jalur.len() {
+        path = json::tambah_array(path, jalur[i].clone());
+        i = i + 1;
+    }
+    e = json::tambah_field(e, "path", path);
+    daftar.push(e);
+}
+
+struct HasilNilai {
+    nilai: json::Json,
+    galat: String
+}
+
+fn nilai_ke_json(n: &Nilai, variabel: &json::Json)
+        -> HasilNilai {
+    if n.jenis == "bulat" || n.jenis == "angka" {
+        return HasilNilai {
+            nilai: json::Json::Angka(n.teks.clone()),
+            galat: "" };
+    }
+    if n.jenis == "teks" || n.jenis == "enum" {
+        return HasilNilai {
+            nilai: json::dari_teks(n.teks.clone()),
+            galat: "" };
+    }
+    if n.jenis == "bool" {
+        return HasilNilai {
+            nilai: json::dari_bool(n.teks == "true"),
+            galat: "" };
+    }
+    if n.jenis == "null" {
+        return HasilNilai { nilai: json::kosong(),
+            galat: "" };
+    }
+    if n.jenis == "variabel" {
+        if !ada_arg(variabel, n.teks.clone()) {
+            return HasilNilai { nilai: json::kosong(),
+                galat: "variabel '$" + n.teks.clone()
+                    + "' tidak diberikan dan tidak "
+                    + "bernilai bawaan" };
+        }
+        return HasilNilai {
+            nilai: json::field(variabel, n.teks.clone()),
+            galat: "" };
+    }
+    if n.jenis == "daftar" {
+        let mut hasil: json::Json = json::array_kosong();
+        let mut i: usize = 0;
+        while i < n.item.len() {
+            let satu: HasilNilai =
+                nilai_ke_json(&n.item[i], variabel);
+            if satu.galat.clone() != "" {
+                return satu;
+            }
+            hasil = json::tambah_array(hasil, satu.nilai.clone());
+            i = i + 1;
+        }
+        return HasilNilai { nilai: hasil, galat: "" };
+    }
+    // objek masukan
+    let mut hasil: json::Json = json::objek_kosong();
+    let mut i: usize = 0;
+    while i < n.kunci.len() {
+        let satu: HasilNilai =
+            nilai_ke_json(&n.item[i], variabel);
+        if satu.galat.clone() != "" {
+            return satu;
+        }
+        hasil = json::tambah_field(hasil,
+            n.kunci[i].clone(), satu.nilai.clone());
+        i = i + 1;
+    }
+    return HasilNilai { nilai: hasil, galat: "" };
+}
+
+// true bila bidang lolos direktif @skip/@include.
+fn lolos_direktif(b: &Bidang, variabel: &json::Json,
+        galat: &mut String) -> bool {
+    let mut i: usize = 0;
+    while i < b.dir_nama.len() {
+        let hasil: HasilNilai =
+            nilai_ke_json(&b.dir_if[i], variabel);
+        if hasil.galat.clone() != "" {
+            galat.push_str(hasil.galat.clone());
+            return false;
+        }
+        if json::jenis(&hasil.nilai) != "bool" {
+            galat.push_str("argumen if: direktif '@"
+                + b.dir_nama[i].clone()
+                + "' harus bool");
+            return false;
+        }
+        let kondisi: bool = json::sebagai_bool(hasil.nilai.clone());
+        if b.dir_nama[i] == "skip" && kondisi {
+            return false;
+        }
+        if b.dir_nama[i] == "include" && !kondisi {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Sebarkan fragmen (nama/sebaris) menjadi daftar bidang
+// datar, menghormati direktif pada sebarannya. Fragmen
+// tidak dikenal/melingkar menjadi galat bidang di jalur
+// induk.
+fn sebarkan(dok: &Dokumen, daftar: Vec<Bidang>,
+        variabel: &json::Json, jalur: Vec<json::Json>,
+        galat_list: &mut Vec<json::Json>,
+        aktif: Vec<String>, kedalaman: i64) -> Vec<Bidang> {
+    let mut hasil: Vec<Bidang> = Vec::new();
+    if kedalaman > 64 {
+        tambah_galat_bidang(galat_list,
+            "sebaran fragmen terlalu dalam (batas 64)",
+            jalur.clone());
+        return hasil;
+    }
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        let b: Bidang = daftar[i].clone();
+        let mut galat_dir: String = "";
+        if !lolos_direktif(&b, variabel, &mut galat_dir) {
+            if galat_dir.clone() != "" {
+                tambah_galat_bidang(galat_list, galat_dir,
+                    jalur.clone());
+            }
+            i = i + 1;
+            continue;
+        }
+        if b.jenis == "bidang" {
+            hasil.push(b);
+        } else if b.jenis == "inline" {
+            let dalam: Vec<Bidang> = sebarkan(dok,
+                b.anak.clone(), variabel, jalur.clone(),
+                galat_list, aktif.clone(), kedalaman + 1);
+            let mut j: usize = 0;
+            while j < dalam.len() {
+                hasil.push(dalam[j].clone());
+                j = j + 1;
+            }
+        } else {
+            // sebar fragmen bernama
+            let mut melingkar: bool = false;
+            let mut q: usize = 0;
+            while q < aktif.len() {
+                if aktif[q] == b.nama.clone() {
+                    melingkar = true;
+                }
+                q = q + 1;
+            }
+            if melingkar {
+                tambah_galat_bidang(galat_list,
+                    "fragmen '" + b.nama.clone()
+                    + "' melingkar (menyebar dirinya "
+                    + "sendiri)", jalur.clone());
+                i = i + 1;
+                continue;
+            }
+            let mut ketemu: bool = false;
+            let mut f: usize = 0;
+            while f < dok.fragmen.len() {
+                if dok.fragmen[f].nama == b.nama.clone() {
+                    ketemu = true;
+                    let mut aktif_baru: Vec<String> =
+                        aktif.clone();
+                    aktif_baru.push(b.nama.clone());
+                    let dalam: Vec<Bidang> = sebarkan(dok,
+                        dok.fragmen[f].bidang.clone(),
+                        variabel, jalur.clone(), galat_list,
+                        aktif_baru, kedalaman + 1);
+                    let mut j: usize = 0;
+                    while j < dalam.len() {
+                        hasil.push(dalam[j].clone());
+                        j = j + 1;
+                    }
+                }
+                f = f + 1;
+            }
+            if !ketemu {
+                tambah_galat_bidang(galat_list,
+                    "fragmen '" + b.nama.clone()
+                    + "' tidak dikenal", jalur.clone());
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Gabung bidang beralias sama: anaknya disatukan supaya
+// sub-pilihan dari fragmen berbeda menyatu.
+fn gabung_alias(daftar: Vec<Bidang>) -> Vec<Bidang> {
+    let mut hasil: Vec<Bidang> = Vec::new();
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        let b: Bidang = daftar[i].clone();
+        let mut idx: i64 = 0 - 1;
+        let mut j: usize = 0;
+        let mut n: i64 = 0;
+        while j < hasil.len() {
+            if hasil[j].alias == b.alias.clone() {
+                idx = n;
+            }
+            j = j + 1;
+            n = n + 1;
+        }
+        if idx < 0 {
+            hasil.push(b);
+        } else {
+            let mut gabung: Bidang = hasil[idx].clone();
+            let mut k: usize = 0;
+            while k < b.anak.len() {
+                gabung.anak.push(b.anak[k].clone());
+                k = k + 1;
+            }
+            hasil.set(idx, gabung);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn cari_resolver(skema: &Skema, jenis_operasi: String,
+        nama: String) -> i64 {
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    if jenis_operasi == "mutation" {
+        while i < skema.mutasi.len() {
+            if skema.mutasi[i].nama == nama.clone() {
+                return n;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        return 0 - 1;
+    }
+    while i < skema.query.len() {
+        if skema.query[i].nama == nama.clone() {
+            return n;
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Terapkan sub-pilihan bidang pada nilai hasil resolver/
+// objek induk.
+fn terapkan_anak(skema: &Skema, dok: &Dokumen,
+        b: &Bidang, nilai: json::Json,
+        variabel: &json::Json, jalur: Vec<json::Json>,
+        galat_list: &mut Vec<json::Json>,
+        kedalaman: i64) -> json::Json {
+    if kedalaman > 64 {
+        tambah_galat_bidang(galat_list,
+            "sub-pilihan bidang '" + b.nama.clone()
+            + "' terlalu dalam (batas 64)", jalur.clone());
+        return json::kosong();
+    }
+    let jenis: String = json::jenis(&nilai);
+    if b.anak.len() == 0 {
+        if jenis == "objek" {
+            tambah_galat_bidang(galat_list,
+                "bidang '" + b.nama.clone()
+                + "' adalah objek dan butuh sub-pilihan, "
+                + "mis. " + b.nama.clone() + " { ... }",
+                jalur.clone());
+            return json::kosong();
+        }
+        if jenis == "array" {
+            let mut i: i64 = 0;
+            while i < json::panjang(&nilai) {
+                let item: json::Json = json::indeks(&nilai, i);
+                if json::jenis(&item) == "objek" {
+                    tambah_galat_bidang(galat_list,
+                        "bidang '" + b.nama.clone()
+                        + "' adalah daftar objek dan butuh "
+                        + "sub-pilihan", jalur.clone());
+                    return json::kosong();
+                }
+                i = i + 1;
+            }
+        }
+        return nilai;
+    }
+    if jenis == "null" {
+        return nilai;
+    }
+    if jenis == "objek" {
+        return eksekusi_pilihan(skema, dok, b.anak.clone(),
+            nilai, false, "", variabel, jalur, galat_list,
+            kedalaman + 1);
+    }
+    if jenis == "array" {
+        let mut hasil: json::Json = json::array_kosong();
+        let mut i: i64 = 0;
+        while i < json::panjang(&nilai) {
+            let item: json::Json = json::indeks(&nilai, i);
+            let mut jalur_item: Vec<json::Json> = jalur.clone();
+            jalur_item.push(json::dari_bulat(i));
+            if json::jenis(&item) == "objek" {
+                hasil = json::tambah_array(hasil,
+                    eksekusi_pilihan(skema, dok,
+                        b.anak.clone(), item, false, "",
+                        variabel, jalur_item, galat_list,
+                        kedalaman + 1));
+            } else if json::jenis(&item) == "null" {
+                hasil = json::tambah_array(hasil, item);
+            } else if json::jenis(&item) == "array" {
+                // Daftar bersarang: terapkan bidang yang
+                // sama secara rekursif.
+                hasil = json::tambah_array(hasil,
+                    terapkan_anak(skema, dok, b, item,
+                        variabel, jalur_item, galat_list,
+                        kedalaman + 1));
+            } else {
+                tambah_galat_bidang(galat_list,
+                    "bidang '" + b.nama.clone()
+                    + "' berisi skalar tetapi diminta "
+                    + "sub-pilihan", jalur_item);
+                hasil = json::tambah_array(hasil,
+                    json::kosong());
+            }
+            i = i + 1;
+        }
+        return hasil;
+    }
+    tambah_galat_bidang(galat_list,
+        "bidang '" + b.nama.clone()
+        + "' adalah skalar dan tidak punya sub-pilihan",
+        jalur.clone());
+    return json::kosong();
+}
+
+fn eksekusi_pilihan(skema: &Skema, dok: &Dokumen,
+        daftar: Vec<Bidang>, induk: json::Json,
+        akar: bool, jenis_operasi: String,
+        variabel: &json::Json, jalur: Vec<json::Json>,
+        galat_list: &mut Vec<json::Json>,
+        kedalaman: i64) -> json::Json {
+    let datar: Vec<Bidang> = sebarkan(dok, daftar, variabel,
+        jalur.clone(), galat_list, Vec::new(), kedalaman);
+    let bidang: Vec<Bidang> = gabung_alias(datar);
+    let mut hasil: json::Json = json::objek_kosong();
+    let mut i: usize = 0;
+    while i < bidang.len() {
+        let b: Bidang = bidang[i].clone();
+        let mut jalur_bidang: Vec<json::Json> = jalur.clone();
+        jalur_bidang.push(json::dari_teks(b.alias.clone()));
+        if b.nama == "__typename" {
+            let mut nama_tipe: String = "Objek";
+            if akar && jenis_operasi == "mutation" {
+                nama_tipe = "Mutation";
+            } else if akar {
+                nama_tipe = "Query";
+            }
+            hasil = json::tambah_field(hasil, b.alias.clone(),
+                json::dari_teks(nama_tipe));
+            i = i + 1;
+            continue;
+        }
+        if b.nama == "__schema" || b.nama == "__type" {
+            tambah_galat_bidang(galat_list,
+                "introspeksi '" + b.nama.clone()
+                + "' tidak didukung subset GraphQL ini "
+                + "(tanpa SDL)", jalur_bidang.clone());
+            hasil = json::tambah_field(hasil, b.alias.clone(),
+                json::kosong());
+            i = i + 1;
+            continue;
+        }
+        // Argumen -> objek Json untuk resolver / pemeriksaan.
+        let mut argumen: json::Json = json::objek_kosong();
+        let mut galat_arg: String = "";
+        let mut a: usize = 0;
+        while a < b.arg_nama.len() {
+            let satu: HasilNilai =
+                nilai_ke_json(&b.arg_nilai[a], variabel);
+            if satu.galat.clone() != "" {
+                galat_arg = satu.galat.clone();
+            }
+            argumen = json::tambah_field(argumen,
+                b.arg_nama[a].clone(), satu.nilai.clone());
+            a = a + 1;
+        }
+        if galat_arg.clone() != "" {
+            tambah_galat_bidang(galat_list, galat_arg,
+                jalur_bidang.clone());
+            hasil = json::tambah_field(hasil, b.alias.clone(),
+                json::kosong());
+            i = i + 1;
+            continue;
+        }
+        let mut nilai: json::Json = json::kosong();
+        let mut ada_nilai: bool = true;
+        if akar {
+            let idx: i64 = cari_resolver(skema,
+                jenis_operasi.clone(), b.nama.clone());
+            if idx < 0 {
+                let mut akar_nama: String = "Query";
+                if jenis_operasi == "mutation" {
+                    akar_nama = "Mutation";
+                }
+                tambah_galat_bidang(galat_list,
+                    "bidang '" + b.nama.clone()
+                    + "' tidak dikenal pada " + akar_nama
+                    + " (resolver belum didaftarkan)",
+                    jalur_bidang.clone());
+                ada_nilai = false;
+            } else if jenis_operasi == "mutation" {
+                let resolver: fn(json::Json) -> json::Json =
+                    skema.mutasi[idx].fungsi;
+                nilai = resolver(argumen);
+            } else {
+                let resolver: fn(json::Json) -> json::Json =
+                    skema.query[idx].fungsi;
+                nilai = resolver(argumen);
+            }
+        } else {
+            if !ada_arg(&induk, b.nama.clone()) {
+                tambah_galat_bidang(galat_list,
+                    "bidang '" + b.nama.clone()
+                    + "' tidak ada pada objek hasil "
+                    + "resolver", jalur_bidang.clone());
+                ada_nilai = false;
+            } else {
+                nilai = json::field(&induk, b.nama.clone());
+            }
+        }
+        if ada_nilai {
+            nilai = terapkan_anak(skema, dok, &b, nilai,
+                variabel, jalur_bidang.clone(), galat_list,
+                kedalaman);
+        }
+        hasil = json::tambah_field(hasil, b.alias.clone(),
+            nilai);
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn eksekusi_dokumen(skema: &Skema, query: String,
+        variabel_masuk: json::Json,
+        nama_operasi: String) -> Hasil {
+    let dok: Dokumen = urai_dokumen(query);
+    if dok.galat.clone() != "" {
+        return Hasil { status: 400,
+            json: galat_permintaan(dok.galat.clone(),
+                dok.baris, dok.kolom) };
+    }
+    // Pilih operasi.
+    let mut terpilih: i64 = 0 - 1;
+    if nama_operasi.clone() != "" {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < dok.operasi.len() {
+            if dok.operasi[i].nama == nama_operasi.clone() {
+                terpilih = n;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        if terpilih < 0 {
+            return Hasil { status: 400,
+                json: galat_permintaan(
+                    "operasi bernama '" + nama_operasi
+                    + "' tidak ditemukan dalam dokumen",
+                    0, 0) };
+        }
+    } else if dok.operasi.len() == 1 {
+        terpilih = 0;
+    } else {
+        return Hasil { status: 400,
+            json: galat_permintaan(
+                "dokumen berisi " + to_string(
+                    dok.operasi.len())
+                + " operasi; sebutkan operationName untuk "
+                + "memilih salah satu", 0, 0) };
+    }
+    let op: Operasi = dok.operasi[terpilih].clone();
+    // Koersi variabel: nilai masuk, lalu bawaan, lalu
+    // wajib-hilang adalah galat permintaan.
+    let mut variabel: json::Json = json::objek_kosong();
+    let mut i: usize = 0;
+    while i < op.var_nama.len() {
+        let nama: String = op.var_nama[i].clone();
+        if json::jenis(&variabel_masuk) == "objek"
+                && ada_arg(&variabel_masuk, nama.clone()) {
+            let v: json::Json =
+                json::field(&variabel_masuk, nama.clone());
+            if json::jenis(&v) == "null" && op.var_wajib[i] {
+                return Hasil { status: 400,
+                    json: galat_permintaan(
+                        "variabel wajib '$" + nama
+                        + "' tidak boleh null", 0, 0) };
+            }
+            variabel = json::tambah_field(variabel, nama, v);
+        } else if op.var_ada_bawaan[i] {
+            let bawaan: HasilNilai = nilai_ke_json(
+                &op.var_bawaan[i], &variabel);
+            variabel = json::tambah_field(variabel, nama,
+                bawaan.nilai.clone());
+        } else if op.var_wajib[i] {
+            return Hasil { status: 400,
+                json: galat_permintaan(
+                    "variabel wajib '$" + nama
+                    + "' tidak diberikan", 0, 0) };
+        }
+        i = i + 1;
+    }
+    // Variabel masuk tanpa definisi tetap diteruskan
+    // (longgar, seperti GraphQL-over-HTTP umumnya).
+    if json::jenis(&variabel_masuk) == "objek" {
+        let kunci: Vec<String> = json::kunci(&variabel_masuk);
+        let mut k: usize = 0;
+        while k < kunci.len() {
+            if !ada_arg(&variabel, kunci[k].clone()) {
+                variabel = json::tambah_field(variabel,
+                    kunci[k].clone(),
+                    json::field(&variabel_masuk,
+                        kunci[k].clone()));
+            }
+            k = k + 1;
+        }
+    }
+    let mut galat_list: Vec<json::Json> = Vec::new();
+    let data: json::Json = eksekusi_pilihan(skema, &dok,
+        op.bidang.clone(), json::objek_kosong(), true,
+        op.jenis.clone(), &variabel, Vec::new(),
+        &mut galat_list, 0);
+    let mut akar: json::Json = json::objek_kosong();
+    akar = json::tambah_field(akar, "data", data);
+    if galat_list.len() > 0 {
+        let mut daftar: json::Json = json::array_kosong();
+        let mut g: usize = 0;
+        while g < galat_list.len() {
+            daftar = json::tambah_array(daftar,
+                galat_list[g].clone());
+            g = g + 1;
+        }
+        akar = json::tambah_field(akar, "errors", daftar);
+    }
+    return Hasil { status: 200,
+        json: json::stringify(akar) };
+}

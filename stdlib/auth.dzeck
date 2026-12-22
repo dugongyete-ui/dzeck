@@ -19,16 +19,22 @@
 // simpan hash_password() yang baru.
 //
 // Batas jujur kecepatan: SHA-256 DZECK dihitung aritmetika
-// per bit (bahasa belum punya operator bitwise), jauh lebih
-// lambat dari SHA-256 native. Iterasi bawaan di bawah dipilih
-// supaya satu verifikasi login tetap di kisaran detik di
-// mesin ini, BUKAN angka rekomendasi OWASP untuk PBKDF2-
-// HMAC-SHA256 native (600.000). Penyerang yang mencuri basis
-// data tetap harus menebak per kata sandi dengan salt unik,
-// tetapi biaya tebaknya lebih rendah dari standar native;
-// naikkan iterasi lewat hash_password_dengan_iterasi() bila
-// perangkat kerasmu sanggup, dan utamakan kata sandi panjang.
-// Angka terukur ada di scripts/keamanan-test.sh.
+// tabel (bahasa belum punya operator bitwise), jauh lebih
+// lambat dari SHA-256 native. Jalur PBKDF2 memakai tabel
+// XOR byte + midstate HMAC (keadaan sesudah blok bantalan
+// ipad/opad dipakai ulang, jadi 2 kompresi per iterasi,
+// bukan 4) dan digest byte mentah tanpa bolak-balik hex.
+// Iterasi bawaan di bawah dipilih supaya satu verifikasi
+// login tetap di kisaran detik di mesin ini, BUKAN angka
+// rekomendasi OWASP untuk PBKDF2-HMAC-SHA256 native
+// (600.000) — masih jauh di bawahnya. Penyerang yang
+// mencuri basis data tetap harus menebak per kata sandi
+// dengan salt unik, tetapi biaya tebaknya lebih rendah
+// dari standar native; naikkan iterasi lewat
+// hash_password_dengan_iterasi() bila perangkat kerasmu
+// sanggup (batas terima verifikasi 1.000.000, jadi angka
+// OWASP pun sah formatnya), dan utamakan kata sandi
+// panjang. Angka terukur ada di scripts/keamanan2-test.sh.
 //
 // Batas lain: String DZECK berakhir NUL, jadi kata sandi
 // terpotong di byte NUL pertama (form web biasa tidak bisa
@@ -39,14 +45,17 @@ use stdlib::sha256;
 
 extern "C" {
     fn strlen(s: String) -> i64;
-    fn strncpy(dst: *mut i64, src: String, n: i64) -> *mut i64;
+    // Sama persis dengan stdlib::http/email/kerangka/sha256
+    // agar bisa diimpor bersama; nilai kembali tidak dipakai.
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
     fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
 }
 
 // Iterasi bawaan PBKDF2. Lihat catatan kecepatan di kepala
 // berkas sebelum mengubahnya; hash lama tetap sah karena
 // iterasinya tersimpan di formatnya.
-const ITERASI_BAWAAN: i64 = 4096;
+const ITERASI_BAWAAN: i64 = 16384;
 // Batas atas iterasi yang diterima verifikasi(): hash
 // tersimpan yang rusak/direkayasa tidak boleh membuat
 // server menghitung tanpa akhir (DoS lewat basis data).
@@ -247,38 +256,63 @@ fn byte_acak(jumlah: i64) -> Vec<i64> {
 
 // --- HMAC-SHA256 + PBKDF2 ----------------------------------------------
 
-// HMAC-SHA256 (RFC 2104) atas byte mentah, hasil 32 byte.
-fn hmac_byte(kunci: Vec<i64>, pesan: Vec<i64>) -> Vec<i64> {
+// Kunci HMAC dinormalisasi RFC 2104: >64 byte di-hash
+// dulu, lalu di-XOR bantalan (54 ipad / 92 opad) jadi
+// tepat 64 byte.
+fn kunci_bantalan(kunci: Vec<i64>, bantalan: i64) -> Vec<i64> {
     let mut k: Vec<i64> = kunci;
     if jumlah(&k) > 64 {
-        // Kunci lebih panjang dari blok: hash dulu (RFC 2104).
-        k = byte_dari_hex(sha256::hex_byte(k)).byte.clone();
+        k = sha256::byte(k);
     }
-    let mut dalam: Vec<i64> = Vec::new();
-    let mut luar: Vec<i64> = Vec::new();
+    let mut hasil: Vec<i64> = Vec::new();
     let mut i: i64 = 0;
     while i < 64 {
         let mut kb: i64 = 0;
         if i < jumlah(&k) {
             kb = k[i];
         }
-        dalam.push(xor8(kb, 54));
-        luar.push(xor8(kb, 92));
+        hasil.push(xor8(kb, bantalan));
         i = i + 1;
     }
-    let mut j: usize = 0;
-    while j < pesan.len() {
-        dalam.push(pesan[j]);
-        j = j + 1;
+    return hasil;
+}
+
+// Template HMAC: keadaan SHA-256 sesudah blok bantalan
+// (midstate). selesai_dengan(pesan) pada template dalam
+// lalu template luar adalah HMAC-nya, tanpa mengompresi
+// ulang blok bantalan tiap kali — inilah yang membuat
+// PBKDF2 hanya 2 kompresi per iterasi.
+fn template_hmac(kunci: Vec<i64>, bantalan: i64,
+        cepat: bool) -> sha256::Sha256 {
+    let mut s: sha256::Sha256 = sha256::baru();
+    if cepat {
+        s = sha256::baru_cepat();
     }
-    let hash_dalam: Vec<i64> =
-        byte_dari_hex(sha256::hex_byte(dalam)).byte.clone();
-    let mut m: usize = 0;
-    while m < hash_dalam.len() {
-        luar.push(hash_dalam[m]);
-        m = m + 1;
-    }
-    return byte_dari_hex(sha256::hex_byte(luar)).byte.clone();
+    s.tambah(kunci_bantalan(kunci, bantalan));
+    return s;
+}
+
+fn hmac_dengan(dalam: &sha256::Sha256, luar: &sha256::Sha256,
+        pesan: Vec<i64>) -> Vec<i64> {
+    return luar.selesai_dengan(dalam.selesai_dengan(pesan));
+}
+
+// HMAC-SHA256 (RFC 2104) atas byte mentah, hasil 32 byte.
+fn hmac_byte(kunci: Vec<i64>, pesan: Vec<i64>) -> Vec<i64> {
+    let dalam: sha256::Sha256 =
+        template_hmac(kunci.clone(), 54, false);
+    let luar: sha256::Sha256 = template_hmac(kunci, 92, false);
+    return hmac_dengan(&dalam, &luar, pesan);
+}
+
+/// HMAC-SHA256 atas byte mentah (kunci dan pesan
+/// Vec<i64> 0..255, byte 0x00 ikut), hasil 32 byte.
+/// Untuk JWT (stdlib/jwt) dan tanda tangan lain yang
+/// bekerja di level byte; bentuk teks/hex-nya
+/// hmac_sha256_hex().
+pub fn hmac_sha256_byte(kunci: Vec<i64>,
+        pesan: Vec<i64>) -> Vec<i64> {
+    return hmac_byte(kunci, pesan);
 }
 
 /// HMAC-SHA256 teks sebagai 64 digit hex huruf kecil.
@@ -288,9 +322,44 @@ pub fn hmac_sha256_hex(kunci: String, pesan: String) -> String {
         byte_teks(pesan)));
 }
 
+// Tabel XOR nibble untuk XOR byte PBKDF2 (t XOR u).
+fn tabel_xor_nibble() -> Vec<i64> {
+    return [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+        4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+        5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10,
+        6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+        9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6,
+        10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5,
+        11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
+        12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0
+    ];
+}
+
+fn xor8_tabel(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
+    return tabel[(a % 16) * 16 + b % 16]
+        + tabel[(a / 16) * 16 + b / 16] * 16;
+}
+
 // PBKDF2-HMAC-SHA256 (RFC 8018) atas byte mentah.
+// Template HMAC bertabel byte dibangun sekali (biaya
+// beberapa milidetik) lalu dipakai semua iterasi; untuk
+// iterasi sangat kecil biaya bangun itu mendominasi,
+// tetapi hasil tetap benar.
 fn pbkdf2_byte(sandi: Vec<i64>, salt: Vec<i64>,
         iterasi: i64, panjang: i64) -> Vec<i64> {
+    let dalam: sha256::Sha256 =
+        template_hmac(sandi.clone(), 54, true);
+    let luar: sha256::Sha256 = template_hmac(sandi, 92, true);
+    let tabel: Vec<i64> = tabel_xor_nibble();
     let mut hasil: Vec<i64> = Vec::new();
     let mut blok: i64 = 1;
     while jumlah(&hasil) < panjang {
@@ -305,14 +374,14 @@ fn pbkdf2_byte(sandi: Vec<i64>, salt: Vec<i64>,
         pesan.push(blok / 65536 % 256);
         pesan.push(blok / 256 % 256);
         pesan.push(blok % 256);
-        let mut u: Vec<i64> = hmac_byte(sandi.clone(), pesan);
+        let mut u: Vec<i64> = hmac_dengan(&dalam, &luar, pesan);
         let mut t: Vec<i64> = u.clone();
         let mut c: i64 = 1;
         while c < iterasi {
-            u = hmac_byte(sandi.clone(), u);
+            u = hmac_dengan(&dalam, &luar, u);
             let mut x: i64 = 0;
-            while x < jumlah(&t) {
-                t.set(x, xor8(t[x], u[x]));
+            while x < 32 {
+                t.set(x, xor8_tabel(t[x], u[x], &tabel));
                 x = x + 1;
             }
             c = c + 1;
@@ -429,7 +498,9 @@ fn sama_byte_konstan(a: Vec<i64>, b: Vec<i64>) -> bool {
         let mut bb: i64 = 0;
         if i < a.len() { ba = a[i]; }
         if i < b.len() { bb = b[i]; }
-        beda = beda + xor8(ba, bb);
+        // Kuadrat selisih: nol hanya bila sama, tanpa
+        // cabang per byte.
+        beda = beda + (ba - bb) * (ba - bb);
         i = i + 1;
     }
     return beda == 0;

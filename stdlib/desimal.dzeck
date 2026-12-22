@@ -1,0 +1,1080 @@
+// stdlib/desimal.dzeck — desimal presisi eksak murni DZECK.
+//
+//     use stdlib::desimal;
+//
+//     fn main() {
+//         let a: desimal::Desimal =
+//             desimal::parse("0.1").nilai.clone();
+//         let b: desimal::Desimal =
+//             desimal::parse("0.2").nilai.clone();
+//         // f64: 0.30000000000000004. Desimal: tepat 0.3.
+//         println(a.tambah(b.clone()).ke_string());      // 0.3
+//         let harga: desimal::Desimal =
+//             desimal::parse("1.234,56").nilai.clone();   // format ID
+//         println(harga.kali_bulat(3).ke_string());
+//         // 3703.68
+//         println(desimal::parse("1").nilai
+//             .bagi(desimal::parse("3").nilai, 10)
+//             .nilai.ke_string());                // 0.3333333333
+//     }
+//
+// Representasi: tanda (-1/0/1) x digit (string digit
+// desimal tanpa titik) x 10^-skala. Semua aritmetika
+// dilakukan digit-per-digit di atas string, jadi presisi
+// tidak dibatasi i64/f64: 30 digit pun eksak. Bentuk
+// dinormalkan: nol di depan dibuang, nol di belakang
+// pecahan dibuang (1.50 menjadi 1.5), nol selalu
+// tanda 0 skala 0. Pakai format_skala(n) untuk tampilan
+// skala tetap (uang: format_skala(2) -> "3703.68").
+//
+// Parse menerima: tanda +/-, digit, pemisah desimal
+// '.' atau ',', pemisah ribuan format Indonesia
+// "1.234.567,89", garis bawah antar-digit "1_000.5",
+// dan eksponen "1.5e3"/"2E-2". Satu titik saja dibaca
+// desimal ("1.234" = 1.234, bukan 1234); titik berulang
+// tanpa koma dibaca ribuan ("1.234.567" = 1234567).
+// Galat berbahasa Indonesia menyebut posisi karakter.
+//
+// Pembulatan (bulatkan/format_skala/bagi) memakai
+// setengah-menjauhi-nol (half away from zero), seperti
+// pembulatan uang umum: 2.5 -> 3, -2.5 -> -3, 1.005
+// pada skala 2 -> 1.01 (eksak, bukan f64).
+//
+// Batas jujur:
+// - bagi() wajib menyebut skala hasil karena hasil bagi
+//   desimal bisa tak berujung (1/3); tidak ada skala
+//   bawaan yang diam-diam memotong presisi.
+// - Tidak ada akar/pangkat pecahan/logaritma; pangkat
+//   hanya eksponen bulat >= 0 (pangkat negatif = galat
+//   lewat bagi: 1 / x^n ditulis manual).
+// - ke_f64() bisa kehilangan presisi (itu sifat f64);
+//   dari_f64() membaca teks f64 apa adanya.
+// - Digit sangat panjang (ribuan) benar tetapi lambat:
+//   kali/bagi O(n^2) digit.
+
+use stdlib::hasil;
+
+pub struct Desimal {
+    pub tanda: i64,
+    pub digit: String,
+    pub skala: i64
+}
+
+pub struct HasilParse {
+    pub nilai: Desimal,
+    pub galat: String
+}
+
+pub struct HasilBagi {
+    pub nilai: Desimal,
+    pub galat: String
+}
+
+struct BagiMagnitudo {
+    hasil: String,
+    sisa: String
+}
+
+// --- digit dasar ----------------------------------------------
+
+fn nilai_digit(c: char) -> i64 {
+    let abjad: Vec<char> = chars("0123456789".clone());
+    let mut i: usize = 0;
+    while i < abjad.len() {
+        if abjad[i] == c {
+            let mut n: i64 = 0;
+            let mut j: usize = 0;
+            while j < i {
+                n = n + 1;
+                j = j + 1;
+            }
+            return n;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn karakter_digit(n: i64) -> char {
+    let abjad: Vec<char> = chars("0123456789".clone());
+    return abjad[n];
+}
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Buang nol di depan; kosong/semua nol menjadi "0".
+fn normal_magnitudo(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    let mut hasil: String = "";
+    let mut mulai: bool = false;
+    while i < cs.len() {
+        if cs[i] != '0' {
+            mulai = true;
+        }
+        if mulai {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    if hasil == "" {
+        return "0";
+    }
+    return hasil;
+}
+
+// Banding magnitudo digit: -1/0/1.
+fn banding_magnitudo(a: String, b: String) -> i64 {
+    let na: String = normal_magnitudo(a);
+    let nb: String = normal_magnitudo(b);
+    let la: i64 = jumlah_karakter(&na);
+    let lb: i64 = jumlah_karakter(&nb);
+    if la < lb {
+        return 0 - 1;
+    }
+    if la > lb {
+        return 1;
+    }
+    let ca: Vec<char> = chars(na.clone());
+    let cb: Vec<char> = chars(nb.clone());
+    let mut i: usize = 0;
+    while i < ca.len() {
+        if ca[i] < cb[i] {
+            return 0 - 1;
+        }
+        if ca[i] > cb[i] {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn tambah_magnitudo(a: String, b: String) -> String {
+    let ca: Vec<char> = chars(a.clone());
+    let cb: Vec<char> = chars(b.clone());
+    let mut ia: i64 = jumlah_karakter(&a) - 1;
+    let mut ib: i64 = jumlah_karakter(&b) - 1;
+    let mut simpan: i64 = 0;
+    let mut terbalik: String = "";
+    while ia >= 0 || ib >= 0 || simpan > 0 {
+        let mut jumlah: i64 = simpan;
+        if ia >= 0 {
+            jumlah = jumlah + nilai_digit(ca[ia]);
+            ia = ia - 1;
+        }
+        if ib >= 0 {
+            jumlah = jumlah + nilai_digit(cb[ib]);
+            ib = ib - 1;
+        }
+        terbalik.push_str(
+            to_string(karakter_digit(jumlah % 10)));
+        simpan = jumlah / 10;
+    }
+    return normal_magnitudo(balik_teks(terbalik));
+}
+
+// a - b untuk a >= b (magnitudo).
+fn kurang_magnitudo(a: String, b: String) -> String {
+    let ca: Vec<char> = chars(a.clone());
+    let cb: Vec<char> = chars(b.clone());
+    let mut ia: i64 = jumlah_karakter(&a) - 1;
+    let mut ib: i64 = jumlah_karakter(&b) - 1;
+    let mut pinjam: i64 = 0;
+    let mut terbalik: String = "";
+    while ia >= 0 {
+        let mut d: i64 = nilai_digit(ca[ia]) - pinjam;
+        if ib >= 0 {
+            d = d - nilai_digit(cb[ib]);
+            ib = ib - 1;
+        }
+        if d < 0 {
+            d = d + 10;
+            pinjam = 1;
+        } else {
+            pinjam = 0;
+        }
+        terbalik.push_str(to_string(karakter_digit(d)));
+        ia = ia - 1;
+    }
+    return normal_magnitudo(balik_teks(terbalik));
+}
+
+fn balik_teks(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: i64 = jumlah_karakter(&s) - 1;
+    while i >= 0 {
+        hasil.push_str(to_string(cs[i]));
+        i = i - 1;
+    }
+    return hasil;
+}
+
+fn kali_digit(a: String, d: i64) -> String {
+    if d == 0 {
+        return "0";
+    }
+    let ca: Vec<char> = chars(a.clone());
+    let mut ia: i64 = jumlah_karakter(&a) - 1;
+    let mut simpan: i64 = 0;
+    let mut terbalik: String = "";
+    while ia >= 0 || simpan > 0 {
+        let mut jumlah: i64 = simpan;
+        if ia >= 0 {
+            jumlah = jumlah + nilai_digit(ca[ia]) * d;
+            ia = ia - 1;
+        }
+        terbalik.push_str(
+            to_string(karakter_digit(jumlah % 10)));
+        simpan = jumlah / 10;
+    }
+    return normal_magnitudo(balik_teks(terbalik));
+}
+
+fn kali_magnitudo(a: String, b: String) -> String {
+    if normal_magnitudo(a.clone()) == "0"
+            || normal_magnitudo(b.clone()) == "0" {
+        return "0";
+    }
+    let cb: Vec<char> = chars(b.clone());
+    let mut ib: i64 = jumlah_karakter(&b) - 1;
+    let mut geser: i64 = 0;
+    let mut hasil: String = "0";
+    while ib >= 0 {
+        let d: i64 = nilai_digit(cb[ib]);
+        if d != 0 {
+            let mut bagian: String =
+                kali_digit(a.clone(), d);
+            let mut g: i64 = 0;
+            while g < geser {
+                bagian.push_str("0");
+                g = g + 1;
+            }
+            hasil = tambah_magnitudo(hasil, bagian);
+        }
+        geser = geser + 1;
+        ib = ib - 1;
+    }
+    return normal_magnitudo(hasil);
+}
+
+// Pembagian panjang magnitudo: a / b (b != "0").
+fn bagi_magnitudo(a: String, b: String) -> BagiMagnitudo {
+    let na: String = normal_magnitudo(a);
+    let nb: String = normal_magnitudo(b);
+    if banding_magnitudo(na.clone(), nb.clone()) < 0 {
+        return BagiMagnitudo { hasil: "0", sisa: na };
+    }
+    let ca: Vec<char> = chars(na.clone());
+    let mut sisa: String = "0";
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < ca.len() {
+        // sisa = sisa * 10 + digit berikutnya
+        if sisa == "0" {
+            sisa = to_string(ca[i]);
+        } else {
+            sisa.push_str(to_string(ca[i]));
+        }
+        sisa = normal_magnitudo(sisa);
+        // Cari digit hasil terbesar q dengan nb*q <= sisa.
+        let mut q: i64 = 0;
+        let mut coba: i64 = 9;
+        let mut ketemu: bool = false;
+        while coba >= 1 && !ketemu {
+            let produk: String =
+                kali_digit(nb.clone(), coba);
+            if banding_magnitudo(produk, sisa.clone()) <= 0 {
+                q = coba;
+                ketemu = true;
+            } else {
+                coba = coba - 1;
+            }
+        }
+        if q > 0 {
+            sisa = kurang_magnitudo(sisa,
+                kali_digit(nb.clone(), q));
+        }
+        hasil.push_str(to_string(karakter_digit(q)));
+        i = i + 1;
+    }
+    return BagiMagnitudo {
+        hasil: normal_magnitudo(hasil),
+        sisa: normal_magnitudo(sisa)
+    };
+}
+
+// --- konstruksi + normalisasi ---------------------------------
+
+// Normalkan tanda/digit/skala menjadi bentuk baku.
+fn buat(tanda: i64, digit: String, skala: i64) -> Desimal {
+    let mut d: String = normal_magnitudo(digit);
+    let mut s: i64 = skala;
+    if d == "0" {
+        return Desimal { tanda: 0, digit: "0", skala: 0 };
+    }
+    // Skala negatif: tambah nol di belakang digit.
+    while s < 0 {
+        d.push_str("0");
+        s = s + 1;
+    }
+    // Buang nol ekor pecahan.
+    let mut jalan: bool = true;
+    while jalan && s > 0 {
+        let cs: Vec<char> = chars(d.clone());
+        let n: i64 = jumlah_karakter(&d);
+        if cs[n - 1] == '0' {
+            let mut baru: String = "";
+            let mut i: i64 = 0;
+            while i < n - 1 {
+                baru.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            d = normal_magnitudo(baru);
+            s = s - 1;
+            if d == "0" {
+                return Desimal {
+                    tanda: 0, digit: "0", skala: 0
+                };
+            }
+        } else {
+            jalan = false;
+        }
+    }
+    let mut t: i64 = tanda;
+    if t > 0 {
+        t = 1;
+    }
+    if t < 0 {
+        t = 0 - 1;
+    }
+    if t == 0 {
+        return Desimal { tanda: 0, digit: "0", skala: 0 };
+    }
+    return Desimal { tanda: t, digit: d, skala: s };
+}
+
+// Desimal nol.
+pub fn nol() -> Desimal {
+    return Desimal { tanda: 0, digit: "0", skala: 0 };
+}
+
+// Desimal satu.
+pub fn satu() -> Desimal {
+    return Desimal { tanda: 1, digit: "1", skala: 0 };
+}
+
+// Dari bilangan bulat i64 (eksak).
+pub fn dari_bulat(n: i64) -> Desimal {
+    if n == 0 {
+        return nol();
+    }
+    if n < 0 {
+        // Hindari overflow pada i64 minimum: digit dari
+        // teks tanpa tanda minus.
+        let teks: String = to_string(n);
+        let cs: Vec<char> = chars(teks.clone());
+        let mut digit: String = "";
+        let mut i: usize = 1;
+        while i < cs.len() {
+            digit.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+        return buat(0 - 1, digit, 0);
+    }
+    return buat(1, to_string(n), 0);
+}
+
+// Dari f64 lewat teksnya; bisa membawa galat biner f64
+// apa adanya (mis. 0.1 f64 terbaca "0.1" bila teksnya
+// begitu, tetapi nilai hasil hitung f64 bisa panjang).
+// Untuk uang/presisi, parse dari teks sumber.
+pub fn dari_f64(x: f64) -> HasilParse {
+    return parse(to_string(x));
+}
+
+fn galat_parse(pesan: String) -> HasilParse {
+    return HasilParse { nilai: nol(), galat: pesan };
+}
+
+// Parse teks desimal. Lihat kepala berkas untuk bentuk
+// yang diterima. galat "" berarti sah.
+pub fn parse(teks: String) -> HasilParse {
+    let t: String = trim(teks);
+    if t == "" {
+        return galat_parse(
+            "teks desimal kosong; contoh sah: \"1234.56\"");
+    }
+    let cs: Vec<char> = chars(t.clone());
+    let n: i64 = jumlah_karakter(&t);
+    let mut i: i64 = 0;
+    let mut tanda: i64 = 1;
+    if cs[0] == '-' {
+        tanda = 0 - 1;
+        i = 1;
+    } else if cs[0] == '+' {
+        i = 1;
+    }
+    if i >= n {
+        return galat_parse(
+            "tanda tanpa digit pada desimal \"" + t + "\"");
+    }
+    // Pisahkan eksponen e/E (satu saja, sesudah digit).
+    let mut mantisa_akhir: i64 = n;
+    let mut eksponen: i64 = 0;
+    let mut j: i64 = i;
+    while j < n {
+        if cs[j] == 'e' || cs[j] == 'E' {
+            mantisa_akhir = j;
+            let mut k: i64 = j + 1;
+            let mut tanda_eks: i64 = 1;
+            if k < n && cs[k] == '-' {
+                tanda_eks = 0 - 1;
+                k = k + 1;
+            } else if k < n && cs[k] == '+' {
+                k = k + 1;
+            }
+            if k >= n {
+                return galat_parse(
+                    "eksponen tanpa digit pada desimal \""
+                    + t + "\"");
+            }
+            let mut nilai_eks: i64 = 0;
+            while k < n {
+                let d: i64 = nilai_digit(cs[k]);
+                if d < 0 {
+                    return galat_parse(
+                        "karakter tidak sah '"
+                        + to_string(cs[k])
+                        + "' pada eksponen desimal \""
+                        + t + "\" di posisi "
+                        + to_string(k + 1));
+                }
+                nilai_eks = nilai_eks * 10 + d;
+                if nilai_eks > 100000 {
+                    return galat_parse(
+                        "eksponen desimal terlalu besar: \""
+                        + t + "\" (maksimum 100000)");
+                }
+                k = k + 1;
+            }
+            eksponen = tanda_eks * nilai_eks;
+            j = n;
+        } else {
+            j = j + 1;
+        }
+    }
+    // Hitung pemisah pada mantisa.
+    let mut jumlah_titik: i64 = 0;
+    let mut jumlah_koma: i64 = 0;
+    let mut posisi_koma: i64 = 0 - 1;
+    let mut posisi_titik: i64 = 0 - 1;
+    j = i;
+    while j < mantisa_akhir {
+        if cs[j] == '.' {
+            jumlah_titik = jumlah_titik + 1;
+            posisi_titik = j;
+        } else if cs[j] == ',' {
+            jumlah_koma = jumlah_koma + 1;
+            posisi_koma = j;
+        }
+        j = j + 1;
+    }
+    if jumlah_koma > 1 {
+        return galat_parse(
+            "koma desimal lebih dari satu pada \""
+            + t + "\"");
+    }
+    // Tentukan posisi pemisah desimal (-1 = bilangan bulat).
+    let mut posisi_desimal: i64 = 0 - 1;
+    if jumlah_koma == 1 {
+        // Koma = desimal; titik (bila ada) = ribuan dan
+        // harus sebelum koma.
+        posisi_desimal = posisi_koma;
+        if posisi_titik > posisi_koma {
+            return galat_parse(
+                "titik ribuan sesudah koma desimal pada \""
+                + t + "\"; format Indonesia: 1.234,56");
+        }
+    } else if jumlah_titik == 1 {
+        posisi_desimal = posisi_titik;
+    }
+    // jumlah_titik > 1 tanpa koma: semua titik ribuan.
+    let mut digit: String = "";
+    let mut skala: i64 = 0;
+    let mut ada_digit: bool = false;
+    j = i;
+    while j < mantisa_akhir {
+        let c: char = cs[j];
+        if c == '_' {
+            // Garis bawah hanya antar-digit.
+            if !ada_digit || j + 1 >= mantisa_akhir
+                    || nilai_digit(cs[j + 1]) < 0 {
+                return galat_parse(
+                    "garis bawah harus di antara digit "
+                    + "pada desimal \"" + t
+                    + "\" di posisi " + to_string(j + 1));
+            }
+        } else if j == posisi_desimal {
+            // Pemisah desimal; digit sesudahnya skala.
+        } else if c == '.' || c == ',' {
+            // Pemisah ribuan: harus diapit digit.
+            if !ada_digit || j + 1 >= mantisa_akhir
+                    || nilai_digit(cs[j + 1]) < 0 {
+                return galat_parse(
+                    "pemisah ribuan harus di antara digit "
+                    + "pada desimal \"" + t
+                    + "\" di posisi " + to_string(j + 1));
+            }
+        } else {
+            let d: i64 = nilai_digit(c);
+            if d < 0 {
+                return galat_parse(
+                    "karakter tidak sah '" + to_string(c)
+                    + "' pada desimal \"" + t
+                    + "\" di posisi " + to_string(j + 1));
+            }
+            ada_digit = true;
+            digit.push_str(to_string(c));
+            if posisi_desimal >= 0 && j > posisi_desimal {
+                skala = skala + 1;
+            }
+        }
+        j = j + 1;
+    }
+    if !ada_digit {
+        return galat_parse(
+            "tidak ada digit pada desimal \"" + t + "\"");
+    }
+    return HasilParse {
+        nilai: buat(tanda, digit, skala - eksponen),
+        galat: ""
+    };
+}
+
+// Bentuk Hasil<T, E>: Ok(Desimal) atau Err(galat).
+pub fn parse_hasil(teks: String)
+        -> hasil::Hasil<Desimal, String> {
+    let h: HasilParse = parse(teks);
+    if h.galat != "" {
+        return hasil::Hasil::Err(h.galat.clone());
+    }
+    return hasil::Hasil::Ok(h.nilai.clone());
+}
+
+// true bila teks desimal sah.
+pub fn valid(teks: String) -> bool {
+    return parse(teks).galat == "";
+}
+
+// --- metode ---------------------------------------------------
+
+impl Desimal {
+    pub fn is_nol(&self) -> bool {
+        return self.tanda == 0;
+    }
+
+    pub fn is_negatif(&self) -> bool {
+        return self.tanda < 0;
+    }
+
+    pub fn is_positif(&self) -> bool {
+        return self.tanda > 0;
+    }
+
+    // Lawan tanda: -x.
+    pub fn negasi(&self) -> Desimal {
+        return buat(0 - self.tanda, self.digit.clone(),
+            self.skala);
+    }
+
+    // Nilai mutlak.
+    pub fn mutlak(&self) -> Desimal {
+        if self.tanda == 0 {
+            return nol();
+        }
+        return buat(1, self.digit.clone(), self.skala);
+    }
+
+    // Teks baku dengan titik desimal: "-1234.56", "0.3".
+    pub fn ke_string(&self) -> String {
+        if self.tanda == 0 {
+            return "0";
+        }
+        let mut hasil: String = "";
+        if self.tanda < 0 {
+            hasil.push_str("-");
+        }
+        let n: i64 = jumlah_karakter(&self.digit);
+        if self.skala == 0 {
+            hasil.push_str(self.digit.clone());
+            return hasil;
+        }
+        if n > self.skala {
+            let cs: Vec<char> = chars(self.digit.clone());
+            let mut i: i64 = 0;
+            while i < n - self.skala {
+                hasil.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            hasil.push_str(".");
+            while i < n {
+                hasil.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            return hasil;
+        }
+        hasil.push_str("0.");
+        let mut nol_depan: i64 = self.skala - n;
+        while nol_depan > 0 {
+            hasil.push_str("0");
+            nol_depan = nol_depan - 1;
+        }
+        hasil.push_str(self.digit.clone());
+        return hasil;
+    }
+
+    // Teks format Indonesia: ribuan titik, desimal koma.
+    // 1234567.89 -> "1.234.567,89".
+    pub fn ke_string_id(&self) -> String {
+        let baku: String = self.ke_string();
+        let cs: Vec<char> = chars(baku.clone());
+        let n: i64 = jumlah_karakter(&baku);
+        let mut mulai: i64 = 0;
+        let mut hasil: String = "";
+        if n > 0 && cs[0] == '-' {
+            hasil.push_str("-");
+            mulai = 1;
+        }
+        let mut posisi_titik: i64 = n;
+        let mut i: i64 = mulai;
+        while i < n {
+            if cs[i] == '.' {
+                posisi_titik = i;
+            }
+            i = i + 1;
+        }
+        let bulat: i64 = posisi_titik - mulai;
+        i = mulai;
+        while i < posisi_titik {
+            if i > mulai && (bulat - (i - mulai)) % 3 == 0 {
+                hasil.push_str(".");
+            }
+            hasil.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+        if posisi_titik < n {
+            hasil.push_str(",");
+            i = posisi_titik + 1;
+            while i < n {
+                hasil.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+        }
+        return hasil;
+    }
+
+    // Teks skala tetap (dibulatkan setengah-menjauhi-nol
+    // bila perlu, nol ekor dipertahankan):
+    // format_skala(2) pada 3.1 -> "3.10".
+    // Skala negatif diperlakukan 0.
+    pub fn format_skala(&self, skala: i64) -> String {
+        let mut s: i64 = skala;
+        if s < 0 {
+            s = 0;
+        }
+        let b: Desimal = self.bulatkan(s);
+        // b.skala <= s; tampilkan dengan tepat s pecahan.
+        let mut hasil: String = "";
+        if b.tanda < 0 {
+            hasil.push_str("-");
+        }
+        let n: i64 = jumlah_karakter(&b.digit);
+        if b.tanda == 0 {
+            hasil.push_str("0");
+            if s > 0 {
+                hasil.push_str(".");
+                let mut k: i64 = 0;
+                while k < s {
+                    hasil.push_str("0");
+                    k = k + 1;
+                }
+            }
+            return hasil;
+        }
+        if n > b.skala {
+            let cs: Vec<char> = chars(b.digit.clone());
+            let mut i: i64 = 0;
+            while i < n - b.skala {
+                hasil.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            if s > 0 {
+                hasil.push_str(".");
+                let mut pecahan: i64 = 0;
+                while i < n {
+                    hasil.push_str(to_string(cs[i]));
+                    i = i + 1;
+                    pecahan = pecahan + 1;
+                }
+                while pecahan < s {
+                    hasil.push_str("0");
+                    pecahan = pecahan + 1;
+                }
+            }
+            return hasil;
+        }
+        hasil.push_str("0");
+        if s > 0 {
+            hasil.push_str(".");
+            let mut pecahan: i64 = 0;
+            let mut nol_depan: i64 = b.skala - n;
+            while nol_depan > 0 && pecahan < s {
+                hasil.push_str("0");
+                nol_depan = nol_depan - 1;
+                pecahan = pecahan + 1;
+            }
+            hasil.push_str(b.digit.clone());
+            pecahan = pecahan + n;
+            while pecahan < s {
+                hasil.push_str("0");
+                pecahan = pecahan + 1;
+            }
+        }
+        return hasil;
+    }
+
+    // Banding: -1 bila self < lain, 0 sama, 1 lebih besar.
+    pub fn banding(&self, lain: Desimal) -> i64 {
+        if self.tanda != lain.tanda {
+            if self.tanda < lain.tanda {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        if self.tanda == 0 {
+            return 0;
+        }
+        // Samakan skala lalu banding magnitudo.
+        let skala: i64 = max_i64(self.skala, lain.skala);
+        let a: String = geser_digit(self.digit.clone(),
+            skala - self.skala);
+        let b: String = geser_digit(lain.digit.clone(),
+            skala - lain.skala);
+        let m: i64 = banding_magnitudo(a, b);
+        if self.tanda < 0 {
+            return 0 - m;
+        }
+        return m;
+    }
+
+    pub fn sama(&self, lain: Desimal) -> bool {
+        return self.banding(lain.clone()) == 0;
+    }
+
+    // self + lain (eksak).
+    pub fn tambah(&self, lain: Desimal) -> Desimal {
+        if self.tanda == 0 {
+            return lain.clone();
+        }
+        if lain.tanda == 0 {
+            return self.clone();
+        }
+        let skala: i64 = max_i64(self.skala, lain.skala);
+        let a: String = geser_digit(self.digit.clone(),
+            skala - self.skala);
+        let b: String = geser_digit(lain.digit.clone(),
+            skala - lain.skala);
+        if self.tanda == lain.tanda {
+            return buat(self.tanda,
+                tambah_magnitudo(a, b), skala);
+        }
+        let m: i64 = banding_magnitudo(a.clone(), b.clone());
+        if m == 0 {
+            return nol();
+        }
+        if m > 0 {
+            return buat(self.tanda,
+                kurang_magnitudo(a, b), skala);
+        }
+        return buat(lain.tanda,
+            kurang_magnitudo(b, a), skala);
+    }
+
+    // self - lain (eksak).
+    pub fn kurang(&self, lain: Desimal) -> Desimal {
+        return self.tambah(lain.negasi());
+    }
+
+    // self * lain (eksak).
+    pub fn kali(&self, lain: Desimal) -> Desimal {
+        if self.tanda == 0 || lain.tanda == 0 {
+            return nol();
+        }
+        return buat(self.tanda * lain.tanda,
+            kali_magnitudo(self.digit.clone(),
+                lain.digit.clone()),
+            self.skala + lain.skala);
+    }
+
+    // self * bilangan bulat (eksak).
+    pub fn kali_bulat(&self, n: i64) -> Desimal {
+        return self.kali(dari_bulat(n));
+    }
+
+    // self + bilangan bulat (eksak).
+    pub fn tambah_bulat(&self, n: i64) -> Desimal {
+        return self.tambah(dari_bulat(n));
+    }
+
+    // self / lain dibulatkan setengah-menjauhi-nol pada
+    // skala hasil yang diminta. Pembagi nol / skala
+    // negatif = galat Indonesia.
+    pub fn bagi(&self, lain: Desimal,
+            skala_hasil: i64) -> HasilBagi {
+        if skala_hasil < 0 {
+            return HasilBagi {
+                nilai: nol(),
+                galat: "skala hasil bagi tidak boleh "
+                    + "negatif, didapat "
+                    + to_string(skala_hasil)
+            };
+        }
+        if lain.tanda == 0 {
+            return HasilBagi {
+                nilai: nol(),
+                galat: "pembagian desimal dengan nol: "
+                    + self.ke_string() + " / 0"
+            };
+        }
+        if self.tanda == 0 {
+            return HasilBagi { nilai: nol(), galat: "" };
+        }
+        // hasil_digit = self.digit * 10^(lain.skala
+        //   + skala_hasil) / (lain.digit * 10^self.skala)
+        // Hitung satu digit ekstra untuk pembulatan.
+        let geser: i64 = lain.skala + skala_hasil + 1
+            - self.skala;
+        let mut pembilang: String = self.digit.clone();
+        let mut penyebut: String = lain.digit.clone();
+        if geser >= 0 {
+            pembilang = geser_digit(pembilang, geser);
+        } else {
+            penyebut = geser_digit(penyebut, 0 - geser);
+        }
+        let b: BagiMagnitudo =
+            bagi_magnitudo(pembilang, penyebut);
+        // b.hasil punya skala_hasil+1 digit pecahan;
+        // digit terakhir menentukan pembulatan, dan sisa
+        // bukan nol berarti di atas setengah.
+        let cs: Vec<char> = chars(b.hasil.clone());
+        let n: i64 = jumlah_karakter(&b.hasil);
+        let digit_bulat: i64 = nilai_digit(cs[n - 1]);
+        let mut inti: String = "";
+        let mut i: i64 = 0;
+        while i < n - 1 {
+            inti.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+        if inti == "" {
+            inti = "0";
+        }
+        if digit_bulat > 5
+                || (digit_bulat == 5) {
+            // >= setengah (sisa apa pun) -> menjauhi nol.
+            inti = tambah_magnitudo(inti, "1".clone());
+        }
+        return HasilBagi {
+            nilai: buat(self.tanda * lain.tanda, inti,
+                skala_hasil),
+            galat: ""
+        };
+    }
+
+    // Sisa bagi bulat: self - trunc(self/lain)*lain,
+    // tanda mengikuti self (seperti % bilangan bulat).
+    // Pembagi nol = galat.
+    pub fn sisa_bagi(&self, lain: Desimal) -> HasilBagi {
+        if lain.tanda == 0 {
+            return HasilBagi {
+                nilai: nol(),
+                galat: "sisa bagi desimal dengan nol: "
+                    + self.ke_string() + " % 0"
+            };
+        }
+        // Hasil bagi bulat trunc lewat bagi skala 0
+        // tidak cukup (membulatkan); hitung langsung:
+        // q = trunc(|self|/|lain|) magnitudo.
+        let geser: i64 = lain.skala - self.skala;
+        let mut pembilang: String = self.digit.clone();
+        let mut penyebut: String = lain.digit.clone();
+        if geser >= 0 {
+            pembilang = geser_digit(pembilang, geser);
+        } else {
+            penyebut = geser_digit(penyebut, 0 - geser);
+        }
+        let b: BagiMagnitudo =
+            bagi_magnitudo(pembilang, penyebut);
+        let q: Desimal = buat(self.tanda * lain.tanda,
+            b.hasil.clone(), 0);
+        return HasilBagi {
+            nilai: self.kurang(q.kali(lain.clone())),
+            galat: ""
+        };
+    }
+
+    // Bulatkan ke skala tujuan, setengah-menjauhi-nol.
+    // Skala tujuan >= skala kini: nilai tidak berubah.
+    pub fn bulatkan(&self, skala_tujuan: i64) -> Desimal {
+        if self.tanda == 0 || skala_tujuan >= self.skala {
+            return self.clone();
+        }
+        let buang: i64 = self.skala - skala_tujuan;
+        let cs: Vec<char> = chars(self.digit.clone());
+        let n: i64 = jumlah_karakter(&self.digit);
+        // Digit yang dipertahankan bisa kosong (0.001 -> 0).
+        let mut inti: String = "";
+        let mut i: i64 = 0;
+        while i < n - buang {
+            inti.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+        // Digit pertama yang dibuang menentukan: >= 5 naik
+        // (tepat 5 diikuti apa pun juga naik: menjauhi nol).
+        let mut digit_buang: i64 = 0;
+        if n - buang >= 0 && n - buang < n {
+            digit_buang = nilai_digit(cs[n - buang]);
+        } else if n - buang < 0 {
+            digit_buang = 0;
+        }
+        if inti == "" {
+            inti = "0";
+        }
+        if digit_buang >= 5 {
+            inti = tambah_magnitudo(inti, "1".clone());
+        }
+        return buat(self.tanda, inti, skala_tujuan);
+    }
+
+    // Potong ke skala tujuan tanpa pembulatan (trunc
+    // menuju nol).
+    pub fn potong(&self, skala_tujuan: i64) -> Desimal {
+        if self.tanda == 0 || skala_tujuan >= self.skala {
+            return self.clone();
+        }
+        let buang: i64 = self.skala - skala_tujuan;
+        let cs: Vec<char> = chars(self.digit.clone());
+        let n: i64 = jumlah_karakter(&self.digit);
+        let mut inti: String = "";
+        let mut i: i64 = 0;
+        while i < n - buang {
+            inti.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+        if inti == "" {
+            inti = "0";
+        }
+        return buat(self.tanda, inti, skala_tujuan);
+    }
+
+    // Pangkat eksponen bulat >= 0 (eksak). Eksponen
+    // negatif: galat lewat HasilBagi? Tidak — panic
+    // Indonesia, karena ini kesalahan pemrograman;
+    // pakai bagi() untuk 1/x^n. 0^0 = 1.
+    pub fn pangkat(&self, eksponen: i64) -> Desimal {
+        if eksponen < 0 {
+            panic("Desimal::pangkat eksponen negatif ("
+                + to_string(eksponen)
+                + "); pakai bagi() untuk 1/x^n");
+        }
+        let mut hasil: Desimal = satu();
+        let mut basis: Desimal = self.clone();
+        let mut e: i64 = eksponen;
+        while e > 0 {
+            if e % 2 == 1 {
+                hasil = hasil.kali(basis.clone());
+            }
+            e = e / 2;
+            if e > 0 {
+                basis = basis.kali(basis.clone());
+            }
+        }
+        return hasil;
+    }
+
+    // Bagian bilangan bulat (trunc menuju nol) sebagai
+    // Desimal skala 0.
+    pub fn bagian_bulat(&self) -> Desimal {
+        return self.potong(0);
+    }
+
+    // Bagian pecahan: self - bagian_bulat (tanda sama).
+    pub fn bagian_pecahan(&self) -> Desimal {
+        return self.kurang(self.bagian_bulat());
+    }
+
+    // Ke i64 trunc menuju nol; None bila di luar rentang
+    // i64 (digit bulat lebih dari 19 / melewati batas).
+    pub fn ke_bulat(&self) -> Option<i64> {
+        let b: Desimal = self.bagian_bulat();
+        if b.tanda == 0 {
+            return Option::Some(0);
+        }
+        let teks: String = b.ke_string();
+        return parse_i64(teks);
+    }
+
+    // Ke f64 (bisa kehilangan presisi; untuk tampilan /
+    // hitungan apung saja).
+    pub fn ke_f64(&self) -> f64 {
+        return parse_f64(self.ke_string()).unwrap_or(0.0);
+    }
+}
+
+// Tambah nol di belakang digit sebanyak n (n >= 0).
+fn geser_digit(digit: String, n: i64) -> String {
+    let mut hasil: String = digit;
+    let mut i: i64 = 0;
+    while i < n {
+        hasil.push_str("0");
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Jumlah daftar desimal (kosong = 0).
+pub fn jumlah_daftar(daftar: Vec<Desimal>) -> Desimal {
+    let mut total: Desimal = nol();
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        total = total.tambah(daftar[i].clone());
+        i = i + 1;
+    }
+    return total;
+}
+
+// Terkecil dari dua desimal.
+pub fn min(a: Desimal, b: Desimal) -> Desimal {
+    if a.banding(b.clone()) <= 0 {
+        return a.clone();
+    }
+    return b.clone();
+}
+
+// Terbesar dari dua desimal.
+pub fn maks(a: Desimal, b: Desimal) -> Desimal {
+    if a.banding(b.clone()) >= 0 {
+        return a.clone();
+    }
+    return b.clone();
+}

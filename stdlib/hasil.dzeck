@@ -1,0 +1,234 @@
+// stdlib/hasil.dzeck — Result + Option idiomatik murni DZECK.
+//
+//     use stdlib::hasil;
+//
+//     fn bagi(a: i64, b: i64) -> hasil::Hasil<i64, String> {
+//         if b == 0 {
+//             return hasil::Hasil::Err(
+//                 "pembagi tidak boleh nol");
+//         }
+//         return hasil::Hasil::Ok(a / b);
+//     }
+//
+//     fn main() {
+//         let h: hasil::Hasil<i64, String> = bagi(84, 2);
+//         println(h.ambil_atau(0));              // 42
+//         let g: hasil::Hasil<i64, String> = bagi(1, 0);
+//         println(g.galat_atau(""));             // pesan galat
+//         // Rantai: petakan hanya jalan pada Ok.
+//         println(h.petakan(|x| x + 1).ambil_atau(0)); // 43
+//     }
+//
+// Hasil<T, E> adalah enum generik biasa: Ok(nilai) untuk
+// berhasil, Err(galat) untuk gagal. Galat sebaiknya String
+// berbahasa Indonesia yang menyebut sebab dan nilainya,
+// misalnya "umur harus 0..150, didapat -3".
+//
+// Batas jujur:
+// - Tidak ada operator `?` di bahasa DZECK; propagasi galat
+//   ditulis eksplisit dengan match atau dan_lalu().
+// - petakan/dan_lalu mempertahankan tipe nilai yang sama
+//   (T -> T): compiler belum menyimpulkan parameter generik
+//   kedua dari closure, jadi Hasil<i64, String> tidak bisa
+//   dipetakan langsung menjadi Hasil<String, String> lewat
+//   metode ini. Pakai match bila tipenya berubah.
+// - Fungsi generik bebas opsi_* diimpor langsung per item
+//   (use stdlib::hasil::opsi_petakan; lalu opsi_petakan(...)).
+//   Bentuk hasil::opsi_petakan(...) belum dikenali compiler
+//   untuk fungsi generik antar-modul; metode Hasil tidak
+//   terkena batas ini.
+// - Metode sengaja bernama Indonesia (ambil_atau, bukan
+//   unwrap_or): nama unwrap_or pada tipe buatan pengguna
+//   bentrok dengan penanganan builtin Option di compiler
+//   saat ini dan menghasilkan nilai salah.
+// - ambil()/harapkan() panic (exit 101) pada Err, sama
+//   seperti unwrap di bahasa lain; untuk galat yang bisa
+//   terjadi wajar, pakai ambil_atau/match.
+
+pub enum Hasil<T, E> {
+    Ok(T),
+    Err(E)
+}
+
+impl<T, E> Hasil<T, E> {
+    // true bila Ok.
+    pub fn is_ok(&self) -> bool {
+        return match self {
+            Hasil::Ok(_) => true,
+            Hasil::Err(_) => false,
+        };
+    }
+
+    // true bila Err.
+    pub fn is_err(&self) -> bool {
+        return match self {
+            Hasil::Ok(_) => false,
+            Hasil::Err(_) => true,
+        };
+    }
+
+    // Nilai Ok sebagai Option; None bila Err.
+    pub fn ke_opsi(&self) -> Option<T> {
+        return match self {
+            Hasil::Ok(n) => Option::Some(n.clone()),
+            Hasil::Err(_) => Option::None,
+        };
+    }
+
+    // Galat Err sebagai Option; None bila Ok.
+    pub fn galat_opsi(&self) -> Option<E> {
+        return match self {
+            Hasil::Ok(_) => Option::None,
+            Hasil::Err(e) => Option::Some(e.clone()),
+        };
+    }
+
+    // Nilai Ok, atau bawaan bila Err.
+    pub fn ambil_atau(&self, bawaan: T) -> T {
+        return match self {
+            Hasil::Ok(n) => n.clone(),
+            Hasil::Err(_) => bawaan,
+        };
+    }
+
+    // Galat Err, atau bawaan bila Ok.
+    pub fn galat_atau(&self, bawaan: E) -> E {
+        return match self {
+            Hasil::Ok(_) => bawaan,
+            Hasil::Err(e) => e.clone(),
+        };
+    }
+
+    // Nilai Ok; panic berbahasa Indonesia bila Err.
+    // Hanya untuk keadaan yang memang mustahil terjadi.
+    pub fn ambil(&self) -> T {
+        return match self {
+            Hasil::Ok(n) => n.clone(),
+            Hasil::Err(_) => panic(
+                "Hasil::ambil dipanggil pada Err; "
+                + "periksa is_ok() atau pakai ambil_atau()"),
+        };
+    }
+
+    // Nilai Ok; panic dengan pesan pemanggil bila Err.
+    pub fn harapkan(&self, pesan: String) -> T {
+        return match self {
+            Hasil::Ok(n) => n.clone(),
+            Hasil::Err(_) => panic(pesan),
+        };
+    }
+
+    // Ubah nilai Ok dengan fungsi; Err lewat apa adanya.
+    // Closure bool perlu bentuk blok bertipe, misalnya
+    // |x: i64| -> bool { return x > 0; }.
+    pub fn petakan(&self, f: fn(T) -> T) -> Hasil<T, E> {
+        return match self {
+            Hasil::Ok(n) => Hasil::Ok(f(n.clone())),
+            Hasil::Err(e) => Hasil::Err(e.clone()),
+        };
+    }
+
+    // Ubah galat Err dengan fungsi; Ok lewat apa adanya.
+    pub fn petakan_galat(&self, f: fn(E) -> E) -> Hasil<T, E> {
+        return match self {
+            Hasil::Ok(n) => Hasil::Ok(n.clone()),
+            Hasil::Err(e) => Hasil::Err(f(e.clone())),
+        };
+    }
+
+    // Lanjutkan dengan fungsi yang sendiri bisa gagal;
+    // Err pertama menghentikan rantai (propagasi galat).
+    pub fn dan_lalu(&self,
+            f: fn(T) -> Hasil<T, E>) -> Hasil<T, E> {
+        return match self {
+            Hasil::Ok(n) => f(n.clone()),
+            Hasil::Err(e) => Hasil::Err(e.clone()),
+        };
+    }
+
+    // Hasil ini bila Ok, hasil lain bila Err.
+    pub fn atau(&self, lain: Hasil<T, E>) -> Hasil<T, E> {
+        return match self {
+            Hasil::Ok(n) => Hasil::Ok(n.clone()),
+            Hasil::Err(_) => lain,
+        };
+    }
+}
+
+// --- Option ---------------------------------------------------
+// Option<T> bawaan bahasa: Option::Some(nilai)/Option::None,
+// dengan is_some()/is_none()/unwrap_or(bawaan) builtin.
+// Fungsi di bawah melengkapinya dengan gaya yang sama
+// seperti Hasil di atas.
+
+// true bila Some.
+pub fn opsi_ada<T>(o: Option<T>) -> bool {
+    return o.is_some();
+}
+
+// Nilai Some, atau bawaan bila None. Sama dengan
+// o.unwrap_or(bawaan) builtin, disediakan agar rantai
+// Hasil/Option terbaca seragam.
+pub fn opsi_ambil_atau<T>(o: Option<T>, bawaan: T) -> T {
+    return match o {
+        Option::Some(n) => n.clone(),
+        Option::None => bawaan,
+    };
+}
+
+// Ubah nilai Some dengan fungsi; None tetap None.
+pub fn opsi_petakan<T>(o: Option<T>, f: fn(T) -> T) -> Option<T> {
+    return match o {
+        Option::Some(n) => Option::Some(f(n.clone())),
+        Option::None => Option::None,
+    };
+}
+
+// Lanjutkan dengan fungsi yang bisa menghasilkan None.
+pub fn opsi_dan_lalu<T>(o: Option<T>,
+        f: fn(T) -> Option<T>) -> Option<T> {
+    return match o {
+        Option::Some(n) => f(n.clone()),
+        Option::None => Option::None,
+    };
+}
+
+// Option ini bila Some, opsi lain bila None.
+pub fn opsi_atau<T>(o: Option<T>, lain: Option<T>) -> Option<T> {
+    return match o {
+        Option::Some(n) => Option::Some(n.clone()),
+        Option::None => lain,
+    };
+}
+
+// Saring: Some hanya bila predikat true.
+// Predikat closure bool perlu bentuk blok bertipe:
+// |x: i64| -> bool { return x > 0; }.
+pub fn opsi_saring<T>(o: Option<T>,
+        f: fn(T) -> bool) -> Option<T> {
+    return match o {
+        Option::Some(n) => {
+            if f(n.clone()) {
+                Option::Some(n.clone())
+            } else {
+                Option::None
+            }
+        }
+        Option::None => Option::None,
+    };
+}
+
+// Option -> Hasil: None menjadi Err(galat).
+pub fn opsi_ke_hasil<T>(o: Option<T>,
+        galat: String) -> Hasil<T, String> {
+    return match o {
+        Option::Some(n) => Hasil::Ok(n.clone()),
+        Option::None => Hasil::Err(galat),
+    };
+}
+
+// Hasil -> Option, membuang galatnya. Sama dengan
+// h.ke_opsi(); bentuk fungsi untuk rantai bebas.
+pub fn hasil_ke_opsi<T, E>(h: Hasil<T, E>) -> Option<T> {
+    return h.ke_opsi();
+}

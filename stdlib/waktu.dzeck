@@ -1,0 +1,1751 @@
+// stdlib/waktu.dzeck — tanggal/waktu lengkap murni DZECK.
+//
+//     use stdlib::waktu;
+//
+//     fn main() {
+//         // Epoch -> zona Indonesia (WIB = UTC+7).
+//         let w: waktu::TanggalWaktu =
+//             waktu::dari_epoch_detik(1766397600,
+//                 waktu::wib());
+//         println(w.format_iso());
+//         // 2025-12-22T17:00:00+07:00
+//         println(w.format("dddd, D MMMM YYYY HH:mm"));
+//         // Senin, 22 Desember 2025 17:00
+//
+//         // Parse ISO 8601 + pola bebas.
+//         let p: waktu::HasilParse =
+//             waktu::parse_iso("2024-02-29T23:59:58.5Z");
+//         println(p.galat); // "" = sah
+//         let q: waktu::HasilParse = waktu::parse_pola(
+//             "29 Februari 2024", "D MMMM YYYY");
+//         println(q.nilai.tahun); // 2024
+//
+//         // Aritmetika kalender (akhir bulan dijepit).
+//         let jan31: waktu::TanggalWaktu =
+//             waktu::parse_iso("2025-01-31").nilai.clone();
+//         println(jan31.tambah_bulan(1).format_iso());
+//         // 2025-02-28T00:00:00Z
+//     }
+//
+// Model: TanggalWaktu adalah waktu dinding (wall time)
+// plus offset_menit dari UTC. Epoch detik/milidetik
+// adalah acuan mutlaknya: ke_epoch_detik() mengurangkan
+// offset. Zona adalah aturan offset: tetap (UTC, WIB/
+// WITA/WIT, Asia/Jakarta, Asia/Tokyo, ...) atau DST
+// terbatas (Eropa, Amerika Serikat, Australia/Sydney)
+// yang dihitung dari aturan Minggu-ke-n, bukan basis
+// data tzdata. dari_epoch_* memakai zona untuk memilih
+// offset yang berlaku pada saat itu (termasuk DST);
+// tambah_detik() mempertahankan offset yang ada, jadi
+// untuk melintasi transisi DST konversikan lagi lewat
+// dari_epoch_detik(epoch, zona).
+//
+// Kalender: Gregorian proleptik, algoritma civil-from-
+// days (Howard Hinnant) bilangan bulat murni. Tahun
+// kabisat: habis 4, kecuali abad yang tidak habis 400
+// (2000 kabisat, 1900/2100 tidak). Detik kabisat (23:59:60)
+// ditolak parse dengan galat jelas.
+//
+// Format pola (format(pola) / parse_pola(teks, pola)):
+//   YYYY tahun 4 digit    YY   tahun 2 digit
+//   MMMM nama bulan       MMM  singkatan bulan
+//   MM   bulan 01-12      M    bulan 1-12
+//   DD   tanggal 01-31    D    tanggal 1-31
+//   dddd nama hari        ddd  singkatan hari
+//   HH   jam 00-23        H    jam 0-23
+//   mm   menit 00-59      ss   detik 00-59
+//   SSS  milidetik 000-999
+//   ZZ   offset +07:00    Z    offset +0700 (Z untuk UTC
+//                              pada format; parse menerima
+//                              Z/+07:00/+0700/+07)
+//   [teks] literal apa adanya
+// Nama hari/bulan Bahasa Indonesia (Senin..Minggu,
+// Januari..Desember). Pada parse, nama hari bila ada
+// diperiksa cocok dengan tanggalnya.
+//
+// Batas jujur:
+// - Bukan tzdata penuh: hanya zona bernama di
+//   zona_dari_nama() + offset tetap sembarang. Aturan
+//   DST adalah aturan modern (sesudah 2007 AS, EU,
+//   Sydney); tanggal historis sebelum aturan itu bisa
+//   meleset offsetnya. Zona lain: pakai zona_tetap()
+//   dengan offset yang benar untuk saat yang dimaksud.
+// - Waktu lokal ambigu saat DST mundur (jam berulang)
+//   dan tidak ada saat DST maju tidak dideteksi khusus:
+//   parse_pola menerima offset dari pola Z/ZZ atau 0,
+//   jadi hasil epoch-nya ditentukan offset itu.
+// - Presisi milidetik; tidak ada nanodetik.
+
+use stdlib::hasil;
+
+pub struct TanggalWaktu {
+    pub tahun: i64,
+    pub bulan: i64,
+    pub tanggal: i64,
+    pub jam: i64,
+    pub menit: i64,
+    pub detik: i64,
+    pub mili: i64,
+    pub offset_menit: i64
+}
+
+pub struct HasilParse {
+    pub nilai: TanggalWaktu,
+    pub galat: String
+}
+
+// Zona waktu: offset baku + jenis aturan DST.
+// jenis: 0 tetap, 1 Eropa, 2 Amerika Serikat, 3 Sydney.
+pub struct Zona {
+    pub nama: String,
+    pub offset_baku_menit: i64,
+    pub jenis: i64
+}
+
+pub struct HasilZona {
+    pub nilai: Zona,
+    pub galat: String
+}
+
+// --- aritmetika lantai (untuk epoch negatif) ------------------
+
+fn lantai_bagi(a: i64, b: i64) -> i64 {
+    // b > 0
+    let q: i64 = a / b;
+    if a % b != 0 && a < 0 {
+        return q - 1;
+    }
+    return q;
+}
+
+fn lantai_mod(a: i64, b: i64) -> i64 {
+    let r: i64 = a % b;
+    if r < 0 {
+        return r + b;
+    }
+    return r;
+}
+
+// --- kalender -------------------------------------------------
+
+// true bila tahun kabisat Gregorian.
+pub fn kabisat(tahun: i64) -> bool {
+    if tahun % 4 != 0 {
+        return false;
+    }
+    if tahun % 100 != 0 {
+        return true;
+    }
+    return tahun % 400 == 0;
+}
+
+// Jumlah hari dalam bulan (bulan 1-12); 0 bila bulan salah.
+pub fn hari_dalam_bulan(tahun: i64, bulan: i64) -> i64 {
+    if bulan == 1 || bulan == 3 || bulan == 5 || bulan == 7
+            || bulan == 8 || bulan == 10 || bulan == 12 {
+        return 31;
+    }
+    if bulan == 4 || bulan == 6 || bulan == 9
+            || bulan == 11 {
+        return 30;
+    }
+    if bulan == 2 {
+        if kabisat(tahun) {
+            return 29;
+        }
+        return 28;
+    }
+    return 0;
+}
+
+pub fn hari_dalam_tahun(tahun: i64) -> i64 {
+    if kabisat(tahun) {
+        return 366;
+    }
+    return 365;
+}
+
+// Hari sejak 1970-01-01 untuk tanggal Gregorian
+// (days-from-civil, Howard Hinnant).
+pub fn hari_dari_tanggal(tahun: i64, bulan: i64,
+        tanggal: i64) -> i64 {
+    let mut y: i64 = tahun;
+    if bulan <= 2 {
+        y = y - 1;
+    }
+    let era: i64 = lantai_bagi(y, 400);
+    let yoe: i64 = y - era * 400;
+    let mut mp: i64 = bulan - 3;
+    if bulan <= 2 {
+        mp = bulan + 9;
+    }
+    let doy: i64 = (153 * mp + 2) / 5 + tanggal - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+struct TanggalSaja {
+    tahun: i64,
+    bulan: i64,
+    tanggal: i64
+}
+
+fn tanggal_dari_hari(hari: i64) -> TanggalSaja {
+    let z: i64 = hari + 719468;
+    let era: i64 = lantai_bagi(z, 146097);
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524
+        - doe / 146096) / 365;
+    let mut tahun: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let tanggal: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let mut bulan: i64 = mp + 3;
+    if mp >= 10 {
+        bulan = mp - 9;
+    }
+    if bulan <= 2 {
+        tahun = tahun + 1;
+    }
+    return TanggalSaja {
+        tahun: tahun, bulan: bulan, tanggal: tanggal
+    };
+}
+
+// Hari dalam minggu: 0=Minggu .. 6=Sabtu.
+// 1970-01-01 adalah Kamis (4).
+fn hari_minggu_dari(tahun: i64, bulan: i64,
+        tanggal: i64) -> i64 {
+    return lantai_mod(
+        hari_dari_tanggal(tahun, bulan, tanggal) + 4, 7);
+}
+
+pub fn hari_dalam_minggu(tahun: i64, bulan: i64,
+        tanggal: i64) -> i64 {
+    return hari_minggu_dari(tahun, bulan, tanggal);
+}
+
+pub fn nama_hari(hari: i64) -> String {
+    if hari == 0 { return "Minggu"; }
+    if hari == 1 { return "Senin"; }
+    if hari == 2 { return "Selasa"; }
+    if hari == 3 { return "Rabu"; }
+    if hari == 4 { return "Kamis"; }
+    if hari == 5 { return "Jumat"; }
+    if hari == 6 { return "Sabtu"; }
+    return "";
+}
+
+pub fn nama_hari_singkat(hari: i64) -> String {
+    if hari == 0 { return "Min"; }
+    if hari == 1 { return "Sen"; }
+    if hari == 2 { return "Sel"; }
+    if hari == 3 { return "Rab"; }
+    if hari == 4 { return "Kam"; }
+    if hari == 5 { return "Jum"; }
+    if hari == 6 { return "Sab"; }
+    return "";
+}
+
+pub fn nama_bulan(bulan: i64) -> String {
+    if bulan == 1 { return "Januari"; }
+    if bulan == 2 { return "Februari"; }
+    if bulan == 3 { return "Maret"; }
+    if bulan == 4 { return "April"; }
+    if bulan == 5 { return "Mei"; }
+    if bulan == 6 { return "Juni"; }
+    if bulan == 7 { return "Juli"; }
+    if bulan == 8 { return "Agustus"; }
+    if bulan == 9 { return "September"; }
+    if bulan == 10 { return "Oktober"; }
+    if bulan == 11 { return "November"; }
+    if bulan == 12 { return "Desember"; }
+    return "";
+}
+
+pub fn nama_bulan_singkat(bulan: i64) -> String {
+    if bulan == 1 { return "Jan"; }
+    if bulan == 2 { return "Feb"; }
+    if bulan == 3 { return "Mar"; }
+    if bulan == 4 { return "Apr"; }
+    if bulan == 5 { return "Mei"; }
+    if bulan == 6 { return "Jun"; }
+    if bulan == 7 { return "Jul"; }
+    if bulan == 8 { return "Agu"; }
+    if bulan == 9 { return "Sep"; }
+    if bulan == 10 { return "Okt"; }
+    if bulan == 11 { return "Nov"; }
+    if bulan == 12 { return "Des"; }
+    return "";
+}
+
+// Galat validasi tanggal/jam; "" bila sah.
+pub fn galat_tanggal_waktu(tahun: i64, bulan: i64,
+        tanggal: i64, jam: i64, menit: i64, detik: i64,
+        mili: i64) -> String {
+    if bulan < 1 || bulan > 12 {
+        return "bulan harus 1-12, didapat "
+            + to_string(bulan);
+    }
+    let maks: i64 = hari_dalam_bulan(tahun, bulan);
+    if tanggal < 1 || tanggal > maks {
+        return "tanggal harus 1-" + to_string(maks)
+            + " untuk " + nama_bulan(bulan) + " "
+            + to_string(tahun) + ", didapat "
+            + to_string(tanggal);
+    }
+    if jam < 0 || jam > 23 {
+        return "jam harus 0-23, didapat " + to_string(jam);
+    }
+    if menit < 0 || menit > 59 {
+        return "menit harus 0-59, didapat "
+            + to_string(menit);
+    }
+    if detik < 0 || detik > 59 {
+        return "detik harus 0-59 (detik kabisat tidak "
+            + "didukung), didapat " + to_string(detik);
+    }
+    if mili < 0 || mili > 999 {
+        return "milidetik harus 0-999, didapat "
+            + to_string(mili);
+    }
+    return "";
+}
+
+pub fn valid_tanggal(tahun: i64, bulan: i64,
+        tanggal: i64) -> bool {
+    return galat_tanggal_waktu(tahun, bulan, tanggal,
+        0, 0, 0, 0) == "";
+}
+
+// Buat TanggalWaktu terverifikasi (offset 0 bila tidak
+// disebut lewat buat_dengan_offset).
+pub fn buat(tahun: i64, bulan: i64, tanggal: i64,
+        jam: i64, menit: i64, detik: i64) -> HasilParse {
+    return buat_dengan_offset(tahun, bulan, tanggal, jam,
+        menit, detik, 0, 0);
+}
+
+pub fn buat_dengan_offset(tahun: i64, bulan: i64,
+        tanggal: i64, jam: i64, menit: i64, detik: i64,
+        mili: i64, offset_menit: i64) -> HasilParse {
+    let g: String = galat_tanggal_waktu(tahun, bulan,
+        tanggal, jam, menit, detik, mili);
+    if g != "" {
+        return HasilParse { nilai: epoch_nol(), galat: g };
+    }
+    if offset_menit < -14 * 60 || offset_menit > 14 * 60 {
+        return HasilParse {
+            nilai: epoch_nol(),
+            galat: "offset zona harus -840..840 menit, "
+                + "didapat " + to_string(offset_menit)
+        };
+    }
+    return HasilParse {
+        nilai: TanggalWaktu {
+            tahun: tahun, bulan: bulan, tanggal: tanggal,
+            jam: jam, menit: menit, detik: detik,
+            mili: mili, offset_menit: offset_menit
+        },
+        galat: ""
+    };
+}
+
+fn epoch_nol() -> TanggalWaktu {
+    return TanggalWaktu {
+        tahun: 1970, bulan: 1, tanggal: 1, jam: 0,
+        menit: 0, detik: 0, mili: 0, offset_menit: 0
+    };
+}
+
+// --- zona -----------------------------------------------------
+
+pub fn utc() -> Zona {
+    return Zona {
+        nama: "UTC", offset_baku_menit: 0, jenis: 0
+    };
+}
+
+// WIB (Asia/Jakarta) UTC+7, tanpa DST.
+pub fn wib() -> Zona {
+    return Zona {
+        nama: "WIB", offset_baku_menit: 7 * 60, jenis: 0
+    };
+}
+
+// WITA (Asia/Makassar) UTC+8, tanpa DST.
+pub fn wita() -> Zona {
+    return Zona {
+        nama: "WITA", offset_baku_menit: 8 * 60, jenis: 0
+    };
+}
+
+// WIT (Asia/Jayapura) UTC+9, tanpa DST.
+pub fn wit() -> Zona {
+    return Zona {
+        nama: "WIT", offset_baku_menit: 9 * 60, jenis: 0
+    };
+}
+
+// Zona offset tetap sembarang (menit dari UTC).
+pub fn zona_tetap(nama: String,
+        offset_menit: i64) -> Zona {
+    return Zona {
+        nama: nama, offset_baku_menit: offset_menit,
+        jenis: 0
+    };
+}
+
+// Zona bernama yang dikenal. Selain UTC/WIB/WITA/WIT:
+// Asia/Jakarta, Asia/Makassar, Asia/Jayapura,
+// Asia/Singapore, Asia/Tokyo, Asia/Shanghai (tetap),
+// Europe/London, Europe/Berlin, Europe/Paris (DST EU),
+// America/New_York, America/Chicago, America/Denver,
+// America/Los_Angeles (DST AS), Australia/Sydney
+// (DST belahan selatan). Nama lain = galat Indonesia
+// yang menyarankan zona_tetap().
+pub fn zona_dari_nama(nama: String) -> HasilZona {
+    let n: String = trim(nama);
+    if n == "UTC" || n == "GMT" {
+        return HasilZona { nilai: utc(), galat: "" };
+    }
+    if n == "WIB" || n == "Asia/Jakarta" {
+        return HasilZona { nilai: wib(), galat: "" };
+    }
+    if n == "WITA" || n == "Asia/Makassar" {
+        return HasilZona { nilai: wita(), galat: "" };
+    }
+    if n == "WIT" || n == "Asia/Jayapura" {
+        return HasilZona { nilai: wit(), galat: "" };
+    }
+    if n == "Asia/Singapore" || n == "Asia/Shanghai" {
+        return HasilZona {
+            nilai: zona_tetap(n.clone(), 8 * 60), galat: ""
+        };
+    }
+    if n == "Asia/Tokyo" {
+        return HasilZona {
+            nilai: zona_tetap(n.clone(), 9 * 60), galat: ""
+        };
+    }
+    if n == "Europe/London" {
+        return HasilZona {
+            nilai: Zona {
+                nama: n.clone(), offset_baku_menit: 0,
+                jenis: 1
+            },
+            galat: ""
+        };
+    }
+    if n == "Europe/Berlin" || n == "Europe/Paris" {
+        return HasilZona {
+            nilai: Zona {
+                nama: n.clone(), offset_baku_menit: 60,
+                jenis: 1
+            },
+            galat: ""
+        };
+    }
+    if n == "America/New_York" {
+        return HasilZona {
+            nilai: Zona {
+                nama: n.clone(), offset_baku_menit: -5 * 60,
+                jenis: 2
+            },
+            galat: ""
+        };
+    }
+    if n == "America/Chicago" {
+        return HasilZona {
+            nilai: Zona {
+                nama: n.clone(), offset_baku_menit: -6 * 60,
+                jenis: 2
+            },
+            galat: ""
+        };
+    }
+    if n == "America/Denver" {
+        return HasilZona {
+            nilai: Zona {
+                nama: n.clone(), offset_baku_menit: -7 * 60,
+                jenis: 2
+            },
+            galat: ""
+        };
+    }
+    if n == "America/Los_Angeles" {
+        return HasilZona {
+            nilai: Zona {
+                nama: n.clone(), offset_baku_menit: -8 * 60,
+                jenis: 2
+            },
+            galat: ""
+        };
+    }
+    if n == "Australia/Sydney" {
+        return HasilZona {
+            nilai: Zona {
+                nama: n.clone(), offset_baku_menit: 10 * 60,
+                jenis: 3
+            },
+            galat: ""
+        };
+    }
+    return HasilZona {
+        nilai: utc(),
+        galat: "zona waktu tidak dikenal: \"" + n
+            + "\"; yang dikenal UTC/WIB/WITA/WIT, "
+            + "Asia/Jakarta, Asia/Makassar, Asia/Jayapura, "
+            + "Asia/Singapore, Asia/Tokyo, Asia/Shanghai, "
+            + "Europe/London, Europe/Berlin, Europe/Paris, "
+            + "America/New_York, America/Chicago, "
+            + "America/Denver, America/Los_Angeles, "
+            + "Australia/Sydney; untuk zona lain pakai "
+            + "zona_tetap(nama, offset_menit)"
+    };
+}
+
+// Tanggal Minggu ke-n dalam bulan (n mulai 1).
+fn minggu_ke_n(tahun: i64, bulan: i64, n: i64) -> i64 {
+    let pertama: i64 = hari_minggu_dari(tahun, bulan, 1);
+    let mut geser: i64 = 0 - pertama;
+    if geser < 0 {
+        geser = geser + 7;
+    }
+    return 1 + geser + (n - 1) * 7;
+}
+
+// Tanggal Minggu terakhir dalam bulan.
+fn minggu_terakhir(tahun: i64, bulan: i64) -> i64 {
+    let maks: i64 = hari_dalam_bulan(tahun, bulan);
+    let hari: i64 = hari_minggu_dari(tahun, bulan, maks);
+    return maks - hari;
+}
+
+fn epoch_utc(tahun: i64, bulan: i64, tanggal: i64,
+        jam: i64, menit: i64) -> i64 {
+    return hari_dari_tanggal(tahun, bulan, tanggal) * 86400
+        + jam * 3600 + menit * 60;
+}
+
+impl Zona {
+    // Offset (menit dari UTC) yang berlaku pada epoch
+    // detik tertentu, termasuk DST bila ada.
+    pub fn offset_pada(&self, epoch_detik: i64) -> i64 {
+        if self.jenis == 0 {
+            return self.offset_baku_menit;
+        }
+        let hari: i64 = lantai_bagi(epoch_detik, 86400);
+        let t: TanggalSaja = tanggal_dari_hari(hari);
+        let tahun: i64 = t.tahun;
+        if self.jenis == 1 {
+            // EU: Minggu terakhir Mar 01:00 UTC sampai
+            // Minggu terakhir Okt 01:00 UTC, +60 menit.
+            let mulai: i64 = epoch_utc(tahun, 3,
+                minggu_terakhir(tahun, 3), 1, 0);
+            let akhir: i64 = epoch_utc(tahun, 10,
+                minggu_terakhir(tahun, 10), 1, 0);
+            if epoch_detik >= mulai && epoch_detik < akhir {
+                return self.offset_baku_menit + 60;
+            }
+            return self.offset_baku_menit;
+        }
+        if self.jenis == 2 {
+            // AS: Minggu kedua Mar 02:00 lokal baku
+            // sampai Minggu pertama Nov 02:00 lokal DST.
+            let mulai: i64 = epoch_utc(tahun, 3,
+                minggu_ke_n(tahun, 3, 2), 2, 0)
+                - self.offset_baku_menit * 60;
+            let akhir: i64 = epoch_utc(tahun, 11,
+                minggu_ke_n(tahun, 11, 1), 2, 0)
+                - (self.offset_baku_menit + 60) * 60;
+            if epoch_detik >= mulai && epoch_detik < akhir {
+                return self.offset_baku_menit + 60;
+            }
+            return self.offset_baku_menit;
+        }
+        // Sydney: Minggu pertama Okt 02:00 lokal baku
+        // sampai Minggu pertama Apr 03:00 lokal DST.
+        let mulai: i64 = epoch_utc(tahun, 10,
+            minggu_ke_n(tahun, 10, 1), 2, 0)
+            - self.offset_baku_menit * 60;
+        let akhir: i64 = epoch_utc(tahun, 4,
+            minggu_ke_n(tahun, 4, 1), 3, 0)
+            - (self.offset_baku_menit + 60) * 60;
+        if epoch_detik >= mulai || epoch_detik < akhir {
+            return self.offset_baku_menit + 60;
+        }
+        return self.offset_baku_menit;
+    }
+
+    // true bila DST berlaku pada epoch itu.
+    pub fn dst_pada(&self, epoch_detik: i64) -> bool {
+        return self.jenis != 0
+            && self.offset_pada(epoch_detik)
+                != self.offset_baku_menit;
+    }
+}
+
+// --- epoch <-> TanggalWaktu -----------------------------------
+
+// Epoch detik -> waktu dinding di zona.
+pub fn dari_epoch_detik(epoch_detik: i64,
+        zona: Zona) -> TanggalWaktu {
+    let offset: i64 = zona.offset_pada(epoch_detik);
+    let lokal: i64 = epoch_detik + offset * 60;
+    let hari: i64 = lantai_bagi(lokal, 86400);
+    let detik_hari: i64 = lantai_mod(lokal, 86400);
+    let t: TanggalSaja = tanggal_dari_hari(hari);
+    return TanggalWaktu {
+        tahun: t.tahun, bulan: t.bulan,
+        tanggal: t.tanggal,
+        jam: detik_hari / 3600,
+        menit: (detik_hari % 3600) / 60,
+        detik: detik_hari % 60,
+        mili: 0,
+        offset_menit: offset
+    };
+}
+
+// Epoch milidetik -> waktu dinding di zona.
+pub fn dari_epoch_ms(epoch_ms: i64,
+        zona: Zona) -> TanggalWaktu {
+    let detik: i64 = lantai_bagi(epoch_ms, 1000);
+    let mili: i64 = lantai_mod(epoch_ms, 1000);
+    let mut w: TanggalWaktu = dari_epoch_detik(detik, zona);
+    w.mili = mili;
+    return w;
+}
+
+pub fn dari_epoch_utc(epoch_detik: i64) -> TanggalWaktu {
+    return dari_epoch_detik(epoch_detik, utc());
+}
+
+// Waktu sekarang (UTC) dari jam sistem time_ms().
+pub fn sekarang_utc() -> TanggalWaktu {
+    return dari_epoch_ms(time_ms(), utc());
+}
+
+// Waktu sekarang di zona tertentu.
+pub fn sekarang_di(zona: Zona) -> TanggalWaktu {
+    return dari_epoch_ms(time_ms(), zona);
+}
+
+// --- format ---------------------------------------------------
+
+fn pad2(n: i64) -> String {
+    if n < 10 {
+        return "0" + to_string(n);
+    }
+    return to_string(n);
+}
+
+fn pad3(n: i64) -> String {
+    if n < 10 {
+        return "00" + to_string(n);
+    }
+    if n < 100 {
+        return "0" + to_string(n);
+    }
+    return to_string(n);
+}
+
+fn pad4(n: i64) -> String {
+    let mut hasil: String = to_string(n);
+    if n >= 0 {
+        while hasil.len() < 4 {
+            hasil = "0" + hasil;
+        }
+    }
+    return hasil;
+}
+
+// Offset sebagai "+07:00"/"-05:30"/"+00:00".
+pub fn format_offset(offset_menit: i64) -> String {
+    let mut tanda: String = "+";
+    let mut nilai: i64 = offset_menit;
+    if nilai < 0 {
+        tanda = "-";
+        nilai = 0 - nilai;
+    }
+    return tanda + pad2(nilai / 60) + ":"
+        + pad2(nilai % 60);
+}
+
+fn cocok_di(cs: Vec<char>, posisi: i64,
+        token: String) -> bool {
+    let ts: Vec<char> = chars(token.clone());
+    let mut i: usize = 0;
+    while i < ts.len() {
+        let mut p: i64 = posisi;
+        let mut j: usize = 0;
+        while j < i {
+            p = p + 1;
+            j = j + 1;
+        }
+        if p >= jumlah_karakter_vec(cs.clone()) {
+            return false;
+        }
+        if cs[p] != ts[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn jumlah_karakter_vec(cs: Vec<char>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn jumlah_karakter(s: &String) -> i64 {
+    return jumlah_karakter_vec(chars(s.clone()));
+}
+
+impl TanggalWaktu {
+    // Epoch detik mutlak (offset dikurangkan).
+    pub fn ke_epoch_detik(&self) -> i64 {
+        return hari_dari_tanggal(self.tahun, self.bulan,
+                self.tanggal) * 86400
+            + self.jam * 3600 + self.menit * 60 + self.detik
+            - self.offset_menit * 60;
+    }
+
+    pub fn ke_epoch_ms(&self) -> i64 {
+        return self.ke_epoch_detik() * 1000 + self.mili;
+    }
+
+    // 0=Minggu .. 6=Sabtu.
+    pub fn hari_minggu(&self) -> i64 {
+        return hari_minggu_dari(self.tahun, self.bulan,
+            self.tanggal);
+    }
+
+    pub fn nama_hari(&self) -> String {
+        return nama_hari(self.hari_minggu());
+    }
+
+    // Hari keberapa dalam tahun (1-366).
+    pub fn hari_keberapa(&self) -> i64 {
+        return hari_dari_tanggal(self.tahun, self.bulan,
+                self.tanggal)
+            - hari_dari_tanggal(self.tahun, 1, 1) + 1;
+    }
+
+    // Nomor minggu ISO 8601 (1-53): minggu mulai Senin,
+    // minggu 1 memuat Kamis pertama tahun itu.
+    pub fn minggu_iso(&self) -> i64 {
+        // Kamis pada minggu yang sama menentukan tahun ISO.
+        let hari_ini: i64 = hari_dari_tanggal(self.tahun,
+            self.bulan, self.tanggal);
+        // ISO hari: Senin=1..Minggu=7.
+        let mut iso_hari: i64 = self.hari_minggu();
+        if iso_hari == 0 {
+            iso_hari = 7;
+        }
+        let kamis: i64 = hari_ini + (4 - iso_hari);
+        let t: TanggalSaja = tanggal_dari_hari(kamis);
+        let awal: i64 = hari_dari_tanggal(t.tahun, 1, 1);
+        return (kamis - awal) / 7 + 1;
+    }
+
+    // Tahun ISO untuk minggu_iso() (bisa beda di tepi
+    // tahun: 2025-12-29 adalah minggu 1 tahun 2026).
+    pub fn tahun_minggu_iso(&self) -> i64 {
+        let hari_ini: i64 = hari_dari_tanggal(self.tahun,
+            self.bulan, self.tanggal);
+        let mut iso_hari: i64 = self.hari_minggu();
+        if iso_hari == 0 {
+            iso_hari = 7;
+        }
+        let kamis: i64 = hari_ini + (4 - iso_hari);
+        return tanggal_dari_hari(kamis).tahun;
+    }
+
+    // ISO 8601: "2025-12-22T07:00:00+07:00", UTC "Z",
+    // milidetik hanya bila bukan nol.
+    pub fn format_iso(&self) -> String {
+        let mut hasil: String = pad4(self.tahun) + "-"
+            + pad2(self.bulan) + "-" + pad2(self.tanggal)
+            + "T" + pad2(self.jam) + ":" + pad2(self.menit)
+            + ":" + pad2(self.detik);
+        if self.mili != 0 {
+            hasil.push_str("." + pad3(self.mili));
+        }
+        if self.offset_menit == 0 {
+            hasil.push_str("Z");
+        } else {
+            hasil.push_str(format_offset(self.offset_menit));
+        }
+        return hasil;
+    }
+
+    // Tanggal saja ISO: "2025-12-22".
+    pub fn format_tanggal(&self) -> String {
+        return pad4(self.tahun) + "-" + pad2(self.bulan)
+            + "-" + pad2(self.tanggal);
+    }
+
+    // Jam saja: "07:00:00".
+    pub fn format_jam(&self) -> String {
+        return pad2(self.jam) + ":" + pad2(self.menit)
+            + ":" + pad2(self.detik);
+    }
+
+    // Format pola bebas (token di kepala berkas).
+    pub fn format(&self, pola: String) -> String {
+        let cs: Vec<char> = chars(pola.clone());
+        let n: i64 = jumlah_karakter_vec(cs.clone());
+        let mut hasil: String = "";
+        let mut i: i64 = 0;
+        while i < n {
+            if cs[i] == '[' {
+                // Literal sampai ']'.
+                i = i + 1;
+                while i < n && cs[i] != ']' {
+                    hasil.push_str(to_string(cs[i]));
+                    i = i + 1;
+                }
+                i = i + 1;
+            } else if cocok_di(cs.clone(), i, "YYYY") {
+                hasil.push_str(pad4(self.tahun));
+                i = i + 4;
+            } else if cocok_di(cs.clone(), i, "MMMM") {
+                hasil.push_str(nama_bulan(self.bulan));
+                i = i + 4;
+            } else if cocok_di(cs.clone(), i, "dddd") {
+                hasil.push_str(nama_hari(self.hari_minggu()));
+                i = i + 4;
+            } else if cocok_di(cs.clone(), i, "MMM") {
+                hasil.push_str(
+                    nama_bulan_singkat(self.bulan));
+                i = i + 3;
+            } else if cocok_di(cs.clone(), i, "ddd") {
+                hasil.push_str(nama_hari_singkat(
+                    self.hari_minggu()));
+                i = i + 3;
+            } else if cocok_di(cs.clone(), i, "SSS") {
+                hasil.push_str(pad3(self.mili));
+                i = i + 3;
+            } else if cocok_di(cs.clone(), i, "YY") {
+                hasil.push_str(pad2(
+                    lantai_mod(self.tahun, 100)));
+                i = i + 2;
+            } else if cocok_di(cs.clone(), i, "MM") {
+                hasil.push_str(pad2(self.bulan));
+                i = i + 2;
+            } else if cocok_di(cs.clone(), i, "DD") {
+                hasil.push_str(pad2(self.tanggal));
+                i = i + 2;
+            } else if cocok_di(cs.clone(), i, "HH") {
+                hasil.push_str(pad2(self.jam));
+                i = i + 2;
+            } else if cocok_di(cs.clone(), i, "mm") {
+                hasil.push_str(pad2(self.menit));
+                i = i + 2;
+            } else if cocok_di(cs.clone(), i, "ss") {
+                hasil.push_str(pad2(self.detik));
+                i = i + 2;
+            } else if cocok_di(cs.clone(), i, "ZZ") {
+                hasil.push_str(
+                    format_offset(self.offset_menit));
+                i = i + 2;
+            } else if cs[i] == 'M' {
+                hasil.push_str(to_string(self.bulan));
+                i = i + 1;
+            } else if cs[i] == 'D' {
+                hasil.push_str(to_string(self.tanggal));
+                i = i + 1;
+            } else if cs[i] == 'H' {
+                hasil.push_str(to_string(self.jam));
+                i = i + 1;
+            } else if cs[i] == 'Z' {
+                if self.offset_menit == 0 {
+                    hasil.push_str("Z");
+                } else {
+                    let mut tanda: String = "+";
+                    let mut nilai: i64 = self.offset_menit;
+                    if nilai < 0 {
+                        tanda = "-";
+                        nilai = 0 - nilai;
+                    }
+                    hasil.push_str(tanda + pad2(nilai / 60)
+                        + pad2(nilai % 60));
+                }
+                i = i + 1;
+            } else {
+                hasil.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+        }
+        return hasil;
+    }
+
+    // Konversi ke zona lain (epoch sama, dinding beda).
+    pub fn ke_zona(&self, zona: Zona) -> TanggalWaktu {
+        return dari_epoch_ms(self.ke_epoch_ms(), zona);
+    }
+
+    // Tambah detik (offset dipertahankan; lihat batas
+    // DST di kepala berkas).
+    pub fn tambah_detik(&self, detik: i64) -> TanggalWaktu {
+        let epoch: i64 = self.ke_epoch_detik() + detik;
+        return dari_epoch_detik(epoch,
+            zona_tetap("", self.offset_menit));
+    }
+
+    pub fn tambah_menit(&self, menit: i64) -> TanggalWaktu {
+        return self.tambah_detik(menit * 60);
+    }
+
+    pub fn tambah_jam(&self, jam: i64) -> TanggalWaktu {
+        return self.tambah_detik(jam * 3600);
+    }
+
+    pub fn tambah_hari(&self, hari: i64) -> TanggalWaktu {
+        return self.tambah_detik(hari * 86400);
+    }
+
+    // Tambah bulan kalender; tanggal dijepit ke akhir
+    // bulan tujuan (31 Jan + 1 bulan = 28/29 Feb).
+    pub fn tambah_bulan(&self, bulan: i64) -> TanggalWaktu {
+        let total: i64 = self.tahun * 12
+            + (self.bulan - 1) + bulan;
+        let tahun: i64 = lantai_bagi(total, 12);
+        let bulan_baru: i64 = lantai_mod(total, 12) + 1;
+        let maks: i64 = hari_dalam_bulan(tahun, bulan_baru);
+        let mut tanggal: i64 = self.tanggal;
+        if tanggal > maks {
+            tanggal = maks;
+        }
+        return TanggalWaktu {
+            tahun: tahun, bulan: bulan_baru,
+            tanggal: tanggal, jam: self.jam,
+            menit: self.menit, detik: self.detik,
+            mili: self.mili,
+            offset_menit: self.offset_menit
+        };
+    }
+
+    pub fn tambah_tahun(&self, tahun: i64) -> TanggalWaktu {
+        return self.tambah_bulan(tahun * 12);
+    }
+
+    // Selisih detik self - lain (positif bila self
+    // sesudah lain), epoch mutlak.
+    pub fn selisih_detik(&self, lain: TanggalWaktu) -> i64 {
+        return self.ke_epoch_detik()
+            - lain.ke_epoch_detik();
+    }
+
+    // -1/0/1 menurut epoch mutlak (mili ikut).
+    pub fn banding(&self, lain: TanggalWaktu) -> i64 {
+        let a: i64 = self.ke_epoch_ms();
+        let b: i64 = lain.ke_epoch_ms();
+        if a < b {
+            return 0 - 1;
+        }
+        if a > b {
+            return 1;
+        }
+        return 0;
+    }
+}
+
+// Selisih hari kalender antara dua tanggal (b - a),
+// mengabaikan jam/offset.
+pub fn selisih_hari(a: TanggalWaktu,
+        b: TanggalWaktu) -> i64 {
+    return hari_dari_tanggal(b.tahun, b.bulan, b.tanggal)
+        - hari_dari_tanggal(a.tahun, a.bulan, a.tanggal);
+}
+
+// --- parse ----------------------------------------------------
+
+fn nilai_digit(c: char) -> i64 {
+    let abjad: Vec<char> = chars("0123456789".clone());
+    let mut i: usize = 0;
+    while i < abjad.len() {
+        if abjad[i] == c {
+            let mut n: i64 = 0;
+            let mut j: usize = 0;
+            while j < i {
+                n = n + 1;
+                j = j + 1;
+            }
+            return n;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+struct BacaAngka {
+    nilai: i64,
+    posisi: i64,
+    jumlah: i64
+}
+
+// Baca 1..maks digit mulai posisi; jumlah 0 = tidak ada.
+fn baca_angka(cs: Vec<char>, posisi: i64,
+        maks: i64) -> BacaAngka {
+    let n: i64 = jumlah_karakter_vec(cs.clone());
+    let mut nilai: i64 = 0;
+    let mut jumlah: i64 = 0;
+    let mut i: i64 = posisi;
+    while i < n && jumlah < maks {
+        let d: i64 = nilai_digit(cs[i]);
+        if d < 0 {
+            i = n;
+        } else {
+            nilai = nilai * 10 + d;
+            jumlah = jumlah + 1;
+            i = i + 1;
+        }
+    }
+    return BacaAngka {
+        nilai: nilai, posisi: posisi + jumlah,
+        jumlah: jumlah
+    };
+}
+
+fn galat_parse(pesan: String) -> HasilParse {
+    return HasilParse { nilai: epoch_nol(), galat: pesan };
+}
+
+// Parse ISO 8601: "2025-12-22", "2025-12-22T07:00",
+// "2025-12-22 07:00:00.123+07:00", "...Z", "+0700",
+// "+07". Tanggal saja = tengah malam offset 0.
+pub fn parse_iso(teks: String) -> HasilParse {
+    let t: String = trim(teks);
+    let cs: Vec<char> = chars(t.clone());
+    let n: i64 = jumlah_karakter(&t);
+    if n < 10 {
+        return galat_parse(
+            "teks ISO 8601 terlalu pendek: \"" + t
+            + "\"; contoh \"2025-12-22T07:00:00+07:00\"");
+    }
+    let tahun_b: BacaAngka = baca_angka(cs.clone(), 0, 4);
+    if tahun_b.jumlah != 4 || cs[4] != '-' {
+        return galat_parse(
+            "tahun ISO harus 4 digit diikuti '-': \""
+            + t + "\"");
+    }
+    let bulan_b: BacaAngka = baca_angka(cs.clone(), 5, 2);
+    if bulan_b.jumlah != 2 || cs[7] != '-' {
+        return galat_parse(
+            "bulan ISO harus 2 digit diikuti '-': \""
+            + t + "\"");
+    }
+    let tanggal_b: BacaAngka = baca_angka(cs.clone(), 8, 2);
+    if tanggal_b.jumlah != 2 {
+        return galat_parse(
+            "tanggal ISO harus 2 digit: \"" + t + "\"");
+    }
+    let mut jam: i64 = 0;
+    let mut menit: i64 = 0;
+    let mut detik: i64 = 0;
+    let mut mili: i64 = 0;
+    let mut offset: i64 = 0;
+    let mut i: i64 = 10;
+    if i < n {
+        if cs[i] != 'T' && cs[i] != 't' && cs[i] != ' ' {
+            return galat_parse(
+                "pemisah tanggal-jam ISO harus 'T': \""
+                + t + "\" di posisi " + to_string(i + 1));
+        }
+        i = i + 1;
+        let jam_b: BacaAngka = baca_angka(cs.clone(), i, 2);
+        if jam_b.jumlah != 2 {
+            return galat_parse(
+                "jam ISO harus 2 digit: \"" + t + "\"");
+        }
+        jam = jam_b.nilai;
+        i = jam_b.posisi;
+        if i >= n || cs[i] != ':' {
+            return galat_parse(
+                "menit ISO harus didahului ':': \""
+                + t + "\"");
+        }
+        let menit_b: BacaAngka =
+            baca_angka(cs.clone(), i + 1, 2);
+        if menit_b.jumlah != 2 {
+            return galat_parse(
+                "menit ISO harus 2 digit: \"" + t + "\"");
+        }
+        menit = menit_b.nilai;
+        i = menit_b.posisi;
+        if i < n && cs[i] == ':' {
+            let detik_b: BacaAngka =
+                baca_angka(cs.clone(), i + 1, 2);
+            if detik_b.jumlah != 2 {
+                return galat_parse(
+                    "detik ISO harus 2 digit: \"" + t + "\"");
+            }
+            detik = detik_b.nilai;
+            i = detik_b.posisi;
+            if i < n && (cs[i] == '.' || cs[i] == ',') {
+                // Pecahan detik: skala ke milidetik,
+                // digit ekstra dipotong.
+                let mut skala: i64 = 100;
+                i = i + 1;
+                let mut ada: bool = false;
+                while i < n && nilai_digit(cs[i]) >= 0 {
+                    ada = true;
+                    if skala >= 1 {
+                        mili = mili
+                            + nilai_digit(cs[i]) * skala;
+                        skala = skala / 10;
+                    }
+                    i = i + 1;
+                }
+                if !ada {
+                    return galat_parse(
+                        "pecahan detik ISO tanpa digit: \""
+                        + t + "\"");
+                }
+            }
+        }
+        if i < n {
+            if cs[i] == 'Z' || cs[i] == 'z' {
+                offset = 0;
+                i = i + 1;
+            } else if cs[i] == '+' || cs[i] == '-' {
+                let tanda: i64 = if cs[i] == '-' {
+                    0 - 1
+                } else {
+                    1
+                };
+                let jam_o: BacaAngka =
+                    baca_angka(cs.clone(), i + 1, 2);
+                if jam_o.jumlah != 2 {
+                    return galat_parse(
+                        "offset ISO harus ±HH[:MM]: \""
+                        + t + "\"");
+                }
+                let mut menit_o: i64 = 0;
+                i = jam_o.posisi;
+                if i < n && cs[i] == ':' {
+                    let menit_ob: BacaAngka =
+                        baca_angka(cs.clone(), i + 1, 2);
+                    if menit_ob.jumlah != 2 {
+                        return galat_parse(
+                            "menit offset ISO harus "
+                            + "2 digit: \"" + t + "\"");
+                    }
+                    menit_o = menit_ob.nilai;
+                    i = menit_ob.posisi;
+                } else if i < n
+                        && nilai_digit(cs[i]) >= 0 {
+                    let menit_ob: BacaAngka =
+                        baca_angka(cs.clone(), i, 2);
+                    if menit_ob.jumlah != 2 {
+                        return galat_parse(
+                            "menit offset ISO harus "
+                            + "2 digit: \"" + t + "\"");
+                    }
+                    menit_o = menit_ob.nilai;
+                    i = menit_ob.posisi;
+                }
+                if jam_o.nilai > 14 || menit_o > 59 {
+                    return galat_parse(
+                        "offset ISO di luar rentang: \""
+                        + t + "\"");
+                }
+                offset = tanda
+                    * (jam_o.nilai * 60 + menit_o);
+            } else {
+                return galat_parse(
+                    "karakter tidak sah '" + to_string(cs[i])
+                    + "' pada ISO \"" + t + "\" di posisi "
+                    + to_string(i + 1));
+            }
+        }
+    }
+    if i != n {
+        return galat_parse(
+            "sisa teks sesudah ISO \"" + t
+            + "\" di posisi " + to_string(i + 1));
+    }
+    return buat_dengan_offset(tahun_b.nilai, bulan_b.nilai,
+        tanggal_b.nilai, jam, menit, detik, mili, offset);
+}
+
+// Bentuk Hasil<T, E> dari parse_iso.
+pub fn parse_iso_hasil(teks: String)
+        -> hasil::Hasil<TanggalWaktu, String> {
+    let h: HasilParse = parse_iso(teks);
+    if h.galat != "" {
+        return hasil::Hasil::Err(h.galat.clone());
+    }
+    return hasil::Hasil::Ok(h.nilai.clone());
+}
+
+// Cocokkan nama (hari/bulan) di posisi, tanpa peka
+// huruf ASCII. Mengembalikan nilai 1.. atau -1 dan
+// panjang yang cocok lewat BacaAngka (nilai, jumlah).
+fn cocok_nama(cs: Vec<char>, posisi: i64,
+        nama: String, nilai: i64) -> BacaAngka {
+    let ns: Vec<char> = chars(lower(nama.clone()));
+    let n: i64 = jumlah_karakter_vec(cs.clone());
+    let panjang: i64 = jumlah_karakter_vec(ns.clone());
+    if posisi + panjang > n {
+        return BacaAngka {
+            nilai: 0 - 1, posisi: posisi, jumlah: 0
+        };
+    }
+    let mut i: i64 = 0;
+    while i < panjang {
+        let c: String = lower(to_string(cs[posisi + i]));
+        if c != to_string(ns[i]) {
+            return BacaAngka {
+                nilai: 0 - 1, posisi: posisi, jumlah: 0
+            };
+        }
+        i = i + 1;
+    }
+    return BacaAngka {
+        nilai: nilai, posisi: posisi + panjang,
+        jumlah: panjang
+    };
+}
+
+fn baca_nama_bulan(cs: Vec<char>, posisi: i64,
+        singkat: bool) -> BacaAngka {
+    let mut bulan: i64 = 1;
+    while bulan <= 12 {
+        let nama: String = if singkat {
+            nama_bulan_singkat(bulan)
+        } else {
+            nama_bulan(bulan)
+        };
+        let c: BacaAngka = cocok_nama(cs.clone(), posisi,
+            nama, bulan);
+        if c.jumlah > 0 {
+            return c;
+        }
+        bulan = bulan + 1;
+    }
+    return BacaAngka {
+        nilai: 0 - 1, posisi: posisi, jumlah: 0
+    };
+}
+
+fn baca_nama_hari(cs: Vec<char>, posisi: i64,
+        singkat: bool) -> BacaAngka {
+    let mut hari: i64 = 0;
+    while hari <= 6 {
+        let nama: String = if singkat {
+            nama_hari_singkat(hari)
+        } else {
+            nama_hari(hari)
+        };
+        let c: BacaAngka = cocok_nama(cs.clone(), posisi,
+            nama, hari);
+        if c.jumlah > 0 {
+            return c;
+        }
+        hari = hari + 1;
+    }
+    return BacaAngka {
+        nilai: 0 - 1, posisi: posisi, jumlah: 0
+    };
+}
+
+// Parse pola bebas (token sama dengan format()).
+// Nilai yang tidak ada di pola memakai bawaan
+// 1970-01-01 00:00:00 offset 0. Literal pola harus
+// cocok persis, kecuali spasi pola melewati spasi
+// berapa pun di teks. Nama hari diperiksa cocok.
+pub fn parse_pola(teks: String,
+        pola: String) -> HasilParse {
+    let cs: Vec<char> = chars(teks.clone());
+    let ps: Vec<char> = chars(pola.clone());
+    let n: i64 = jumlah_karakter_vec(cs.clone());
+    let np: i64 = jumlah_karakter_vec(ps.clone());
+    let mut tahun: i64 = 1970;
+    let mut bulan: i64 = 1;
+    let mut tanggal: i64 = 1;
+    let mut jam: i64 = 0;
+    let mut menit: i64 = 0;
+    let mut detik: i64 = 0;
+    let mut mili: i64 = 0;
+    let mut offset: i64 = 0;
+    let mut hari_disebut: i64 = 0 - 1;
+    let mut i: i64 = 0;
+    let mut p: i64 = 0;
+    while p < np {
+        if ps[p] == '[' {
+            p = p + 1;
+            while p < np && ps[p] != ']' {
+                if i >= n || cs[i] != ps[p] {
+                    return galat_parse(
+                        "literal pola tidak cocok pada \""
+                        + teks + "\" di posisi "
+                        + to_string(i + 1));
+                }
+                i = i + 1;
+                p = p + 1;
+            }
+            p = p + 1;
+        } else if cocok_di(ps.clone(), p, "YYYY") {
+            let b: BacaAngka = baca_angka(cs.clone(), i, 4);
+            if b.jumlah != 4 {
+                return galat_parse(
+                    "tahun (YYYY) harus 4 digit pada \""
+                    + teks + "\" di posisi "
+                    + to_string(i + 1));
+            }
+            tahun = b.nilai;
+            i = b.posisi;
+            p = p + 4;
+        } else if cocok_di(ps.clone(), p, "MMMM") {
+            let b: BacaAngka =
+                baca_nama_bulan(cs.clone(), i, false);
+            if b.jumlah == 0 {
+                return galat_parse(
+                    "nama bulan tidak dikenal pada \""
+                    + teks + "\" di posisi "
+                    + to_string(i + 1)
+                    + "; contoh Januari..Desember");
+            }
+            bulan = b.nilai;
+            i = b.posisi;
+            p = p + 4;
+        } else if cocok_di(ps.clone(), p, "dddd") {
+            let b: BacaAngka =
+                baca_nama_hari(cs.clone(), i, false);
+            if b.jumlah == 0 {
+                return galat_parse(
+                    "nama hari tidak dikenal pada \""
+                    + teks + "\" di posisi "
+                    + to_string(i + 1)
+                    + "; contoh Senin..Minggu");
+            }
+            hari_disebut = b.nilai;
+            i = b.posisi;
+            p = p + 4;
+        } else if cocok_di(ps.clone(), p, "MMM") {
+            let b: BacaAngka =
+                baca_nama_bulan(cs.clone(), i, true);
+            if b.jumlah == 0 {
+                return galat_parse(
+                    "singkatan bulan tidak dikenal pada \""
+                    + teks + "\" di posisi "
+                    + to_string(i + 1));
+            }
+            bulan = b.nilai;
+            i = b.posisi;
+            p = p + 3;
+        } else if cocok_di(ps.clone(), p, "ddd") {
+            let b: BacaAngka =
+                baca_nama_hari(cs.clone(), i, true);
+            if b.jumlah == 0 {
+                return galat_parse(
+                    "singkatan hari tidak dikenal pada \""
+                    + teks + "\" di posisi "
+                    + to_string(i + 1));
+            }
+            hari_disebut = b.nilai;
+            i = b.posisi;
+            p = p + 3;
+        } else if cocok_di(ps.clone(), p, "SSS") {
+            let b: BacaAngka = baca_angka(cs.clone(), i, 3);
+            if b.jumlah == 0 {
+                return galat_parse(
+                    "milidetik (SSS) harus digit pada \""
+                    + teks + "\" di posisi "
+                    + to_string(i + 1));
+            }
+            mili = b.nilai;
+            let mut k: i64 = b.jumlah;
+            while k < 3 {
+                mili = mili * 10;
+                k = k + 1;
+            }
+            i = b.posisi;
+            p = p + 3;
+        } else if cocok_di(ps.clone(), p, "YY") {
+            let b: BacaAngka = baca_angka(cs.clone(), i, 2);
+            if b.jumlah != 2 {
+                return galat_parse(
+                    "tahun (YY) harus 2 digit pada \""
+                    + teks + "\" di posisi "
+                    + to_string(i + 1));
+            }
+            tahun = 2000 + b.nilai;
+            i = b.posisi;
+            p = p + 2;
+        } else if cocok_di(ps.clone(), p, "MM")
+                || cocok_di(ps.clone(), p, "DD")
+                || cocok_di(ps.clone(), p, "HH")
+                || cocok_di(ps.clone(), p, "mm")
+                || cocok_di(ps.clone(), p, "ss") {
+            let b: BacaAngka = baca_angka(cs.clone(), i, 2);
+            if b.jumlah == 0 {
+                return galat_parse(
+                    "angka harus ada pada \"" + teks
+                    + "\" di posisi " + to_string(i + 1));
+            }
+            if ps[p] == 'M' {
+                bulan = b.nilai;
+            } else if ps[p] == 'D' {
+                tanggal = b.nilai;
+            } else if ps[p] == 'H' {
+                jam = b.nilai;
+            } else if ps[p] == 'm' {
+                menit = b.nilai;
+            } else {
+                detik = b.nilai;
+            }
+            i = b.posisi;
+            p = p + 2;
+        } else if cocok_di(ps.clone(), p, "ZZ")
+                || ps[p] == 'Z' {
+            let lebar: i64 = if cocok_di(ps.clone(), p,
+                    "ZZ") {
+                2
+            } else {
+                1
+            };
+            if i < n && (cs[i] == 'Z' || cs[i] == 'z') {
+                offset = 0;
+                i = i + 1;
+            } else if i < n
+                    && (cs[i] == '+' || cs[i] == '-') {
+                let tanda: i64 = if cs[i] == '-' {
+                    0 - 1
+                } else {
+                    1
+                };
+                let jam_o: BacaAngka =
+                    baca_angka(cs.clone(), i + 1, 2);
+                if jam_o.jumlah != 2 {
+                    return galat_parse(
+                        "offset harus ±HH[:MM] pada \""
+                        + teks + "\" di posisi "
+                        + to_string(i + 1));
+                }
+                let mut menit_o: i64 = 0;
+                i = jam_o.posisi;
+                if i < n && cs[i] == ':' {
+                    let mb: BacaAngka =
+                        baca_angka(cs.clone(), i + 1, 2);
+                    if mb.jumlah != 2 {
+                        return galat_parse(
+                            "menit offset harus 2 digit "
+                            + "pada \"" + teks + "\"");
+                    }
+                    menit_o = mb.nilai;
+                    i = mb.posisi;
+                } else if i < n
+                        && nilai_digit(cs[i]) >= 0 {
+                    let mb: BacaAngka =
+                        baca_angka(cs.clone(), i, 2);
+                    if mb.jumlah != 2 {
+                        return galat_parse(
+                            "menit offset harus 2 digit "
+                            + "pada \"" + teks + "\"");
+                    }
+                    menit_o = mb.nilai;
+                    i = mb.posisi;
+                }
+                offset = tanda
+                    * (jam_o.nilai * 60 + menit_o);
+            } else {
+                return galat_parse(
+                    "offset zona (Z/ZZ) tidak ada pada \""
+                    + teks + "\" di posisi "
+                    + to_string(i + 1));
+            }
+            p = p + lebar;
+        } else if ps[p] == 'M' || ps[p] == 'D'
+                || ps[p] == 'H' {
+            let b: BacaAngka = baca_angka(cs.clone(), i, 2);
+            if b.jumlah == 0 {
+                return galat_parse(
+                    "angka harus ada pada \"" + teks
+                    + "\" di posisi " + to_string(i + 1));
+            }
+            if ps[p] == 'M' {
+                bulan = b.nilai;
+            } else if ps[p] == 'D' {
+                tanggal = b.nilai;
+            } else {
+                jam = b.nilai;
+            }
+            i = b.posisi;
+            p = p + 1;
+        } else if ps[p] == ' ' {
+            while i < n && (cs[i] == ' ' || cs[i] == '\t') {
+                i = i + 1;
+            }
+            p = p + 1;
+        } else {
+            if i >= n || cs[i] != ps[p] {
+                return galat_parse(
+                    "karakter pola '" + to_string(ps[p])
+                    + "' tidak cocok pada \"" + teks
+                    + "\" di posisi " + to_string(i + 1));
+            }
+            i = i + 1;
+            p = p + 1;
+        }
+    }
+    if i != n {
+        return galat_parse(
+            "sisa teks sesudah pola pada \"" + teks
+            + "\" di posisi " + to_string(i + 1));
+    }
+    let hasil: HasilParse = buat_dengan_offset(tahun,
+        bulan, tanggal, jam, menit, detik, mili, offset);
+    if hasil.galat != "" {
+        return hasil;
+    }
+    if hari_disebut >= 0
+            && hari_disebut != hasil.nilai.hari_minggu() {
+        return galat_parse(
+            "nama hari tidak cocok: " + teks + " adalah "
+            + nama_hari(hasil.nilai.hari_minggu()) + ", bukan "
+            + nama_hari(hari_disebut));
+    }
+    return hasil;
+}
+
+// --- durasi ---------------------------------------------------
+
+// Durasi sebagai total milidetik bertanda.
+pub struct Durasi {
+    pub total_ms: i64
+}
+
+pub fn durasi_ms(ms: i64) -> Durasi {
+    return Durasi { total_ms: ms };
+}
+
+pub fn durasi_detik(detik: i64) -> Durasi {
+    return Durasi { total_ms: detik * 1000 };
+}
+
+impl Durasi {
+    // "1 jam 2 menit 3 detik", "2 menit", "0 detik",
+    // negatif diawali "-". Milidetik sisa disebut
+    // bila bukan nol dan total di bawah 1 menit...
+    // sebenarnya selalu disebut bila bukan nol.
+    pub fn ke_string(&self) -> String {
+        let mut nilai: i64 = self.total_ms;
+        let mut hasil: String = "";
+        if nilai < 0 {
+            hasil.push_str("-");
+            nilai = 0 - nilai;
+        }
+        let jam: i64 = nilai / 3600000;
+        let menit: i64 = (nilai % 3600000) / 60000;
+        let detik: i64 = (nilai % 60000) / 1000;
+        let mili: i64 = nilai % 1000;
+        let mut ada: bool = false;
+        if jam > 0 {
+            hasil.push_str(to_string(jam) + " jam");
+            ada = true;
+        }
+        if menit > 0 {
+            if ada {
+                hasil.push_str(" ");
+            }
+            hasil.push_str(to_string(menit) + " menit");
+            ada = true;
+        }
+        if detik > 0 {
+            if ada {
+                hasil.push_str(" ");
+            }
+            hasil.push_str(to_string(detik) + " detik");
+            ada = true;
+        }
+        if mili > 0 {
+            if ada {
+                hasil.push_str(" ");
+            }
+            hasil.push_str(to_string(mili) + " ms");
+            ada = true;
+        }
+        if !ada {
+            hasil.push_str("0 detik");
+        }
+        return hasil;
+    }
+
+    // "01:02:03" (jam bisa lebih dari 24).
+    pub fn format_jam(&self) -> String {
+        let mut nilai: i64 = self.total_ms;
+        let mut hasil: String = "";
+        if nilai < 0 {
+            hasil.push_str("-");
+            nilai = 0 - nilai;
+        }
+        let jam: i64 = nilai / 3600000;
+        let menit: i64 = (nilai % 3600000) / 60000;
+        let detik: i64 = (nilai % 60000) / 1000;
+        hasil.push_str(pad2(jam) + ":" + pad2(menit)
+            + ":" + pad2(detik));
+        return hasil;
+    }
+
+    pub fn tambah(&self, lain: Durasi) -> Durasi {
+        return Durasi {
+            total_ms: self.total_ms + lain.total_ms
+        };
+    }
+
+    pub fn kurang(&self, lain: Durasi) -> Durasi {
+        return Durasi {
+            total_ms: self.total_ms - lain.total_ms
+        };
+    }
+}
+
+pub struct HasilDurasi {
+    pub nilai: Durasi,
+    pub galat: String
+}
+
+// Parse durasi: "1j30m", "90d", "1 jam 30 menit",
+// "500ms", "1:30:00" (jam:menit:detik), "-2m".
+// Satuan: ms, d/detik, m/menit, j/jam, h (hari).
+pub fn parse_durasi(teks: String) -> HasilDurasi {
+    let t: String = trim(teks);
+    if t == "" {
+        return HasilDurasi {
+            nilai: durasi_ms(0),
+            galat: "teks durasi kosong; contoh \"1j30m\""
+        };
+    }
+    let cs: Vec<char> = chars(t.clone());
+    let n: i64 = jumlah_karakter(&t);
+    // Bentuk jam:menit:detik
+    let mut ada_titik_dua: bool = false;
+    let mut k: i64 = 0;
+    while k < n {
+        if cs[k] == ':' {
+            ada_titik_dua = true;
+        }
+        k = k + 1;
+    }
+    if ada_titik_dua {
+        let bagian: Vec<String> = split(t.clone(), ":");
+        if bagian.len() != 3 {
+            return HasilDurasi {
+                nilai: durasi_ms(0),
+                galat: "durasi jam:menit:detik harus "
+                    + "3 bagian: \"" + t + "\""
+            };
+        }
+        let jam: i64 = parse_i64(trim(bagian[0].clone()))
+            .unwrap_or(0 - 1);
+        let menit: i64 = parse_i64(trim(bagian[1].clone()))
+            .unwrap_or(0 - 1);
+        let detik: i64 = parse_i64(trim(bagian[2].clone()))
+            .unwrap_or(0 - 1);
+        if jam < 0 || menit < 0 || menit > 59
+                || detik < 0 || detik > 59 {
+            return HasilDurasi {
+                nilai: durasi_ms(0),
+                galat: "durasi jam:menit:detik tidak sah: \""
+                    + t + "\""
+            };
+        }
+        return HasilDurasi {
+            nilai: durasi_ms(
+                (jam * 3600 + menit * 60 + detik) * 1000),
+            galat: ""
+        };
+    }
+    let mut i: i64 = 0;
+    let mut tanda: i64 = 1;
+    if cs[0] == '-' {
+        tanda = 0 - 1;
+        i = 1;
+    } else if cs[0] == '+' {
+        i = 1;
+    }
+    let mut total: i64 = 0;
+    let mut ada: bool = false;
+    while i < n {
+        while i < n && cs[i] == ' ' {
+            i = i + 1;
+        }
+        if i >= n {
+            i = n;
+        } else {
+            let b: BacaAngka = baca_angka(cs.clone(), i, 18);
+            if b.jumlah == 0 {
+                return HasilDurasi {
+                    nilai: durasi_ms(0),
+                    galat: "angka durasi harus ada pada \""
+                        + t + "\" di posisi "
+                        + to_string(i + 1)
+                };
+            }
+            i = b.posisi;
+            while i < n && cs[i] == ' ' {
+                i = i + 1;
+            }
+            // Satuan terpanjang dulu.
+            let mut faktor: i64 = 0;
+            if cocok_di(cs.clone(), i, "menit") {
+                faktor = 60000;
+                i = i + 5;
+            } else if cocok_di(cs.clone(), i, "detik") {
+                faktor = 1000;
+                i = i + 5;
+            } else if cocok_di(cs.clone(), i, "jam") {
+                faktor = 3600000;
+                i = i + 3;
+            } else if cocok_di(cs.clone(), i, "hari") {
+                faktor = 86400000;
+                i = i + 4;
+            } else if cocok_di(cs.clone(), i, "ms") {
+                faktor = 1;
+                i = i + 2;
+            } else if i < n && cs[i] == 'j' {
+                faktor = 3600000;
+                i = i + 1;
+            } else if i < n && cs[i] == 'm' {
+                faktor = 60000;
+                i = i + 1;
+            } else if i < n && cs[i] == 'd' {
+                faktor = 1000;
+                i = i + 1;
+            } else if i < n && cs[i] == 'h' {
+                faktor = 86400000;
+                i = i + 1;
+            } else {
+                return HasilDurasi {
+                    nilai: durasi_ms(0),
+                    galat: "satuan durasi tidak dikenal "
+                        + "pada \"" + t + "\" di posisi "
+                        + to_string(i + 1)
+                        + "; pakai ms/d/m/j/h atau "
+                        + "detik/menit/jam/hari"
+                };
+            }
+            total = total + b.nilai * faktor;
+            ada = true;
+        }
+    }
+    if !ada {
+        return HasilDurasi {
+            nilai: durasi_ms(0),
+            galat: "tidak ada durasi pada \"" + t + "\""
+        };
+    }
+    return HasilDurasi {
+        nilai: durasi_ms(tanda * total), galat: ""
+    };
+}

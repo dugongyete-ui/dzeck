@@ -65,11 +65,18 @@ menyebut jalur-jalur itu.
   Python/Node/Perl/shell; Java/.NET menunggu interpreter-nya.
   Contoh: `examples/jembatan_runtime2.dzeck`.
 - `sha256.dzeck` — SHA-256 murni DZECK: `hex(teks)` 64 digit
-  heksadesimal, `hex_byte(Vec<i64>)` untuk byte mentah
-  (byte 0x00 ikut ter-hash; dipakai HMAC di `auth`).
-  Tanpa operator bitwise: XOR 32-bit lewat tabel nibble,
-  AND dari identitas aritmetika. Benar tetapi tidak cepat
-  untuk payload megabita.
+  heksadesimal, `hex_byte(Vec<i64>)`/`byte(Vec<i64>)`
+  untuk byte mentah (byte 0x00 ikut ter-hash; dipakai
+  HMAC di `auth`), dan inkremental `baru()` +
+  `tambah()/tambah_teks()` + `selesai()`/
+  `selesai_dengan(tambahan)` (midstate: digest awalan +
+  tambahan tanpa mengubah keadaan, dasar HMAC cepat).
+  `baru_cepat()` memakai tabel XOR byte 65536 entri
+  (dibangun sekali) untuk ribuan hash/payload besar.
+  Tanpa operator bitwise: XOR lewat tabel ter-unroll,
+  AND dari identitas aritmetika, rotasi konstanta.
+  Tetap jauh di bawah SHA-256 native untuk payload
+  megabita (~0,6 MB/detik jalur nibble di mesin ini).
 - `auth.dzeck` — autentikasi kata sandi produksi:
   PBKDF2-HMAC-SHA256 murni DZECK di atas `sha256`
   (vektor RFC 4231/8018 cocok), salt acak 16 byte
@@ -82,12 +89,27 @@ menyebut jalur-jalur itu.
   `galat_password` (pesan Indonesia, minimal 12
   karakter), `sama_konstan` untuk token, `token_acak(n)`
   hex getrandom, mentahnya `hmac_sha256_hex` /
-  `pbkdf2_hex`. Iterasi bawaan 4096: SHA-256 DZECK jauh
-  lebih lambat dari native, jadi angka itu dipilih agar
-  satu login tetap kisaran detik di mesin ini (terukur
-  ~2,6-3,8 detik), bukan rekomendasi OWASP 600.000 untuk
-  PBKDF2 native — naikkan bila perangkat keras sanggup.
+  `hmac_sha256_byte` / `pbkdf2_hex`. Jalur PBKDF2 memakai
+  midstate HMAC + tabel byte (2 kompresi per iterasi):
+  4096 iterasi terukur ~0,45 detik di mesin ini (sebelum
+  ~2,8 detik). Iterasi bawaan naik ke 16384 (~1,8 detik
+  per hash/verifikasi): SHA-256 DZECK tetap jauh lebih
+  lambat dari native, jadi angka itu masih jauh di bawah
+  rekomendasi OWASP 600.000 untuk PBKDF2 native —
+  naikkan bila perangkat keras sanggup (hash lama 4096
+  tetap sah dan terdeteksi `perlu_hash_ulang`).
   Contoh lengkap: `examples/login_aman.dzeck`.
+- `jwt.dzeck` — JWT HS256 ketat (RFC 7519/7515) di atas
+  `auth`+`base64`+`json`: `buat(kunci, payload_json)` /
+  `buat_byte`, `buat_dengan_exp(kunci, subjek, ttl)`,
+  `verifikasi(kunci, token)` / `verifikasi_pada(...)`
+  deterministik, `klaim_teks/klaim_bulat`. Hanya alg
+  HS256 persis (none/HS384 ditolak), kunci minimal
+  32 byte, payload wajib objek ber-`exp` bulat,
+  nbf/iat diperiksa, tanda tangan waktu-konstan, kunci
+  JSON ganda ditolak; galat `Hasil{token,payload,galat}`
+  berbahasa Indonesia. Vektor RFC 7515 A.1 cocok.
+  Belum JWK/kid/JWE/pencabutan token.
 - `peran.dzeck` — otorisasi peran (RBAC) gagal-tertutup:
   hierarki `tamu < pengguna < moderator < admin <
   pemilik`, izin `baca/tulis/moderasi/hapus/
@@ -106,6 +128,24 @@ menyebut jalur-jalur itu.
   `/produk/[id]` dan `/api/[...sisa]`, middleware, template SSR
   `{{nama}}`/`{{#daftar}}{{.}}{{/daftar}}`, respons
   html/json/teks/alih, 404/405/500 berbahasa Indonesia.
+  Keamanan opt-in: `app.pakai_csrf()` token CSRF
+  double-submit (cookie `csrf` HttpOnly SameSite=Lax
+  dibuat + di-Set-Cookie otomatis, form menyisipkan
+  `csrf_field(csrf_token(&ctx))` atau JS
+  `csrf_meta` + header `X-CSRF-Token`; POST/PUT/PATCH/
+  DELETE tanpa token sah 403 sebelum handler;
+  `app.csrf_kecuali("/api")` untuk API Bearer,
+  `app.pakai_csrf_aman()` cookie Secure di HTTPS,
+  `middleware_csrf`/`csrf_sah` manual) dan
+  `app.pakai_header_keamanan()` header bawaan semua
+  respons termasuk 404/500 (nosniff, X-Frame-Options
+  DENY, CSP ketat tanpa skrip inline, Referrer-Policy,
+  Permissions-Policy, COOP/CORP; `app.atur_csp(...)`
+  override/mati, `app.pakai_hsts()` khusus HTTPS).
+  Pembantu manual: `tambah_header`,
+  `tambah_header_keamanan`, `respon_dengan_header`.
+  Contoh: `examples/keamanan_web.dzeck`, tesnya
+  `sh scripts/keamanan2-test.sh`.
 - `saluran.dzeck` — channel antar-thread nilai `i64` dengan
   pthread mutex/cond per saluran lewat FFI (mutex global
   builtin tidak cukup): `buat(kapasitas)` (kapasitas > 0
@@ -253,6 +293,46 @@ menyebut jalur-jalur itu.
   key/dokumen kedua (galat jelas), skalar polos multi-baris,
   timestamp (dibaca teks).
 
+- `arsip.dzeck` — kompresi & arsip murni DZECK (fase 35)
+  di atas `bytes`, tanpa libz/libarchive: `crc32/
+  crc32_teks`, `adler32`, `deflate` (satu blok
+  fixed-Huffman LZ77 hash-chain jendela 32 KiB, atau
+  stored bila lebih kecil) / `deflate_stored`, `inflate/
+  inflate_dengan_batas` (blok stored/fixed/dynamic,
+  batas hasil 256 MiB), `zlib_encode/zlib_decode`
+  (FCHECK + Adler diverifikasi, FDICT ditolak),
+  `gzip_encode(data, nama)/gzip_decode` (multi-member,
+  FEXTRA/FNAME/FCOMMENT/FHCRC dibaca, CRC32+ISIZE
+  diverifikasi, MTIME 0), tar ustar `tar_pembuat()`
+  (`tambah/tambah_teks/tambah_direktori/buat`, prefix
+  nama > 100 byte) + `tar_baca` -> `HasilTar`
+  (pax `x`, GNU longname `L`, ukuran base-256, checksum
+  diverifikasi), zip `zip_pembuat()` (`tambah` otomatis
+  deflate/store, `tambah_simpan/tambah_teks/
+  tambah_direktori/buat`, tanggal DOS 1980) + `zip_baca`
+  -> `HasilZip` lewat direktori pusat (data descriptor
+  terbaca, CRC diverifikasi). Nama absolut/`..`/
+  backslash ditolak. Belum: streaming (semua di memori),
+  dynamic-Huffman saat menulis, Zip64/enkripsi/
+  multi-disk/metode zip selain store+deflate, tar
+  link/device/sparse.
+- `png.dzeck` — PNG subset murni DZECK di atas `arsip`
+  (zlib/CRC32) + `bytes`, tanpa libpng: `buat(lebar,
+  tinggi, kanal, &piksel)` -> `bytes::Hasil` 8 bit
+  kanal 1 abu/2 abu+alfa/3 RGB/4 RGBA, filter per baris
+  dipilih None/Sub/Up/Average/Paeth skor terkecil, satu
+  IDAT; `baca(&data)`/`baca_berkas` -> `HasilGambar
+  { gambar { lebar, tinggi, kanal, piksel }, galat }`
+  membaca PNG alat lain: color type 0/2/3/4/6, bit
+  depth 1/2/4/8/16 (16 diambil byte tinggi, <8 diskala
+  ke 0..255), palet PLTE + tRNS jadi alfa, tRNS abu/RGB,
+  interlace Adam7, IDAT banyak, chunk ancillary
+  dilewati, CRC tiap chunk diverifikasi, chunk critical
+  asing ditolak. Batas 64 Mpx, semua di memori. Belum:
+  menulis palet/interlace/16 bit/chunk teks-gamma,
+  mengembalikan metadata ancillary. Contoh gabungan:
+  `examples/media.dzeck`; tes dua arah lawan Python:
+  `sh scripts/media-test.sh`.
 - `tui.dzeck` — antarmuka terminal layar-penuh di atas
   `terminal`: `mulai()`/`selesai()` layar alternatif +
   sembunyi/tampil kursor (bentuk murni `urutan_*`),
@@ -359,6 +439,69 @@ Tutorialnya: `docs/TUTORIAL_KERANGKA.md`, tesnya:
   `alamat_sah`/`validasi` anti injeksi header. Penerima
   ditolak = seluruh kiriman batal bergalat Indonesia.
   Belum lampiran; IPv4 gethostbyname.
+- `graphql.dzeck` — GraphQL subset query/mutation dengan
+  resolver peta `fn(json::Json) -> json::Json` per bidang
+  akar (`daftar_query`/`daftar_mutasi`, argumen satu objek
+  JSON, pembantu `arg_teks/arg_bulat/arg_angka/arg_bool`):
+  variabel + nilai bawaan + wajib `!`, alias, fragmen
+  bernama/sebaris, `@skip`/`@include`, enum/list/input
+  object/block string, `__typename`, galat
+  GraphQL-over-HTTP (`data`+`errors` ber-`path`, sintaks
+  400 ber-`locations`), `tangani_body`/`respons_http`.
+  Tanpa SDL, introspeksi `__schema`/`__type`, subscription,
+  dan validasi tipe skema; resolver `fn` biasa bukan
+  closure. Contoh: `examples/webapi.dzeck`, panduan
+  `docs/WEB_API.md`.
+- `openapi.dzeck` — generator dokumen OpenAPI 3.0.3 JSON
+  dari daftar rute: pola kerangka `[id]`/`[...sisa]`
+  (juga `{id}`/`:id`) menjadi `{id}`, parameter path
+  otomatis, parameter query/header/cookie, badan
+  permintaan, respons berskema komponen `$ref` atau JSON
+  Schema mentah, `keamanan("bearer"|"apiKey")`,
+  `operationId` otomatis terdedup, validasi struktural
+  bergalat Indonesia terkumpul. JSON saja (tanpa YAML);
+  rute didaftarkan sendiri, tidak dibaca otomatis dari
+  `kerangka::Aplikasi`. Contoh: `examples/webapi.dzeck`.
+- `redis.dzeck` — klien Redis RESP2 murni DZECK di atas
+  socket TCP: `konfig_dari_env` (`REDIS_URL`/
+  `DZECK_REDIS_*`), `urai_url`, AUTH+SELECT saat
+  `sambung`, `perintah`/`perintah_bytes` (biner ber-NUL
+  utuh)/`pipeline`, pembantu ping/set/get/del/exists/
+  incr/expire/ttl/hash/list/set, hasil
+  `Balasan`/`HasilTeks`/`HasilBulat`/`HasilDaftar`.
+  RESP2 saja, tanpa TLS (`rediss://` ditolak), IPv4, satu
+  koneksi tidak aman antar-thread. Tes lawan mock
+  protokol lokal `scripts/mock-webapi.py`, belum server
+  Redis asli.
+- `postgres.dzeck` — klien PostgreSQL protokol
+  frontend/backend v3 murni DZECK: `konfig_dari_env`
+  (`DATABASE_URL`/`PG*`), `urai_url`, auth trust/
+  cleartext/MD5/SCRAM-SHA-256 (tanda tangan server
+  diverifikasi), `kueri` simple protocol,
+  `kueri_param`/`kueri_param_null` extended protocol
+  `$1..$n` format teks, hasil rata `kolom`/`tipe_kolom`
+  OID/`baris`/`ada`/`tag`/`sqlstate`, ParameterStatus,
+  CancelRequest, `kutip`/`kutip_ident`. Tanpa TLS
+  (`sslmode=require` ditolak), channel binding, GSS/
+  SSPI/sertifikat, COPY, prepared statement bernama, dan
+  hasil biner; IPv4, satu koneksi tidak aman
+  antar-thread. Tes lawan mock protokol lokal, belum
+  server PostgreSQL asli.
+- `mysql.dzeck` — klien MySQL/MariaDB protokol klasik
+  murni DZECK: `konfig_dari_env` (`DATABASE_URL`/
+  `DZECK_MYSQL_*`), `urai_url`, auth
+  `mysql_native_password`, `caching_sha2_password` jalur
+  cepat, auth switch; jalur penuh caching ditolak kecuali
+  `izinkan_sandi_polos` untuk lokal. HandshakeV10,
+  utf8mb4, `COM_QUERY`/`COM_PING`/`COM_INIT_DB`/
+  `COM_QUIT`, hasil rata + `terpengaruh`/
+  `id_sisip_terakhir`/`kode_galat`/`sqlstate`;
+  `kueri_param` mengganti `?` di sisi klien. Tanpa TLS,
+  prepared statement biner, multi-result, kompresi, dan
+  `LOAD DATA`; IPv4, satu koneksi tidak aman
+  antar-thread. Tes lawan mock protokol lokal, belum
+  server MySQL asli. Kelima modul Web API dites
+  `sh scripts/webapi-test.sh`.
 - `webhook.dzeck` — verifikasi HMAC-SHA256 tingkat byte
   (cocok Python `hmac`, termasuk kunci > 64 byte dan
   ipad berbyte 0x00): `hmac_sha256_hex(kunci, pesan)`,
@@ -434,3 +577,83 @@ SMTP dari env): `examples/produksi.dzeck`, panduan
 
 Contoh pengujian + benchmark: `examples/pengujian.dzeck`,
 tesnya `sh scripts/tools-produksi-test.sh`.
+
+- `regex.dzeck` — regex mesin sendiri (fase 28): parser
+  DZECK -> bytecode -> VM backtracking DZECK, tanpa
+  pustaka luar. `kompile(pola)`/`kompile_dengan_bendera
+  (pola, "ims")` -> `Regex { galat, ... }`, metode
+  `cari/cocok/cocok_awal/cocok_penuh/semua/ganti/
+  ganti_sebanyak/pisah`, `Cocok { teks, awal, akhir,
+  grup_n(n), grup_bernama(nama) }`. Didukung kelas,
+  `\d\D\s\S\w\W` ASCII, `\b\B\A\z`, `^$`, grup tangkap/
+  non-tangkap/bernama `(?P<nama>...)`, backreference
+  `\1`/`(?P=nama)`, alternasi, `* + ? {n,m}` serakah
+  dan malas, bendera `i/m/s` sebaris dan berlingkup
+  `(?i:...)`, escape hex/unicode; pengganti `ganti`
+  memakai `$1`/`${nama}`/`$&`/`$$`. VM backtracking
+  dibatasi langkah (bawaan 200000 per pencarian,
+  `atur_batas_langkah`): pola katastrofik `(a+)+$`
+  berhenti bergalat Indonesia, bukan menggantung.
+  Belum: lookahead/lookbehind/posesif/atomik (galat
+  jelas), `\w`/abaikan-kasus hanya ASCII, rentang
+  kelas non-ASCII tidak dijamin.
+- `waktu.dzeck` — tanggal/waktu lengkap (fase 27):
+  `TanggalWaktu` dinding + `offset_menit`, Gregorian
+  civil-from-days, `dari_epoch_detik/ms(epoch, zona)`,
+  `sekarang_utc/di(zona)`, `ke_epoch_detik/ms`,
+  `format_iso/format_tanggal/format_jam`, format pola
+  `format("dddd, D MMMM YYYY HH:mm")` dan
+  `parse_pola(teks, pola)` (nama hari/bulan Indonesia,
+  nama hari diperiksa), `parse_iso` ISO 8601,
+  `tambah_detik/menit/jam/hari/bulan/tahun` (akhir
+  bulan dijepit), `selisih_detik/hari`, `minggu_iso`,
+  `kabisat/hari_dalam_bulan`, `Durasi` +
+  `parse_durasi("1j30m")`. Zona: `utc/wib/wita/wit`,
+  `zona_tetap(nama, offset)`, `zona_dari_nama` untuk
+  Asia/Jakarta/Makassar/Jayapura/Singapore/Tokyo/
+  Shanghai (tetap) dan Europe/London/Berlin/Paris,
+  America/New_York/Chicago/Denver/Los_Angeles,
+  Australia/Sydney dengan DST aturan modern.
+  Bukan tzdata penuh; detik kabisat ditolak;
+  presisi milidetik.
+- `desimal.dzeck` — desimal presisi eksak digit-per-
+  digit di atas string (0.1 + 0.2 = 0.3 tepat, 29
+  digit pun eksak): `parse` menerima `1234.56`,
+  format Indonesia `1.234,56`/`1.234.567`, garis
+  bawah, eksponen; `parse_hasil` bentuk
+  `hasil::Hasil`. Metode `tambah/kurang/kali/
+  kali_bulat/bagi(lain, skala_hasil)/sisa_bagi/
+  pangkat/bulatkan/potong` (setengah-menjauhi-nol),
+  `banding/sama`, `ke_string/ke_string_id/
+  format_skala(2)`, `dari_bulat/dari_f64/ke_bulat/
+  ke_f64`, `jumlah_daftar/min/maks`. `bagi` wajib
+  menyebut skala hasil; pangkat hanya eksponen
+  bulat >= 0.
+- `iterator.dzeck` — iterator malas + adapter:
+  sumber `dari_vec(v)` (impor langsung), `rentang/
+  rentang_langkah`, `ulangi(nilai, kali)`, `rantai`,
+  `gabung` (zip); adapter rantai `.petakan(f)/
+  .saring(f)/.ambil_n(n)/.lewati(n)/.enumerasi()`;
+  konsumsi `berikutnya()` Option, `kumpulkan/hitung/
+  lipat/cari/ada_yang/semua/untuk_setiap`. Satu
+  tingkat adapter dari Iter/Rentang malas penuh;
+  adapter di atas adapter mematerialkan sisa.
+  `petakan` mempertahankan tipe (T -> T); fungsi
+  generik bebas diimpor langsung per item
+  (`use stdlib::iterator::dari_vec;`); closure
+  predikat bool perlu bentuk blok bertipe
+  `|x: i64| -> bool { return x > 0; }`.
+- `hasil.dzeck` — Result + Option idiomatik:
+  `Hasil<T, E>` enum `Ok/Err` dengan `is_ok/is_err/
+  ambil_atau/galat_atau/ke_opsi/galat_opsi/petakan/
+  petakan_galat/dan_lalu/atau`, `ambil/harapakan`
+  panic Indonesia pada Err. Pembantu Option generik
+  `opsi_petakan/opsi_saring/opsi_dan_lalu/opsi_atau/
+  opsi_ke_hasil` diimpor langsung per item. Tidak
+  ada operator `?`; propagasi lewat `dan_lalu`/
+  match. Metode bernama Indonesia karena
+  `unwrap_or` pada tipe pengguna bentrok builtin
+  Option di compiler saat ini.
+
+Contoh kelimanya: `examples/stdlib2.dzeck`, tesnya
+`sh scripts/stdlib2-test.sh` (102/102).

@@ -1,0 +1,1590 @@
+// stdlib/mysql.dzeck — klien MySQL/MariaDB protokol
+// teks murni DZECK di atas socket libc + stdlib::bytes/
+// sha256 (tidak ada libmysqlclient di mesin ini;
+// protokolnya ditulis sendiri, pola socket
+// stdlib::email/http).
+//
+//     use stdlib::mysql;
+//
+//     fn main() {
+//         let mut klien: mysql::Klien =
+//             mysql::sambung(mysql::konfig_dari_env());
+//         if klien.galat != "" {
+//             println("gagal sambung: " + klien.galat);
+//             return;
+//         }
+//         let mut param: Vec<String> = Vec::new();
+//         param.push("Ani");
+//         let hasil: mysql::Hasil = klien.kueri_param(
+//             "SELECT id, nama FROM pengguna WHERE nama = ?",
+//             param);
+//         if hasil.galat != "" {
+//             println("galat kueri: " + hasil.galat);
+//         } else {
+//             println(hasil.nilai(0, 1));
+//         }
+//         klien.tutup();
+//     }
+//
+// Autentikasi plugin yang didukung: mysql_native_password
+// (bawaan MariaDB/MySQL lama, SHA1 murni DZECK) dan
+// caching_sha2_password jalur cepat (bawaan MySQL 8,
+// SHA256) termasuk auth switch dari server. Kueri teks
+// COM_QUERY: resultset kolom/baris format teks, OK
+// packet (baris terpengaruh + id sisip terakhir), dan
+// ERR packet lengkap kode + SQLSTATE.
+//
+// Batas jujur:
+// - TCP polos tanpa TLS (mysqls:// dan ssl-mode pada URL
+//   ditolak galat jelas), IPv4 lewat gethostbyname.
+// - caching_sha2_password jalur penuh (cache server
+//   kosong, mis. login pertama sesudah restart) butuh
+//   RSA/TLS: klien ini menolaknya dengan galat jelas
+//   kecuali konfig.izinkan_sandi_polos=true, yang
+//   mengirim kata sandi polos di koneksi polos — hanya
+//   untuk server lokal pengembangan. Plugin
+//   sha256_password/ed25519/pam tidak didukung.
+// - Tanpa prepared statement biner server:
+//   kueri_param() mengganti '?' di sisi klien dengan
+//   literal terkutip-terescape (bukan COM_STMT_PREPARE),
+//   jadi tipe parameter semuanya teks dan '?' di dalam
+//   string/komentar SQL tidak dikenali khusus.
+// - Satu resultset per kueri (tanpa multi-result/CALL
+//   beroutput banyak), tanpa LOAD DATA LOCAL INFILE,
+//   tanpa kompresi protokol. Charset koneksi utf8mb4.
+// - Satu Klien satu koneksi, tidak aman serentak antar
+//   thread. Batas tunggu per operasi socket
+//   (batas_detik, bawaan 30), paket dibatasi 256 MiB.
+
+use stdlib::bytes;
+use stdlib::sha256;
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    // send() diambil lewat dlsym: deklarasi extern
+    // send(String) menyalin argumen via strlen sehingga
+    // byte sesudah NUL pertama hilang, sedangkan
+    // send(*mut i64) bentrok tanda tangan dengan
+    // stdlib::http/email. dlopen/dlsym sama persis
+    // dengan modul-modul itu.
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn gethostbyname(nama: String) -> *mut i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+}
+
+// Konfigurasi koneksi MySQL/MariaDB.
+pub struct Konfig {
+    pub host: String,
+    pub port: i64,
+    pub pengguna: String,
+    pub kata_sandi: String,
+    // Kosong = tanpa basis data awal.
+    pub basis_data: String,
+    pub batas_detik: i64,
+    // Izinkan kirim kata sandi polos pada jalur penuh
+    // caching_sha2_password di koneksi polos. Berbahaya
+    // di jaringan tidak tepercaya; bawaan false.
+    pub izinkan_sandi_polos: bool
+}
+
+pub fn konfig_bawaan() -> Konfig {
+    return Konfig { host: "127.0.0.1", port: 3306,
+        pengguna: "root", kata_sandi: "", basis_data: "",
+        batas_detik: 30, izinkan_sandi_polos: false };
+}
+
+// Konfig dari env: DATABASE_URL (mysql://...) bila ada,
+// selain itu DZECK_MYSQL_HOST/PORT/PENGGUNA/KATA_SANDI/
+// BASIS_DATA.
+pub fn konfig_dari_env() -> Konfig {
+    let url: String = env_var("DATABASE_URL").unwrap_or("");
+    if url.starts_with("mysql://") {
+        let hasil: HasilKonfig = urai_url(url);
+        if hasil.galat.clone() == "" {
+            return hasil.konfig.clone();
+        }
+        let mut rusak: Konfig = konfig_bawaan();
+        rusak.host = "";
+        return rusak;
+    }
+    let mut konfig: Konfig = konfig_bawaan();
+    let host: String =
+        env_var("DZECK_MYSQL_HOST").unwrap_or("");
+    if host.clone() != "" { konfig.host = host; }
+    let port: String =
+        env_var("DZECK_MYSQL_PORT").unwrap_or("");
+    if port.clone() != "" {
+        konfig.port = parse_i64(port).unwrap_or(3306);
+    }
+    let pengguna: String =
+        env_var("DZECK_MYSQL_PENGGUNA").unwrap_or("");
+    if pengguna.clone() != "" { konfig.pengguna = pengguna; }
+    konfig.kata_sandi =
+        env_var("DZECK_MYSQL_KATA_SANDI").unwrap_or("");
+    konfig.basis_data =
+        env_var("DZECK_MYSQL_BASIS_DATA").unwrap_or("");
+    return konfig;
+}
+
+pub struct HasilKonfig {
+    pub konfig: Konfig,
+    pub galat: String
+}
+
+// Urai mysql://[pengguna[:sandi]@]host[:port][/db].
+pub fn urai_url(url: String) -> HasilKonfig {
+    let mut sisa: String = trim(url);
+    if sisa.starts_with("mysqls://") {
+        return HasilKonfig { konfig: konfig_bawaan(),
+            galat: "mysqls:// (TLS) belum didukung klien "
+                + "MySQL DZECK; pakai mysql:// polos atau "
+                + "terowongan TLS lokal" };
+    }
+    if !sisa.starts_with("mysql://") {
+        return HasilKonfig { konfig: konfig_bawaan(),
+            galat: "URL MySQL harus diawali mysql://" };
+    }
+    sisa = potong_teks(&sisa, 8, jumlah_karakter(&sisa));
+    let mut konfig: Konfig = konfig_bawaan();
+    let tanya: i64 = cari_teks(&sisa, "?", 0);
+    if tanya >= 0 {
+        sisa = potong_teks(&sisa, 0, tanya);
+    }
+    let garis: i64 = cari_teks(&sisa, "/", 0);
+    if garis >= 0 {
+        konfig.basis_data = persen_decode(potong_teks(
+            &sisa, garis + 1, jumlah_karakter(&sisa)));
+        sisa = potong_teks(&sisa, 0, garis);
+    }
+    let at: i64 = cari_teks_terakhir(&sisa, "@");
+    if at >= 0 {
+        let info: String = potong_teks(&sisa, 0, at);
+        sisa = potong_teks(&sisa, at + 1,
+            jumlah_karakter(&sisa));
+        let titik_dua: i64 = cari_teks(&info, ":", 0);
+        if titik_dua >= 0 {
+            konfig.pengguna = persen_decode(potong_teks(
+                &info, 0, titik_dua));
+            konfig.kata_sandi = persen_decode(potong_teks(
+                &info, titik_dua + 1,
+                jumlah_karakter(&info)));
+        } else if info.clone() != "" {
+            konfig.pengguna = persen_decode(info);
+        }
+    }
+    let titik_dua: i64 = cari_teks_terakhir(&sisa, ":");
+    if titik_dua >= 0 {
+        let port_teks: String = potong_teks(&sisa,
+            titik_dua + 1, jumlah_karakter(&sisa));
+        let port: i64 = parse_i64(port_teks.clone())
+            .unwrap_or(0);
+        if port < 1 || port > 65535 {
+            return HasilKonfig { konfig: konfig,
+                galat: "port MySQL '" + port_teks
+                    + "' tidak sah" };
+        }
+        konfig.port = port;
+        sisa = potong_teks(&sisa, 0, titik_dua);
+    }
+    if sisa.clone() != "" {
+        konfig.host = sisa;
+    }
+    if konfig.pengguna.clone() == "" {
+        return HasilKonfig { konfig: konfig,
+            galat: "pengguna MySQL kosong pada URL" };
+    }
+    return HasilKonfig { konfig: konfig, galat: "" };
+}
+
+// Hasil kueri. baris/ada rata seperti postgres::Hasil;
+// tipe_kolom kode tipe MySQL (3 long, 8 longlong,
+// 15 varchar, 253 var_string, ...). terpengaruh dan
+// id_sisip_terakhir dari OK packet (0 untuk SELECT).
+pub struct Hasil {
+    pub kolom: Vec<String>,
+    pub tipe_kolom: Vec<i64>,
+    pub baris: Vec<String>,
+    pub ada: Vec<bool>,
+    pub lebar_baris: Vec<i64>,
+    pub terpengaruh: i64,
+    pub id_sisip_terakhir: i64,
+    pub galat: String,
+    pub kode_galat: i64,
+    pub sqlstate: String
+}
+
+impl Hasil {
+    pub fn jumlah_baris(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.lebar_baris.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn indeks_sel(&self, baris: i64, kolom: i64) -> i64 {
+        if baris < 0 || kolom < 0 {
+            return 0 - 1;
+        }
+        let mut offset: i64 = 0;
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.lebar_baris.len() {
+            if n == baris {
+                if kolom >= self.lebar_baris[i] {
+                    return 0 - 1;
+                }
+                return offset + kolom;
+            }
+            offset = offset + self.lebar_baris[i];
+            i = i + 1;
+            n = n + 1;
+        }
+        return 0 - 1;
+    }
+
+    pub fn nilai(&self, baris: i64, kolom: i64) -> String {
+        let idx: i64 = self.indeks_sel(baris, kolom);
+        if idx < 0 {
+            return "";
+        }
+        return self.baris[idx].clone();
+    }
+
+    pub fn ada_nilai(&self, baris: i64, kolom: i64) -> bool {
+        let idx: i64 = self.indeks_sel(baris, kolom);
+        if idx < 0 {
+            return false;
+        }
+        return self.ada[idx];
+    }
+}
+
+// Koneksi MySQL. galat terisi bila sambung gagal.
+pub struct Klien {
+    pub fd: i32,
+    pub konfig: Konfig,
+    pub sisa: bytes::Bytes,
+    pub pos: i64,
+    pub galat: String,
+    pub versi_server: String,
+    pub id_koneksi: i64
+}
+
+// Kutip literal teks SQL MySQL dengan escape backslash
+// baku (\\0, \\n, \\r, \\\\, \\', \\", \\Z).
+pub fn kutip(teks: String) -> String {
+    let cs: Vec<char> = chars(teks.clone());
+    let mut hasil: String = "'";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '\'' {
+            hasil.push_str("\\'");
+        } else if c == '"' {
+            hasil.push_str("\\\"");
+        } else if c == '\\' {
+            hasil.push_str("\\\\");
+        } else if c == '\n' {
+            hasil.push_str("\\n");
+        } else if c == '\r' {
+            hasil.push_str("\\r");
+        } else if c == '\u{1a}' {
+            hasil.push_str("\\Z");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+// Kutip identifier dengan backtick.
+pub fn kutip_ident(nama: String) -> String {
+    let cs: Vec<char> = chars(nama.clone());
+    let mut hasil: String = "`";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '`' {
+            hasil.push_str("``");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("`");
+    return hasil;
+}
+
+// --- Util teks/byte -------------------------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong_teks(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari_teks(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn cari_teks_terakhir(s: &String, pola: String) -> i64 {
+    let mut hasil: i64 = 0 - 1;
+    let mut dari: i64 = 0;
+    loop {
+        let ketemu: i64 = cari_teks(s, pola.clone(), dari);
+        if ketemu < 0 {
+            break;
+        }
+        hasil = ketemu;
+        dari = ketemu + 1;
+    }
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn persen_decode(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '%' && i + 2 < cs.len()
+                && nilai_hex(cs[i + 1]) >= 0
+                && nilai_hex(cs[i + 2]) >= 0 {
+            let kode: i64 = nilai_hex(cs[i + 1]) * 16
+                + nilai_hex(cs[i + 2]);
+            let mut buf: Vec<i64> = [kode];
+            hasil.push_str(strndup(&mut buf[0], 1));
+            i = i + 3;
+        } else {
+            hasil.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+fn jumlah_vec(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn jumlah_teks(v: &Vec<String>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn byte_dari_teks(s: String) -> Vec<i64> {
+    let b: bytes::Bytes = bytes::dari_string(&s);
+    return b.ke_daftar();
+}
+
+fn byte_dari_hex(hex: String) -> Vec<i64> {
+    let hasil: bytes::Hasil = bytes::dari_hex(&hex);
+    return hasil.data.ke_daftar();
+}
+
+fn hex_dari_byte(daftar: &Vec<i64>) -> String {
+    let b: bytes::Bytes = bytes::dari_daftar_longgar(daftar);
+    return b.hex();
+}
+
+fn tambah_i32le(data: &mut bytes::Bytes, nilai: i64) {
+    let mut v: i64 = nilai % 4294967296;
+    if v < 0 {
+        v = v + 4294967296;
+    }
+    data.push(v % 256);
+    data.push(v / 256 % 256);
+    data.push(v / 65536 % 256);
+    data.push(v / 16777216 % 256);
+}
+
+fn baca_i32le(data: &bytes::Bytes, pos: i64) -> i64 {
+    if pos < 0 || pos + 4 > data.panjang() {
+        return 0;
+    }
+    return data.ambil(pos) + data.ambil(pos + 1) * 256
+        + data.ambil(pos + 2) * 65536
+        + data.ambil(pos + 3) * 16777216;
+}
+
+fn baca_i16le(data: &bytes::Bytes, pos: i64) -> i64 {
+    if pos < 0 || pos + 2 > data.panjang() {
+        return 0;
+    }
+    return data.ambil(pos) + data.ambil(pos + 1) * 256;
+}
+
+// Integer length-encoded MySQL.
+fn tambah_lenenc(data: &mut bytes::Bytes, nilai: i64) {
+    if nilai < 251 {
+        data.push(nilai);
+    } else if nilai < 65536 {
+        data.push(252);
+        data.push(nilai % 256);
+        data.push(nilai / 256 % 256);
+    } else if nilai < 16777216 {
+        data.push(253);
+        data.push(nilai % 256);
+        data.push(nilai / 256 % 256);
+        data.push(nilai / 65536 % 256);
+    } else {
+        data.push(254);
+        tambah_i32le(data, nilai);
+        tambah_i32le(data, nilai / 4294967296);
+    }
+}
+
+struct Lenenc {
+    nilai: i64,
+    berikut: i64,
+    // true untuk penanda NULL 0xfb pada baris teks.
+    null: bool
+}
+
+fn baca_lenenc(data: &bytes::Bytes, pos: i64) -> Lenenc {
+    if pos < 0 || pos >= data.panjang() {
+        return Lenenc { nilai: 0, berikut: pos,
+            null: false };
+    }
+    let pertama: i64 = data.ambil(pos);
+    if pertama < 251 {
+        return Lenenc { nilai: pertama, berikut: pos + 1,
+            null: false };
+    }
+    if pertama == 251 {
+        return Lenenc { nilai: 0, berikut: pos + 1,
+            null: true };
+    }
+    if pertama == 252 {
+        return Lenenc { nilai: baca_i16le(data, pos + 1),
+            berikut: pos + 3, null: false };
+    }
+    if pertama == 253 {
+        let nilai: i64 = data.ambil(pos + 1)
+            + data.ambil(pos + 2) * 256
+            + data.ambil(pos + 3) * 65536;
+        return Lenenc { nilai: nilai, berikut: pos + 4,
+            null: false };
+    }
+    // 254: 8 byte; nilai di atas 2^63 tidak terwakili,
+    // cukup untuk panjang string/affected rows wajar.
+    let rendah: i64 = baca_i32le(data, pos + 1);
+    let tinggi: i64 = baca_i32le(data, pos + 5);
+    return Lenenc {
+        nilai: rendah + tinggi * 4294967296,
+        berikut: pos + 9, null: false };
+}
+
+struct Cstring {
+    teks: String,
+    berikut: i64
+}
+
+fn baca_cstring(data: &bytes::Bytes, pos: i64) -> Cstring {
+    let mut i: i64 = pos;
+    while i < data.panjang() && data.ambil(i) != 0 {
+        i = i + 1;
+    }
+    let potongan: bytes::Bytes = data.potong(pos, i);
+    let mut berikut: i64 = i + 1;
+    if berikut > data.panjang() {
+        berikut = data.panjang();
+    }
+    return Cstring { teks: potongan.ke_string(),
+        berikut: berikut };
+}
+
+// String length-encoded mulai pos.
+fn baca_lenenc_teks(data: &bytes::Bytes, pos: i64)
+        -> Cstring {
+    let panjang: Lenenc = baca_lenenc(data, pos);
+    if panjang.null {
+        return Cstring { teks: "",
+            berikut: panjang.berikut };
+    }
+    let potongan: bytes::Bytes = data.potong(
+        panjang.berikut, panjang.berikut + panjang.nilai);
+    return Cstring { teks: potongan.ke_string(),
+        berikut: panjang.berikut + panjang.nilai };
+}
+
+// --- SHA1 (untuk mysql_native_password) -----------------------------------------------
+
+fn tabel_xor_nibble() -> Vec<i64> {
+    return [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+        4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+        5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10,
+        6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+        9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6,
+        10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5,
+        11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
+        12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0
+    ];
+}
+
+fn xor32(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 8 {
+        hasil = hasil + tabel[(x % 16) * 16 + y % 16]
+            * pangkat;
+        x = x / 16;
+        y = y / 16;
+        pangkat = pangkat * 16;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn dan32(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
+    return (a + b - xor32(a, b, tabel)) / 2;
+}
+
+fn atau32(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
+    return xor32(a, b, tabel) + dan32(a, b, tabel);
+}
+
+fn pangkat_dua(n: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        hasil = hasil * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn rotl32(a: i64, n: i64) -> i64 {
+    let p: i64 = pangkat_dua(n);
+    return (a * p) % 4294967296 + a / pangkat_dua(32 - n);
+}
+
+fn tambah32(a: i64, b: i64) -> i64 {
+    return (a + b) % 4294967296;
+}
+
+fn sha1_byte(pesan_awal: Vec<i64>) -> Vec<i64> {
+    let tabel: Vec<i64> = tabel_xor_nibble();
+    let mut pesan: Vec<i64> = pesan_awal.clone();
+    let panjang_bit: i64 = jumlah_vec(&pesan) * 8;
+    pesan.push(128);
+    while jumlah_vec(&pesan) % 64 != 56 {
+        pesan.push(0);
+    }
+    let mut i: i64 = 7;
+    while i >= 0 {
+        pesan.push(panjang_bit / pangkat_dua(i * 8) % 256);
+        i = i - 1;
+    }
+    let mut h0: i64 = 1732584193;
+    let mut h1: i64 = 4023233417;
+    let mut h2: i64 = 2562383102;
+    let mut h3: i64 = 271733878;
+    let mut h4: i64 = 3285377520;
+    let mut blok: i64 = 0;
+    while blok < jumlah_vec(&pesan) {
+        let mut w: Vec<i64> = Vec::new();
+        let mut j: i64 = 0;
+        while j < 16 {
+            let dasar: i64 = blok + j * 4;
+            w.push(pesan[dasar] * 16777216
+                + pesan[dasar + 1] * 65536
+                + pesan[dasar + 2] * 256
+                + pesan[dasar + 3]);
+            j = j + 1;
+        }
+        while j < 80 {
+            let nilai: i64 = xor32(xor32(xor32(
+                w[j - 3], w[j - 8], &tabel),
+                w[j - 14], &tabel), w[j - 16], &tabel);
+            w.push(rotl32(nilai, 1));
+            j = j + 1;
+        }
+        let mut a: i64 = h0;
+        let mut b: i64 = h1;
+        let mut c: i64 = h2;
+        let mut d: i64 = h3;
+        let mut e: i64 = h4;
+        let mut k: i64 = 0;
+        while k < 80 {
+            let mut f: i64 = 0;
+            let mut konstanta: i64 = 0;
+            if k < 20 {
+                f = atau32(dan32(b, c, &tabel),
+                    dan32(4294967295 - b, d, &tabel),
+                    &tabel);
+                konstanta = 1518500249;
+            } else if k < 40 {
+                f = xor32(xor32(b, c, &tabel), d, &tabel);
+                konstanta = 1859775393;
+            } else if k < 60 {
+                f = atau32(atau32(dan32(b, c, &tabel),
+                    dan32(b, d, &tabel), &tabel),
+                    dan32(c, d, &tabel), &tabel);
+                konstanta = 2400959708;
+            } else {
+                f = xor32(xor32(b, c, &tabel), d, &tabel);
+                konstanta = 3395469782;
+            }
+            let sementara: i64 = tambah32(tambah32(
+                tambah32(tambah32(rotl32(a, 5), f), e),
+                konstanta), w[k]);
+            e = d;
+            d = c;
+            c = rotl32(b, 30);
+            b = a;
+            a = sementara;
+            k = k + 1;
+        }
+        h0 = tambah32(h0, a);
+        h1 = tambah32(h1, b);
+        h2 = tambah32(h2, c);
+        h3 = tambah32(h3, d);
+        h4 = tambah32(h4, e);
+        blok = blok + 64;
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    let kata: Vec<i64> = [h0, h1, h2, h3, h4];
+    let mut w2: usize = 0;
+    while w2 < kata.len() {
+        let mut q: i64 = 3;
+        while q >= 0 {
+            hasil.push(kata[w2] / pangkat_dua(q * 8) % 256);
+            q = q - 1;
+        }
+        w2 = w2 + 1;
+    }
+    return hasil;
+}
+
+// SHA1 teks sebagai 40 digit hex huruf kecil. Hanya
+// untuk autentikasi mysql_native_password warisan;
+// jangan pakai SHA1 untuk menyimpan kata sandi.
+pub fn sha1_hex(teks: String) -> String {
+    let daftar: Vec<i64> = sha1_byte(byte_dari_teks(teks));
+    return hex_dari_byte(&daftar);
+}
+
+fn xor_byte(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        let mut nilai: i64 = 0;
+        let mut pangkat: i64 = 1;
+        let mut x: i64 = a[i];
+        let mut y: i64 = b[i];
+        let mut bit: i64 = 0;
+        while bit < 8 {
+            if x % 2 != y % 2 {
+                nilai = nilai + pangkat;
+            }
+            x = x / 2;
+            y = y / 2;
+            pangkat = pangkat * 2;
+            bit = bit + 1;
+        }
+        hasil.push(nilai);
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Socket + bingkai paket -----------------------------------------------------------------
+
+fn sambung_tcp(host: String, port: i64,
+        batas_detik: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memmove(&mut daftar[0], ent[3], 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memmove(&mut alamat_ip[0], daftar[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0
+    ];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    let mut batas: i64 = batas_detik;
+    if batas <= 0 {
+        batas = 30;
+    }
+    let mut tv: Vec<i64> = [batas, 0];
+    setsockopt(fd, 1, 20, &mut tv[0], 16);
+    setsockopt(fd, 1, 21, &mut tv[0], 16);
+    return fd;
+}
+
+fn kirim_bytes(fd: i32, data: &bytes::Bytes) -> bool {
+    // send libc lewat dlsym dengan alamat buffer sebagai
+    // i64, supaya byte 0x00 di tengah terkirim utuh
+    // (lihat catatan extern di kepala berkas).
+    let mut env_send: Vec<i64> = [dlsym(null, "send"), 0];
+    if env_send[0] == 0 {
+        return false;
+    }
+    let send_fn: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_send[0], null, 0);
+    let total: i64 = data.panjang();
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let sisa: i64 = total - terkirim;
+        let n: i64 = send_fn(fd, labs(data.data) + terkirim,
+            sisa, 0);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn terima_lagi(klien: &mut Klien) -> bool {
+    if !klien.sisa.cadangkan(klien.sisa.len + 65536) {
+        return false;
+    }
+    let n: i64 = recv(klien.fd,
+        llabs(labs(klien.sisa.data) + klien.sisa.len),
+        65536, 0);
+    if n <= 0 {
+        return false;
+    }
+    klien.sisa.len = klien.sisa.len + n;
+    return true;
+}
+
+fn pastikan(klien: &mut Klien, n: i64) -> bool {
+    while klien.sisa.panjang() - klien.pos < n {
+        if !terima_lagi(klien) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Paket {
+    isi: bytes::Bytes,
+    urutan: i64,
+    galat: String
+}
+
+// Baca satu paket logis (menggabung potongan 0xffffff).
+fn baca_paket(klien: &mut Klien) -> Paket {
+    let mut isi: bytes::Bytes = bytes::baru();
+    let mut urutan: i64 = 0;
+    loop {
+        if !pastikan(klien, 4) {
+            return Paket { isi: isi, urutan: urutan,
+                galat: "koneksi MySQL terputus atau "
+                    + "timeout saat menunggu paket dari "
+                    + klien.konfig.host.clone() + ":"
+                    + to_string(klien.konfig.port) };
+        }
+        let panjang: i64 = klien.sisa.ambil(klien.pos)
+            + klien.sisa.ambil(klien.pos + 1) * 256
+            + klien.sisa.ambil(klien.pos + 2) * 65536;
+        urutan = klien.sisa.ambil(klien.pos + 3);
+        if isi.panjang() + panjang > 268435456 {
+            return Paket { isi: isi, urutan: urutan,
+                galat: "paket MySQL melebihi batas "
+                    + "256 MiB" };
+        }
+        if !pastikan(klien, 4 + panjang) {
+            return Paket { isi: isi, urutan: urutan,
+                galat: "koneksi MySQL terputus di tengah "
+                    + "paket dari "
+                    + klien.konfig.host.clone() + ":"
+                    + to_string(klien.konfig.port) };
+        }
+        let potongan: bytes::Bytes = klien.sisa.potong(
+            klien.pos + 4, klien.pos + 4 + panjang);
+        isi.push_bytes(&potongan);
+        klien.pos = klien.pos + 4 + panjang;
+        if klien.pos >= klien.sisa.panjang() {
+            klien.sisa.len = 0;
+            klien.pos = 0;
+        } else if klien.pos > 1048576 {
+            let sisa: bytes::Bytes = klien.sisa.potong(
+                klien.pos, klien.sisa.panjang());
+            klien.sisa = sisa;
+            klien.pos = 0;
+        }
+        if panjang < 16777215 {
+            return Paket { isi: isi, urutan: urutan,
+                galat: "" };
+        }
+    }
+    return Paket { isi: isi, urutan: urutan, galat: "" };
+}
+
+// Kirim satu paket logis berurutan mulai urutan_awal;
+// mengembalikan urutan berikutnya, -1 bila gagal.
+fn kirim_paket(klien: &mut Klien, isi: &bytes::Bytes,
+        urutan_awal: i64) -> i64 {
+    let mut urutan: i64 = urutan_awal;
+    let mut offset: i64 = 0;
+    loop {
+        let sisa: i64 = isi.panjang() - offset;
+        let mut potong: i64 = sisa;
+        if potong > 16777215 {
+            potong = 16777215;
+        }
+        let mut paket: bytes::Bytes = bytes::baru();
+        paket.push(potong % 256);
+        paket.push(potong / 256 % 256);
+        paket.push(potong / 65536 % 256);
+        paket.push(urutan % 256);
+        let bagian: bytes::Bytes =
+            isi.potong(offset, offset + potong);
+        paket.push_bytes(&bagian);
+        if !kirim_bytes(klien.fd, &paket) {
+            return 0 - 1;
+        }
+        urutan = urutan + 1;
+        offset = offset + potong;
+        if potong < 16777215 {
+            return urutan;
+        }
+        if offset >= isi.panjang() {
+            // Paket kosong penutup untuk kelipatan persis.
+            let mut penutup: bytes::Bytes = bytes::baru();
+            penutup.push(0);
+            penutup.push(0);
+            penutup.push(0);
+            penutup.push(urutan % 256);
+            if !kirim_bytes(klien.fd, &penutup) {
+                return 0 - 1;
+            }
+            return urutan + 1;
+        }
+    }
+    return urutan;
+}
+
+// --- Galat/OK packet ---------------------------------------------------------------------------
+
+struct GalatServer {
+    kode: i64,
+    sqlstate: String,
+    pesan: String
+}
+
+fn urai_err(isi: &bytes::Bytes) -> GalatServer {
+    let mut hasil: GalatServer = GalatServer { kode: 0,
+        sqlstate: "", pesan: "" };
+    hasil.kode = baca_i16le(isi, 1);
+    let mut pos: i64 = 3;
+    if isi.panjang() > 8 && isi.ambil(3) == 35 {
+        // '#SQLSTATE'
+        hasil.sqlstate =
+            isi.potong(4, 9).ke_string();
+        pos = 9;
+    }
+    hasil.pesan = isi.potong(pos, isi.panjang())
+        .ke_string();
+    return hasil;
+}
+
+fn teks_galat_server(g: &GalatServer) -> String {
+    let mut teks: String = g.pesan.clone()
+        + " [kode " + to_string(g.kode);
+    if g.sqlstate.clone() != "" {
+        teks.push_str(", SQLSTATE " + g.sqlstate.clone());
+    }
+    teks.push_str("]");
+    return teks;
+}
+
+fn hasil_kosong() -> Hasil {
+    return Hasil { kolom: Vec::new(), tipe_kolom: Vec::new(),
+        baris: Vec::new(), ada: Vec::new(),
+        lebar_baris: Vec::new(), terpengaruh: 0,
+        id_sisip_terakhir: 0, galat: "", kode_galat: 0,
+        sqlstate: "" };
+}
+
+fn isi_dari_ok(hasil: &mut Hasil, isi: &bytes::Bytes) {
+    let terpengaruh: Lenenc = baca_lenenc(isi, 1);
+    let id_sisip: Lenenc =
+        baca_lenenc(isi, terpengaruh.berikut);
+    hasil.terpengaruh = terpengaruh.nilai;
+    hasil.id_sisip_terakhir = id_sisip.nilai;
+}
+
+// --- Autentikasi ---------------------------------------------------------------------------------
+
+// Token auth untuk plugin; galat terisi bila plugin
+// tidak didukung. seed adalah auth-plugin-data server
+// (tanpa NUL akhir).
+struct HasilToken {
+    token: Vec<i64>,
+    galat: String
+}
+
+fn token_auth(plugin: String, kata_sandi: String,
+        seed: Vec<i64>) -> HasilToken {
+    if kata_sandi.clone() == "" {
+        return HasilToken { token: Vec::new(), galat: "" };
+    }
+    if plugin == "mysql_native_password" {
+        let tahap1: Vec<i64> =
+            sha1_byte(byte_dari_teks(kata_sandi));
+        let tahap2: Vec<i64> = sha1_byte(tahap1.clone());
+        let mut bahan: Vec<i64> = seed.clone();
+        let mut i: usize = 0;
+        while i < tahap2.len() {
+            bahan.push(tahap2[i]);
+            i = i + 1;
+        }
+        let tahap3: Vec<i64> = sha1_byte(bahan);
+        return HasilToken {
+            token: xor_byte(&tahap1, &tahap3), galat: "" };
+    }
+    if plugin == "caching_sha2_password" {
+        let tahap1: Vec<i64> = byte_dari_hex(
+            sha256::hex_byte(byte_dari_teks(kata_sandi)));
+        let tahap2: Vec<i64> = byte_dari_hex(
+            sha256::hex_byte(tahap1.clone()));
+        let mut bahan: Vec<i64> = tahap2.clone();
+        let mut i: usize = 0;
+        while i < seed.len() {
+            bahan.push(seed[i]);
+            i = i + 1;
+        }
+        let tahap3: Vec<i64> = byte_dari_hex(
+            sha256::hex_byte(bahan));
+        return HasilToken {
+            token: xor_byte(&tahap1, &tahap3), galat: "" };
+    }
+    return HasilToken { token: Vec::new(),
+        galat: "plugin autentikasi MySQL '" + plugin
+            + "' tidak didukung klien ini (didukung: "
+            + "mysql_native_password, "
+            + "caching_sha2_password jalur cepat)" };
+}
+
+fn tutup_paksa(klien: &mut Klien) {
+    if klien.fd >= 0 {
+        close(klien.fd);
+        klien.fd = 0 - 1;
+    }
+}
+
+// Sambung + handshake + autentikasi.
+pub fn sambung(konfig: Konfig) -> Klien {
+    let mut klien: Klien = Klien { fd: 0 - 1,
+        konfig: konfig.clone(), sisa: bytes::baru(), pos: 0,
+        galat: "", versi_server: "", id_koneksi: 0 };
+    if trim(konfig.host.clone()) == "" {
+        klien.galat = "host MySQL kosong";
+        return klien;
+    }
+    if konfig.port < 1 || konfig.port > 65535 {
+        klien.galat = "port MySQL " + to_string(konfig.port)
+            + " tidak sah";
+        return klien;
+    }
+    if trim(konfig.pengguna.clone()) == "" {
+        klien.galat = "pengguna MySQL kosong";
+        return klien;
+    }
+    let fd: i32 = sambung_tcp(konfig.host.clone(),
+        konfig.port, konfig.batas_detik);
+    if fd < 0 {
+        klien.galat = "tidak bisa menyambung ke MySQL di "
+            + konfig.host.clone() + ":"
+            + to_string(konfig.port)
+            + " (host tidak dikenal, koneksi ditolak, "
+            + "atau timeout)";
+        return klien;
+    }
+    klien.fd = fd;
+    let jabat: Paket = baca_paket(&mut klien);
+    if jabat.galat.clone() != "" {
+        klien.galat = jabat.galat.clone();
+        tutup_paksa(&mut klien);
+        return klien;
+    }
+    if jabat.isi.panjang() > 0 && jabat.isi.ambil(0) == 255 {
+        let g: GalatServer = urai_err(&jabat.isi);
+        klien.galat = "MySQL menolak koneksi: "
+            + teks_galat_server(&g);
+        tutup_paksa(&mut klien);
+        return klien;
+    }
+    if jabat.isi.panjang() < 1 || jabat.isi.ambil(0) != 10 {
+        klien.galat = "protokol handshake MySQL versi "
+            + to_string(jabat.isi.ambil(0))
+            + " tidak didukung (butuh versi 10)";
+        tutup_paksa(&mut klien);
+        return klien;
+    }
+    let versi: Cstring = baca_cstring(&jabat.isi, 1);
+    klien.versi_server = versi.teks.clone();
+    let mut pos: i64 = versi.berikut;
+    klien.id_koneksi = baca_i32le(&jabat.isi, pos);
+    pos = pos + 4;
+    let mut seed: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 8 {
+        seed.push(jabat.isi.ambil(pos + i));
+        i = i + 1;
+    }
+    pos = pos + 8 + 1;
+    let cap_rendah: i64 = baca_i16le(&jabat.isi, pos);
+    pos = pos + 2;
+    // charset(1) status(2) cap tinggi(2) panjang auth(1)
+    // cadangan(10)
+    let cap_tinggi: i64 = baca_i16le(&jabat.isi, pos + 3);
+    let cap_server: i64 = cap_rendah + cap_tinggi * 65536;
+    let panjang_auth: i64 = jabat.isi.ambil(pos + 5);
+    pos = pos + 1 + 2 + 2 + 1 + 10;
+    let mut sisa_seed: i64 = 13;
+    if panjang_auth > 0 && panjang_auth - 8 > sisa_seed {
+        sisa_seed = panjang_auth - 8;
+    }
+    i = 0;
+    while i < sisa_seed && pos + i < jabat.isi.panjang() {
+        let b: i64 = jabat.isi.ambil(pos + i);
+        if b != 0 {
+            seed.push(b);
+        }
+        i = i + 1;
+    }
+    pos = pos + sisa_seed;
+    let mut plugin: String = "mysql_native_password";
+    if pos < jabat.isi.panjang() {
+        let nama_plugin: Cstring =
+            baca_cstring(&jabat.isi, pos);
+        if nama_plugin.teks.clone() != "" {
+            plugin = nama_plugin.teks.clone();
+        }
+    }
+    let token: HasilToken = token_auth(plugin.clone(),
+        konfig.kata_sandi.clone(), seed.clone());
+    if token.galat.clone() != "" {
+        klien.galat = token.galat.clone();
+        tutup_paksa(&mut klien);
+        return klien;
+    }
+    // Capability klien: LONG_PASSWORD|LONG_FLAG|
+    // PROTOCOL_41|TRANSACTIONS|SECURE_CONNECTION|
+    // PLUGIN_AUTH|PLUGIN_AUTH_LENENC_DATA, dipotong
+    // capability server; CONNECT_WITH_DB bila ada db.
+    let mut cap: i64 = 1 + 4 + 512 + 8192 + 32768
+        + 524288 + 2097152;
+    // AND aritmetika per bit untuk 32 bit.
+    cap = dan_cap(cap, cap_server);
+    let mut pakai_db: bool = false;
+    if konfig.basis_data.clone() != ""
+            && cap_server % 16 >= 8 {
+        cap = cap + 8;
+        pakai_db = true;
+    }
+    let mut respons: bytes::Bytes = bytes::baru();
+    tambah_i32le(&mut respons, cap);
+    tambah_i32le(&mut respons, 67108864);
+    respons.push(45);
+    let mut cadangan: i64 = 0;
+    while cadangan < 23 {
+        respons.push(0);
+        cadangan = cadangan + 1;
+    }
+    respons.push_string(&konfig.pengguna);
+    respons.push(0);
+    tambah_lenenc(&mut respons, jumlah_vec(&token.token));
+    let token_bytes: bytes::Bytes =
+        bytes::dari_daftar_longgar(&token.token);
+    respons.push_bytes(&token_bytes);
+    if pakai_db {
+        respons.push_string(&konfig.basis_data);
+        respons.push(0);
+    }
+    respons.push_string(&plugin);
+    respons.push(0);
+    if kirim_paket(&mut klien, &respons, 1) < 0 {
+        klien.galat = "gagal mengirim respons handshake "
+            + "MySQL";
+        tutup_paksa(&mut klien);
+        return klien;
+    }
+    let mut urutan: i64 = 2;
+    loop {
+        let paket: Paket = baca_paket(&mut klien);
+        if paket.galat.clone() != "" {
+            klien.galat = paket.galat.clone();
+            tutup_paksa(&mut klien);
+            return klien;
+        }
+        urutan = paket.urutan + 1;
+        if paket.isi.panjang() == 0 {
+            klien.galat = "paket autentikasi MySQL kosong";
+            tutup_paksa(&mut klien);
+            return klien;
+        }
+        let pertama: i64 = paket.isi.ambil(0);
+        if pertama == 0 {
+            // OK: autentikasi selesai.
+            return klien;
+        }
+        if pertama == 255 {
+            let g: GalatServer = urai_err(&paket.isi);
+            klien.galat = "autentikasi MySQL ditolak "
+                + "server: " + teks_galat_server(&g);
+            tutup_paksa(&mut klien);
+            return klien;
+        }
+        if pertama == 254 {
+            // Auth switch request.
+            let nama_plugin: Cstring =
+                baca_cstring(&paket.isi, 1);
+            plugin = nama_plugin.teks.clone();
+            let mut seed_baru: Vec<i64> = Vec::new();
+            let mut q: i64 = nama_plugin.berikut;
+            while q < paket.isi.panjang() {
+                let b: i64 = paket.isi.ambil(q);
+                if b != 0 {
+                    seed_baru.push(b);
+                }
+                q = q + 1;
+            }
+            seed = seed_baru;
+            let token_baru: HasilToken = token_auth(
+                plugin.clone(), konfig.kata_sandi.clone(),
+                seed.clone());
+            if token_baru.galat.clone() != "" {
+                klien.galat = token_baru.galat.clone();
+                tutup_paksa(&mut klien);
+                return klien;
+            }
+            let isi_token: bytes::Bytes =
+                bytes::dari_daftar_longgar(&token_baru.token);
+            if kirim_paket(&mut klien, &isi_token, urutan)
+                    < 0 {
+                klien.galat = "gagal mengirim token auth "
+                    + "switch MySQL";
+                tutup_paksa(&mut klien);
+                return klien;
+            }
+            urutan = urutan + 1;
+            continue;
+        }
+        if pertama == 1 {
+            // AuthMoreData caching_sha2_password.
+            let penanda: i64 = paket.isi.ambil(1);
+            if penanda == 3 {
+                // Jalur cepat berhasil; OK menyusul.
+                continue;
+            }
+            if penanda == 4 {
+                // Jalur penuh: RSA/TLS atau sandi polos.
+                if !konfig.izinkan_sandi_polos {
+                    klien.galat = "caching_sha2_password "
+                        + "meminta autentikasi penuh "
+                        + "(cache server kosong) yang butuh "
+                        + "RSA/TLS; klien ini menolaknya. "
+                        + "Masuk sekali lewat klien MySQL "
+                        + "resmi untuk menghangatkan cache, "
+                        + "atau set izinkan_sandi_polos "
+                        + "hanya untuk server lokal";
+                    tutup_paksa(&mut klien);
+                    return klien;
+                }
+                let mut isi: bytes::Bytes = bytes::baru();
+                isi.push_string(&konfig.kata_sandi);
+                isi.push(0);
+                if kirim_paket(&mut klien, &isi, urutan)
+                        < 0 {
+                    klien.galat = "gagal mengirim kata "
+                        + "sandi caching_sha2";
+                    tutup_paksa(&mut klien);
+                    return klien;
+                }
+                urutan = urutan + 1;
+                continue;
+            }
+            klien.galat = "AuthMoreData MySQL penanda "
+                + to_string(penanda) + " tidak dikenal";
+            tutup_paksa(&mut klien);
+            return klien;
+        }
+        klien.galat = "paket autentikasi MySQL berawalan "
+            + to_string(pertama) + " tidak dikenal";
+        tutup_paksa(&mut klien);
+        return klien;
+    }
+}
+
+fn dan_cap(a: i64, b: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 32 {
+        if x % 2 == 1 && y % 2 == 1 {
+            hasil = hasil + pangkat;
+        }
+        x = x / 2;
+        y = y / 2;
+        pangkat = pangkat * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Kueri -------------------------------------------------------------------------------------
+
+impl Klien {
+    pub fn tersambung(&self) -> bool {
+        return self.fd >= 0 && self.galat.clone() == "";
+    }
+
+    // Kirim COM_QUIT lalu tutup socket.
+    pub fn tutup(&mut self) {
+        if self.fd >= 0 {
+            let mut isi: bytes::Bytes = bytes::baru();
+            isi.push(1);
+            kirim_paket(&mut self, &isi, 0);
+        }
+        tutup_paksa(&mut self);
+    }
+
+    // COM_PING; "" bila server menjawab OK.
+    pub fn ping(&mut self) -> String {
+        let hasil: Hasil = self.perintah_sederhana(14, "");
+        return hasil.galat.clone();
+    }
+
+    // COM_INIT_DB: ganti basis data aktif.
+    pub fn pakai_basis_data(&mut self, nama: String)
+            -> String {
+        let hasil: Hasil =
+            self.perintah_sederhana(2, nama.clone());
+        if hasil.galat.clone() == "" {
+            self.konfig.basis_data = nama.clone();
+        }
+        return hasil.galat.clone();
+    }
+
+    fn perintah_sederhana(&mut self, perintah: i64,
+            argumen: String) -> Hasil {
+        if self.fd < 0 {
+            let mut hasil: Hasil = hasil_kosong();
+            hasil.galat = "koneksi MySQL sudah tertutup";
+            if self.galat.clone() != "" {
+                hasil.galat = self.galat.clone();
+            }
+            return hasil;
+        }
+        let mut isi: bytes::Bytes = bytes::baru();
+        isi.push(perintah);
+        isi.push_string(&argumen);
+        if kirim_paket(&mut self, &isi, 0) < 0 {
+            let mut hasil: Hasil = hasil_kosong();
+            hasil.galat = "gagal mengirim perintah ke MySQL";
+            self.galat = hasil.galat.clone();
+            tutup_paksa(&mut self);
+            return hasil;
+        }
+        return baca_hasil(&mut self);
+    }
+
+    // Kueri teks COM_QUERY.
+    pub fn kueri(&mut self, sql: String) -> Hasil {
+        return self.perintah_sederhana(3, sql);
+    }
+
+    // Kueri berparameter '?': nilai diganti literal
+    // terkutip di sisi klien (bukan prepared statement
+    // server; lihat batas di kepala berkas). Jumlah '?'
+    // harus sama dengan jumlah nilai.
+    pub fn kueri_param(&mut self, sql: String,
+            nilai: Vec<String>) -> Hasil {
+        let cs: Vec<char> = chars(sql.clone());
+        let mut hasil_sql: String = "";
+        let mut indeks: i64 = 0;
+        let mut i: usize = 0;
+        while i < cs.len() {
+            if cs[i] == '?' {
+                if indeks >= jumlah_teks(&nilai) {
+                    let mut hasil: Hasil = hasil_kosong();
+                    hasil.galat = "parameter '?' pada SQL "
+                        + "lebih banyak dari nilai yang "
+                        + "diberikan ("
+                        + to_string(jumlah_teks(&nilai))
+                        + ")";
+                    return hasil;
+                }
+                hasil_sql.push_str(kutip(
+                    nilai[indeks].clone()));
+                indeks = indeks + 1;
+            } else {
+                hasil_sql.push_str(to_string(cs[i]));
+            }
+            i = i + 1;
+        }
+        if indeks != jumlah_teks(&nilai) {
+            let mut hasil: Hasil = hasil_kosong();
+            hasil.galat = "nilai parameter ("
+                + to_string(jumlah_teks(&nilai))
+                + ") lebih banyak dari '?' pada SQL ("
+                + to_string(indeks) + ")";
+            return hasil;
+        }
+        return self.kueri(hasil_sql);
+    }
+}
+
+// Baca balasan perintah: OK, ERR, atau resultset teks.
+fn baca_hasil(klien: &mut Klien) -> Hasil {
+    let mut hasil: Hasil = hasil_kosong();
+    let pertama: Paket = baca_paket(klien);
+    if pertama.galat.clone() != "" {
+        hasil.galat = pertama.galat.clone();
+        klien.galat = pertama.galat.clone();
+        tutup_paksa(klien);
+        return hasil;
+    }
+    if pertama.isi.panjang() == 0 {
+        hasil.galat = "paket balasan MySQL kosong";
+        return hasil;
+    }
+    let awalan: i64 = pertama.isi.ambil(0);
+    if awalan == 0 {
+        isi_dari_ok(&mut hasil, &pertama.isi);
+        return hasil;
+    }
+    if awalan == 255 {
+        let g: GalatServer = urai_err(&pertama.isi);
+        hasil.galat = "MySQL menolak kueri: "
+            + teks_galat_server(&g);
+        hasil.kode_galat = g.kode;
+        hasil.sqlstate = g.sqlstate.clone();
+        return hasil;
+    }
+    if awalan == 251 {
+        hasil.galat = "LOAD DATA LOCAL INFILE tidak "
+            + "didukung klien MySQL DZECK";
+        return hasil;
+    }
+    // Resultset: paket pertama jumlah kolom lenenc.
+    let jumlah_kolom: Lenenc = baca_lenenc(&pertama.isi, 0);
+    if jumlah_kolom.null || jumlah_kolom.nilai < 0
+            || jumlah_kolom.nilai > 100000 {
+        hasil.galat = "jumlah kolom resultset MySQL "
+            + "tidak sah";
+        return hasil;
+    }
+    let mut i: i64 = 0;
+    while i < jumlah_kolom.nilai {
+        let definisi: Paket = baca_paket(klien);
+        if definisi.galat.clone() != "" {
+            hasil.galat = definisi.galat.clone();
+            klien.galat = definisi.galat.clone();
+            tutup_paksa(klien);
+            return hasil;
+        }
+        // catalog, schema, table, org_table, name, org_name
+        let mut pos: i64 = 0;
+        let mut nama: String = "";
+        let mut f: i64 = 0;
+        while f < 6 {
+            let bidang: Cstring =
+                baca_lenenc_teks(&definisi.isi, pos);
+            pos = bidang.berikut;
+            if f == 4 {
+                nama = bidang.teks.clone();
+            }
+            f = f + 1;
+        }
+        // panjang tetap lenenc (0x0c), charset(2),
+        // panjang kolom(4), tipe(1), flags(2), desimal(1)
+        let tetap: Lenenc = baca_lenenc(&definisi.isi, pos);
+        pos = tetap.berikut;
+        let tipe: i64 = definisi.isi.ambil(pos + 6);
+        hasil.kolom.push(nama);
+        hasil.tipe_kolom.push(tipe);
+        i = i + 1;
+    }
+    // EOF sesudah definisi kolom (tanpa DEPRECATE_EOF).
+    let eof_kolom: Paket = baca_paket(klien);
+    if eof_kolom.galat.clone() != "" {
+        hasil.galat = eof_kolom.galat.clone();
+        klien.galat = eof_kolom.galat.clone();
+        tutup_paksa(klien);
+        return hasil;
+    }
+    if eof_kolom.isi.panjang() > 0
+            && eof_kolom.isi.ambil(0) == 255 {
+        let g: GalatServer = urai_err(&eof_kolom.isi);
+        hasil.galat = "MySQL menolak kueri: "
+            + teks_galat_server(&g);
+        hasil.kode_galat = g.kode;
+        hasil.sqlstate = g.sqlstate.clone();
+        return hasil;
+    }
+    // Baris teks sampai EOF (0xfe, panjang < 9) atau OK.
+    loop {
+        let baris_paket: Paket = baca_paket(klien);
+        if baris_paket.galat.clone() != "" {
+            hasil.galat = baris_paket.galat.clone();
+            klien.galat = baris_paket.galat.clone();
+            tutup_paksa(klien);
+            return hasil;
+        }
+        if baris_paket.isi.panjang() > 0
+                && baris_paket.isi.ambil(0) == 255 {
+            let g: GalatServer = urai_err(&baris_paket.isi);
+            hasil.galat = "MySQL menolak kueri: "
+                + teks_galat_server(&g);
+            hasil.kode_galat = g.kode;
+            hasil.sqlstate = g.sqlstate.clone();
+            return hasil;
+        }
+        if baris_paket.isi.panjang() > 0
+                && baris_paket.isi.ambil(0) == 254
+                && baris_paket.isi.panjang() < 9 {
+            return hasil;
+        }
+        if baris_paket.isi.panjang() > 0
+                && baris_paket.isi.ambil(0) == 0
+                && jumlah_kolom.nilai == 0 {
+            isi_dari_ok(&mut hasil, &baris_paket.isi);
+            return hasil;
+        }
+        let mut pos: i64 = 0;
+        let mut lebar: i64 = 0;
+        while lebar < jumlah_kolom.nilai {
+            let panjang: Lenenc =
+                baca_lenenc(&baris_paket.isi, pos);
+            pos = panjang.berikut;
+            if panjang.null {
+                hasil.baris.push("");
+                hasil.ada.push(false);
+            } else {
+                let nilai: bytes::Bytes =
+                    baris_paket.isi.potong(pos,
+                        pos + panjang.nilai);
+                hasil.baris.push(nilai.ke_string());
+                hasil.ada.push(true);
+                pos = pos + panjang.nilai;
+            }
+            lebar = lebar + 1;
+        }
+        hasil.lebar_baris.push(lebar);
+    }
+    return hasil;
+}

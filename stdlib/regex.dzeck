@@ -1,0 +1,2252 @@
+// stdlib/regex.dzeck — regex mesin sendiri murni DZECK.
+//
+//     use stdlib::regex;
+//
+//     fn main() {
+//         let re: regex::Regex = regex::kompile(
+//             "(?P<kata>[A-Za-z]+)@(\\d+)");
+//         if re.galat != "" {
+//             println(re.galat);
+//         }
+//         let h: regex::HasilCari =
+//             re.cari("hubungi ani@123 sekarang");
+//         println(h.ada);                    // true
+//         println(h.cocok.teks);             // ani@123
+//         println(h.cocok.grup_bernama("kata")); // ani
+//         println(h.cocok.grup_n(2));        // 123
+//         println(re.ganti("ani@123 budi@45",
+//             "$kata#$2").teks);             // ani#123 budi#45
+//     }
+//
+// Mesin: pola dikompilasi parser DZECK sendiri menjadi
+// bytecode instruksi (CHAR/CLASS/SPLIT/JMP/SAVE/...),
+// lalu dijalankan VM backtracking DZECK sendiri. Tidak
+// ada pustaka regex luar (bukan PCRE/RE2/libc regex).
+// Semantik mengikuti regex umum (Python re): pencarian
+// paling kiri, alternasi dan pengulangan serakah lebih
+// dulu, `?` sesudah pengulangan membuatnya malas.
+//
+// Didukung:
+// - literal, '.' (bukan baris baru; bendera s = semua)
+// - kelas [abc], [a-z], [^...], ']' di awal, '-' di
+//   tepi, kelas bersarang tidak, escape di dalam kelas
+// - \d \D \s \S \w \W (ASCII: \w = [A-Za-z0-9_]),
+//   \b \B batas kata, \A awal teks, \z akhir teks
+// - ^ $ (bendera m: awal/akhir baris; tanpa m, $ juga
+//   cocok sebelum baris baru terakhir)
+// - grup tangkap (...), non-tangkap (?:...),
+//   bernama (?P<nama>...) dan (?<nama>...),
+//   backreference \1..\9 dan (?P=nama)
+// - alternasi a|b, pengulangan * + ? {n} {n,} {n,m}
+//   dan bentuk malas *? +? ?? {n,m}?
+// - bendera i (abaikan kasus ASCII), m, s lewat
+//   kompile_dengan_bendera(pola, "ims"), (?ims) dan
+//   (?ims:...) di dalam pola
+// - escape \n \r \t \f \v \xHH \uXXXX \u{...} dan
+//   tanda baca literal \. \\ \+ dst.
+// - komentar (?#...)
+// API: cari/cocok/cocok_awal/cocok_penuh/semua/ganti/
+// ganti_sebanyak/pisah. Pengganti ganti memakai $1,
+// ${nama}, $& (seluruh cocok), $$ (dolar literal).
+// pisah menyertakan grup tangkap seperti Python re.split.
+//
+// Batas backtracking (penting): VM ini backtracking,
+// jadi pola jahat seperti (a+)+$ atas teks "aaaa...!"
+// berbiaya eksponensial. Mesin menghitung langkah dan
+// berhenti pada batas (bawaan 200000 langkah per
+// pencarian; atur dengan atur_batas_langkah) lalu
+// mengembalikan galat Indonesia, bukan menggantung.
+// Itu batas, bukan jaminan aman: pola dari pengguna
+// tak tepercaya tetap harus dibatasi panjang teksnya.
+//
+// Batas jujur lain:
+// - Tanpa lookahead/lookbehind ((?= (?! (?<= (?<!),
+//   tanpa pengulangan posesif (a++), tanpa grup atomik:
+//   semuanya galat kompilasi Indonesia yang jelas,
+//   bukan diam-diam salah tafsir.
+// - \w/\d/\s dan bendera i hanya ASCII. Literal dan
+//   '.' bekerja per karakter Unicode, tetapi rentang
+//   kelas non-ASCII ([à-ÿ]) tidak dijamin karena
+//   perbandingan char DZECK bukan urutan codepoint
+//   untuk non-ASCII; sebutkan karakternya satu-satu.
+// - Backreference hanya ke grup yang sudah dibuka
+//   sebelumnya dalam pola; nama grup harus unik.
+// - Pengulangan {n,m} dikembangkan saat kompilasi:
+//   m maksimum 1000 dan total instruksi dibatasi;
+//   pola raksasa ditolak bergalat, bukan kehabisan
+//   memori diam-diam.
+// - Teks berisi byte 0x00 tidak bisa diwakili String
+//   DZECK, jadi tidak bisa dicocokkan.
+
+use stdlib::hasil;
+
+extern "C" {
+    fn strndup(s: *mut i64, n: i64) -> String;
+}
+
+// Kode instruksi bytecode.
+const OP_CHAR: i64 = 1;
+const OP_ANY: i64 = 2;
+const OP_CLASS: i64 = 3;
+const OP_SPLIT: i64 = 4;
+const OP_JMP: i64 = 5;
+const OP_SAVE: i64 = 6;
+const OP_BOL: i64 = 7;
+const OP_EOL: i64 = 8;
+const OP_WB: i64 = 9;
+const OP_MATCH: i64 = 10;
+const OP_BACKREF: i64 = 11;
+const OP_AWAL_TEKS: i64 = 12;
+const OP_AKHIR_TEKS: i64 = 13;
+
+pub struct Regex {
+    pub pola: String,
+    pub galat: String,
+    program: Vec<i64>,
+    karakter: Vec<char>,
+    kelas_mulai: Vec<i64>,
+    kelas_jumlah: Vec<i64>,
+    kelas_negasi: Vec<bool>,
+    item_jenis: Vec<i64>,
+    item_awal: Vec<char>,
+    item_akhir: Vec<char>,
+    pub jumlah_grup: i64,
+    pub grup_nama: Vec<String>,
+    batas_langkah: i64
+}
+
+pub struct Cocok {
+    pub ada: bool,
+    pub awal: i64,
+    pub akhir: i64,
+    pub teks: String,
+    pub grup: Vec<String>,
+    pub grup_awal: Vec<i64>,
+    pub grup_akhir: Vec<i64>,
+    pub nama: Vec<String>
+}
+
+pub struct HasilCari {
+    pub ada: bool,
+    pub cocok: Cocok,
+    pub galat: String
+}
+
+pub struct HasilSemua {
+    pub daftar: Vec<Cocok>,
+    pub galat: String
+}
+
+pub struct HasilGanti {
+    pub teks: String,
+    pub jumlah: i64,
+    pub galat: String
+}
+
+pub struct HasilPisah {
+    pub bagian: Vec<String>,
+    pub galat: String
+}
+
+impl Cocok {
+    // Teks grup ke-n (0 = seluruh cocok); "" bila grup
+    // tidak ikut cocok atau n di luar rentang.
+    pub fn grup_n(&self, n: i64) -> String {
+        if n < 0 {
+            return "";
+        }
+        let mut i: usize = 0;
+        let mut idx: i64 = 0;
+        while i < self.grup.len() {
+            if idx == n {
+                return self.grup[i].clone();
+            }
+            idx = idx + 1;
+            i = i + 1;
+        }
+        return "";
+    }
+
+    // true bila grup ke-n ikut cocok.
+    pub fn ada_grup(&self, n: i64) -> bool {
+        if n < 0 {
+            return false;
+        }
+        let mut i: usize = 0;
+        let mut idx: i64 = 0;
+        while i < self.grup_awal.len() {
+            if idx == n {
+                return self.grup_awal[i] >= 0;
+            }
+            idx = idx + 1;
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // Teks grup bernama; "" bila nama tidak ada atau
+    // grup tidak ikut cocok.
+    pub fn grup_bernama(&self, nama: String) -> String {
+        let mut i: usize = 0;
+        let mut idx: i64 = 1;
+        while i < self.nama.len() {
+            if self.nama[i].clone() == nama {
+                return self.grup_n(idx);
+            }
+            idx = idx + 1;
+            i = i + 1;
+        }
+        return "";
+    }
+}
+
+fn cocok_kosong() -> Cocok {
+    return Cocok {
+        ada: false, awal: 0 - 1, akhir: 0 - 1, teks: "",
+        grup: Vec::new(), grup_awal: Vec::new(),
+        grup_akhir: Vec::new(), nama: Vec::new()
+    };
+}
+
+// --- pembantu karakter ----------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn adalah_digit(c: char) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+fn adalah_huruf(c: char) -> bool {
+    return (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z');
+}
+
+fn adalah_kata(c: char) -> bool {
+    return adalah_huruf(c) || adalah_digit(c) || c == '_';
+}
+
+fn adalah_spasi(c: char) -> bool {
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+        return true;
+    }
+    // \f (12) dan \v (11) lewat byte mentah.
+    let mut buf: Vec<i64> = [12];
+    let ff: String = strndup(&mut buf[0], 1);
+    if to_string(c) == ff {
+        return true;
+    }
+    let mut buf2: Vec<i64> = [11];
+    let vt: String = strndup(&mut buf2[0], 1);
+    return to_string(c) == vt;
+}
+
+fn lipat_kasus(c: char) -> String {
+    return lower(to_string(c));
+}
+
+fn sama_karakter(a: char, b: char,
+        abaikan_kasus: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if !abaikan_kasus {
+        return false;
+    }
+    return lipat_kasus(a) == lipat_kasus(b);
+}
+
+// Karakter dari codepoint Unicode (untuk \xHH/\uXXXX).
+fn karakter_dari_codepoint(cp: i64) -> char {
+    let mut byte: Vec<i64> = Vec::new();
+    if cp < 128 {
+        byte.push(cp);
+    } else if cp < 2048 {
+        byte.push(192 + cp / 64);
+        byte.push(128 + cp % 64);
+    } else if cp < 65536 {
+        byte.push(224 + cp / 4096);
+        byte.push(128 + (cp / 64) % 64);
+        byte.push(128 + cp % 64);
+    } else {
+        byte.push(240 + cp / 262144);
+        byte.push(128 + (cp / 4096) % 64);
+        byte.push(128 + (cp / 64) % 64);
+        byte.push(128 + cp % 64);
+    }
+    // Kemas byte ke kata i64 little-endian untuk strndup.
+    let mut kata: i64 = 0;
+    let mut pengali: i64 = 1;
+    let mut i: usize = 0;
+    let mut jumlah: i64 = 0;
+    while i < byte.len() {
+        kata = kata + byte[i] * pengali;
+        pengali = pengali * 256;
+        jumlah = jumlah + 1;
+        i = i + 1;
+    }
+    let mut buf: Vec<i64> = [kata];
+    let s: String = strndup(&mut buf[0], jumlah);
+    let cs: Vec<char> = chars(s.clone());
+    if cs.len() == 0 {
+        return '?';
+    }
+    return cs[0];
+}
+
+fn nilai_hex(c: char) -> i64 {
+    if adalah_digit(c) {
+        let abjad: Vec<char> = chars("0123456789".clone());
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < abjad.len() {
+            if abjad[i] == c {
+                return n;
+            }
+            n = n + 1;
+            i = i + 1;
+        }
+    }
+    let kecil: String = lower(to_string(c));
+    if kecil == "a" { return 10; }
+    if kecil == "b" { return 11; }
+    if kecil == "c" { return 12; }
+    if kecil == "d" { return 13; }
+    if kecil == "e" { return 14; }
+    if kecil == "f" { return 15; }
+    return 0 - 1;
+}
+
+fn nilai_digit(c: char) -> i64 {
+    let abjad: Vec<char> = chars("0123456789".clone());
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < abjad.len() {
+        if abjad[i] == c {
+            return n;
+        }
+        n = n + 1;
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// --- fragmen bytecode -----------------------------------------
+// Instruksi 3 slot: [op, arg1, arg2]. Target SPLIT/JMP
+// adalah indeks instruksi relatif fragmen.
+
+fn instruksi(op: i64, a: i64, b: i64) -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(op);
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn jumlah_instruksi(frag: Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < frag.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n / 3;
+}
+
+// Gabung fragmen b sesudah a, target b digeser.
+fn gabung(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let geser: i64 = jumlah_instruksi(a.clone());
+    let mut hasil: Vec<i64> = a.clone();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let op: i64 = b[i];
+        hasil.push(op);
+        if op == OP_SPLIT {
+            hasil.push(b[i + 1] + geser);
+            hasil.push(b[i + 2] + geser);
+        } else if op == OP_JMP {
+            hasil.push(b[i + 1] + geser);
+            hasil.push(b[i + 2]);
+        } else {
+            hasil.push(b[i + 1]);
+            hasil.push(b[i + 2]);
+        }
+        i = i + 3;
+    }
+    return hasil;
+}
+
+fn alternasi(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let na: i64 = jumlah_instruksi(a.clone());
+    let nb: i64 = jumlah_instruksi(b.clone());
+    let mut hasil: Vec<i64> =
+        instruksi(OP_SPLIT, 1, na + 2);
+    hasil = gabung(hasil, a);
+    hasil = gabung(hasil,
+        instruksi(OP_JMP, na + nb + 2, 0));
+    // Target JMP di atas relatif fragmen gabungan:
+    // gabung menggesernya, jadi perbaiki manual.
+    let idx_jmp: i64 = (na + 1) * 3;
+    hasil.set(idx_jmp + 1, na + nb + 2);
+    hasil = gabung(hasil, b);
+    return hasil;
+}
+
+fn bintang(frag: Vec<i64>, serakah: bool) -> Vec<i64> {
+    let nf: i64 = jumlah_instruksi(frag.clone());
+    let mut hasil: Vec<i64> = Vec::new();
+    if serakah {
+        hasil = instruksi(OP_SPLIT, 1, nf + 2);
+    } else {
+        hasil = instruksi(OP_SPLIT, nf + 2, 1);
+    }
+    hasil = gabung(hasil, frag);
+    hasil = gabung(hasil, instruksi(OP_JMP, 0, 0));
+    // JMP kembali ke SPLIT di indeks 0 (gabung menggeser
+    // target; kembalikan ke 0).
+    let idx_jmp: i64 = (nf + 1) * 3;
+    hasil.set(idx_jmp + 1, 0);
+    return hasil;
+}
+
+fn plus(frag: Vec<i64>, serakah: bool) -> Vec<i64> {
+    let nf: i64 = jumlah_instruksi(frag.clone());
+    let mut hasil: Vec<i64> = frag.clone();
+    if serakah {
+        hasil = gabung(hasil,
+            instruksi(OP_SPLIT, 0, nf + 1));
+        hasil.set(nf * 3 + 1, 0);
+        hasil.set(nf * 3 + 2, nf + 1);
+    } else {
+        hasil = gabung(hasil,
+            instruksi(OP_SPLIT, nf + 1, 0));
+        hasil.set(nf * 3 + 1, nf + 1);
+        hasil.set(nf * 3 + 2, 0);
+    }
+    return hasil;
+}
+
+fn tanya(frag: Vec<i64>, serakah: bool) -> Vec<i64> {
+    let nf: i64 = jumlah_instruksi(frag.clone());
+    let mut hasil: Vec<i64> = Vec::new();
+    if serakah {
+        hasil = instruksi(OP_SPLIT, 1, nf + 1);
+    } else {
+        hasil = instruksi(OP_SPLIT, nf + 1, 1);
+    }
+    hasil = gabung(hasil, frag);
+    return hasil;
+}
+
+// (frag (frag ...)?)? sebanyak k tingkat opsional.
+fn rantai_opsional(frag: Vec<i64>, k: i64,
+        serakah: bool) -> Vec<i64> {
+    if k <= 0 {
+        let kosong: Vec<i64> = Vec::new();
+        return kosong;
+    }
+    let dalam: Vec<i64> = gabung(frag.clone(),
+        rantai_opsional(frag.clone(), k - 1, serakah));
+    return tanya(dalam, serakah);
+}
+
+fn ulang(frag: Vec<i64>, min: i64, maks: i64,
+        serakah: bool) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < min {
+        hasil = gabung(hasil, frag.clone());
+        i = i + 1;
+    }
+    if maks < 0 {
+        // min kali + bintang.
+        if min == 0 {
+            return bintang(frag, serakah);
+        }
+        return gabung(hasil, bintang(frag, serakah));
+    }
+    if maks > min {
+        hasil = gabung(hasil,
+            rantai_opsional(frag, maks - min, serakah));
+    }
+    return hasil;
+}
+
+// --- parser pola ----------------------------------------------
+
+struct Parser {
+    cs: Vec<char>,
+    pos: i64,
+    n: i64,
+    galat: String,
+    karakter: Vec<char>,
+    kelas_mulai: Vec<i64>,
+    kelas_jumlah: Vec<i64>,
+    kelas_negasi: Vec<bool>,
+    item_jenis: Vec<i64>,
+    item_awal: Vec<char>,
+    item_akhir: Vec<char>,
+    jumlah_grup: i64,
+    grup_nama: Vec<String>,
+    abaikan_kasus: bool,
+    multi_baris: bool,
+    titik_semua: bool
+}
+
+impl Parser {
+    fn gagal(&mut self, pesan: String) {
+        if self.galat == "" {
+            self.galat = pesan + " (pola posisi "
+                + to_string(self.pos + 1) + ")";
+        }
+    }
+
+    fn intip(&self) -> char {
+        if self.pos >= self.n {
+            return '\0';
+        }
+        return self.cs[self.pos];
+    }
+
+    fn intip2(&self) -> char {
+        if self.pos + 1 >= self.n {
+            return '\0';
+        }
+        return self.cs[self.pos + 1];
+    }
+
+    fn tambah_karakter(&mut self, c: char) -> i64 {
+        let mut idx: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.karakter.len() {
+            idx = idx + 1;
+            i = i + 1;
+        }
+        self.karakter.push(c);
+        return idx;
+    }
+
+    fn frag_karakter(&mut self, c: char) -> Vec<i64> {
+        let idx: i64 = self.tambah_karakter(c);
+        let abaikan: i64 = if self.abaikan_kasus {
+            1
+        } else {
+            0
+        };
+        return instruksi(OP_CHAR, idx, abaikan);
+    }
+
+    // Kelas satu item predefined: jenis 1 digit,
+    // 2 bukan digit, 3 spasi, 4 bukan spasi,
+    // 5 kata, 6 bukan kata.
+    fn frag_kelas_predefined(&mut self,
+            jenis: i64) -> Vec<i64> {
+        let mulai: i64 = self.jumlah_item();
+        self.item_jenis.push(jenis);
+        self.item_awal.push(' ');
+        self.item_akhir.push(' ');
+        let idx: i64 = self.jumlah_kelas();
+        self.kelas_mulai.push(mulai);
+        self.kelas_jumlah.push(1);
+        self.kelas_negasi.push(false);
+        let abaikan: i64 = if self.abaikan_kasus {
+            1
+        } else {
+            0
+        };
+        return instruksi(OP_CLASS, idx, abaikan);
+    }
+
+    fn jumlah_item(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.item_jenis.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn jumlah_kelas(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.kelas_mulai.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // Baca escape sesudah '\' yang sudah dikonsumsi.
+    // Mengembalikan fragmen, atau kosong + galat.
+    fn parse_escape(&mut self, di_kelas: bool) -> Vec<i64> {
+        let kosong: Vec<i64> = Vec::new();
+        if self.pos >= self.n {
+            self.gagal(
+                "escape '\\' di akhir pola tanpa karakter");
+            return kosong;
+        }
+        let c: char = self.cs[self.pos];
+        self.pos = self.pos + 1;
+        if c == 'd' {
+            return self.frag_kelas_predefined(1);
+        }
+        if c == 'D' {
+            return self.frag_kelas_predefined(2);
+        }
+        if c == 's' {
+            return self.frag_kelas_predefined(3);
+        }
+        if c == 'S' {
+            return self.frag_kelas_predefined(4);
+        }
+        if c == 'w' {
+            return self.frag_kelas_predefined(5);
+        }
+        if c == 'W' {
+            return self.frag_kelas_predefined(6);
+        }
+        if !di_kelas && c == 'b' {
+            return instruksi(OP_WB, 1, 0);
+        }
+        if !di_kelas && c == 'B' {
+            return instruksi(OP_WB, 0, 0);
+        }
+        if !di_kelas && c == 'A' {
+            return instruksi(OP_AWAL_TEKS, 0, 0);
+        }
+        if !di_kelas && c == 'z' {
+            return instruksi(OP_AKHIR_TEKS, 0, 0);
+        }
+        if c == 'n' {
+            return self.frag_karakter('\n');
+        }
+        if c == 'r' {
+            return self.frag_karakter('\r');
+        }
+        if c == 't' {
+            return self.frag_karakter('\t');
+        }
+        if c == 'f' {
+            return self.frag_karakter(
+                karakter_dari_codepoint(12));
+        }
+        if c == 'v' {
+            return self.frag_karakter(
+                karakter_dari_codepoint(11));
+        }
+        if c == 'x' || c == 'u' {
+            let cp: i64 = self.parse_hex_escape(c);
+            if self.galat != "" {
+                return kosong;
+            }
+            return self.frag_karakter(
+                karakter_dari_codepoint(cp));
+        }
+        if !di_kelas && c >= '1' && c <= '9' {
+            let nomor: i64 = nilai_digit(c);
+            if nomor > self.jumlah_grup {
+                self.gagal("backreference \\"
+                    + to_string(nomor)
+                    + " ke grup yang belum dibuka");
+                return kosong;
+            }
+            let abaikan: i64 = if self.abaikan_kasus {
+                1
+            } else {
+                0
+            };
+            return instruksi(OP_BACKREF, nomor, abaikan);
+        }
+        if adalah_huruf(c) || adalah_digit(c) {
+            self.gagal("escape tidak dikenal '\\"
+                + to_string(c)
+                + "'; yang dikenal \\d \\D \\s \\S \\w "
+                + "\\W \\b \\B \\A \\z \\n \\r \\t \\f "
+                + "\\v \\xHH \\uXXXX dan tanda baca");
+            return kosong;
+        }
+        // Tanda baca: literal.
+        return self.frag_karakter(c);
+    }
+
+    fn parse_hex_escape(&mut self, jenis: char) -> i64 {
+        // \xHH, \uXXXX, \u{...}
+        if jenis == 'u' && self.pos < self.n
+                && self.cs[self.pos] == '{' {
+            self.pos = self.pos + 1;
+            let mut cp: i64 = 0;
+            let mut ada: bool = false;
+            while self.pos < self.n
+                    && self.cs[self.pos] != '}' {
+                let d: i64 = nilai_hex(self.cs[self.pos]);
+                if d < 0 {
+                    self.gagal(
+                        "digit heksadesimal tidak sah "
+                        + "pada \\u{...}");
+                    return 0;
+                }
+                cp = cp * 16 + d;
+                ada = true;
+                self.pos = self.pos + 1;
+            }
+            if self.pos >= self.n || !ada {
+                self.gagal(
+                    "\\u{...} harus ditutup '}' dan "
+                    + "berisi digit heksadesimal");
+                return 0;
+            }
+            self.pos = self.pos + 1;
+            if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                self.gagal("codepoint \\u{...} di luar "
+                    + "rentang Unicode sah");
+                return 0;
+            }
+            return cp;
+        }
+        let jumlah: i64 = if jenis == 'x' { 2 } else { 4 };
+        let mut cp: i64 = 0;
+        let mut i: i64 = 0;
+        while i < jumlah {
+            if self.pos >= self.n
+                    || nilai_hex(self.cs[self.pos]) < 0 {
+                self.gagal("escape \\" + to_string(jenis)
+                    + " harus diikuti "
+                    + to_string(jumlah)
+                    + " digit heksadesimal");
+                return 0;
+            }
+            cp = cp * 16 + nilai_hex(self.cs[self.pos]);
+            self.pos = self.pos + 1;
+            i = i + 1;
+        }
+        return cp;
+    }
+
+    // Karakter tunggal di dalam kelas (bisa escape).
+    // Mengembalikan jenis item: 0 karakter (lewat
+    // hasil_karakter), >0 predefined. Memakai field
+    // sementara lewat struct kecil tidak bisa, jadi
+    // hasil dikembalikan sebagai fragmen penanda:
+    // instruksi OP_CHAR/OP_CLASS yang dibongkar pemanggil.
+    fn parse_item_kelas(&mut self) -> Vec<i64> {
+        let c: char = self.cs[self.pos];
+        if c == '\\' {
+            self.pos = self.pos + 1;
+            // \b di kelas = backspace (seperti Python).
+            if self.pos < self.n
+                    && self.cs[self.pos] == 'b' {
+                self.pos = self.pos + 1;
+                return self.frag_karakter(
+                    karakter_dari_codepoint(8));
+            }
+            // Predefined di dalam kelas: penanda op 99
+            // + jenis, tanpa mendaftarkan kelas sendiri
+            // (itu menggeser indeks item kelas induk).
+            if self.pos < self.n {
+                let e: char = self.cs[self.pos];
+                let mut jenis: i64 = 0;
+                if e == 'd' { jenis = 1; }
+                if e == 'D' { jenis = 2; }
+                if e == 's' { jenis = 3; }
+                if e == 'S' { jenis = 4; }
+                if e == 'w' { jenis = 5; }
+                if e == 'W' { jenis = 6; }
+                if jenis > 0 {
+                    self.pos = self.pos + 1;
+                    return instruksi(99, jenis, 0);
+                }
+            }
+            return self.parse_escape(true);
+        }
+        self.pos = self.pos + 1;
+        return self.frag_karakter(c);
+    }
+
+    fn parse_kelas(&mut self) -> Vec<i64> {
+        // '[' sudah dikonsumsi.
+        let kosong: Vec<i64> = Vec::new();
+        let mut negasi: bool = false;
+        if self.pos < self.n && self.cs[self.pos] == '^' {
+            negasi = true;
+            self.pos = self.pos + 1;
+        }
+        let mulai: i64 = self.jumlah_item();
+        let mut jumlah: i64 = 0;
+        let mut pertama: bool = true;
+        let mut tertutup: bool = false;
+        while self.pos < self.n && self.galat == "" {
+            if self.cs[self.pos] == ']' && !pertama {
+                self.pos = self.pos + 1;
+                tertutup = true;
+                break;
+            }
+            pertama = false;
+            let frag: Vec<i64> = self.parse_item_kelas();
+            if self.galat != "" {
+                return kosong;
+            }
+            if frag[0] == 99 {
+                // Predefined: item langsung ke kelas ini.
+                self.item_jenis.push(frag[1]);
+                self.item_awal.push(' ');
+                self.item_akhir.push(' ');
+                jumlah = jumlah + 1;
+            } else {
+                let awal: char = self.karakter[frag[1]];
+                // Rentang a-z ( '-' bukan di tepi akhir).
+                if self.pos + 1 < self.n
+                        && self.cs[self.pos] == '-'
+                        && self.cs[self.pos + 1] != ']' {
+                    self.pos = self.pos + 1;
+                    let frag2: Vec<i64> =
+                        self.parse_item_kelas();
+                    if self.galat != "" {
+                        return kosong;
+                    }
+                    if frag2[0] == 99 {
+                        self.gagal("ujung rentang kelas "
+                            + "tidak boleh kelas "
+                            + "predefined seperti \\d");
+                        return kosong;
+                    }
+                    let akhir: char =
+                        self.karakter[frag2[1]];
+                    if akhir < awal {
+                        self.gagal("rentang kelas terbalik: '"
+                            + to_string(awal) + "-"
+                            + to_string(akhir) + "'");
+                        return kosong;
+                    }
+                    self.item_jenis.push(0);
+                    self.item_awal.push(awal);
+                    self.item_akhir.push(akhir);
+                    jumlah = jumlah + 1;
+                } else {
+                    self.item_jenis.push(0);
+                    self.item_awal.push(awal);
+                    self.item_akhir.push(awal);
+                    jumlah = jumlah + 1;
+                }
+            }
+        }
+        if !tertutup && self.galat == "" {
+            self.gagal("kelas karakter '[' tidak ditutup ']'");
+            return kosong;
+        }
+        if jumlah == 0 && self.galat == "" {
+            self.gagal("kelas karakter kosong '[]' "
+                + "tidak sah; tulis '\\]' untuk ']'");
+            return kosong;
+        }
+        let idx: i64 = self.jumlah_kelas();
+        self.kelas_mulai.push(mulai);
+        self.kelas_jumlah.push(jumlah);
+        self.kelas_negasi.push(negasi);
+        let abaikan: i64 = if self.abaikan_kasus {
+            1
+        } else {
+            0
+        };
+        return instruksi(OP_CLASS, idx, abaikan);
+    }
+
+    fn parse_nama_grup(&mut self) -> String {
+        // Baca sampai '>'; pos di awal nama.
+        let mut nama: String = "";
+        while self.pos < self.n
+                && self.cs[self.pos] != '>' {
+            nama.push_str(to_string(self.cs[self.pos]));
+            self.pos = self.pos + 1;
+        }
+        if self.pos >= self.n {
+            self.gagal("nama grup tidak ditutup '>'");
+            return "";
+        }
+        self.pos = self.pos + 1;
+        if nama == "" {
+            self.gagal("nama grup kosong");
+            return "";
+        }
+        let ncs: Vec<char> = chars(nama.clone());
+        let mut i: usize = 0;
+        while i < ncs.len() {
+            if !adalah_kata(ncs[i]) {
+                self.gagal("nama grup \"" + nama
+                    + "\" hanya boleh huruf/digit/_");
+                return "";
+            }
+            i = i + 1;
+        }
+        return nama;
+    }
+
+    fn cari_grup_nama(&self, nama: String) -> i64 {
+        let mut i: usize = 0;
+        let mut idx: i64 = 1;
+        while i < self.grup_nama.len() {
+            if self.grup_nama[i].clone() == nama {
+                return idx;
+            }
+            idx = idx + 1;
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    // Terapkan bendera i/m/s dari teks; kembalikan false
+    // + galat bila ada huruf lain.
+    fn terapkan_bendera(&mut self, bendera: String) -> bool {
+        let bcs: Vec<char> = chars(bendera.clone());
+        let mut i: usize = 0;
+        while i < bcs.len() {
+            if bcs[i] == 'i' {
+                self.abaikan_kasus = true;
+            } else if bcs[i] == 'm' {
+                self.multi_baris = true;
+            } else if bcs[i] == 's' {
+                self.titik_semua = true;
+            } else {
+                self.gagal("bendera regex tidak dikenal '"
+                    + to_string(bcs[i])
+                    + "'; yang dikenal i, m, s");
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    fn parse_grup(&mut self) -> Vec<i64> {
+        // '(' sudah dikonsumsi.
+        let kosong: Vec<i64> = Vec::new();
+        let simpan_i: bool = self.abaikan_kasus;
+        let simpan_m: bool = self.multi_baris;
+        let simpan_s: bool = self.titik_semua;
+        let mut tangkap: bool = true;
+        let mut nama: String = "";
+        if self.pos < self.n && self.cs[self.pos] == '?' {
+            self.pos = self.pos + 1;
+            if self.pos >= self.n {
+                self.gagal("grup '(?' tidak lengkap");
+                return kosong;
+            }
+            let c: char = self.cs[self.pos];
+            if c == ':' {
+                tangkap = false;
+                self.pos = self.pos + 1;
+            } else if c == 'P' {
+                self.pos = self.pos + 1;
+                if self.pos < self.n
+                        && self.cs[self.pos] == '<' {
+                    self.pos = self.pos + 1;
+                    nama = self.parse_nama_grup();
+                    if self.galat != "" {
+                        return kosong;
+                    }
+                } else if self.pos < self.n
+                        && self.cs[self.pos] == '=' {
+                    self.pos = self.pos + 1;
+                    // (?P=nama) ditutup ')', bukan '>'.
+                    nama = "";
+                    while self.pos < self.n
+                            && self.cs[self.pos] != ')' {
+                        nama.push_str(to_string(
+                            self.cs[self.pos]));
+                        self.pos = self.pos + 1;
+                    }
+                    if self.pos >= self.n {
+                        self.gagal("backreference "
+                            + "'(?P=nama' tidak ditutup ')'");
+                        return kosong;
+                    }
+                    self.pos = self.pos + 1;
+                    if self.galat != "" {
+                        return kosong;
+                    }
+                    let nomor: i64 =
+                        self.cari_grup_nama(nama.clone());
+                    if nomor < 0 {
+                        self.gagal("backreference ke grup "
+                            + "bernama \"" + nama
+                            + "\" yang belum ada");
+                        return kosong;
+                    }
+                    let abaikan: i64 =
+                        if self.abaikan_kasus {
+                            1
+                        } else {
+                            0
+                        };
+                    return instruksi(OP_BACKREF, nomor,
+                        abaikan);
+                } else {
+                    self.gagal("grup '(?P' harus diikuti "
+                        + "'<nama>' atau '=nama>'");
+                    return kosong;
+                }
+            } else if c == '<' {
+                self.pos = self.pos + 1;
+                if self.pos < self.n
+                        && (self.cs[self.pos] == '='
+                            || self.cs[self.pos] == '!') {
+                    self.gagal("lookbehind '(?<"
+                        + to_string(self.cs[self.pos])
+                        + "' belum didukung mesin regex "
+                        + "DZECK");
+                    return kosong;
+                }
+                nama = self.parse_nama_grup();
+                if self.galat != "" {
+                    return kosong;
+                }
+            } else if c == '=' || c == '!' {
+                self.gagal("lookahead '(?" + to_string(c)
+                    + "' belum didukung mesin regex DZECK");
+                return kosong;
+            } else if c == '#' {
+                // Komentar sampai ')'.
+                while self.pos < self.n
+                        && self.cs[self.pos] != ')' {
+                    self.pos = self.pos + 1;
+                }
+                if self.pos >= self.n {
+                    self.gagal(
+                        "komentar '(#...' tidak ditutup");
+                    return kosong;
+                }
+                self.pos = self.pos + 1;
+                return kosong;
+            } else if adalah_huruf(c) {
+                // (?ims) atau (?ims:...)
+                let mut bendera: String = "";
+                while self.pos < self.n
+                        && adalah_huruf(self.cs[self.pos]) {
+                    bendera.push_str(
+                        to_string(self.cs[self.pos]));
+                    self.pos = self.pos + 1;
+                }
+                if !self.terapkan_bendera(bendera) {
+                    return kosong;
+                }
+                if self.pos < self.n
+                        && self.cs[self.pos] == ')' {
+                    self.pos = self.pos + 1;
+                    // Bendera berlaku untuk sisa grup
+                    // induk; pemanggil grup induk yang
+                    // memulihkan. Di tingkat teratas
+                    // berlaku sampai akhir pola.
+                    return kosong;
+                }
+                if self.pos < self.n
+                        && self.cs[self.pos] == ':' {
+                    tangkap = false;
+                    self.pos = self.pos + 1;
+                } else {
+                    self.gagal("grup bendera '(?ims' harus "
+                        + "diikuti ')' atau ':...)'");
+                    return kosong;
+                }
+            } else {
+                self.gagal("grup '(?" + to_string(c)
+                    + "' tidak dikenal");
+                return kosong;
+            }
+        }
+        let mut nomor: i64 = 0;
+        if tangkap {
+            self.jumlah_grup = self.jumlah_grup + 1;
+            nomor = self.jumlah_grup;
+            if nama != "" {
+                if self.cari_grup_nama(nama.clone()) >= 0 {
+                    self.gagal("nama grup ganda: \""
+                        + nama + "\"");
+                    return kosong;
+                }
+                // grup_nama sejajar grup 1..; isi ""
+                // untuk grup tanpa nama sebelumnya.
+                while self.jumlah_nama() < nomor - 1 {
+                    self.grup_nama.push("");
+                }
+                self.grup_nama.push(nama.clone());
+            }
+        }
+        let dalam: Vec<i64> = self.parse_alternasi();
+        if self.galat != "" {
+            return kosong;
+        }
+        if self.pos >= self.n || self.cs[self.pos] != ')' {
+            self.gagal("grup '(' tidak ditutup ')'");
+            return kosong;
+        }
+        self.pos = self.pos + 1;
+        self.abaikan_kasus = simpan_i;
+        self.multi_baris = simpan_m;
+        self.titik_semua = simpan_s;
+        if !tangkap {
+            return dalam;
+        }
+        let mut hasil: Vec<i64> =
+            instruksi(OP_SAVE, nomor * 2, 0);
+        hasil = gabung(hasil, dalam);
+        hasil = gabung(hasil,
+            instruksi(OP_SAVE, nomor * 2 + 1, 0));
+        return hasil;
+    }
+
+    fn jumlah_nama(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.grup_nama.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn parse_atom(&mut self) -> Vec<i64> {
+        let kosong: Vec<i64> = Vec::new();
+        if self.pos >= self.n {
+            self.gagal("pola berakhir tak terduga");
+            return kosong;
+        }
+        let c: char = self.cs[self.pos];
+        if c == '(' {
+            self.pos = self.pos + 1;
+            return self.parse_grup();
+        }
+        if c == '[' {
+            self.pos = self.pos + 1;
+            return self.parse_kelas();
+        }
+        if c == '.' {
+            self.pos = self.pos + 1;
+            let semua: i64 = if self.titik_semua {
+                1
+            } else {
+                0
+            };
+            return instruksi(OP_ANY, semua, 0);
+        }
+        if c == '^' {
+            self.pos = self.pos + 1;
+            let multi: i64 = if self.multi_baris {
+                1
+            } else {
+                0
+            };
+            return instruksi(OP_BOL, multi, 0);
+        }
+        if c == '$' {
+            self.pos = self.pos + 1;
+            let multi: i64 = if self.multi_baris {
+                1
+            } else {
+                0
+            };
+            return instruksi(OP_EOL, multi, 0);
+        }
+        if c == '\\' {
+            self.pos = self.pos + 1;
+            return self.parse_escape(false);
+        }
+        if c == '*' || c == '+' || c == '?' {
+            self.gagal("pengulangan '" + to_string(c)
+                + "' tanpa pola sebelumnya");
+            return kosong;
+        }
+        // Literal (termasuk '{' yang bukan kuantifier sah,
+        // ']' dan '}' di luar konteks).
+        self.pos = self.pos + 1;
+        return self.frag_karakter(c);
+    }
+
+    // Coba baca {n}/{n,}/{n,m} di pos; bila bukan bentuk
+    // itu, kembalikan false tanpa mengonsumsi.
+    fn coba_kuantifier_kurung(&mut self,
+            hasil: &mut Vec<i64>) -> bool {
+        // hasil[0]=min, hasil[1]=maks (-1 tak terbatas)
+        let simpan: i64 = self.pos;
+        let mut i: i64 = self.pos + 1;
+        let mut min: i64 = 0;
+        let mut ada_min: bool = false;
+        while i < self.n && adalah_digit(self.cs[i]) {
+            min = min * 10 + nilai_digit(self.cs[i]);
+            ada_min = true;
+            i = i + 1;
+        }
+        if !ada_min {
+            return false;
+        }
+        let mut maks: i64 = min;
+        if i < self.n && self.cs[i] == ',' {
+            i = i + 1;
+            if i < self.n && adalah_digit(self.cs[i]) {
+                maks = 0;
+                while i < self.n
+                        && adalah_digit(self.cs[i]) {
+                    maks = maks * 10
+                        + nilai_digit(self.cs[i]);
+                    i = i + 1;
+                }
+            } else {
+                maks = 0 - 1;
+            }
+        }
+        if i >= self.n || self.cs[i] != '}' {
+            self.pos = simpan;
+            return false;
+        }
+        self.pos = i + 1;
+        hasil.set(0, min);
+        hasil.set(1, maks);
+        return true;
+    }
+
+    fn parse_kuantifier(&mut self,
+            atom: Vec<i64>) -> Vec<i64> {
+        if self.pos >= self.n {
+            return atom;
+        }
+        let c: char = self.cs[self.pos];
+        let mut min: i64 = 0;
+        let mut maks: i64 = 0;
+        let mut ada: bool = false;
+        if c == '*' {
+            min = 0;
+            maks = 0 - 1;
+            ada = true;
+            self.pos = self.pos + 1;
+        } else if c == '+' {
+            min = 1;
+            maks = 0 - 1;
+            ada = true;
+            self.pos = self.pos + 1;
+        } else if c == '?' {
+            min = 0;
+            maks = 1;
+            ada = true;
+            self.pos = self.pos + 1;
+        } else if c == '{' {
+            let mut batas: Vec<i64> = [0, 0];
+            if self.coba_kuantifier_kurung(&mut batas) {
+                min = batas[0];
+                maks = batas[1];
+                ada = true;
+            }
+        }
+        if !ada {
+            return atom;
+        }
+        if maks >= 0 && maks < min {
+            self.gagal("pengulangan {" + to_string(min)
+                + "," + to_string(maks)
+                + "} maksimum lebih kecil dari minimum");
+            let kosong: Vec<i64> = Vec::new();
+            return kosong;
+        }
+        if min > 1000 || maks > 1000 {
+            self.gagal("pengulangan maksimum 1000 pada "
+                + "mesin regex DZECK, didapat {"
+                + to_string(min) + "," + to_string(maks)
+                + "}");
+            let kosong: Vec<i64> = Vec::new();
+            return kosong;
+        }
+        let mut serakah: bool = true;
+        if self.pos < self.n && self.cs[self.pos] == '?' {
+            serakah = false;
+            self.pos = self.pos + 1;
+        } else if self.pos < self.n
+                && self.cs[self.pos] == '+' {
+            self.gagal("pengulangan posesif belum "
+                + "didukung mesin regex DZECK");
+            let kosong: Vec<i64> = Vec::new();
+            return kosong;
+        }
+        if self.pos < self.n {
+            let berikut: char = self.cs[self.pos];
+            if berikut == '*' || berikut == '+'
+                    || berikut == '?' {
+                self.gagal("pengulangan ganda '"
+                    + to_string(berikut)
+                    + "' sesudah pengulangan sebelumnya");
+                let kosong: Vec<i64> = Vec::new();
+                return kosong;
+            }
+        }
+        return ulang(atom, min, maks, serakah);
+    }
+
+    fn parse_rangkaian(&mut self) -> Vec<i64> {
+        let mut hasil: Vec<i64> = Vec::new();
+        while self.pos < self.n && self.galat == "" {
+            let c: char = self.cs[self.pos];
+            if c == '|' || c == ')' {
+                break;
+            }
+            let atom: Vec<i64> = self.parse_atom();
+            if self.galat != "" {
+                break;
+            }
+            let berulang: Vec<i64> =
+                self.parse_kuantifier(atom);
+            if self.galat != "" {
+                break;
+            }
+            hasil = gabung(hasil, berulang);
+            if jumlah_instruksi(hasil.clone()) > 200000 {
+                self.gagal("pola terlalu besar sesudah "
+                    + "pengembangan pengulangan "
+                    + "(maksimum 200000 instruksi)");
+                break;
+            }
+        }
+        return hasil;
+    }
+
+    fn parse_alternasi(&mut self) -> Vec<i64> {
+        let mut kiri: Vec<i64> = self.parse_rangkaian();
+        while self.pos < self.n && self.galat == ""
+                && self.cs[self.pos] == '|' {
+            self.pos = self.pos + 1;
+            let kanan: Vec<i64> = self.parse_rangkaian();
+            if self.galat != "" {
+                break;
+            }
+            kiri = alternasi(kiri, kanan);
+        }
+        return kiri;
+    }
+}
+
+// Kompilasi pola; galat "" pada Regex berarti sah.
+pub fn kompile(pola: String) -> Regex {
+    return kompile_dengan_bendera(pola, "");
+}
+
+// Kompilasi dengan bendera "i"/"m"/"s" (boleh gabungan).
+pub fn kompile_dengan_bendera(pola: String,
+        bendera: String) -> Regex {
+    let mut parser: Parser = Parser {
+        cs: chars(pola.clone()),
+        pos: 0,
+        n: jumlah_karakter(&pola),
+        galat: "",
+        karakter: Vec::new(),
+        kelas_mulai: Vec::new(),
+        kelas_jumlah: Vec::new(),
+        kelas_negasi: Vec::new(),
+        item_jenis: Vec::new(),
+        item_awal: Vec::new(),
+        item_akhir: Vec::new(),
+        jumlah_grup: 0,
+        grup_nama: Vec::new(),
+        abaikan_kasus: false,
+        multi_baris: false,
+        titik_semua: false
+    };
+    if !parser.terapkan_bendera(bendera) {
+        return regex_galat(pola.clone(), parser.galat.clone());
+    }
+    let dalam: Vec<i64> = parser.parse_alternasi();
+    if parser.galat == "" && parser.pos < parser.n {
+        if parser.cs[parser.pos] == ')' {
+            parser.gagal("')' tanpa '(' pasangannya");
+        } else {
+            parser.gagal("sisa pola tidak terurai");
+        }
+    }
+    if parser.galat != "" {
+        return regex_galat(pola.clone(), parser.galat.clone());
+    }
+    let mut program: Vec<i64> = instruksi(OP_SAVE, 0, 0);
+    program = gabung(program, dalam);
+    program = gabung(program, instruksi(OP_SAVE, 1, 0));
+    program = gabung(program, instruksi(OP_MATCH, 0, 0));
+    // Lengkapi grup_nama sampai jumlah grup.
+    while parser.jumlah_nama() < parser.jumlah_grup {
+        parser.grup_nama.push("");
+    }
+    return Regex {
+        pola: pola,
+        galat: "",
+        program: program,
+        karakter: parser.karakter.clone(),
+        kelas_mulai: parser.kelas_mulai.clone(),
+        kelas_jumlah: parser.kelas_jumlah.clone(),
+        kelas_negasi: parser.kelas_negasi.clone(),
+        item_jenis: parser.item_jenis.clone(),
+        item_awal: parser.item_awal.clone(),
+        item_akhir: parser.item_akhir.clone(),
+        jumlah_grup: parser.jumlah_grup,
+        grup_nama: parser.grup_nama.clone(),
+        batas_langkah: 200000
+    };
+}
+
+fn regex_galat(pola: String, galat: String) -> Regex {
+    return Regex {
+        pola: pola,
+        galat: galat,
+        program: Vec::new(),
+        karakter: Vec::new(),
+        kelas_mulai: Vec::new(),
+        kelas_jumlah: Vec::new(),
+        kelas_negasi: Vec::new(),
+        item_jenis: Vec::new(),
+        item_awal: Vec::new(),
+        item_akhir: Vec::new(),
+        jumlah_grup: 0,
+        grup_nama: Vec::new(),
+        batas_langkah: 200000
+    };
+}
+
+// Galat kompilasi pola; "" bila sah.
+pub fn galat_pola(pola: String) -> String {
+    return kompile(pola).galat.clone();
+}
+
+pub fn valid(pola: String) -> bool {
+    return galat_pola(pola) == "";
+}
+
+// Bentuk Hasil<T, E>: Ok(Regex) atau Err(galat).
+pub fn kompile_hasil(pola: String)
+        -> hasil::Hasil<Regex, String> {
+    let re: Regex = kompile(pola);
+    if re.galat != "" {
+        return hasil::Hasil::Err(re.galat.clone());
+    }
+    return hasil::Hasil::Ok(re.clone());
+}
+
+// --- VM backtracking ------------------------------------------
+
+struct Mesin {
+    program: Vec<i64>,
+    karakter: Vec<char>,
+    kelas_mulai: Vec<i64>,
+    kelas_jumlah: Vec<i64>,
+    kelas_negasi: Vec<bool>,
+    item_jenis: Vec<i64>,
+    item_awal: Vec<char>,
+    item_akhir: Vec<char>,
+    teks: Vec<char>,
+    n: i64,
+    harus_penuh: bool,
+    batas_langkah: i64,
+    langkah: i64,
+    melebihi: bool
+}
+
+struct HasilVM {
+    cocok: bool,
+    tangkapan: Vec<i64>
+}
+
+impl Mesin {
+    fn op_di(&self, pc: i64) -> i64 {
+        return self.program[pc * 3];
+    }
+
+    fn arg1_di(&self, pc: i64) -> i64 {
+        return self.program[pc * 3 + 1];
+    }
+
+    fn arg2_di(&self, pc: i64) -> i64 {
+        return self.program[pc * 3 + 2];
+    }
+
+    fn cocok_kelas(&self, kelas_idx: i64, c: char,
+            abaikan_kasus: bool) -> bool {
+        let mulai: i64 = self.kelas_mulai[kelas_idx];
+        let jumlah: i64 = self.kelas_jumlah[kelas_idx];
+        let mut cocok: bool = false;
+        let mut k: i64 = 0;
+        while k < jumlah && !cocok {
+            let item: i64 = mulai + k;
+            let jenis: i64 = self.item_jenis[item];
+            if jenis == 0 {
+                let awal: char = self.item_awal[item];
+                let akhir: char = self.item_akhir[item];
+                if c >= awal && c <= akhir {
+                    cocok = true;
+                } else if abaikan_kasus {
+                    let kecil: Vec<char> =
+                        chars(lipat_kasus(c));
+                    let besar: Vec<char> =
+                        chars(upper(to_string(c)));
+                    if kecil.len() > 0
+                            && kecil[0] >= awal
+                            && kecil[0] <= akhir {
+                        cocok = true;
+                    }
+                    if besar.len() > 0
+                            && besar[0] >= awal
+                            && besar[0] <= akhir {
+                        cocok = true;
+                    }
+                }
+            } else if jenis == 1 {
+                cocok = adalah_digit(c);
+            } else if jenis == 2 {
+                cocok = !adalah_digit(c);
+            } else if jenis == 3 {
+                cocok = adalah_spasi(c);
+            } else if jenis == 4 {
+                cocok = !adalah_spasi(c);
+            } else if jenis == 5 {
+                cocok = adalah_kata(c);
+            } else if jenis == 6 {
+                cocok = !adalah_kata(c);
+            }
+            k = k + 1;
+        }
+        if self.kelas_negasi[kelas_idx] {
+            return !cocok;
+        }
+        return cocok;
+    }
+
+    // Cocokkan satu instruksi atom (CHAR/ANY/CLASS)
+    // terhadap karakter; pemanggil memastikan pos < n.
+    fn cocok_atom(&self, pc: i64, c: char) -> bool {
+        let op: i64 = self.op_di(pc);
+        if op == OP_CHAR {
+            return sama_karakter(
+                self.karakter[self.arg1_di(pc)], c,
+                self.arg2_di(pc) == 1);
+        }
+        if op == OP_ANY {
+            if self.arg1_di(pc) == 1 {
+                return true;
+            }
+            return c != '\n';
+        }
+        if op == OP_CLASS {
+            return self.cocok_kelas(self.arg1_di(pc), c,
+                self.arg2_di(pc) == 1);
+        }
+        return false;
+    }
+
+    fn adalah_atom(&self, pc: i64) -> bool {
+        let op: i64 = self.op_di(pc);
+        return op == OP_CHAR || op == OP_ANY
+            || op == OP_CLASS;
+    }
+
+    // Jalankan dari pc/pos. Rekursi hanya di SPLIT;
+    // instruksi deterministik berjalan iteratif.
+    // dikunjungi: pasangan (pc,pos) SPLIT yang sedang
+    // aktif di jalur ini, mencegah loop kosong tak
+    // berujung seperti (a*)*.
+    fn jalan(&mut self, pc_awal: i64, pos_awal: i64,
+            tangkapan_awal: Vec<i64>,
+            dikunjungi: Vec<i64>) -> HasilVM {
+        let mut pc: i64 = pc_awal;
+        let mut pos: i64 = pos_awal;
+        let mut tangkapan: Vec<i64> = tangkapan_awal.clone();
+        let mut jalan_terus: bool = true;
+        while jalan_terus {
+            self.langkah = self.langkah + 1;
+            if self.langkah > self.batas_langkah {
+                self.melebihi = true;
+                return HasilVM {
+                    cocok: false,
+                    tangkapan: tangkapan
+                };
+            }
+            let op: i64 = self.op_di(pc);
+            if op == OP_MATCH {
+                if self.harus_penuh && pos != self.n {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                return HasilVM {
+                    cocok: true, tangkapan: tangkapan
+                };
+            } else if op == OP_CHAR || op == OP_ANY
+                    || op == OP_CLASS {
+                if pos >= self.n
+                        || !self.cocok_atom(pc,
+                            self.teks[pos]) {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                pos = pos + 1;
+                pc = pc + 1;
+            } else if op == OP_JMP {
+                pc = self.arg1_di(pc);
+            } else if op == OP_SAVE {
+                tangkapan.set(self.arg1_di(pc), pos);
+                pc = pc + 1;
+            } else if op == OP_BOL {
+                let multi: bool = self.arg1_di(pc) == 1;
+                let sah: bool = pos == 0
+                    || (multi && pos > 0
+                        && self.teks[pos - 1] == '\n');
+                if !sah {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                pc = pc + 1;
+            } else if op == OP_EOL {
+                let multi: bool = self.arg1_di(pc) == 1;
+                let mut sah: bool = pos == self.n;
+                if multi && pos < self.n
+                        && self.teks[pos] == '\n' {
+                    sah = true;
+                }
+                if !multi && pos == self.n - 1
+                        && self.teks[pos] == '\n' {
+                    sah = true;
+                }
+                if !sah {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                pc = pc + 1;
+            } else if op == OP_AWAL_TEKS {
+                if pos != 0 {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                pc = pc + 1;
+            } else if op == OP_AKHIR_TEKS {
+                if pos != self.n {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                pc = pc + 1;
+            } else if op == OP_WB {
+                let kiri: bool = pos > 0
+                    && adalah_kata(self.teks[pos - 1]);
+                let kanan: bool = pos < self.n
+                    && adalah_kata(self.teks[pos]);
+                let batas: bool = kiri != kanan;
+                if batas != (self.arg1_di(pc) == 1) {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                pc = pc + 1;
+            } else if op == OP_BACKREF {
+                let nomor: i64 = self.arg1_di(pc);
+                let awal: i64 = tangkapan[nomor * 2];
+                let akhir: i64 = tangkapan[nomor * 2 + 1];
+                if awal < 0 || akhir < awal {
+                    // Grup belum ikut cocok: backreference
+                    // gagal (seperti Python).
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                let panjang: i64 = akhir - awal;
+                if pos + panjang > self.n {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                let abaikan: bool = self.arg2_di(pc) == 1;
+                let mut k: i64 = 0;
+                let mut sama: bool = true;
+                while k < panjang {
+                    if !sama_karakter(
+                            self.teks[awal + k],
+                            self.teks[pos + k], abaikan) {
+                        sama = false;
+                    }
+                    k = k + 1;
+                }
+                if !sama {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                pos = pos + panjang;
+                pc = pc + 1;
+            } else if op == OP_SPLIT {
+                // Optimasi bintang atom tunggal:
+                // SPLIT -> atom -> JMP kembali. Dihitung
+                // iteratif agar .* atas teks panjang
+                // tidak sedalam rekursi per karakter.
+                let pertama: i64 = self.arg1_di(pc);
+                let kedua: i64 = self.arg2_di(pc);
+                let mut ditangani: bool = false;
+                if self.adalah_atom(pc + 1)
+                        && self.op_di(pc + 2) == OP_JMP
+                        && self.arg1_di(pc + 2) == pc
+                        && ((pertama == pc + 1
+                                && kedua == pc + 3)
+                            || (pertama == pc + 3
+                                && kedua == pc + 1)) {
+                    let serakah: bool = pertama == pc + 1;
+                    let mut maks: i64 = 0;
+                    while pos + maks < self.n
+                            && self.cocok_atom(pc + 1,
+                                self.teks[pos + maks]) {
+                        maks = maks + 1;
+                        self.langkah = self.langkah + 1;
+                        if self.langkah
+                                > self.batas_langkah {
+                            self.melebihi = true;
+                            return HasilVM {
+                                cocok: false,
+                                tangkapan: tangkapan
+                            };
+                        }
+                    }
+                    let mut coba: i64 = if serakah {
+                        maks
+                    } else {
+                        0
+                    };
+                    let mut selesai: bool = false;
+                    while !selesai {
+                        let h: HasilVM = self.jalan(
+                            pc + 3, pos + coba,
+                            tangkapan.clone(),
+                            dikunjungi.clone());
+                        if h.cocok || self.melebihi {
+                            return h;
+                        }
+                        if serakah {
+                            if coba == 0 {
+                                selesai = true;
+                            } else {
+                                coba = coba - 1;
+                            }
+                        } else {
+                            if coba >= maks {
+                                selesai = true;
+                            } else {
+                                coba = coba + 1;
+                            }
+                        }
+                    }
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                // Optimasi plus atom tunggal:
+                // atom -> SPLIT(kembali, keluar).
+                if pc >= 1 && self.adalah_atom(pc - 1)
+                        && ((pertama == pc - 1
+                                && kedua == pc + 1)
+                            || (pertama == pc + 1
+                                && kedua == pc - 1)) {
+                    let serakah: bool = pertama == pc - 1;
+                    let mut maks: i64 = 0;
+                    while pos + maks < self.n
+                            && self.cocok_atom(pc - 1,
+                                self.teks[pos + maks]) {
+                        maks = maks + 1;
+                        self.langkah = self.langkah + 1;
+                        if self.langkah
+                                > self.batas_langkah {
+                            self.melebihi = true;
+                            return HasilVM {
+                                cocok: false,
+                                tangkapan: tangkapan
+                            };
+                        }
+                    }
+                    let mut coba: i64 = if serakah {
+                        maks
+                    } else {
+                        0
+                    };
+                    let mut selesai: bool = false;
+                    while !selesai {
+                        let h: HasilVM = self.jalan(
+                            pc + 1, pos + coba,
+                            tangkapan.clone(),
+                            dikunjungi.clone());
+                        if h.cocok || self.melebihi {
+                            return h;
+                        }
+                        if serakah {
+                            if coba == 0 {
+                                selesai = true;
+                            } else {
+                                coba = coba - 1;
+                            }
+                        } else {
+                            if coba >= maks {
+                                selesai = true;
+                            } else {
+                                coba = coba + 1;
+                            }
+                        }
+                    }
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                // SPLIT umum dengan penjaga loop kosong.
+                let mut sudah: bool = false;
+                let mut vi: usize = 0;
+                while vi < dikunjungi.len() {
+                    if dikunjungi[vi] == pc
+                            && dikunjungi[vi + 1] == pos {
+                        sudah = true;
+                    }
+                    vi = vi + 2;
+                }
+                if sudah {
+                    return HasilVM {
+                        cocok: false,
+                        tangkapan: tangkapan
+                    };
+                }
+                let mut dikunjungi_baru: Vec<i64> =
+                    dikunjungi.clone();
+                dikunjungi_baru.push(pc);
+                dikunjungi_baru.push(pos);
+                let h: HasilVM = self.jalan(pertama, pos,
+                    tangkapan.clone(), dikunjungi_baru);
+                if h.cocok || self.melebihi {
+                    return h;
+                }
+                pc = kedua;
+            } else {
+                return HasilVM {
+                    cocok: false, tangkapan: tangkapan
+                };
+            }
+        }
+        return HasilVM {
+            cocok: false, tangkapan: tangkapan
+        };
+    }
+}
+
+fn potong_teks(cs: Vec<char>, awal: i64,
+        akhir: i64) -> String {
+    let mut hasil: String = "";
+    let mut i: i64 = awal;
+    while i < akhir {
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+impl Regex {
+    // Salinan dengan batas langkah VM lain (per
+    // pencarian). Bawaan 200000.
+    pub fn atur_batas_langkah(&self,
+            batas: i64) -> Regex {
+        let mut salinan: Regex = self.clone();
+        salinan.batas_langkah = batas;
+        return salinan;
+    }
+
+    fn buat_mesin(&self, teks: String,
+            harus_penuh: bool) -> Mesin {
+        return Mesin {
+            program: self.program.clone(),
+            karakter: self.karakter.clone(),
+            kelas_mulai: self.kelas_mulai.clone(),
+            kelas_jumlah: self.kelas_jumlah.clone(),
+            kelas_negasi: self.kelas_negasi.clone(),
+            item_jenis: self.item_jenis.clone(),
+            item_awal: self.item_awal.clone(),
+            item_akhir: self.item_akhir.clone(),
+            teks: chars(teks.clone()),
+            n: jumlah_karakter(&teks),
+            harus_penuh: harus_penuh,
+            batas_langkah: self.batas_langkah,
+            langkah: 0,
+            melebihi: false
+        };
+    }
+
+    fn tangkapan_awal(&self) -> Vec<i64> {
+        let mut t: Vec<i64> = Vec::new();
+        let mut i: i64 = 0;
+        while i < (self.jumlah_grup + 1) * 2 {
+            t.push(0 - 1);
+            i = i + 1;
+        }
+        return t;
+    }
+
+    fn buat_cocok(&self, teks: String,
+            tangkapan: Vec<i64>) -> Cocok {
+        let cs: Vec<char> = chars(teks.clone());
+        let mut grup: Vec<String> = Vec::new();
+        let mut grup_awal: Vec<i64> = Vec::new();
+        let mut grup_akhir: Vec<i64> = Vec::new();
+        let mut g: i64 = 0;
+        while g <= self.jumlah_grup {
+            let awal: i64 = tangkapan[g * 2];
+            let akhir: i64 = tangkapan[g * 2 + 1];
+            grup_awal.push(awal);
+            grup_akhir.push(akhir);
+            if awal >= 0 && akhir >= awal {
+                grup.push(potong_teks(cs.clone(), awal,
+                    akhir));
+            } else {
+                grup.push("");
+            }
+            g = g + 1;
+        }
+        return Cocok {
+            ada: true,
+            awal: tangkapan[0],
+            akhir: tangkapan[1],
+            teks: potong_teks(cs.clone(), tangkapan[0],
+                tangkapan[1]),
+            grup: grup,
+            grup_awal: grup_awal,
+            grup_akhir: grup_akhir,
+            nama: self.grup_nama.clone()
+        };
+    }
+
+    fn cari_dari(&self, teks: String, mulai: i64,
+            hanya_awal: bool,
+            harus_penuh: bool) -> HasilCari {
+        if self.galat != "" {
+            return HasilCari {
+                ada: false, cocok: cocok_kosong(),
+                galat: self.galat.clone()
+            };
+        }
+        let n: i64 = jumlah_karakter(&teks);
+        let mut mesin: Mesin =
+            self.buat_mesin(teks.clone(), harus_penuh);
+        let mut awal: i64 = mulai;
+        let mut jalan: bool = true;
+        while jalan && awal <= n {
+            let kosong: Vec<i64> = Vec::new();
+            let h: HasilVM = mesin.jalan(0, awal,
+                self.tangkapan_awal(), kosong);
+            if mesin.melebihi {
+                return HasilCari {
+                    ada: false, cocok: cocok_kosong(),
+                    galat: "batas langkah regex terlampaui ("
+                        + to_string(self.batas_langkah)
+                        + " langkah) untuk pola \""
+                        + self.pola.clone()
+                        + "\"; pola mungkin katastrofik "
+                        + "(backtracking eksponensial) — "
+                        + "sederhanakan pola, batasi teks, "
+                        + "atau naikkan atur_batas_langkah"
+                };
+            }
+            if h.cocok {
+                return HasilCari {
+                    ada: true,
+                    cocok: self.buat_cocok(teks.clone(),
+                        h.tangkapan.clone()),
+                    galat: ""
+                };
+            }
+            if hanya_awal {
+                jalan = false;
+            } else {
+                awal = awal + 1;
+            }
+        }
+        return HasilCari {
+            ada: false, cocok: cocok_kosong(), galat: ""
+        };
+    }
+
+    // Cari kecocokan pertama di mana pun (paling kiri).
+    pub fn cari(&self, teks: String) -> HasilCari {
+        return self.cari_dari(teks, 0, false, false);
+    }
+
+    // true bila ada kecocokan di mana pun. Pola bergalat
+    // menghasilkan false; periksa re.galat untuk sebabnya.
+    pub fn cocok(&self, teks: String) -> bool {
+        return self.cari(teks).ada;
+    }
+
+    // Kecocokan yang harus mulai di posisi 0 (seperti
+    // Python re.match).
+    pub fn cocok_awal(&self, teks: String) -> HasilCari {
+        return self.cari_dari(teks, 0, true, false);
+    }
+
+    // Kecocokan yang harus meliputi seluruh teks
+    // (seperti Python re.fullmatch).
+    pub fn cocok_penuh(&self, teks: String) -> HasilCari {
+        return self.cari_dari(teks, 0, true, true);
+    }
+
+    // Semua kecocokan tak tumpang tindih, kiri ke kanan.
+    // Kecocokan kosong memajukan posisi satu karakter.
+    pub fn semua(&self, teks: String) -> HasilSemua {
+        let mut daftar: Vec<Cocok> = Vec::new();
+        if self.galat != "" {
+            return HasilSemua {
+                daftar: daftar, galat: self.galat.clone()
+            };
+        }
+        let n: i64 = jumlah_karakter(&teks);
+        let mut pos: i64 = 0;
+        while pos <= n {
+            let h: HasilCari =
+                self.cari_dari(teks.clone(), pos, false,
+                    false);
+            if h.galat != "" {
+                return HasilSemua {
+                    daftar: daftar, galat: h.galat.clone()
+                };
+            }
+            if !h.ada {
+                break;
+            }
+            daftar.push(h.cocok.clone());
+            if h.cocok.akhir > h.cocok.awal {
+                pos = h.cocok.akhir;
+            } else {
+                pos = h.cocok.akhir + 1;
+            }
+        }
+        return HasilSemua { daftar: daftar, galat: "" };
+    }
+
+    // Ganti semua kecocokan; pengganti memakai $1,
+    // ${nama}, $&, $$.
+    pub fn ganti(&self, teks: String,
+            pengganti: String) -> HasilGanti {
+        return self.ganti_sebanyak(teks, pengganti, 0 - 1);
+    }
+
+    // Ganti paling banyak maks kecocokan (maks < 0 =
+    // semua).
+    pub fn ganti_sebanyak(&self, teks: String,
+            pengganti: String, maks: i64) -> HasilGanti {
+        if self.galat != "" {
+            return HasilGanti {
+                teks: teks, jumlah: 0,
+                galat: self.galat.clone()
+            };
+        }
+        let cs: Vec<char> = chars(teks.clone());
+        let n: i64 = jumlah_karakter(&teks);
+        let mut hasil: String = "";
+        let mut pos: i64 = 0;
+        let mut jumlah: i64 = 0;
+        while pos <= n && (maks < 0 || jumlah < maks) {
+            let h: HasilCari =
+                self.cari_dari(teks.clone(), pos, false,
+                    false);
+            if h.galat != "" {
+                return HasilGanti {
+                    teks: teks, jumlah: jumlah,
+                    galat: h.galat.clone()
+                };
+            }
+            if !h.ada {
+                break;
+            }
+            hasil.push_str(potong_teks(cs.clone(), pos,
+                h.cocok.awal));
+            hasil.push_str(self.urai_pengganti(
+                pengganti.clone(), h.cocok.clone()));
+            jumlah = jumlah + 1;
+            if h.cocok.akhir > h.cocok.awal {
+                pos = h.cocok.akhir;
+            } else {
+                // Kecocokan kosong: salin satu karakter
+                // berikutnya apa adanya lalu lanjut.
+                if h.cocok.akhir < n {
+                    hasil.push_str(to_string(
+                        cs[h.cocok.akhir]));
+                }
+                pos = h.cocok.akhir + 1;
+            }
+        }
+        if pos <= n {
+            hasil.push_str(potong_teks(cs.clone(), pos, n));
+        }
+        return HasilGanti {
+            teks: hasil, jumlah: jumlah, galat: ""
+        };
+    }
+
+    fn urai_pengganti(&self, pengganti: String,
+            cocok: Cocok) -> String {
+        let cs: Vec<char> = chars(pengganti.clone());
+        let n: i64 = jumlah_karakter(&pengganti);
+        let mut hasil: String = "";
+        let mut i: i64 = 0;
+        while i < n {
+            if cs[i] == '$' && i + 1 < n {
+                let berikut: char = cs[i + 1];
+                if berikut == '$' {
+                    hasil.push_str("$");
+                    i = i + 2;
+                } else if berikut == '&' {
+                    hasil.push_str(cocok.teks.clone());
+                    i = i + 2;
+                } else if berikut == '{' {
+                    let mut nama: String = "";
+                    let mut j: i64 = i + 2;
+                    while j < n && cs[j] != '}' {
+                        nama.push_str(to_string(cs[j]));
+                        j = j + 1;
+                    }
+                    if j < n {
+                        hasil.push_str(
+                            cocok.grup_bernama(nama));
+                        i = j + 1;
+                    } else {
+                        hasil.push_str("$");
+                        i = i + 1;
+                    }
+                } else if adalah_digit(berikut) {
+                    // Nomor grup terpanjang yang sah.
+                    let mut nomor: i64 =
+                        nilai_digit(berikut);
+                    let mut j: i64 = i + 2;
+                    while j < n && adalah_digit(cs[j])
+                            && nomor * 10
+                                + nilai_digit(cs[j])
+                                <= self.jumlah_grup {
+                        nomor = nomor * 10
+                            + nilai_digit(cs[j]);
+                        j = j + 1;
+                    }
+                    hasil.push_str(cocok.grup_n(nomor));
+                    i = j;
+                } else if adalah_huruf(berikut)
+                        || berikut == '_' {
+                    let mut nama: String = "";
+                    let mut j: i64 = i + 1;
+                    while j < n && adalah_kata(cs[j]) {
+                        nama.push_str(to_string(cs[j]));
+                        j = j + 1;
+                    }
+                    hasil.push_str(
+                        cocok.grup_bernama(nama));
+                    i = j;
+                } else {
+                    hasil.push_str("$");
+                    i = i + 1;
+                }
+            } else {
+                hasil.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+        }
+        return hasil;
+    }
+
+    // Pisah teks pada kecocokan; grup tangkap ikut
+    // disertakan (seperti Python re.split).
+    pub fn pisah(&self, teks: String) -> HasilPisah {
+        let mut bagian: Vec<String> = Vec::new();
+        if self.galat != "" {
+            return HasilPisah {
+                bagian: bagian, galat: self.galat.clone()
+            };
+        }
+        let cs: Vec<char> = chars(teks.clone());
+        let n: i64 = jumlah_karakter(&teks);
+        let mut pos: i64 = 0;
+        let mut terakhir: i64 = 0;
+        while pos <= n {
+            let h: HasilCari =
+                self.cari_dari(teks.clone(), pos, false,
+                    false);
+            if h.galat != "" {
+                return HasilPisah {
+                    bagian: bagian, galat: h.galat.clone()
+                };
+            }
+            if !h.ada {
+                break;
+            }
+            bagian.push(potong_teks(cs.clone(), terakhir,
+                h.cocok.awal));
+            let mut g: i64 = 1;
+            while g <= self.jumlah_grup {
+                bagian.push(h.cocok.grup_n(g));
+                g = g + 1;
+            }
+            terakhir = h.cocok.akhir;
+            if h.cocok.akhir > h.cocok.awal {
+                pos = h.cocok.akhir;
+            } else {
+                pos = h.cocok.akhir + 1;
+                if pos > n {
+                    break;
+                }
+                // Kecocokan kosong: karakter berikutnya
+                // masuk bagian sesudahnya; sesuaikan
+                // terakhir agar tidak hilang.
+                terakhir = h.cocok.akhir;
+            }
+        }
+        bagian.push(potong_teks(cs.clone(), terakhir, n));
+        return HasilPisah { bagian: bagian, galat: "" };
+    }
+}
+
+// --- fungsi bebas sekali pakai --------------------------------
+
+// Cari dengan pola yang dikompilasi saat itu juga.
+pub fn cari_pola(pola: String,
+        teks: String) -> HasilCari {
+    return kompile(pola).cari(teks);
+}
+
+pub fn cocok_pola(pola: String, teks: String) -> bool {
+    return kompile(pola).cocok(teks);
+}
+
+// Escape teks agar cocok literal sebagai pola.
+pub fn escape_pola(teks: String) -> String {
+    let cs: Vec<char> = chars(teks.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '.' || c == '+' || c == '*' || c == '?'
+                || c == '(' || c == ')' || c == '['
+                || c == ']' || c == '{' || c == '}'
+                || c == '^' || c == '$' || c == '|'
+                || c == '\\' {
+            hasil.push_str("\\");
+        }
+        hasil.push_str(to_string(c));
+        i = i + 1;
+    }
+    return hasil;
+}

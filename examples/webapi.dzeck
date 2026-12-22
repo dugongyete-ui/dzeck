@@ -1,0 +1,262 @@
+// Contoh Batch Web API DZECK: GraphQL subset
+// (stdlib::graphql), generator OpenAPI dari rute
+// (stdlib::openapi), dan klien Redis/PostgreSQL/MySQL
+// protokol murni (stdlib::redis/postgres/mysql).
+//
+// Jalankan demo tanpa server:
+//     ./webapi
+// Klien melawan server sungguhan/mock:
+//     ./webapi redis 127.0.0.1 6379 [kata_sandi] [db]
+//     ./webapi postgres 127.0.0.1 5432 pengguna sandi db
+//     ./webapi mysql 127.0.0.1 3306 pengguna sandi db [polos]
+// Argumen "polos" pada mysql mengizinkan kata sandi
+// polos caching_sha2 jalur penuh (server lokal saja).
+
+use stdlib::graphql;
+use stdlib::openapi;
+use stdlib::redis;
+use stdlib::postgres;
+use stdlib::mysql;
+use stdlib::json;
+
+// --- GraphQL -------------------------------------------------------------
+
+fn resolver_sapa(argumen: json::Json) -> json::Json {
+    return json::dari_teks("halo "
+        + graphql::arg_teks(&argumen, "nama", "dunia"));
+}
+
+fn resolver_pengguna(argumen: json::Json) -> json::Json {
+    let mut pengguna: json::Json = json::objek_kosong();
+    pengguna = json::tambah_field(pengguna, "id",
+        json::dari_bulat(graphql::arg_bulat(&argumen, "id", 1)));
+    pengguna = json::tambah_field(pengguna, "nama",
+        json::dari_teks("Ani"));
+    pengguna = json::tambah_field(pengguna, "peran",
+        json::dari_teks("admin"));
+    return pengguna;
+}
+
+fn resolver_produk(argumen: json::Json) -> json::Json {
+    let mut daftar: json::Json = json::array_kosong();
+    let mut satu: json::Json = json::objek_kosong();
+    satu = json::tambah_field(satu, "id",
+        json::dari_bulat(1));
+    satu = json::tambah_field(satu, "nama",
+        json::dari_teks("Kopi"));
+    satu = json::tambah_field(satu, "harga",
+        json::dari_bulat(15000));
+    daftar = json::tambah_array(daftar, satu);
+    let mut dua: json::Json = json::objek_kosong();
+    dua = json::tambah_field(dua, "id", json::dari_bulat(2));
+    dua = json::tambah_field(dua, "nama",
+        json::dari_teks("Teh"));
+    dua = json::tambah_field(dua, "harga",
+        json::dari_bulat(8000));
+    daftar = json::tambah_array(daftar, dua);
+    return daftar;
+}
+
+fn resolver_tambah_produk(argumen: json::Json) -> json::Json {
+    let mut produk: json::Json = json::objek_kosong();
+    produk = json::tambah_field(produk, "id",
+        json::dari_bulat(3));
+    produk = json::tambah_field(produk, "nama",
+        json::dari_teks(graphql::arg_teks(&argumen, "nama",
+            "")));
+    produk = json::tambah_field(produk, "harga",
+        json::dari_bulat(graphql::arg_bulat(&argumen,
+            "harga", 0)));
+    return produk;
+}
+
+fn buat_skema() -> graphql::Skema {
+    let mut skema: graphql::Skema = graphql::baru();
+    skema.daftar_query("sapa", resolver_sapa);
+    skema.daftar_query("pengguna", resolver_pengguna);
+    skema.daftar_query("produk", resolver_produk);
+    skema.daftar_mutasi("tambahProduk",
+        resolver_tambah_produk);
+    return skema;
+}
+
+fn demo_graphql() {
+    let skema: graphql::Skema = buat_skema();
+    println("graphql.query=" + skema.eksekusi_sederhana(
+        "{ sapa(nama: \"DZECK\") pengguna(id: 7) "
+        + "{ id nama } produk { nama harga } }"));
+    let mut variabel: json::Json = json::objek_kosong();
+    variabel = json::tambah_field(variabel, "nama",
+        json::dari_teks("Gula"));
+    variabel = json::tambah_field(variabel, "harga",
+        json::dari_bulat(12000));
+    let hasil: graphql::Hasil = skema.eksekusi(
+        "mutation Tambah($nama: String!, $harga: Int!) "
+        + "{ tambahProduk(nama: $nama, harga: $harga) "
+        + "{ id nama harga } }", variabel, "Tambah");
+    println("graphql.mutation=" + hasil.json.clone());
+    let http: graphql::Hasil = skema.tangani_body(
+        "{\"query\":\"{ sapa }\"}");
+    println("graphql.http_status=" + to_string(http.status));
+    println("graphql.http=" + http.json.clone());
+}
+
+// --- OpenAPI -------------------------------------------------------------
+
+fn demo_openapi() {
+    let mut dok: openapi::Dokumen =
+        openapi::baru("API Toko DZECK", "1.0.0");
+    dok.keterangan_panjang(
+        "API contoh dari examples/webapi.dzeck");
+    dok.tambah_server("https://api.contoh.id", "Produksi");
+    dok.tambah_skema("Produk",
+        "{\"type\":\"object\",\"properties\":"
+        + "{\"id\":{\"type\":\"integer\"},"
+        + "\"nama\":{\"type\":\"string\"},"
+        + "\"harga\":{\"type\":\"integer\"}},"
+        + "\"required\":[\"id\",\"nama\",\"harga\"]}");
+    let mut daftar: openapi::Rute = openapi::rute_baru(
+        "GET", "/produk", "Daftar produk");
+    daftar.tag("produk");
+    daftar.parameter_query("cari", "string", false,
+        "Kata kunci nama");
+    daftar.respons_skema(200, "Daftar produk",
+        "{\"type\":\"array\",\"items\":"
+        + "{\"$ref\":\"#/components/schemas/Produk\"}}");
+    dok.tambah(daftar);
+    let mut satu: openapi::Rute = openapi::rute_baru(
+        "GET", "/produk/[id]", "Ambil satu produk");
+    satu.tag("produk");
+    satu.parameter_path("id", "integer", "ID produk");
+    satu.respons_skema(200, "Produk ditemukan", "Produk");
+    satu.respons(404, "Produk tidak ditemukan");
+    dok.tambah(satu);
+    let mut buat: openapi::Rute = openapi::rute_baru(
+        "POST", "/produk", "Buat produk");
+    buat.tag("produk");
+    buat.keamanan("bearer");
+    buat.body_json("Produk", true, "Produk baru");
+    buat.respons_skema(201, "Produk dibuat", "Produk");
+    buat.respons(401, "Belum masuk");
+    dok.tambah(buat);
+    let mut graphql_rute: openapi::Rute = openapi::rute_baru(
+        "POST", "/graphql", "Endpoint GraphQL");
+    graphql_rute.tag("graphql");
+    graphql_rute.body_json(
+        "{\"type\":\"object\",\"properties\":"
+        + "{\"query\":{\"type\":\"string\"},"
+        + "\"variables\":{\"type\":\"object\"}},"
+        + "\"required\":[\"query\"]}", true,
+        "Dokumen GraphQL");
+    graphql_rute.respons(200, "Hasil eksekusi GraphQL");
+    dok.tambah(graphql_rute);
+    let hasil: openapi::Hasil = dok.hasilkan();
+    println("openapi.galat=[" + hasil.galat + "]");
+    println("openapi.json=" + hasil.json.clone());
+}
+
+// --- Klien -----------------------------------------------------------------
+
+fn argumen_ke(argv: &Vec<String>, indeks: i64,
+        bawaan: String) -> String {
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < argv.len() {
+        if n == indeks {
+            return argv[i].clone();
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return bawaan;
+}
+
+fn demo_redis(argv: Vec<String>) {
+    let mut konfig: redis::Konfig = redis::konfig_bawaan();
+    konfig.host = argumen_ke(&argv, 2, "127.0.0.1");
+    konfig.port = parse_i64(argumen_ke(&argv, 3, "6379"))
+        .unwrap_or(6379);
+    konfig.kata_sandi = argumen_ke(&argv, 4, "");
+    konfig.basis_data = parse_i64(argumen_ke(&argv, 5, "-1"))
+        .unwrap_or(0 - 1);
+    let mut klien: redis::Klien = redis::sambung(konfig);
+    if klien.galat.clone() != "" {
+        println("redis.galat=" + klien.galat.clone());
+        return;
+    }
+    println("redis.ping=" + klien.ping().nilai.clone());
+    println("redis.set=[" + klien.set("webapi:sapa",
+        "halo DZECK") + "]");
+    println("redis.get=" + klien.get("webapi:sapa")
+        .nilai.clone());
+    println("redis.incr=" + to_string(
+        klien.incr("webapi:hitung").nilai));
+    klien.tutup();
+}
+
+fn demo_postgres(argv: Vec<String>) {
+    let mut konfig: postgres::Konfig =
+        postgres::konfig_bawaan();
+    konfig.host = argumen_ke(&argv, 2, "127.0.0.1");
+    konfig.port = parse_i64(argumen_ke(&argv, 3, "5432"))
+        .unwrap_or(5432);
+    konfig.pengguna = argumen_ke(&argv, 4, "postgres");
+    konfig.kata_sandi = argumen_ke(&argv, 5, "");
+    konfig.basis_data = argumen_ke(&argv, 6, "");
+    let mut klien: postgres::Klien = postgres::sambung(konfig);
+    if klien.galat.clone() != "" {
+        println("postgres.galat=" + klien.galat.clone());
+        return;
+    }
+    println("postgres.versi=" + klien.parameter(
+        "server_version"));
+    let hasil: postgres::Hasil = klien.kueri(
+        "SELECT id, nama, catatan FROM pengguna");
+    println("postgres.galat=[" + hasil.galat.clone() + "]");
+    println("postgres.baris=" + to_string(
+        hasil.jumlah_baris()));
+    println("postgres.nama0=" + hasil.nilai(0, 1));
+    println("postgres.tag=" + hasil.tag.clone());
+    klien.tutup();
+}
+
+fn demo_mysql(argv: Vec<String>) {
+    let mut konfig: mysql::Konfig = mysql::konfig_bawaan();
+    konfig.host = argumen_ke(&argv, 2, "127.0.0.1");
+    konfig.port = parse_i64(argumen_ke(&argv, 3, "3306"))
+        .unwrap_or(3306);
+    konfig.pengguna = argumen_ke(&argv, 4, "root");
+    konfig.kata_sandi = argumen_ke(&argv, 5, "");
+    konfig.basis_data = argumen_ke(&argv, 6, "");
+    if argumen_ke(&argv, 7, "") == "polos" {
+        konfig.izinkan_sandi_polos = true;
+    }
+    let mut klien: mysql::Klien = mysql::sambung(konfig);
+    if klien.galat.clone() != "" {
+        println("mysql.galat=" + klien.galat.clone());
+        return;
+    }
+    println("mysql.versi=" + klien.versi_server.clone());
+    println("mysql.ping=[" + klien.ping() + "]");
+    let hasil: mysql::Hasil = klien.kueri(
+        "SELECT id, nama, catatan FROM pengguna");
+    println("mysql.galat=[" + hasil.galat.clone() + "]");
+    println("mysql.baris=" + to_string(hasil.jumlah_baris()));
+    println("mysql.nama0=" + hasil.nilai(0, 1));
+    klien.tutup();
+}
+
+fn main() {
+    let argv: Vec<String> = args();
+    let mode: String = argumen_ke(&argv, 1, "demo");
+    if mode == "redis" {
+        demo_redis(argv);
+    } else if mode == "postgres" {
+        demo_postgres(argv);
+    } else if mode == "mysql" {
+        demo_mysql(argv);
+    } else {
+        demo_graphql();
+        demo_openapi();
+    }
+}

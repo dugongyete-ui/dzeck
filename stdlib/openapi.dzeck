@@ -1,0 +1,932 @@
+// stdlib/openapi.dzeck — generator dokumen OpenAPI 3.0.3
+// (JSON) dari daftar rute murni DZECK di atas stdlib::json.
+//
+//     use stdlib::openapi;
+//
+//     fn main() {
+//         let mut dok: openapi::Dokumen =
+//             openapi::baru("API Toko", "1.0.0");
+//         dok.tambah_server("https://api.contoh.id", "Produksi");
+//         dok.tambah_skema("Produk",
+//             "{\"type\":\"object\",\"properties\":"
+//             + "{\"id\":{\"type\":\"integer\"},"
+//             + "\"nama\":{\"type\":\"string\"}},"
+//             + "\"required\":[\"id\",\"nama\"]}");
+//         let mut rute: openapi::Rute = openapi::rute_baru(
+//             "GET", "/produk/[id]", "Ambil satu produk");
+//         rute.tag("produk");
+//         rute.parameter_path("id", "integer", "ID produk");
+//         rute.respons_skema(200, "Produk ditemukan",
+//             "Produk");
+//         rute.respons(404, "Produk tidak ditemukan");
+//         dok.tambah(rute);
+//         let hasil: openapi::Hasil = dok.hasilkan();
+//         if hasil.galat != "" {
+//             println("galat: " + hasil.galat);
+//         } else {
+//             println(hasil.json);
+//         }
+//     }
+//
+// Pola rute mengikuti stdlib::kerangka: segmen statis,
+// [id] satu segmen, [...sisa] catch-all. Pola itu diubah
+// ke bentuk OpenAPI /produk/{id} dan parameter path-nya
+// dibuatkan otomatis (tipe string, wajib) kecuali sudah
+// didaftarkan sendiri lewat parameter_path(). Bentuk
+// {id} dan :id juga diterima apa adanya.
+//
+// Skema (badan permintaan/respons/komponen) ditulis
+// sebagai teks JSON Schema mentah dan divalidasi sebagai
+// JSON sah sebelum disisipkan; nama skema komponen yang
+// terdaftar lewat tambah_skema() bisa dirujuk cukup
+// dengan namanya ("Produk" -> $ref
+// #/components/schemas/Produk).
+//
+// Keamanan: rute.keamanan("bearer") atau
+// rute.keamanan("apiKey") membuat components/
+// securitySchemes yang sesuai (http bearer JWT / apiKey
+// header X-API-Key) dan security pada operasi itu.
+//
+// Batas jujur:
+// - Keluarannya JSON saja (OpenAPI sah sebagai JSON;
+//   tidak ada penulis YAML).
+// - Rute didaftarkan ke Dokumen ini sendiri, bukan dibaca
+//   otomatis dari kerangka::Aplikasi (field rutenya
+//   privat); daftarkan pola yang sama di kedua tempat,
+//   mis. dari satu daftar rute bersama di program.
+// - Validasi hanya struktural dasar: judul/versi wajib,
+//   method dikenal, pola diawali '/', tidak ada duplikat
+//   method+path, tiap rute minimal satu respons, lokasi
+//   dan tipe parameter dikenal, skema JSON mentah sah.
+//   Isi JSON Schema tidak divalidasi terhadap metaschema.
+// - Callback, webhook, link, dan encoding multipart
+//   per-field tidak dihasilkan; badan permintaan satu
+//   content-type + satu skema.
+
+use stdlib::json;
+
+// Satu parameter operasi (path/query/header/cookie).
+pub struct Parameter {
+    pub nama: String,
+    pub lokasi: String,
+    pub wajib: bool,
+    pub tipe: String,
+    pub keterangan: String,
+    // Nilai contoh JSON mentah; "" = tanpa contoh.
+    pub contoh: String
+}
+
+// Satu respons operasi. skema "" = tanpa badan; nama
+// komponen terdaftar = $ref; selain itu JSON Schema
+// mentah.
+pub struct Respons {
+    pub kode: i64,
+    pub keterangan: String,
+    pub tipe_konten: String,
+    pub skema: String
+}
+
+// Satu rute/operasi.
+pub struct Rute {
+    pub method: String,
+    pub pola: String,
+    pub ringkasan: String,
+    pub keterangan: String,
+    pub operation_id: String,
+    pub tags: Vec<String>,
+    pub parameter: Vec<Parameter>,
+    pub ada_body: bool,
+    pub body_wajib: bool,
+    pub body_tipe_konten: String,
+    pub body_skema: String,
+    pub body_keterangan: String,
+    pub respons: Vec<Respons>,
+    // "" | "bearer" | "apiKey"
+    pub keamanan: String
+}
+
+// Dokumen yang sedang dibangun.
+pub struct Dokumen {
+    pub judul: String,
+    pub versi: String,
+    pub keterangan: String,
+    pub server_url: Vec<String>,
+    pub server_keterangan: Vec<String>,
+    pub rute: Vec<Rute>,
+    pub skema_nama: Vec<String>,
+    pub skema_isi: Vec<String>
+}
+
+// Hasil hasilkan(): json terisi bila galat kosong.
+pub struct Hasil {
+    pub json: String,
+    pub galat: String
+}
+
+// Dokumen baru berjudul + versi API (keduanya wajib).
+pub fn baru(judul: String, versi: String) -> Dokumen {
+    return Dokumen { judul: judul, versi: versi,
+        keterangan: "", server_url: Vec::new(),
+        server_keterangan: Vec::new(), rute: Vec::new(),
+        skema_nama: Vec::new(), skema_isi: Vec::new() };
+}
+
+// Rute baru; lengkapi lewat metode tag/parameter_*/
+// body/respons*/keamanan lalu dok.tambah(rute).
+pub fn rute_baru(method: String, pola: String,
+        ringkasan: String) -> Rute {
+    return Rute { method: upper(trim(method)), pola: pola,
+        ringkasan: ringkasan, keterangan: "",
+        operation_id: "", tags: Vec::new(),
+        parameter: Vec::new(), ada_body: false,
+        body_wajib: true,
+        body_tipe_konten: "application/json",
+        body_skema: "", body_keterangan: "",
+        respons: Vec::new(), keamanan: "" };
+}
+
+impl Rute {
+    pub fn tag(&mut self, nama: String) {
+        self.tags.push(nama);
+    }
+
+    pub fn keterangan_panjang(&mut self, teks: String) {
+        self.keterangan = teks;
+    }
+
+    pub fn id_operasi(&mut self, id: String) {
+        self.operation_id = id;
+    }
+
+    // Parameter path (selalu wajib di OpenAPI).
+    pub fn parameter_path(&mut self, nama: String,
+            tipe: String, keterangan: String) {
+        self.parameter.push(Parameter { nama: nama,
+            lokasi: "path", wajib: true, tipe: tipe,
+            keterangan: keterangan, contoh: "" });
+    }
+
+    pub fn parameter_query(&mut self, nama: String,
+            tipe: String, wajib: bool, keterangan: String) {
+        self.parameter.push(Parameter { nama: nama,
+            lokasi: "query", wajib: wajib, tipe: tipe,
+            keterangan: keterangan, contoh: "" });
+    }
+
+    pub fn parameter_header(&mut self, nama: String,
+            tipe: String, wajib: bool, keterangan: String) {
+        self.parameter.push(Parameter { nama: nama,
+            lokasi: "header", wajib: wajib, tipe: tipe,
+            keterangan: keterangan, contoh: "" });
+    }
+
+    pub fn parameter_cookie(&mut self, nama: String,
+            tipe: String, wajib: bool, keterangan: String) {
+        self.parameter.push(Parameter { nama: nama,
+            lokasi: "cookie", wajib: wajib, tipe: tipe,
+            keterangan: keterangan, contoh: "" });
+    }
+
+    // Badan permintaan JSON; skema nama komponen atau
+    // JSON Schema mentah.
+    pub fn body_json(&mut self, skema: String, wajib: bool,
+            keterangan: String) {
+        self.ada_body = true;
+        self.body_wajib = wajib;
+        self.body_tipe_konten = "application/json";
+        self.body_skema = skema;
+        self.body_keterangan = keterangan;
+    }
+
+    // Badan permintaan content-type lain (mis.
+    // application/x-www-form-urlencoded, multipart/
+    // form-data, text/plain).
+    pub fn body(&mut self, tipe_konten: String,
+            skema: String, wajib: bool, keterangan: String) {
+        self.ada_body = true;
+        self.body_wajib = wajib;
+        self.body_tipe_konten = tipe_konten;
+        self.body_skema = skema;
+        self.body_keterangan = keterangan;
+    }
+
+    // Respons tanpa badan (atau badan tidak didokumentasi).
+    pub fn respons(&mut self, kode: i64,
+            keterangan: String) {
+        self.respons.push(Respons { kode: kode,
+            keterangan: keterangan,
+            tipe_konten: "application/json", skema: "" });
+    }
+
+    // Respons JSON ber skema (nama komponen / mentah).
+    pub fn respons_skema(&mut self, kode: i64,
+            keterangan: String, skema: String) {
+        self.respons.push(Respons { kode: kode,
+            keterangan: keterangan,
+            tipe_konten: "application/json", skema: skema });
+    }
+
+    pub fn respons_tipe(&mut self, kode: i64,
+            keterangan: String, tipe_konten: String,
+            skema: String) {
+        self.respons.push(Respons { kode: kode,
+            keterangan: keterangan,
+            tipe_konten: tipe_konten, skema: skema });
+    }
+
+    // "bearer" (Authorization: Bearer <JWT>) atau
+    // "apiKey" (header X-API-Key).
+    pub fn keamanan(&mut self, jenis: String) {
+        self.keamanan = jenis;
+    }
+}
+
+impl Dokumen {
+    pub fn keterangan_panjang(&mut self, teks: String) {
+        self.keterangan = teks;
+    }
+
+    pub fn tambah_server(&mut self, url: String,
+            keterangan: String) {
+        self.server_url.push(url);
+        self.server_keterangan.push(keterangan);
+    }
+
+    // Skema komponen #/components/schemas/<nama> dari
+    // teks JSON Schema mentah.
+    pub fn tambah_skema(&mut self, nama: String,
+            json_schema: String) {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.skema_nama.len() {
+            if self.skema_nama[i] == nama.clone() {
+                self.skema_isi.set(n, json_schema);
+                return;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        self.skema_nama.push(nama);
+        self.skema_isi.push(json_schema);
+    }
+
+    pub fn tambah(&mut self, rute: Rute) {
+        self.rute.push(rute);
+    }
+
+    // Jalan pintas rute sederhana satu respons.
+    pub fn rute_sederhana(&mut self, method: String,
+            pola: String, ringkasan: String, kode: i64,
+            keterangan_respons: String) {
+        let mut rute: Rute = rute_baru(method, pola,
+            ringkasan);
+        rute.respons(kode, keterangan_respons);
+        self.tambah(rute);
+    }
+
+    // Hasilkan dokumen OpenAPI 3.0.3 sebagai teks JSON.
+    pub fn hasilkan(&self) -> Hasil {
+        return hasilkan_dokumen(&self);
+    }
+}
+
+// Ubah pola kerangka "/produk/[id]/[...sisa]" menjadi
+// path OpenAPI "/produk/{id}/{sisa}"; bentuk {id} dan
+// :id dipertahankan/diubah sama.
+pub fn path_openapi(pola: String) -> String {
+    let segmen: Vec<String> = split(pola, "/");
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < segmen.len() {
+        let s: String = segmen[i].clone();
+        if s.starts_with("[...") && berakhir_dengan(&s, "]") {
+            let nama: String = potong_teks(&s, 4,
+                jumlah_karakter(&s) - 1);
+            if nama.clone() == "" {
+                hasil.push("{sisa}");
+            } else {
+                hasil.push("{" + nama + "}");
+            }
+        } else if s.starts_with("[")
+                && berakhir_dengan(&s, "]") {
+            hasil.push("{" + potong_teks(&s, 1,
+                jumlah_karakter(&s) - 1) + "}");
+        } else if s.starts_with(":")
+                && jumlah_karakter(&s) > 1 {
+            hasil.push("{" + potong_teks(&s, 1,
+                jumlah_karakter(&s)) + "}");
+        } else {
+            hasil.push(s);
+        }
+        i = i + 1;
+    }
+    return join(hasil, "/");
+}
+
+// Nama parameter path dari pola (urutan kemunculan).
+pub fn parameter_dari_pola(pola: String) -> Vec<String> {
+    let path: String = path_openapi(pola);
+    let cs: Vec<char> = chars(path);
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '{' {
+            let mut nama: String = "";
+            i = i + 1;
+            while i < cs.len() && cs[i] != '}' {
+                nama.push_str(to_string(cs[i]));
+                i = i + 1;
+            }
+            if nama.clone() != "" {
+                hasil.push(nama);
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Util teks ---------------------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong_teks(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn berakhir_dengan(s: &String, akhiran: String) -> bool {
+    let total: i64 = jumlah_karakter(s);
+    let panjang_akhiran: i64 = jumlah_karakter(&akhiran);
+    if panjang_akhiran > total {
+        return false;
+    }
+    return potong_teks(s, total - panjang_akhiran, total)
+        == akhiran;
+}
+
+fn berisi(daftar: &Vec<String>, nilai: String) -> bool {
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if daftar[i] == nilai.clone() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// --- Generator ---------------------------------------------------------------
+
+fn method_sah(method: String) -> bool {
+    return method == "GET" || method == "POST"
+        || method == "PUT" || method == "PATCH"
+        || method == "DELETE" || method == "HEAD"
+        || method == "OPTIONS" || method == "TRACE";
+}
+
+fn tipe_sah(tipe: String) -> bool {
+    return tipe == "string" || tipe == "integer"
+        || tipe == "number" || tipe == "boolean"
+        || tipe == "array" || tipe == "object";
+}
+
+fn lokasi_sah(lokasi: String) -> bool {
+    return lokasi == "path" || lokasi == "query"
+        || lokasi == "header" || lokasi == "cookie";
+}
+
+// Skema teks -> Json: nama komponen terdaftar menjadi
+// $ref, selain itu diurai sebagai JSON Schema mentah.
+// Panggil galat_skema() dulu untuk validasi; di sini
+// skema tidak sah menghasilkan objek kosong.
+fn skema_ke_json(dok: &Dokumen, skema: String)
+        -> json::Json {
+    if berisi(&dok.skema_nama, skema.clone()) {
+        let mut ref_obj: json::Json = json::objek_kosong();
+        ref_obj = json::tambah_field(ref_obj, "$ref",
+            json::dari_teks("#/components/schemas/"
+                + skema));
+        return ref_obj;
+    }
+    let teks: String = skema.clone();
+    if json::valid(&teks) {
+        let nilai: json::Json = json::parse(&teks);
+        if json::jenis(&nilai) == "objek" {
+            return nilai;
+        }
+    }
+    return json::objek_kosong();
+}
+
+// "" bila skema sah (nama komponen / JSON Schema objek).
+fn galat_skema(dok: &Dokumen, skema: String,
+        konteks: String) -> String {
+    if berisi(&dok.skema_nama, skema.clone()) {
+        return "";
+    }
+    let teks: String = skema.clone();
+    if json::valid(&teks) {
+        let nilai: json::Json = json::parse(&teks);
+        if json::jenis(&nilai) == "objek" {
+            return "";
+        }
+        return "skema " + konteks
+            + " harus objek JSON Schema";
+    }
+    return "skema " + konteks + " '" + skema
+        + "' bukan nama komponen terdaftar dan bukan "
+        + "JSON Schema yang sah";
+}
+
+// operationId bawaan dari method + path, mis.
+// get_produk_id; segmen parameter tanpa kurung.
+fn operation_id_bawaan(method: String, path: String)
+        -> String {
+    let mut hasil: String = lower(method);
+    let segmen: Vec<String> = split(path, "/");
+    let mut i: usize = 0;
+    while i < segmen.len() {
+        let mut s: String = segmen[i].clone();
+        if s.starts_with("{") && berakhir_dengan(&s, "}") {
+            s = potong_teks(&s, 1, jumlah_karakter(&s) - 1);
+        }
+        if s.clone() != "" {
+            let cs: Vec<char> = chars(s.clone());
+            let mut bersih: String = "";
+            let mut j: usize = 0;
+            while j < cs.len() {
+                let c: char = cs[j];
+                if (c >= 'a' && c <= 'z')
+                        || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9')
+                        || c == '_' {
+                    bersih.push_str(to_string(c));
+                } else {
+                    bersih.push_str("_");
+                }
+                j = j + 1;
+            }
+            hasil.push_str("_" + bersih);
+        }
+        i = i + 1;
+    }
+    if hasil == lower(method) {
+        hasil.push_str("_akar");
+    }
+    return hasil;
+}
+
+fn hasilkan_dokumen(dok: &Dokumen) -> Hasil {
+    // Catatan: rute/parameter/respons diakses lewat
+    // indeks, bukan di-clone dari Vec-nya; clone struct
+    // ber-Vec dari dalam Vec lalu membuang salinannya
+    // terbukti double-free di compiler saat ini.
+    let mut galat: Vec<String> = Vec::new();
+    if trim(dok.judul.clone()) == "" {
+        galat.push("judul dokumen OpenAPI wajib diisi");
+    }
+    if trim(dok.versi.clone()) == "" {
+        galat.push("versi API wajib diisi");
+    }
+    // Skema komponen harus JSON objek sah.
+    let mut s: usize = 0;
+    while s < dok.skema_nama.len() {
+        let isi: String = dok.skema_isi[s].clone();
+        let terurai: json::Json = json::parse(&isi);
+        if !json::valid(&isi)
+                || json::jenis(&terurai) != "objek" {
+            galat.push("skema komponen '"
+                + dok.skema_nama[s].clone()
+                + "' bukan objek JSON Schema yang sah");
+        }
+        s = s + 1;
+    }
+    // Validasi rute + kumpulkan path/method untuk duplikat.
+    let mut terlihat: Vec<String> = Vec::new();
+    let mut r: usize = 0;
+    while r < dok.rute.len() {
+        let label: String = dok.rute[r].method.clone() + " "
+            + dok.rute[r].pola.clone();
+        if !method_sah(dok.rute[r].method.clone()) {
+            galat.push("method rute '" + label.clone()
+                + "' tidak dikenal");
+        }
+        if !dok.rute[r].pola.starts_with("/") {
+            galat.push("pola rute '" + label.clone()
+                + "' harus diawali '/'");
+        }
+        let kunci: String = dok.rute[r].method.clone() + " "
+            + path_openapi(dok.rute[r].pola.clone());
+        if berisi(&terlihat, kunci.clone()) {
+            galat.push("rute duplikat '" + kunci + "'");
+        }
+        terlihat.push(kunci);
+        if dok.rute[r].respons.len() == 0 {
+            galat.push("rute '" + label.clone()
+                + "' belum punya respons; tambahkan "
+                + "dok.rute[r].respons(...)");
+        }
+        if dok.rute[r].keamanan != "" && dok.rute[r].keamanan != "bearer"
+                && dok.rute[r].keamanan != "apiKey" {
+            galat.push("keamanan rute '"  + label.clone() + "' '"
+                + dok.rute[r].keamanan.clone()
+                + "' tidak dikenal (bearer/apiKey)");
+        }
+        let mut p: usize = 0;
+        while p < dok.rute[r].parameter.len() {
+            if !lokasi_sah(dok.rute[r].parameter[p].lokasi.clone()) {
+                galat.push("lokasi parameter '"
+                    + dok.rute[r].parameter[p].nama.clone() + "' pada rute '"
+                     + label.clone() + "' tidak dikenal");
+            }
+            if !tipe_sah(dok.rute[r].parameter[p].tipe.clone()) {
+                galat.push("tipe parameter '"
+                    + dok.rute[r].parameter[p].nama.clone() + "' pada rute '"
+                     + label.clone() + "' '" + dok.rute[r].parameter[p].tipe.clone()
+                    + "' tidak dikenal");
+            }
+            let pola_param: Vec<String> =
+                parameter_dari_pola(dok.rute[r].pola.clone());
+            if dok.rute[r].parameter[p].lokasi == "path"
+                    && !berisi(&pola_param,
+                        dok.rute[r].parameter[p].nama.clone()) {
+                galat.push("parameter path '"
+                    + dok.rute[r].parameter[p].nama.clone()
+                    + "' tidak ada di pola rute '" + label.clone()
+                    + "'");
+            }
+            if dok.rute[r].parameter[p].contoh.clone() != "" {
+                let contoh: String = dok.rute[r].parameter[p].contoh.clone();
+                if !json::valid(&contoh) {
+                    galat.push("contoh parameter '"
+                        + dok.rute[r].parameter[p].nama.clone()
+                        + "' bukan JSON yang sah");
+                }
+            }
+            p = p + 1;
+        }
+        if dok.rute[r].ada_body && dok.rute[r].body_skema.clone() != "" {
+            let cek_galat: String = galat_skema(dok,
+                dok.rute[r].body_skema.clone(),
+                "badan permintaan rute '"  + label.clone() + "'");
+            if cek_galat.clone() != "" {
+                galat.push(cek_galat);
+            }
+        }
+        let mut q: usize = 0;
+        while q < dok.rute[r].respons.len() {
+            if dok.rute[r].respons[q].kode < 100 || dok.rute[r].respons[q].kode > 599 {
+                galat.push("kode respons "
+                    + to_string(dok.rute[r].respons[q].kode) + " pada rute '"
+                     + label.clone() + "' di luar rentang 100-599");
+            }
+            if dok.rute[r].respons[q].skema.clone() != "" {
+                let cek_galat: String = galat_skema(dok,
+                    dok.rute[r].respons[q].skema.clone(),
+                    "respons " + to_string(dok.rute[r].respons[q].kode)
+                    + " rute '"  + label.clone() + "'");
+                if cek_galat.clone() != "" {
+                    galat.push(cek_galat);
+                }
+            }
+            q = q + 1;
+        }
+        r = r + 1;
+    }
+    if galat.len() > 0 {
+        return Hasil { json: "",
+            galat: join(galat, "; ") };
+    }
+
+    // --- Susun dokumen ---
+    let mut akar: json::Json = json::objek_kosong();
+    akar = json::tambah_field(akar, "openapi",
+        json::dari_teks("3.0.3"));
+    let mut info: json::Json = json::objek_kosong();
+    info = json::tambah_field(info, "title",
+        json::dari_teks(dok.judul.clone()));
+    info = json::tambah_field(info, "version",
+        json::dari_teks(dok.versi.clone()));
+    if dok.keterangan.clone() != "" {
+        info = json::tambah_field(info, "description",
+            json::dari_teks(dok.keterangan.clone()));
+    }
+    akar = json::tambah_field(akar, "info", info);
+    if dok.server_url.len() > 0 {
+        let mut servers: json::Json = json::array_kosong();
+        let mut i: usize = 0;
+        while i < dok.server_url.len() {
+            let mut server: json::Json = json::objek_kosong();
+            server = json::tambah_field(server, "url",
+                json::dari_teks(dok.server_url[i].clone()));
+            if dok.server_keterangan[i].clone() != "" {
+                server = json::tambah_field(server,
+                    "description", json::dari_teks(
+                        dok.server_keterangan[i].clone()));
+            }
+            servers = json::tambah_array(servers, server);
+            i = i + 1;
+        }
+        akar = json::tambah_field(akar, "servers", servers);
+    }
+
+    // Tags terurut kemunculan pertama.
+    let mut tag_nama: Vec<String> = Vec::new();
+    r = 0;
+    while r < dok.rute.len() {
+        let mut t: usize = 0;
+        while t < dok.rute[r].tags.len() {
+            if !berisi(&tag_nama,
+                    dok.rute[r].tags[t].clone()) {
+                tag_nama.push(dok.rute[r].tags[t].clone());
+            }
+            t = t + 1;
+        }
+        r = r + 1;
+    }
+    if tag_nama.len() > 0 {
+        let mut tags: json::Json = json::array_kosong();
+        let mut i: usize = 0;
+        while i < tag_nama.len() {
+            let mut tag: json::Json = json::objek_kosong();
+            tag = json::tambah_field(tag, "name",
+                json::dari_teks(tag_nama[i].clone()));
+            tags = json::tambah_array(tags, tag);
+            i = i + 1;
+        }
+        akar = json::tambah_field(akar, "tags", tags);
+    }
+
+    let mut paths: json::Json = json::objek_kosong();
+    let mut operation_id_terlihat: Vec<String> = Vec::new();
+    let mut pakai_bearer: bool = false;
+    let mut pakai_apikey: bool = false;
+    r = 0;
+    while r < dok.rute.len() {
+        let path: String = path_openapi(dok.rute[r].pola.clone());
+        let mut operasi: json::Json = json::objek_kosong();
+        if dok.rute[r].tags.len() > 0 {
+            let mut tags: json::Json = json::array_kosong();
+            let mut t: usize = 0;
+            while t < dok.rute[r].tags.len() {
+                tags = json::tambah_array(tags,
+                    json::dari_teks(dok.rute[r].tags[t].clone()));
+                t = t + 1;
+            }
+            operasi = json::tambah_field(operasi, "tags",
+                tags);
+        }
+        if dok.rute[r].ringkasan.clone() != "" {
+            operasi = json::tambah_field(operasi, "summary",
+                json::dari_teks(dok.rute[r].ringkasan.clone()));
+        }
+        if dok.rute[r].keterangan.clone() != "" {
+            operasi = json::tambah_field(operasi,
+                "description",
+                json::dari_teks(dok.rute[r].keterangan.clone()));
+        }
+        let mut op_id: String = dok.rute[r].operation_id.clone();
+        if op_id.clone() == "" {
+            op_id = operation_id_bawaan(dok.rute[r].method.clone(),
+                path.clone());
+        }
+        if berisi(&operation_id_terlihat, op_id.clone()) {
+            let mut akhiran: i64 = 2;
+            while berisi(&operation_id_terlihat,
+                    op_id.clone() + "_" + to_string(akhiran)) {
+                akhiran = akhiran + 1;
+            }
+            op_id = op_id + "_" + to_string(akhiran);
+        }
+        operation_id_terlihat.push(op_id.clone());
+        operasi = json::tambah_field(operasi, "operationId",
+            json::dari_teks(op_id));
+
+        // Parameter: terdaftar + path otomatis yang belum.
+        let mut params: json::Json = json::array_kosong();
+        let mut param_path_terdaftar: Vec<String> =
+            Vec::new();
+        let mut p: usize = 0;
+        while p < dok.rute[r].parameter.len() {
+            if dok.rute[r].parameter[p].lokasi == "path" {
+                param_path_terdaftar.push(dok.rute[r].parameter[p].nama.clone());
+            }
+            params = json::tambah_array(params,
+                parameter_ke_json(&dok.rute[r].parameter[p]));
+            p = p + 1;
+        }
+        let dari_pola: Vec<String> =
+            parameter_dari_pola(dok.rute[r].pola.clone());
+        let mut d: usize = 0;
+        while d < dari_pola.len() {
+            if !berisi(&param_path_terdaftar,
+                    dari_pola[d].clone()) {
+                let otomatis: Parameter = Parameter {
+                    nama: dari_pola[d].clone(),
+                    lokasi: "path", wajib: true,
+                    tipe: "string", keterangan: "",
+                    contoh: "" };
+                params = json::tambah_array(params,
+                    parameter_ke_json(&otomatis));
+            }
+            d = d + 1;
+        }
+        if json::panjang(&params) > 0 {
+            operasi = json::tambah_field(operasi,
+                "parameters", params);
+        }
+
+        if dok.rute[r].ada_body {
+            let mut body_obj: json::Json = json::objek_kosong();
+            if dok.rute[r].body_keterangan.clone() != "" {
+                body_obj = json::tambah_field(body_obj,
+                    "description", json::dari_teks(
+                        dok.rute[r].body_keterangan.clone()));
+            }
+            body_obj = json::tambah_field(body_obj, "required",
+                json::dari_bool(dok.rute[r].body_wajib));
+            let mut media_body: json::Json = json::objek_kosong();
+            if dok.rute[r].body_skema.clone() != "" {
+                media_body = json::tambah_field(media_body,
+                    "schema", skema_ke_json(dok,
+                        dok.rute[r].body_skema.clone()));
+            }
+            let mut content_body: json::Json =
+                json::objek_kosong();
+            content_body = json::tambah_field(content_body,
+                dok.rute[r].body_tipe_konten.clone(), media_body);
+            body_obj = json::tambah_field(body_obj, "content",
+                content_body);
+            operasi = json::tambah_field(operasi,
+                "requestBody", body_obj);
+        }
+
+        let mut responses: json::Json = json::objek_kosong();
+        let mut q: usize = 0;
+        while q < dok.rute[r].respons.len() {
+            let mut satu: json::Json = json::objek_kosong();
+            let mut keterangan: String =
+                dok.rute[r].respons[q].keterangan.clone();
+            if keterangan.clone() == "" {
+                keterangan = "Respons "
+                    + to_string(dok.rute[r].respons[q].kode);
+            }
+            satu = json::tambah_field(satu, "description",
+                json::dari_teks(keterangan));
+            if dok.rute[r].respons[q].skema.clone() != "" {
+                let mut media: json::Json =
+                    json::objek_kosong();
+                media = json::tambah_field(media, "schema",
+                    skema_ke_json(dok, dok.rute[r].respons[q].skema.clone()));
+                let mut content: json::Json =
+                    json::objek_kosong();
+                content = json::tambah_field(content,
+                    dok.rute[r].respons[q].tipe_konten.clone(), media);
+                satu = json::tambah_field(satu, "content",
+                    content);
+            }
+            responses = json::tambah_field(responses,
+                to_string(dok.rute[r].respons[q].kode), satu);
+            q = q + 1;
+        }
+        operasi = json::tambah_field(operasi, "responses",
+            responses);
+
+        if dok.rute[r].keamanan.clone() != "" {
+            let mut nama_skema: String = "bearerAuth";
+            if dok.rute[r].keamanan == "apiKey" {
+                nama_skema = "apiKeyAuth";
+                pakai_apikey = true;
+            } else {
+                pakai_bearer = true;
+            }
+            let mut syarat: json::Json = json::objek_kosong();
+            syarat = json::tambah_field(syarat, nama_skema,
+                json::array_kosong());
+            let mut security: json::Json =
+                json::array_kosong();
+            security = json::tambah_array(security, syarat);
+            operasi = json::tambah_field(operasi,
+                "security", security);
+        }
+
+        // Gabung ke paths[path][method].
+        let mut item: json::Json = json::field(&paths,
+            path.clone());
+        if json::jenis(&item) != "objek" {
+            item = json::objek_kosong();
+        }
+        item = json::tambah_field(item,
+            lower(dok.rute[r].method.clone()), operasi);
+        paths = json::tambah_field(paths, path, item);
+        r = r + 1;
+    }
+    akar = json::tambah_field(akar, "paths", paths);
+
+    if dok.skema_nama.len() > 0 || pakai_bearer
+            || pakai_apikey {
+        let mut components: json::Json =
+            json::objek_kosong();
+        if dok.skema_nama.len() > 0 {
+            let mut schemas: json::Json =
+                json::objek_kosong();
+            let mut i: usize = 0;
+            while i < dok.skema_nama.len() {
+                let isi: String = dok.skema_isi[i].clone();
+                schemas = json::tambah_field(schemas,
+                    dok.skema_nama[i].clone(),
+                    json::parse(&isi));
+                i = i + 1;
+            }
+            components = json::tambah_field(components,
+                "schemas", schemas);
+        }
+        if pakai_bearer || pakai_apikey {
+            let mut schemes: json::Json =
+                json::objek_kosong();
+            if pakai_bearer {
+                let mut bearer: json::Json =
+                    json::objek_kosong();
+                bearer = json::tambah_field(bearer, "type",
+                    json::dari_teks("http"));
+                bearer = json::tambah_field(bearer, "scheme",
+                    json::dari_teks("bearer"));
+                bearer = json::tambah_field(bearer,
+                    "bearerFormat", json::dari_teks("JWT"));
+                schemes = json::tambah_field(schemes,
+                    "bearerAuth", bearer);
+            }
+            if pakai_apikey {
+                let mut apikey: json::Json =
+                    json::objek_kosong();
+                apikey = json::tambah_field(apikey, "type",
+                    json::dari_teks("apiKey"));
+                apikey = json::tambah_field(apikey, "in",
+                    json::dari_teks("header"));
+                apikey = json::tambah_field(apikey, "name",
+                    json::dari_teks("X-API-Key"));
+                schemes = json::tambah_field(schemes,
+                    "apiKeyAuth", apikey);
+            }
+            components = json::tambah_field(components,
+                "securitySchemes", schemes);
+        }
+        akar = json::tambah_field(akar, "components",
+            components);
+    }
+    return Hasil { json: json::stringify(akar), galat: "" };
+}
+
+fn parameter_ke_json(param: &Parameter) -> json::Json {
+    let mut hasil: json::Json = json::objek_kosong();
+    hasil = json::tambah_field(hasil, "name",
+        json::dari_teks(param.nama.clone()));
+    hasil = json::tambah_field(hasil, "in",
+        json::dari_teks(param.lokasi.clone()));
+    let mut wajib: bool = param.wajib;
+    if param.lokasi == "path" {
+        wajib = true;
+    }
+    hasil = json::tambah_field(hasil, "required",
+        json::dari_bool(wajib));
+    if param.keterangan.clone() != "" {
+        hasil = json::tambah_field(hasil, "description",
+            json::dari_teks(param.keterangan.clone()));
+    }
+    let mut skema: json::Json = json::objek_kosong();
+    skema = json::tambah_field(skema, "type",
+        json::dari_teks(param.tipe.clone()));
+    if param.tipe == "array" {
+        let mut item: json::Json = json::objek_kosong();
+        item = json::tambah_field(item, "type",
+            json::dari_teks("string"));
+        skema = json::tambah_field(skema, "items", item);
+    }
+    hasil = json::tambah_field(hasil, "schema", skema);
+    if param.contoh.clone() != "" {
+        let contoh: String = param.contoh.clone();
+        hasil = json::tambah_field(hasil, "example",
+            json::parse(&contoh));
+    }
+    return hasil;
+}

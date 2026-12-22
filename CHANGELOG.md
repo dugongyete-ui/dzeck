@@ -4,7 +4,7 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
-## [2.2.0] — belum dirilis
+## [2.2.0] — 2026-12-22
 
 Naik minor dari 2.1.0 karena Batch A-E menambah fitur
 (backend produksi, CLI/tools, data/biner, GUI/game dasar,
@@ -12,9 +12,144 @@ support all lanjutan), dilanjutkan empat batch paralel
 2026-12-22 (FASE_100+installer+toko, keamanan
 auth/peran/registry, produksi2 antrean/cache/email/
 webhook/metrik/migrasi, tools fmt/uji/bench/did-you-mean
-+ bibit baru). Belum dirilis: artefak `dist/` masih
-2.1.0 dan batch ini belum diunggah/dibuktikan CI saat
-catatan ini ditulis.
++ bibit baru) dan lima batch sesudahnya (keamanan2
+CSRF/header/JWT/SHA cepat, stdlib2 regex/waktu/desimal/
+iterator/hasil, webapi GraphQL/OpenAPI/klien DB, tools2
+lint/cakupan/profil/cache, media arsip/PNG). Artefak
+`dist/` 2.2.0 dibangun lokal dengan
+`scripts/rilis.sh 2.2.0`; belum diunggah ke GitHub
+Releases dan belum dibuktikan CI saat catatan ini
+ditulis (push/unggah adalah langkah terpisah).
+
+### Diverifikasi (integrasi lima batch + rilis 2.2.0)
+
+- Semua `scripts/*-test.sh` (32 skrip) +
+  `scripts/lsp-test.py` dijalankan berurutan dalam satu
+  putaran dengan `DZECK_TANPA_CACHE=1` (paritas/bootstrap
+  tanpa tertutup cache): async 4/4, backend-produksi
+  17/17, backend 12/12, backend2 15/15, bootstrap
+  gen1=gen2 identik, cli 35/35, data-biner 132/132,
+  ekosistem 23/23, installer 8/8 (offline), keamanan
+  41/41, keamanan2 15/15, keandalan-registry 25/25,
+  kematangan2 15/15, kematangan3 28/28, kerangka 19/19,
+  media 86/86, oauth-github 13/13 (mock lokal), paritas
+  39/39, produksi2 49/49, proxy-https 5/5, registry
+  15/15, stdlib2 102/102, support-all 24/24,
+  support-all2 19/19, target-native 14/14, target
+  20/20, toko 22/22, tools-produksi 52/52, tools2
+  48/48, tui 24/24, webapi 109/109 (mock DB lokal),
+  website OK, lsp 50/50 — semua exit 0 pada putaran
+  pertama, tanpa regresi antar batch dan tanpa
+  perbaikan kode di integrasi ini (1.080 pemeriksaan
+  bernama lulus, ditambah bukti bootstrap dan website).
+- Compiler tidak berubah di lima batch terakhir, jadi
+  bibit tidak dibangun ulang: `sha256sum -c SHA256SUMS`
+  di `bootstrap/` cocok ketiganya (`dzeckc-dzeck`
+  `02dcf4c4...` 845.400 byte, `asm-dzeck` `f19bac2b...`,
+  `link-dzeck` `a25ad840...`), assembly gen1=gen2
+  identik byte-per-byte (4.009.734 byte; bootstrap-test,
+  paritas 39/39, tools-produksi 52/52 termasuk binary
+  compiler gen1=gen2 identik).
+- `docs/FASE_100.md` dihitung ulang dari tabel (grep
+  baris status): 66 selesai sebagian, 27 belum, 7 butuh
+  perangkat dari 100; catatan batch keamanan2/media/
+  webapi ditambah, kontradiksi lama fase 39 dibetulkan,
+  fase 33 mencatat klien DB lawan mock belum server
+  asli, GraphQL/OpenAPI dicatat di fase 34, desimal/
+  iterator di fase 26, JWT di fase 29, PNG di fase 35.
+- Rilis lokal: `scripts/rilis.sh 2.2.0` membangun
+  `dist/dzeck-2.2.0.tar.gz`, `dzeck_2.2.0_amd64.deb`
+  (fungsional), `dzeck_2.2.0_aarch64-STRUKTUR-SAJA.deb`,
+  `dzeck-2.2.0-windows.zip`, `dzeck-2.2.0-macos.tar.gz`
+  (struktur saja) + `dist/SHA256SUMS`; isi deb amd64
+  diverifikasi mengompilasi dan menjalankan
+  `examples/hello.dzeck`. Belum push/unggah.
+
+### Ditambah (keamanan2 CSRF/header/JWT/SHA cepat)
+
+- `stdlib/kerangka.dzeck` — `app.pakai_csrf()`
+  double-submit (cookie HttpOnly SameSite=Lax, field
+  `_csrf`/header `X-CSRF-Token`, kecuali awalan API;
+  POST tanpa/salah token 403) + `app.pakai_header_keamanan()`
+  (nosniff, anti-framing, CSP ketat, referrer,
+  permissions, COOP/CORP; HSTS opt-in HTTPS), header di
+  200/403/404. Sisa: token terikat session server,
+  pemeriksaan Origin, CSP nonce.
+- `stdlib/sha256.dzeck` cepat (inkremental, midstate
+  HMAC, tabel byte) + `stdlib/auth.dzeck` PBKDF2
+  bawaan 4096 -> 16384 (tetap jauh di bawah rekomendasi
+  OWASP 600.000; vektor RFC 4231/8018 tetap cocok).
+- `stdlib/jwt.dzeck` — JWT HS256 ketat (alg none/HS384,
+  typ, exp/nbf/iat, kunci ganda/pendek ditolak), vektor
+  RFC 7515 A.1. Contoh `examples/keamanan_web.dzeck`,
+  tes `scripts/keamanan2-test.sh` 15/15.
+
+### Ditambah (stdlib2 regex/waktu/desimal/iterator/hasil)
+
+- `stdlib/regex.dzeck` — mesin regex sendiri (parser
+  -> bytecode -> VM backtracking berbatas 200.000
+  langkah): kelas, `\d\w\s` ASCII, grup bernama/
+  backreference, alternasi, serakah/malas, `{n,m}`,
+  bendera i/m/s. Tanpa lookahead/lookbehind.
+- `stdlib/waktu.dzeck` — Gregorian/ISO 8601/format-
+  parse pola Indonesia, tambah hari/bulan/tahun, minggu
+  ISO, zona UTC/WIB/WITA/WIT + DST aturan modern
+  EU/AS/Sydney (bukan tzdata penuh).
+- `stdlib/desimal.dzeck` desimal presisi eksak
+  (0.1+0.2=0.3, format Indonesia), `stdlib/iterator.dzeck`
+  iterator malas + adapter, `stdlib/hasil.dzeck`
+  Hasil/Option idiomatik. Contoh
+  `examples/stdlib2.dzeck`, tes
+  `scripts/stdlib2-test.sh` 102/102.
+
+### Ditambah (webapi GraphQL/OpenAPI/klien DB)
+
+- `stdlib/graphql.dzeck` — GraphQL subset query/
+  mutation resolver peta: variabel, alias, fragmen,
+  `@skip`/`@include`, `__typename`, galat
+  GraphQL-over-HTTP. Tanpa SDL, introspeksi
+  `__schema`/`__type`, subscription, validasi tipe.
+- `stdlib/openapi.dzeck` — generator OpenAPI 3.0.3
+  JSON dari daftar rute (`[id]` -> `{id}`, `$ref`
+  komponen, keamanan bearer/apiKey, validasi
+  struktural). Tanpa YAML; rute didaftarkan manual.
+- `stdlib/postgres.dzeck` (frontend/backend v3, auth
+  trust/cleartext/MD5/SCRAM, extended `$1..$n`),
+  `stdlib/mysql.dzeck` (native/caching_sha2 jalur
+  cepat/auth switch), `stdlib/redis.dzeck` (RESP2,
+  pipeline) — protokol kabel murni DZECK di atas
+  socket. **Teruji lawan mock server protokol lokal
+  `scripts/mock-webapi.py`, belum server
+  PostgreSQL/MySQL/Redis asli**; tanpa TLS/pool.
+  Panduan `docs/WEB_API.md`, contoh
+  `examples/webapi.dzeck`, tes
+  `scripts/webapi-test.sh` 109/109.
+
+### Ditambah (tools2 lint/cakupan/profil/cache)
+
+- `tools/lint.dzeck` aturan tidak-terpakai/bayangan/
+  nama + konfigurasi tingkat + `// lint-izinkan:`;
+  `tools/cakupan.dzeck` cakupan baris instrumentasi +
+  ambang; `tools/profil.dzeck` profiler fn tingkat
+  atas (panggilan/total/rata-rata/maks, resolusi 1 ms).
+- Cache inkremental `scripts/rantai-dzeck.sh`: kunci
+  SHA-256 sumber + modul transitif + hash binary
+  rantai, build kedua identik dan lebih cepat,
+  `DZECK_TANPA_CACHE=1` melewati cache. Tes
+  `scripts/tools2-test.sh` 48/48.
+
+### Ditambah (media arsip/PNG)
+
+- `stdlib/arsip.dzeck` — CRC32/Adler/DEFLATE (inflate
+  stored/fixed/dynamic, encoder fixed-Huffman LZ77)/
+  zlib/gzip multi-member/tar ustar+pax+GNU-longname/
+  zip store+deflate+data-descriptor, murni DZECK.
+- `stdlib/png.dzeck` — PNG encoder 8 bit + decoder
+  color type 0/2/3/4/6, bit depth 1/2/4/8/16, tRNS,
+  Adam7. Sisa: streaming, Zip64, PNG tulis
+  palet/interlace/16 bit. Contoh `examples/media.dzeck`,
+  tes dua arah lawan Python `scripts/media-test.sh`
+  86/86.
 
 ### Diverifikasi (integrasi empat batch paralel)
 
@@ -51,7 +186,7 @@ catatan ini ditulis.
   60 selesai sebagian, 33 belum, 7 butuh perangkat;
   fase 39 CSRF tetap belum.
 
-### Ditambah (keamanan auth/peran/registry, belum dirilis)
+### Ditambah (keamanan auth/peran/registry)
 
 - `stdlib/auth.dzeck` — PBKDF2-HMAC-SHA256 murni DZECK
   di atas `stdlib/sha256.dzeck` (vektor RFC 4231/8018),
@@ -75,7 +210,7 @@ catatan ini ditulis.
 - Tes `scripts/keamanan-test.sh` 41/41. Token CSRF
   (FASE_100 fase 39) belum dikerjakan batch ini.
 
-### Ditambah (installer + toko + FASE_100, belum dirilis)
+### Ditambah (installer + toko + FASE_100)
 
 - `docs/FASE_100.md` — daftar 100 fase sisa konkret
   dengan bukti selesai dan status jujur per fase.
@@ -94,7 +229,7 @@ catatan ini ditulis.
   22/22 (curl + cookie jar). Sisa: akun, pembayaran,
   admin.
 
-### Ditambah (tools produksi, belum dirilis)
+### Ditambah (tools produksi)
 
 - `tools/fmt.dzeck` ditulis ulang jadi formatter penuh
   token-aware: indentasi 4 spasi per tingkat kurung
@@ -149,7 +284,7 @@ catatan ini ditulis.
   (`c7857d3c...` -> `02dcf4c4...`), assembly gen1=gen2
   4.009.734 byte identik, asm/link bangun ulang identik.
 
-### Ditambah (stdlib produksi tahap 2, belum dirilis)
+### Ditambah (stdlib produksi tahap 2)
 
 - `stdlib/antrean.dzeck` — antrean pekerjaan SQLite
   persisten: prioritas, tunda ketersediaan, klaim atomik
@@ -185,7 +320,7 @@ catatan ini ditulis.
   webhook->antrean/`/metrics`/`/healthz` via curl).
   Compiler/bootstrap tidak berubah.
 
-### Batas yang diketahui (2.2.0 belum dirilis)
+### Batas yang diketahui (2.2.0)
 
 - Bibit bootstrap hanya Linux x86-64 glibc; assembler/
   linker subset Linux x86-64; builtin inti stdlib masih
@@ -219,20 +354,29 @@ catatan ini ditulis.
   di layar.
 - Target Windows/macOS/ARM subset, belum dijalankan di
   OS/CPU asli; Termux belum terbukti di perangkat;
-  paket Windows/macOS/Termux `dist/` struktur saja dan
-  artefak `dist/` masih 2.1.0 (2.2.0 belum dibangun).
+  paket Windows/macOS/Termux `dist/` struktur saja;
+  artefak `dist/` 2.2.0 dibangun lokal, belum diunggah
+  ke GitHub Releases/CI.
+- Klien PostgreSQL/MySQL/Redis baru teruji lawan mock
+  protokol lokal, belum server asli; tanpa TLS/pool.
+  GraphQL tanpa SDL/introspeksi/subscription; OpenAPI
+  JSON saja dari rute manual. Regex tanpa
+  lookahead/lookbehind; zona waktu bukan tzdata penuh.
 - Registry publik HostKB: persistensi volume saat
   redeploy/restart belum terbukti (DB pernah hilang saat
   redeploy; backup berkala + restore adalah pengaman,
   bukan bukti persistensi), handler serial satu mutex,
   belum verifikasi email dan pencabutan token tanpa
   pengganti (rate limit + reset token kini ada).
-- Auth: iterasi PBKDF2 bawaan 4096 di bawah rekomendasi
-  OWASP karena SHA-256 DZECK lambat; belum token CSRF,
-  reset kata sandi via email, dan verifikasi email.
-- Installer: aset rilis `dzeck-2.1.0.tar.gz` belum terbit
-  di GitHub Releases (404), perintah `curl | sh` bawaan
-  belum hidup; yang terbukti kanal main + offline.
+- Auth: iterasi PBKDF2 bawaan 16384 masih jauh di
+  bawah rekomendasi OWASP 600.000 karena SHA-256 DZECK
+  lambat; CSRF double-submit belum terikat session
+  server; belum reset kata sandi via email dan
+  verifikasi email.
+- Installer: aset rilis belum terbit di GitHub
+  Releases, perintah `curl | sh` bawaan belum hidup
+  sampai aset 2.2.0 diunggah; yang terbukti kanal main
+  + offline.
 
 ### Ditambah (Batch E support all lanjutan)
 

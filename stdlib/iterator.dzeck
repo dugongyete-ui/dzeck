@@ -1,0 +1,1413 @@
+// stdlib/iterator.dzeck — iterator malas + adapter murni DZECK.
+//
+//     use stdlib::iterator;
+//     use stdlib::iterator::dari_vec;
+//
+//     fn main() {
+//         let v: Vec<i64> = [1, 2, 3, 4, 5, 6];
+//         let mut it: iterator::Saring<i64> =
+//             dari_vec(v.clone())
+//                 .saring(|x: i64| -> bool {
+//                     return x % 2 == 0;
+//                 });
+//         // Saring malas: belum ada yang dihitung sampai
+//         // berikutnya()/kumpulkan() dipanggil.
+//         println(it.berikutnya().unwrap_or(0)); // 2
+//         let sisa: Vec<i64> = it.kumpulkan();   // [4, 6]
+//         println(sisa.len());                   // 2
+//
+//         let mut r: iterator::Rentang =
+//             iterator::rentang(1, 5);           // 1,2,3,4
+//         println(r.lipat(0, |a, b| a + b));     // 10
+//     }
+//
+// Pola: sumber (Iter dari Vec, Rentang, Ulangi, Gabungan)
+// dibungkus adapter (Petakan/Saring/Ambil/Lewati/Enumerasi)
+// lewat metode rantai .petakan(f)/.saring(f)/.ambil_n(n)/
+// .lewati(n)/.enumerasi(), lalu dikonsumsi berikutnya()
+// satu-satu (Option<T>, None = habis) atau sekaligus
+// kumpulkan()/hitung()/lipat(awal, f)/cari(f)/ada_yang(f)/
+// semua(f). Konsumsi menghabiskan iterator: sesudah
+// kumpulkan(), berikutnya() selalu None.
+//
+// Batas jujur:
+// - petakan mempertahankan tipe (T -> T). Compiler belum
+//   menyimpulkan parameter generik kedua dari closure,
+//   jadi Vec<i64> tidak bisa dipetakan menjadi Vec<String>
+//   lewat adapter ini; pakai loop manual untuk itu.
+// - Adapter di atas adapter (mis. .saring(..).petakan(..))
+//   bekerja, tetapi langkah kedua mematerialkan sisa
+//   elemen ke Vec dulu (tidak lagi malas) karena tipe
+//   sumber adapter tidak generik. Satu tingkat adapter
+//   dari Iter/Rentang tetap malas penuh.
+// - Fungsi generik bebas (dari_vec, ulangi, rantai,
+//   gabung, petakan_daftar, ...) diimpor langsung per
+//   item: use stdlib::iterator::dari_vec;. Bentuk
+//   iterator::dari_vec(...) belum dikenali compiler
+//   untuk fungsi generik antar-modul. Fungsi non-generik
+//   (rentang, rentang_langkah) boleh berkualifikasi modul.
+// - Closure predikat bool perlu bentuk blok bertipe:
+//   |x: i64| -> bool { return x > 0; }. Bentuk ringkas
+//   |x| x > 0 salah diurai compiler saat ini.
+// - Enumerasi/Gabungan tidak punya kumpulkan(): Vec
+//   berisi struct generik (Vec<Pasangan<T>>) belum bisa
+//   dianotasi/dibaca pemanggil di compiler saat ini,
+//   jadi pasangan dikonsumsi lewat berikutnya().
+// - Tidak ada trait Iterator generik: bound trait dengan
+//   metode &mut self belum bisa disimpulkan compiler,
+//   jadi tiap adapter adalah struct konkret dengan
+//   metode berikutnya() yang sama bentuknya.
+
+// Iterator di atas Vec<T>: memegang salinan data dan
+// posisi berikutnya. Buat dengan dari_vec(v) (impor
+// langsung) atau Iter { data: v, pos: 0 }.
+pub struct Iter<T> {
+    pub data: Vec<T>,
+    pub pos: i64
+}
+
+impl<T> Iter<T> {
+    // Elemen berikutnya, atau None bila habis.
+    pub fn berikutnya(&mut self) -> Option<T> {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.data.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        if self.pos < 0 || self.pos >= n {
+            return Option::None;
+        }
+        let nilai: T = self.data[self.pos].clone();
+        self.pos = self.pos + 1;
+        return Option::Some(nilai);
+    }
+
+    // Jumlah elemen yang belum diambil.
+    pub fn sisa(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.data.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        if self.pos >= n {
+            return 0;
+        }
+        if self.pos < 0 {
+            return n;
+        }
+        return n - self.pos;
+    }
+
+    // Nilai cadangan internal untuk unwrap_or; hanya
+    // dievaluasi pada cabang Some (data tidak kosong).
+    fn nilai_cadangan(&self) -> T {
+        return self.data[0].clone();
+    }
+
+    // Sisa elemen sebagai Vec; menghabiskan iterator.
+    pub fn kumpulkan(&mut self) -> Vec<T> {
+        let mut hasil: Vec<T> = Vec::new();
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                hasil.push(o.unwrap_or(
+                    self.nilai_cadangan()));
+            }
+        }
+        return hasil;
+    }
+
+    // Jumlah sisa elemen; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    // Lipat sisa elemen: lipat(0, |a, b| a + b) = jumlah.
+    pub fn lipat(&mut self, awal: T,
+            f: fn(T, T) -> T) -> T {
+        let mut ak: T = awal;
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                ak = f(ak.clone(),
+                    o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+        return ak;
+    }
+
+    // Jalankan fungsi untuk tiap sisa elemen. Nilai
+    // kembalian fungsi diabaikan (kembalikan 0).
+    pub fn untuk_setiap(&mut self, f: fn(T) -> i64) {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                f(o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+    }
+
+    // Elemen pertama yang memenuhi predikat, atau None.
+    // Berhenti di temuan pertama; iterator lanjut sesudahnya.
+    pub fn cari(&mut self,
+            f: fn(T) -> bool) -> Option<T> {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if f(nilai.clone()) {
+                    return Option::Some(nilai);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    // true bila ada elemen memenuhi predikat (berhenti
+    // di temuan pertama).
+    pub fn ada_yang(&mut self, f: fn(T) -> bool) -> bool {
+        return self.cari(f).is_some();
+    }
+
+    // true bila semua sisa elemen memenuhi predikat
+    // (kosong = true; berhenti di kegagalan pertama).
+    pub fn semua(&mut self, f: fn(T) -> bool) -> bool {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if !f(nilai) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Posisi (0-based dari posisi kini) elemen pertama
+    // yang memenuhi predikat, atau -1. Menghabiskan
+    // sampai temuan (atau sampai habis).
+    pub fn posisi(&mut self, f: fn(T) -> bool) -> i64 {
+        let mut indeks: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if f(nilai) {
+                    return indeks;
+                }
+                indeks = indeks + 1;
+            }
+        }
+        return 0 - 1;
+    }
+
+    // Adapter malas: ubah tiap elemen dengan fungsi.
+    pub fn petakan(&mut self,
+            f: fn(T) -> T) -> Petakan<T> {
+        let dalam: Iter<T> = Iter {
+            data: self.data.clone(), pos: self.pos
+        };
+        self.pos = self.pos + self.sisa();
+        return Petakan { dalam: dalam, fungsi: f };
+    }
+
+    // Adapter malas: hanya elemen yang lolos predikat.
+    pub fn saring(&mut self,
+            f: fn(T) -> bool) -> Saring<T> {
+        let dalam: Iter<T> = Iter {
+            data: self.data.clone(), pos: self.pos
+        };
+        self.pos = self.pos + self.sisa();
+        return Saring { dalam: dalam, fungsi: f };
+    }
+
+    // Adapter malas: paling banyak n elemen pertama.
+    pub fn ambil_n(&mut self, n: i64) -> Ambil<T> {
+        let dalam: Iter<T> = Iter {
+            data: self.data.clone(), pos: self.pos
+        };
+        self.pos = self.pos + self.sisa();
+        return Ambil { dalam: dalam, sisa: n };
+    }
+
+    // Adapter malas: lewati n elemen pertama.
+    pub fn lewati(&mut self, n: i64) -> Lewati<T> {
+        let dalam: Iter<T> = Iter {
+            data: self.data.clone(), pos: self.pos
+        };
+        self.pos = self.pos + self.sisa();
+        return Lewati {
+            dalam: dalam, lewati: n, sudah: false
+        };
+    }
+
+    // Adapter malas: pasangan (indeks, nilai) mulai 0.
+    pub fn enumerasi(&mut self) -> Enumerasi<T> {
+        let dalam: Iter<T> = Iter {
+            data: self.data.clone(), pos: self.pos
+        };
+        self.pos = self.pos + self.sisa();
+        return Enumerasi { dalam: dalam, indeks: 0 };
+    }
+}
+
+// Hasil petakan(f): tiap elemen diubah fungsi.
+pub struct Petakan<T> {
+    pub dalam: Iter<T>,
+    pub fungsi: fn(T) -> T
+}
+
+impl<T> Petakan<T> {
+    pub fn berikutnya(&mut self) -> Option<T> {
+        let o: Option<T> = self.dalam.berikutnya();
+        if o.is_none() {
+            return Option::None;
+        }
+        let f: fn(T) -> T = self.fungsi;
+        let nilai: T = o.unwrap_or(self.nilai_cadangan());
+        return Option::Some(f(nilai));
+    }
+
+    fn nilai_cadangan(&self) -> T {
+        return self.dalam.data[0].clone();
+    }
+
+    // Sisa elemen sebagai Vec; menghabiskan iterator.
+    pub fn kumpulkan(&mut self) -> Vec<T> {
+        let mut hasil: Vec<T> = Vec::new();
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                hasil.push(o.unwrap_or(
+                    self.nilai_cadangan()));
+            }
+        }
+        return hasil;
+    }
+
+    // Jumlah sisa elemen; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    // Lipat sisa elemen: lipat(0, |a, b| a + b) = jumlah.
+    pub fn lipat(&mut self, awal: T,
+            f: fn(T, T) -> T) -> T {
+        let mut ak: T = awal;
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                ak = f(ak.clone(),
+                    o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+        return ak;
+    }
+
+    // Jalankan fungsi untuk tiap sisa elemen. Nilai
+    // kembalian fungsi diabaikan (kembalikan 0).
+    pub fn untuk_setiap(&mut self, f: fn(T) -> i64) {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                f(o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+    }
+
+    // Elemen pertama yang memenuhi predikat, atau None.
+    // Berhenti di temuan pertama; iterator lanjut sesudahnya.
+    pub fn cari(&mut self,
+            f: fn(T) -> bool) -> Option<T> {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if f(nilai.clone()) {
+                    return Option::Some(nilai);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    // true bila ada elemen memenuhi predikat (berhenti
+    // di temuan pertama).
+    pub fn ada_yang(&mut self, f: fn(T) -> bool) -> bool {
+        return self.cari(f).is_some();
+    }
+
+    // true bila semua sisa elemen memenuhi predikat
+    // (kosong = true; berhenti di kegagalan pertama).
+    pub fn semua(&mut self, f: fn(T) -> bool) -> bool {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if !f(nilai) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Sisa elemen sebagai Iter baru (mematerialkan).
+    pub fn ke_iter(&mut self) -> Iter<T> {
+        return Iter { data: self.kumpulkan(), pos: 0 };
+    }
+
+    // Adapter lanjutan; sisa dimaterialkan dulu
+    // (lihat batas di kepala berkas).
+    pub fn petakan(&mut self,
+            f: fn(T) -> T) -> Petakan<T> {
+        return self.ke_iter().petakan(f);
+    }
+
+    pub fn saring(&mut self,
+            f: fn(T) -> bool) -> Saring<T> {
+        return self.ke_iter().saring(f);
+    }
+
+    pub fn ambil_n(&mut self, n: i64) -> Ambil<T> {
+        return self.ke_iter().ambil_n(n);
+    }
+
+    pub fn lewati(&mut self, n: i64) -> Lewati<T> {
+        return self.ke_iter().lewati(n);
+    }
+
+    pub fn enumerasi(&mut self) -> Enumerasi<T> {
+        return self.ke_iter().enumerasi();
+    }
+}
+
+// Hasil saring(f): hanya elemen lolos predikat.
+pub struct Saring<T> {
+    pub dalam: Iter<T>,
+    pub fungsi: fn(T) -> bool
+}
+
+impl<T> Saring<T> {
+    pub fn berikutnya(&mut self) -> Option<T> {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.dalam.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                let f: fn(T) -> bool = self.fungsi;
+                if f(nilai.clone()) {
+                    return Option::Some(nilai);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    fn nilai_cadangan(&self) -> T {
+        return self.dalam.data[0].clone();
+    }
+
+    // Sisa elemen sebagai Vec; menghabiskan iterator.
+    pub fn kumpulkan(&mut self) -> Vec<T> {
+        let mut hasil: Vec<T> = Vec::new();
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                hasil.push(o.unwrap_or(
+                    self.nilai_cadangan()));
+            }
+        }
+        return hasil;
+    }
+
+    // Jumlah sisa elemen; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    // Lipat sisa elemen: lipat(0, |a, b| a + b) = jumlah.
+    pub fn lipat(&mut self, awal: T,
+            f: fn(T, T) -> T) -> T {
+        let mut ak: T = awal;
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                ak = f(ak.clone(),
+                    o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+        return ak;
+    }
+
+    // Jalankan fungsi untuk tiap sisa elemen. Nilai
+    // kembalian fungsi diabaikan (kembalikan 0).
+    pub fn untuk_setiap(&mut self, f: fn(T) -> i64) {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                f(o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+    }
+
+    // Elemen pertama yang memenuhi predikat, atau None.
+    // Berhenti di temuan pertama; iterator lanjut sesudahnya.
+    pub fn cari(&mut self,
+            f: fn(T) -> bool) -> Option<T> {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if f(nilai.clone()) {
+                    return Option::Some(nilai);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    // true bila ada elemen memenuhi predikat (berhenti
+    // di temuan pertama).
+    pub fn ada_yang(&mut self, f: fn(T) -> bool) -> bool {
+        return self.cari(f).is_some();
+    }
+
+    // true bila semua sisa elemen memenuhi predikat
+    // (kosong = true; berhenti di kegagalan pertama).
+    pub fn semua(&mut self, f: fn(T) -> bool) -> bool {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if !f(nilai) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Sisa elemen sebagai Iter baru (mematerialkan).
+    pub fn ke_iter(&mut self) -> Iter<T> {
+        return Iter { data: self.kumpulkan(), pos: 0 };
+    }
+
+    // Adapter lanjutan; sisa dimaterialkan dulu
+    // (lihat batas di kepala berkas).
+    pub fn petakan(&mut self,
+            f: fn(T) -> T) -> Petakan<T> {
+        return self.ke_iter().petakan(f);
+    }
+
+    pub fn saring(&mut self,
+            f: fn(T) -> bool) -> Saring<T> {
+        return self.ke_iter().saring(f);
+    }
+
+    pub fn ambil_n(&mut self, n: i64) -> Ambil<T> {
+        return self.ke_iter().ambil_n(n);
+    }
+
+    pub fn lewati(&mut self, n: i64) -> Lewati<T> {
+        return self.ke_iter().lewati(n);
+    }
+
+    pub fn enumerasi(&mut self) -> Enumerasi<T> {
+        return self.ke_iter().enumerasi();
+    }
+}
+
+// Hasil ambil_n(n): paling banyak n elemen.
+pub struct Ambil<T> {
+    pub dalam: Iter<T>,
+    pub sisa: i64
+}
+
+impl<T> Ambil<T> {
+    pub fn berikutnya(&mut self) -> Option<T> {
+        if self.sisa <= 0 {
+            return Option::None;
+        }
+        let o: Option<T> = self.dalam.berikutnya();
+        if o.is_none() {
+            self.sisa = 0;
+            return Option::None;
+        }
+        self.sisa = self.sisa - 1;
+        return o;
+    }
+
+    fn nilai_cadangan(&self) -> T {
+        return self.dalam.data[0].clone();
+    }
+
+    // Sisa elemen sebagai Vec; menghabiskan iterator.
+    pub fn kumpulkan(&mut self) -> Vec<T> {
+        let mut hasil: Vec<T> = Vec::new();
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                hasil.push(o.unwrap_or(
+                    self.nilai_cadangan()));
+            }
+        }
+        return hasil;
+    }
+
+    // Jumlah sisa elemen; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    // Lipat sisa elemen: lipat(0, |a, b| a + b) = jumlah.
+    pub fn lipat(&mut self, awal: T,
+            f: fn(T, T) -> T) -> T {
+        let mut ak: T = awal;
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                ak = f(ak.clone(),
+                    o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+        return ak;
+    }
+
+    // Jalankan fungsi untuk tiap sisa elemen. Nilai
+    // kembalian fungsi diabaikan (kembalikan 0).
+    pub fn untuk_setiap(&mut self, f: fn(T) -> i64) {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                f(o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+    }
+
+    // Elemen pertama yang memenuhi predikat, atau None.
+    // Berhenti di temuan pertama; iterator lanjut sesudahnya.
+    pub fn cari(&mut self,
+            f: fn(T) -> bool) -> Option<T> {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if f(nilai.clone()) {
+                    return Option::Some(nilai);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    // true bila ada elemen memenuhi predikat (berhenti
+    // di temuan pertama).
+    pub fn ada_yang(&mut self, f: fn(T) -> bool) -> bool {
+        return self.cari(f).is_some();
+    }
+
+    // true bila semua sisa elemen memenuhi predikat
+    // (kosong = true; berhenti di kegagalan pertama).
+    pub fn semua(&mut self, f: fn(T) -> bool) -> bool {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if !f(nilai) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Sisa elemen sebagai Iter baru (mematerialkan).
+    pub fn ke_iter(&mut self) -> Iter<T> {
+        return Iter { data: self.kumpulkan(), pos: 0 };
+    }
+
+    // Adapter lanjutan; sisa dimaterialkan dulu
+    // (lihat batas di kepala berkas).
+    pub fn petakan(&mut self,
+            f: fn(T) -> T) -> Petakan<T> {
+        return self.ke_iter().petakan(f);
+    }
+
+    pub fn saring(&mut self,
+            f: fn(T) -> bool) -> Saring<T> {
+        return self.ke_iter().saring(f);
+    }
+
+    pub fn ambil_n(&mut self, n: i64) -> Ambil<T> {
+        return self.ke_iter().ambil_n(n);
+    }
+
+    pub fn lewati(&mut self, n: i64) -> Lewati<T> {
+        return self.ke_iter().lewati(n);
+    }
+
+    pub fn enumerasi(&mut self) -> Enumerasi<T> {
+        return self.ke_iter().enumerasi();
+    }
+}
+
+// Hasil lewati(n): n elemen pertama dilewati.
+pub struct Lewati<T> {
+    pub dalam: Iter<T>,
+    pub lewati: i64,
+    pub sudah: bool
+}
+
+impl<T> Lewati<T> {
+    pub fn berikutnya(&mut self) -> Option<T> {
+        if !self.sudah {
+            self.sudah = true;
+            let mut n: i64 = self.lewati;
+            while n > 0 {
+                if self.dalam.berikutnya().is_none() {
+                    n = 0;
+                } else {
+                    n = n - 1;
+                }
+            }
+        }
+        return self.dalam.berikutnya();
+    }
+
+    fn nilai_cadangan(&self) -> T {
+        return self.dalam.data[0].clone();
+    }
+
+    // Sisa elemen sebagai Vec; menghabiskan iterator.
+    pub fn kumpulkan(&mut self) -> Vec<T> {
+        let mut hasil: Vec<T> = Vec::new();
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                hasil.push(o.unwrap_or(
+                    self.nilai_cadangan()));
+            }
+        }
+        return hasil;
+    }
+
+    // Jumlah sisa elemen; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    // Lipat sisa elemen: lipat(0, |a, b| a + b) = jumlah.
+    pub fn lipat(&mut self, awal: T,
+            f: fn(T, T) -> T) -> T {
+        let mut ak: T = awal;
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                ak = f(ak.clone(),
+                    o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+        return ak;
+    }
+
+    // Jalankan fungsi untuk tiap sisa elemen. Nilai
+    // kembalian fungsi diabaikan (kembalikan 0).
+    pub fn untuk_setiap(&mut self, f: fn(T) -> i64) {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                f(o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+    }
+
+    // Elemen pertama yang memenuhi predikat, atau None.
+    // Berhenti di temuan pertama; iterator lanjut sesudahnya.
+    pub fn cari(&mut self,
+            f: fn(T) -> bool) -> Option<T> {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if f(nilai.clone()) {
+                    return Option::Some(nilai);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    // true bila ada elemen memenuhi predikat (berhenti
+    // di temuan pertama).
+    pub fn ada_yang(&mut self, f: fn(T) -> bool) -> bool {
+        return self.cari(f).is_some();
+    }
+
+    // true bila semua sisa elemen memenuhi predikat
+    // (kosong = true; berhenti di kegagalan pertama).
+    pub fn semua(&mut self, f: fn(T) -> bool) -> bool {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if !f(nilai) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Sisa elemen sebagai Iter baru (mematerialkan).
+    pub fn ke_iter(&mut self) -> Iter<T> {
+        return Iter { data: self.kumpulkan(), pos: 0 };
+    }
+
+    // Adapter lanjutan; sisa dimaterialkan dulu
+    // (lihat batas di kepala berkas).
+    pub fn petakan(&mut self,
+            f: fn(T) -> T) -> Petakan<T> {
+        return self.ke_iter().petakan(f);
+    }
+
+    pub fn saring(&mut self,
+            f: fn(T) -> bool) -> Saring<T> {
+        return self.ke_iter().saring(f);
+    }
+
+    pub fn ambil_n(&mut self, n: i64) -> Ambil<T> {
+        return self.ke_iter().ambil_n(n);
+    }
+
+    pub fn lewati(&mut self, n: i64) -> Lewati<T> {
+        return self.ke_iter().lewati(n);
+    }
+
+    pub fn enumerasi(&mut self) -> Enumerasi<T> {
+        return self.ke_iter().enumerasi();
+    }
+}
+
+// Pasangan indeks+nilai dari Enumerasi.
+pub struct Pasangan<T> {
+    pub indeks: i64,
+    pub nilai: T
+}
+
+// Hasil enumerasi(): berikutnya() memberi
+// Option<Pasangan<T>> dengan indeks mulai 0.
+pub struct Enumerasi<T> {
+    pub dalam: Iter<T>,
+    pub indeks: i64
+}
+
+impl<T> Enumerasi<T> {
+    pub fn berikutnya(&mut self) -> Option<Pasangan<T>> {
+        let o: Option<T> = self.dalam.berikutnya();
+        if o.is_none() {
+            return Option::None;
+        }
+        let nilai: T = o.unwrap_or(self.dalam.data[0].clone());
+        let pasangan: Pasangan<T> = Pasangan {
+            indeks: self.indeks, nilai: nilai
+        };
+        self.indeks = self.indeks + 1;
+        return Option::Some(pasangan);
+    }
+
+
+    // Jumlah sisa pasangan; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+}
+
+// Rentang bilangan bulat malas: kini, kini+langkah, ...
+// sampai sebelum akhir (langkah positif) atau sesudah
+// akhir (langkah negatif). Langkah 0 = kosong.
+pub struct Rentang {
+    pub kini: i64,
+    pub akhir: i64,
+    pub langkah: i64
+}
+
+impl Rentang {
+    pub fn berikutnya(&mut self) -> Option<i64> {
+        if self.langkah > 0 && self.kini < self.akhir {
+            let nilai: i64 = self.kini;
+            self.kini = self.kini + self.langkah;
+            return Option::Some(nilai);
+        }
+        if self.langkah < 0 && self.kini > self.akhir {
+            let nilai: i64 = self.kini;
+            self.kini = self.kini + self.langkah;
+            return Option::Some(nilai);
+        }
+        return Option::None;
+    }
+
+    fn nilai_cadangan(&self) -> i64 {
+        return 0;
+    }
+
+    // Sisa elemen sebagai Vec; menghabiskan iterator.
+    pub fn kumpulkan(&mut self) -> Vec<i64> {
+        let mut hasil: Vec<i64> = Vec::new();
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<i64> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                hasil.push(o.unwrap_or(
+                    self.nilai_cadangan()));
+            }
+        }
+        return hasil;
+    }
+
+    // Jumlah sisa elemen; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    // Lipat sisa elemen: lipat(0, |a, b| a + b) = jumlah.
+    pub fn lipat(&mut self, awal: i64,
+            f: fn(i64, i64) -> i64) -> i64 {
+        let mut ak: i64 = awal;
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<i64> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                ak = f(ak.clone(),
+                    o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+        return ak;
+    }
+
+    // Jalankan fungsi untuk tiap sisa elemen. Nilai
+    // kembalian fungsi diabaikan (kembalikan 0).
+    pub fn untuk_setiap(&mut self, f: fn(i64) -> i64) {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<i64> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                f(o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+    }
+
+    // Elemen pertama yang memenuhi predikat, atau None.
+    // Berhenti di temuan pertama; iterator lanjut sesudahnya.
+    pub fn cari(&mut self,
+            f: fn(i64) -> bool) -> Option<i64> {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<i64> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: i64 =
+                    o.unwrap_or(self.nilai_cadangan());
+                if f(nilai.clone()) {
+                    return Option::Some(nilai);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    // true bila ada elemen memenuhi predikat (berhenti
+    // di temuan pertama).
+    pub fn ada_yang(&mut self, f: fn(i64) -> bool) -> bool {
+        return self.cari(f).is_some();
+    }
+
+    // true bila semua sisa elemen memenuhi predikat
+    // (kosong = true; berhenti di kegagalan pertama).
+    pub fn semua(&mut self, f: fn(i64) -> bool) -> bool {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<i64> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: i64 =
+                    o.unwrap_or(self.nilai_cadangan());
+                if !f(nilai) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Adapter dari rentang; sisa dimaterialkan ke Iter
+    // (rentang biasanya kecil; untuk rentang raksasa
+    // pakai berikutnya() langsung).
+    pub fn ke_iter(&mut self) -> Iter<i64> {
+        return Iter { data: self.kumpulkan(), pos: 0 };
+    }
+
+    pub fn petakan(&mut self,
+            f: fn(i64) -> i64) -> Petakan<i64> {
+        return self.ke_iter().petakan(f);
+    }
+
+    pub fn saring(&mut self,
+            f: fn(i64) -> bool) -> Saring<i64> {
+        return self.ke_iter().saring(f);
+    }
+
+    pub fn ambil_n(&mut self, n: i64) -> Ambil<i64> {
+        return self.ke_iter().ambil_n(n);
+    }
+
+    pub fn lewati(&mut self, n: i64) -> Lewati<i64> {
+        return self.ke_iter().lewati(n);
+    }
+
+    pub fn enumerasi(&mut self) -> Enumerasi<i64> {
+        return self.ke_iter().enumerasi();
+    }
+}
+
+// Rentang [awal, akhir) langkah 1: rentang(1, 5) =
+// 1, 2, 3, 4. awal >= akhir menghasilkan kosong.
+pub fn rentang(awal: i64, akhir: i64) -> Rentang {
+    return Rentang { kini: awal, akhir: akhir, langkah: 1 };
+}
+
+// Rentang berlangkah: rentang_langkah(0, 10, 3) =
+// 0, 3, 6, 9; rentang_langkah(10, 0, -3) = 10, 7, 4, 1.
+// Langkah 0 menghasilkan kosong (bukan tak berujung).
+pub fn rentang_langkah(awal: i64, akhir: i64,
+        langkah: i64) -> Rentang {
+    return Rentang {
+        kini: awal, akhir: akhir, langkah: langkah
+    };
+}
+
+// Nilai yang sama diulang kali kali (kali <= 0 kosong).
+// Buat dengan ulangi(nilai, kali) (impor langsung).
+pub struct Ulangi<T> {
+    pub nilai: T,
+    pub sisa: i64
+}
+
+impl<T> Ulangi<T> {
+    pub fn berikutnya(&mut self) -> Option<T> {
+        if self.sisa <= 0 {
+            return Option::None;
+        }
+        self.sisa = self.sisa - 1;
+        return Option::Some(self.nilai.clone());
+    }
+
+    fn nilai_cadangan(&self) -> T {
+        return self.nilai.clone();
+    }
+
+    // Sisa elemen sebagai Vec; menghabiskan iterator.
+    pub fn kumpulkan(&mut self) -> Vec<T> {
+        let mut hasil: Vec<T> = Vec::new();
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                hasil.push(o.unwrap_or(
+                    self.nilai_cadangan()));
+            }
+        }
+        return hasil;
+    }
+
+    // Jumlah sisa elemen; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    // Lipat sisa elemen: lipat(0, |a, b| a + b) = jumlah.
+    pub fn lipat(&mut self, awal: T,
+            f: fn(T, T) -> T) -> T {
+        let mut ak: T = awal;
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                ak = f(ak.clone(),
+                    o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+        return ak;
+    }
+
+    // Jalankan fungsi untuk tiap sisa elemen. Nilai
+    // kembalian fungsi diabaikan (kembalikan 0).
+    pub fn untuk_setiap(&mut self, f: fn(T) -> i64) {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                f(o.unwrap_or(self.nilai_cadangan()));
+            }
+        }
+    }
+
+    // Elemen pertama yang memenuhi predikat, atau None.
+    // Berhenti di temuan pertama; iterator lanjut sesudahnya.
+    pub fn cari(&mut self,
+            f: fn(T) -> bool) -> Option<T> {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if f(nilai.clone()) {
+                    return Option::Some(nilai);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    // true bila ada elemen memenuhi predikat (berhenti
+    // di temuan pertama).
+    pub fn ada_yang(&mut self, f: fn(T) -> bool) -> bool {
+        return self.cari(f).is_some();
+    }
+
+    // true bila semua sisa elemen memenuhi predikat
+    // (kosong = true; berhenti di kegagalan pertama).
+    pub fn semua(&mut self, f: fn(T) -> bool) -> bool {
+        let mut jalan: bool = true;
+        while jalan {
+            let o: Option<T> = self.berikutnya();
+            if o.is_none() {
+                jalan = false;
+            } else {
+                let nilai: T =
+                    o.unwrap_or(self.nilai_cadangan());
+                if !f(nilai) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Sisa elemen sebagai Iter baru (mematerialkan).
+    pub fn ke_iter(&mut self) -> Iter<T> {
+        return Iter { data: self.kumpulkan(), pos: 0 };
+    }
+
+    // Adapter lanjutan; sisa dimaterialkan dulu
+    // (lihat batas di kepala berkas).
+    pub fn petakan(&mut self,
+            f: fn(T) -> T) -> Petakan<T> {
+        return self.ke_iter().petakan(f);
+    }
+
+    pub fn saring(&mut self,
+            f: fn(T) -> bool) -> Saring<T> {
+        return self.ke_iter().saring(f);
+    }
+
+    pub fn ambil_n(&mut self, n: i64) -> Ambil<T> {
+        return self.ke_iter().ambil_n(n);
+    }
+
+    pub fn lewati(&mut self, n: i64) -> Lewati<T> {
+        return self.ke_iter().lewati(n);
+    }
+
+    pub fn enumerasi(&mut self) -> Enumerasi<T> {
+        return self.ke_iter().enumerasi();
+    }
+}
+
+// Pasangan kiri+kanan dari Gabungan (zip).
+pub struct Duo<T> {
+    pub kiri: T,
+    pub kanan: T
+}
+
+// Dua daftar berjalan beriringan (zip): berhenti saat
+// salah satu habis. Buat dengan gabung(a, b) (impor
+// langsung).
+pub struct Gabungan<T> {
+    pub kiri: Iter<T>,
+    pub kanan: Iter<T>
+}
+
+impl<T> Gabungan<T> {
+    pub fn berikutnya(&mut self) -> Option<Duo<T>> {
+        let a: Option<T> = self.kiri.berikutnya();
+        if a.is_none() {
+            return Option::None;
+        }
+        let b: Option<T> = self.kanan.berikutnya();
+        if b.is_none() {
+            return Option::None;
+        }
+        return Option::Some(Duo {
+            kiri: a.unwrap_or(self.kiri.data[0].clone()),
+            kanan: b.unwrap_or(self.kanan.data[0].clone())
+        });
+    }
+
+
+    // Jumlah sisa pasangan; menghabiskan iterator.
+    pub fn hitung(&mut self) -> i64 {
+        let mut n: i64 = 0;
+        let mut jalan: bool = true;
+        while jalan {
+            if self.berikutnya().is_none() {
+                jalan = false;
+            } else {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+}
+
+// --- Konstruktor + bentuk eager (impor langsung) ------
+// use stdlib::iterator::dari_vec; dan kawan-kawannya.
+
+// Iter dari Vec (data disalin ke iterator).
+pub fn dari_vec<T>(data: Vec<T>) -> Iter<T> {
+    return Iter { data: data, pos: 0 };
+}
+
+// Nilai sama diulang kali kali.
+pub fn ulangi<T>(nilai: T, kali: i64) -> Ulangi<T> {
+    return Ulangi { nilai: nilai, sisa: kali };
+}
+
+// Dua daftar berurutan sebagai satu Iter (chain).
+pub fn rantai<T>(a: Vec<T>, b: Vec<T>) -> Iter<T> {
+    let mut data: Vec<T> = Vec::new();
+    let mut i: usize = 0;
+    while i < a.len() {
+        data.push(a[i].clone());
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < b.len() {
+        data.push(b[j].clone());
+        j = j + 1;
+    }
+    return Iter { data: data, pos: 0 };
+}
+
+// Dua daftar beriringan (zip) sebagai Gabungan.
+pub fn gabung<T>(a: Vec<T>, b: Vec<T>) -> Gabungan<T> {
+    return Gabungan {
+        kiri: Iter { data: a, pos: 0 },
+        kanan: Iter { data: b, pos: 0 }
+    };
+}
+
+// Bentuk eager: petakan seluruh daftar sekarang juga.
+pub fn petakan_daftar<T>(data: Vec<T>,
+        f: fn(T) -> T) -> Vec<T> {
+    let mut it: Iter<T> = Iter { data: data, pos: 0 };
+    return it.petakan(f).kumpulkan();
+}
+
+// Bentuk eager: saring seluruh daftar sekarang juga.
+pub fn saring_daftar<T>(data: Vec<T>,
+        f: fn(T) -> bool) -> Vec<T> {
+    let mut it: Iter<T> = Iter { data: data, pos: 0 };
+    return it.saring(f).kumpulkan();
+}
+
+// Bentuk eager: lipat seluruh daftar sekarang juga.
+pub fn lipat_daftar<T>(data: Vec<T>, awal: T,
+        f: fn(T, T) -> T) -> T {
+    let mut it: Iter<T> = Iter { data: data, pos: 0 };
+    return it.lipat(awal, f);
+}

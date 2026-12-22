@@ -1,0 +1,1638 @@
+// stdlib/postgres.dzeck — klien PostgreSQL protokol
+// frontend/backend v3 murni DZECK di atas socket libc +
+// stdlib::bytes/base64/sha256/auth (tidak ada libpq di
+// mesin ini; protokolnya ditulis sendiri, pola socket
+// stdlib::email/http).
+//
+//     use stdlib::postgres;
+//
+//     fn main() {
+//         let mut klien: postgres::Klien =
+//             postgres::sambung(postgres::konfig_dari_env());
+//         if klien.galat != "" {
+//             println("gagal sambung: " + klien.galat);
+//             return;
+//         }
+//         let mut param: Vec<String> = Vec::new();
+//         param.push("Ani");
+//         let hasil: postgres::Hasil = klien.kueri_param(
+//             "SELECT id, nama FROM pengguna WHERE nama = $1",
+//             param);
+//         if hasil.galat != "" {
+//             println("galat kueri: " + hasil.galat);
+//         } else {
+//             println(hasil.nilai(0, 1));
+//         }
+//         klien.tutup();
+//     }
+//
+// Autentikasi yang didukung: trust, kata sandi polos
+// (cleartext), MD5, dan SASL SCRAM-SHA-256 (bawaan
+// PostgreSQL modern; tanda tangan server diverifikasi).
+// Kueri sederhana kueri(sql) dan kueri berparameter
+// kueri_param(sql, nilai) lewat extended protocol
+// (Parse/Bind/Describe/Execute/Sync, parameter teks
+// $1..$n, NULL lewat kueri_param_null). Nilai hasil
+// semuanya format teks seperti psql: kolom, baris rata
+// per baris, penanda NULL terpisah, tag perintah
+// ("SELECT 3", "INSERT 0 1", ...), dan galat server
+// lengkap dengan SQLSTATE.
+//
+// Batas jujur:
+// - TCP polos tanpa TLS (sslmode=require/verify-* pada
+//   URL ditolak galat jelas; sslmode=disable/prefer
+//   diterima dan berjalan polos), IPv4 lewat
+//   gethostbyname seperti stdlib lain.
+// - SCRAM channel binding (SCRAM-SHA-256-PLUS), GSSAPI,
+//   SSPI, dan sertifikat klien tidak didukung; server
+//   yang hanya menawarkan itu ditolak galat jelas.
+// - Hasil format teks saja (tanpa format biner per
+//   tipe), satu Hasil per kueri: banyak statement dalam
+//   satu kueri() sederhana digabung barisnya dengan
+//   kolom/tag dari statement terakhir yang punya kolom.
+// - COPY, LISTEN/NOTIFY (pemberitahuan asinkron hanya
+//   disimpan terakhir), dan prepared statement bernama
+//   tidak dibungkus; kueri_param memakai statement
+//   tanpa nama yang diurai ulang tiap panggilan.
+// - Satu Klien satu koneksi, tidak aman serentak antar
+//   thread. PBKDF2 SCRAM memakai SHA-256 DZECK murni:
+//   iterasi bawaan server 4096 terasa kisaran detik.
+// - Batas tunggu per operasi socket (batas_detik,
+//   bawaan 30), pesan server dibatasi 256 MiB.
+
+use stdlib::bytes;
+use stdlib::base64;
+use stdlib::sha256;
+use stdlib::auth;
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    // send() diambil lewat dlsym: deklarasi extern
+    // send(String) menyalin argumen via strlen sehingga
+    // byte sesudah NUL pertama hilang, sedangkan
+    // send(*mut i64) bentrok tanda tangan dengan
+    // stdlib::http/email. dlopen/dlsym sama persis
+    // dengan modul-modul itu.
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn gethostbyname(nama: String) -> *mut i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+    fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
+}
+
+// Konfigurasi koneksi PostgreSQL.
+pub struct Konfig {
+    pub host: String,
+    pub port: i64,
+    pub pengguna: String,
+    pub kata_sandi: String,
+    // Kosong = sama dengan pengguna (perilaku libpq).
+    pub basis_data: String,
+    pub nama_aplikasi: String,
+    pub batas_detik: i64
+}
+
+pub fn konfig_bawaan() -> Konfig {
+    return Konfig { host: "127.0.0.1", port: 5432,
+        pengguna: "postgres", kata_sandi: "",
+        basis_data: "", nama_aplikasi: "dzeck",
+        batas_detik: 30 };
+}
+
+// Konfig dari env: DATABASE_URL (postgres://...) bila
+// ada, selain itu PGHOST/PGPORT/PGUSER/PGPASSWORD/
+// PGDATABASE baku libpq.
+pub fn konfig_dari_env() -> Konfig {
+    let url: String = env_var("DATABASE_URL").unwrap_or("");
+    if url.starts_with("postgres://")
+            || url.starts_with("postgresql://") {
+        let hasil: HasilKonfig = urai_url(url);
+        if hasil.galat.clone() == "" {
+            return hasil.konfig.clone();
+        }
+        let mut rusak: Konfig = konfig_bawaan();
+        rusak.host = "";
+        return rusak;
+    }
+    let mut konfig: Konfig = konfig_bawaan();
+    let host: String = env_var("PGHOST").unwrap_or("");
+    if host.clone() != "" { konfig.host = host; }
+    let port: String = env_var("PGPORT").unwrap_or("");
+    if port.clone() != "" {
+        konfig.port = parse_i64(port).unwrap_or(5432);
+    }
+    let pengguna: String = env_var("PGUSER").unwrap_or("");
+    if pengguna.clone() != "" { konfig.pengguna = pengguna; }
+    konfig.kata_sandi = env_var("PGPASSWORD").unwrap_or("");
+    konfig.basis_data = env_var("PGDATABASE").unwrap_or("");
+    return konfig;
+}
+
+pub struct HasilKonfig {
+    pub konfig: Konfig,
+    pub galat: String
+}
+
+// Urai postgres://[pengguna[:sandi]@]host[:port][/db]
+// [?sslmode=disable&application_name=...].
+// sslmode=require/verify-ca/verify-full ditolak karena
+// TLS belum didukung; disable/prefer/allow berjalan
+// polos.
+pub fn urai_url(url: String) -> HasilKonfig {
+    let mut sisa: String = trim(url);
+    if sisa.starts_with("postgresql://") {
+        sisa = potong_teks(&sisa, 13, jumlah_karakter(&sisa));
+    } else if sisa.starts_with("postgres://") {
+        sisa = potong_teks(&sisa, 11, jumlah_karakter(&sisa));
+    } else {
+        return HasilKonfig { konfig: konfig_bawaan(),
+            galat: "URL PostgreSQL harus diawali "
+                + "postgres:// atau postgresql://" };
+    }
+    let mut konfig: Konfig = konfig_bawaan();
+    // Query string.
+    let tanya: i64 = cari_teks(&sisa, "?", 0);
+    if tanya >= 0 {
+        let query: String = potong_teks(&sisa, tanya + 1,
+            jumlah_karakter(&sisa));
+        sisa = potong_teks(&sisa, 0, tanya);
+        let pasangan: Vec<String> = split(query, "&");
+        let mut i: usize = 0;
+        while i < pasangan.len() {
+            let sama: i64 = cari_teks(&pasangan[i], "=", 0);
+            if sama >= 0 {
+                let kunci: String = potong_teks(
+                    &pasangan[i], 0, sama);
+                let nilai: String = persen_decode(
+                    potong_teks(&pasangan[i], sama + 1,
+                        jumlah_karakter(&pasangan[i])));
+                if kunci == "sslmode" {
+                    if nilai == "require"
+                            || nilai == "verify-ca"
+                            || nilai == "verify-full" {
+                        return HasilKonfig {
+                            konfig: konfig,
+                            galat: "sslmode=" + nilai
+                                + " butuh TLS yang belum "
+                                + "didukung klien "
+                                + "PostgreSQL DZECK" };
+                    }
+                } else if kunci == "application_name" {
+                    konfig.nama_aplikasi = nilai;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    let garis: i64 = cari_teks(&sisa, "/", 0);
+    if garis >= 0 {
+        konfig.basis_data = persen_decode(potong_teks(
+            &sisa, garis + 1, jumlah_karakter(&sisa)));
+        sisa = potong_teks(&sisa, 0, garis);
+    }
+    let at: i64 = cari_teks_terakhir(&sisa, "@");
+    if at >= 0 {
+        let info: String = potong_teks(&sisa, 0, at);
+        sisa = potong_teks(&sisa, at + 1,
+            jumlah_karakter(&sisa));
+        let titik_dua: i64 = cari_teks(&info, ":", 0);
+        if titik_dua >= 0 {
+            konfig.pengguna = persen_decode(potong_teks(
+                &info, 0, titik_dua));
+            konfig.kata_sandi = persen_decode(potong_teks(
+                &info, titik_dua + 1,
+                jumlah_karakter(&info)));
+        } else if info.clone() != "" {
+            konfig.pengguna = persen_decode(info);
+        }
+    }
+    let titik_dua: i64 = cari_teks_terakhir(&sisa, ":");
+    if titik_dua >= 0 {
+        let port_teks: String = potong_teks(&sisa,
+            titik_dua + 1, jumlah_karakter(&sisa));
+        let port: i64 = parse_i64(port_teks.clone())
+            .unwrap_or(0);
+        if port < 1 || port > 65535 {
+            return HasilKonfig { konfig: konfig,
+                galat: "port PostgreSQL '" + port_teks
+                    + "' tidak sah" };
+        }
+        konfig.port = port;
+        sisa = potong_teks(&sisa, 0, titik_dua);
+    }
+    if sisa.clone() != "" {
+        konfig.host = sisa;
+    }
+    if konfig.pengguna.clone() == "" {
+        return HasilKonfig { konfig: konfig,
+            galat: "pengguna PostgreSQL kosong pada URL" };
+    }
+    return HasilKonfig { konfig: konfig, galat: "" };
+}
+
+// Hasil kueri. baris/ada disimpan rata (baris mayor):
+// sel baris i kolom j ada di indeks jumlah lebar baris
+// sebelumnya + j; pakai nilai()/ada_nilai() untuk akses.
+// ada=false berarti NULL (nilai ""). tipe_kolom adalah
+// OID tipe PostgreSQL (25 text, 23 int4, 20 int8,
+// 16 bool, ...). Bentuk rata karena Vec<Vec<String>>
+// tidak bisa diindeks+len di compiler saat ini.
+pub struct Hasil {
+    pub kolom: Vec<String>,
+    pub tipe_kolom: Vec<i64>,
+    pub baris: Vec<String>,
+    pub ada: Vec<bool>,
+    pub lebar_baris: Vec<i64>,
+    pub tag: String,
+    pub galat: String,
+    pub sqlstate: String
+}
+
+impl Hasil {
+    pub fn jumlah_baris(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.lebar_baris.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn indeks_sel(&self, baris: i64, kolom: i64) -> i64 {
+        if baris < 0 || kolom < 0 {
+            return 0 - 1;
+        }
+        let mut offset: i64 = 0;
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.lebar_baris.len() {
+            if n == baris {
+                if kolom >= self.lebar_baris[i] {
+                    return 0 - 1;
+                }
+                return offset + kolom;
+            }
+            offset = offset + self.lebar_baris[i];
+            i = i + 1;
+            n = n + 1;
+        }
+        return 0 - 1;
+    }
+
+    // Nilai baris/kolom (indeks 0); "" di luar rentang
+    // atau NULL.
+    pub fn nilai(&self, baris: i64, kolom: i64) -> String {
+        let idx: i64 = self.indeks_sel(baris, kolom);
+        if idx < 0 {
+            return "";
+        }
+        return self.baris[idx].clone();
+    }
+
+    // true bila sel ada (bukan NULL).
+    pub fn ada_nilai(&self, baris: i64, kolom: i64) -> bool {
+        let idx: i64 = self.indeks_sel(baris, kolom);
+        if idx < 0 {
+            return false;
+        }
+        return self.ada[idx];
+    }
+}
+
+// Koneksi PostgreSQL. galat terisi bila sambung gagal.
+pub struct Klien {
+    pub fd: i32,
+    pub konfig: Konfig,
+    pub sisa: bytes::Bytes,
+    pub pos: i64,
+    pub galat: String,
+    pub param_nama: Vec<String>,
+    pub param_nilai: Vec<String>,
+    pub pid_backend: i64,
+    pub kunci_backend: i64,
+    pub pemberitahuan_terakhir: String
+}
+
+impl Klien {
+    // Parameter server dari ParameterStatus (server_version,
+    // client_encoding, ...); "" bila tidak ada.
+    pub fn parameter(&self, nama: String) -> String {
+        let mut i: usize = 0;
+        while i < self.param_nama.len() {
+            if self.param_nama[i] == nama.clone() {
+                return self.param_nilai[i].clone();
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+}
+
+// Kutip literal teks SQL PostgreSQL ('' untuk kutip,
+// E'' bila ada backslash). Untuk kueri() sederhana;
+// utamakan kueri_param().
+pub fn kutip(teks: String) -> String {
+    let cs: Vec<char> = chars(teks.clone());
+    let mut ada_backslash: bool = false;
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\\' {
+            ada_backslash = true;
+            hasil.push_str("\\\\");
+        } else if cs[i] == '\'' {
+            hasil.push_str("''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    if ada_backslash {
+        return "E'" + hasil + "'";
+    }
+    return "'" + hasil + "'";
+}
+
+// Kutip identifier (nama tabel/kolom) dengan kutip ganda.
+pub fn kutip_ident(nama: String) -> String {
+    let cs: Vec<char> = chars(nama.clone());
+    let mut hasil: String = "\"";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '"' {
+            hasil.push_str("\"\"");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("\"");
+    return hasil;
+}
+
+// --- Util teks/byte ---------------------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong_teks(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari_teks(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn cari_teks_terakhir(s: &String, pola: String) -> i64 {
+    let mut hasil: i64 = 0 - 1;
+    let mut dari: i64 = 0;
+    loop {
+        let ketemu: i64 = cari_teks(s, pola.clone(), dari);
+        if ketemu < 0 {
+            break;
+        }
+        hasil = ketemu;
+        dari = ketemu + 1;
+    }
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn persen_decode(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '%' && i + 2 < cs.len()
+                && nilai_hex(cs[i + 1]) >= 0
+                && nilai_hex(cs[i + 2]) >= 0 {
+            let kode: i64 = nilai_hex(cs[i + 1]) * 16
+                + nilai_hex(cs[i + 2]);
+            let mut buf: Vec<i64> = [kode];
+            hasil.push_str(strndup(&mut buf[0], 1));
+            i = i + 3;
+        } else {
+            hasil.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+fn jumlah_bool(v: &Vec<bool>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn jumlah_teks(v: &Vec<String>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn jumlah_vec(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn byte_dari_teks(s: String) -> Vec<i64> {
+    let b: bytes::Bytes = bytes::dari_string(&s);
+    return b.ke_daftar();
+}
+
+fn byte_dari_hex(hex: String) -> Vec<i64> {
+    let hasil: bytes::Hasil = bytes::dari_hex(&hex);
+    return hasil.data.ke_daftar();
+}
+
+fn hex_dari_byte(daftar: &Vec<i64>) -> String {
+    let b: bytes::Bytes = bytes::dari_daftar_longgar(daftar);
+    return b.hex();
+}
+
+fn tambah_i32be(data: &mut bytes::Bytes, nilai: i64) {
+    let mut v: i64 = nilai % 4294967296;
+    if v < 0 {
+        v = v + 4294967296;
+    }
+    data.push(v / 16777216 % 256);
+    data.push(v / 65536 % 256);
+    data.push(v / 256 % 256);
+    data.push(v % 256);
+}
+
+fn tambah_i16be(data: &mut bytes::Bytes, nilai: i64) {
+    let mut v: i64 = nilai % 65536;
+    if v < 0 {
+        v = v + 65536;
+    }
+    data.push(v / 256 % 256);
+    data.push(v % 256);
+}
+
+fn tambah_cstring(data: &mut bytes::Bytes, teks: String) {
+    data.push_string(&teks);
+    data.push(0);
+}
+
+fn baca_i32be(data: &bytes::Bytes, pos: i64) -> i64 {
+    if pos < 0 || pos + 4 > data.panjang() {
+        return 0;
+    }
+    let mut v: i64 = data.ambil(pos) * 16777216
+        + data.ambil(pos + 1) * 65536
+        + data.ambil(pos + 2) * 256
+        + data.ambil(pos + 3);
+    if v >= 2147483648 {
+        v = v - 4294967296;
+    }
+    return v;
+}
+
+fn baca_i16be(data: &bytes::Bytes, pos: i64) -> i64 {
+    if pos < 0 || pos + 2 > data.panjang() {
+        return 0;
+    }
+    let mut v: i64 = data.ambil(pos) * 256
+        + data.ambil(pos + 1);
+    if v >= 32768 {
+        v = v - 65536;
+    }
+    return v;
+}
+
+// Baca string ber-NUL mulai pos; hasil teks + posisi
+// sesudah NUL (atau akhir data).
+struct Cstring {
+    teks: String,
+    berikut: i64
+}
+
+fn baca_cstring(data: &bytes::Bytes, pos: i64) -> Cstring {
+    let mut i: i64 = pos;
+    while i < data.panjang() && data.ambil(i) != 0 {
+        i = i + 1;
+    }
+    let potongan: bytes::Bytes = data.potong(pos, i);
+    let mut berikut: i64 = i + 1;
+    if berikut > data.panjang() {
+        berikut = data.panjang();
+    }
+    return Cstring { teks: potongan.ke_string(),
+        berikut: berikut };
+}
+
+// --- Socket + bingkai pesan ---------------------------------------------------------
+
+fn sambung_tcp(host: String, port: i64,
+        batas_detik: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memmove(&mut daftar[0], ent[3], 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memmove(&mut alamat_ip[0], daftar[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0
+    ];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    let mut batas: i64 = batas_detik;
+    if batas <= 0 {
+        batas = 30;
+    }
+    let mut tv: Vec<i64> = [batas, 0];
+    setsockopt(fd, 1, 20, &mut tv[0], 16);
+    setsockopt(fd, 1, 21, &mut tv[0], 16);
+    return fd;
+}
+
+fn kirim_bytes(fd: i32, data: &bytes::Bytes) -> bool {
+    // send libc lewat dlsym dengan alamat buffer sebagai
+    // i64, supaya byte 0x00 di tengah terkirim utuh
+    // (lihat catatan extern di kepala berkas).
+    let mut env_send: Vec<i64> = [dlsym(null, "send"), 0];
+    if env_send[0] == 0 {
+        return false;
+    }
+    let send_fn: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_send[0], null, 0);
+    let total: i64 = data.panjang();
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let sisa: i64 = total - terkirim;
+        let n: i64 = send_fn(fd, labs(data.data) + terkirim,
+            sisa, 0);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn terima_lagi(klien: &mut Klien) -> bool {
+    if !klien.sisa.cadangkan(klien.sisa.len + 65536) {
+        return false;
+    }
+    let n: i64 = recv(klien.fd,
+        llabs(labs(klien.sisa.data) + klien.sisa.len),
+        65536, 0);
+    if n <= 0 {
+        return false;
+    }
+    klien.sisa.len = klien.sisa.len + n;
+    return true;
+}
+
+// Pastikan sekurang-kurangnya n byte tersedia mulai pos.
+fn pastikan(klien: &mut Klien, n: i64) -> bool {
+    while klien.sisa.panjang() - klien.pos < n {
+        if !terima_lagi(klien) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Pesan {
+    jenis: i64,
+    isi: bytes::Bytes,
+    galat: String
+}
+
+fn pesan_galat(galat: String) -> Pesan {
+    return Pesan { jenis: 0, isi: bytes::baru(),
+        galat: galat };
+}
+
+// Baca satu pesan backend: byte jenis + panjang i32be
+// (termasuk 4 byte panjangnya) + isi.
+fn baca_pesan(klien: &mut Klien) -> Pesan {
+    if !pastikan(klien, 5) {
+        return pesan_galat("koneksi PostgreSQL terputus "
+            + "atau timeout saat menunggu pesan dari "
+            + klien.konfig.host.clone() + ":"
+            + to_string(klien.konfig.port));
+    }
+    let jenis: i64 = klien.sisa.ambil(klien.pos);
+    let panjang: i64 = baca_i32be(&klien.sisa,
+        klien.pos + 1);
+    if panjang < 4 || panjang > 268435456 {
+        return pesan_galat("panjang pesan PostgreSQL "
+            + to_string(panjang) + " tidak sah");
+    }
+    if !pastikan(klien, 1 + panjang) {
+        return pesan_galat("koneksi PostgreSQL terputus "
+            + "di tengah pesan dari "
+            + klien.konfig.host.clone() + ":"
+            + to_string(klien.konfig.port));
+    }
+    let isi: bytes::Bytes = klien.sisa.potong(
+        klien.pos + 5, klien.pos + 1 + panjang);
+    klien.pos = klien.pos + 1 + panjang;
+    if klien.pos >= klien.sisa.panjang() {
+        klien.sisa.len = 0;
+        klien.pos = 0;
+    } else if klien.pos > 1048576 {
+        let sisa: bytes::Bytes = klien.sisa.potong(
+            klien.pos, klien.sisa.panjang());
+        klien.sisa = sisa;
+        klien.pos = 0;
+    }
+    return Pesan { jenis: jenis, isi: isi, galat: "" };
+}
+
+// Kirim pesan frontend berjenis satu byte.
+fn kirim_pesan(klien: &mut Klien, jenis: i64,
+        isi: &bytes::Bytes) -> bool {
+    let mut data: bytes::Bytes = bytes::baru();
+    data.push(jenis);
+    tambah_i32be(&mut data, isi.panjang() + 4);
+    data.push_bytes(isi);
+    return kirim_bytes(klien.fd, &data);
+}
+
+// --- MD5 (untuk autentikasi MD5 PostgreSQL) -------------------------------------------
+// Tanpa operator bitwise: XOR lewat tabel nibble, AND
+// dari identitas aritmetika, OR = XOR + AND, rotasi dari
+// pembagian/perkalian pangkat dua (pola stdlib::sha256).
+
+fn tabel_xor_nibble() -> Vec<i64> {
+    return [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+        4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+        5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10,
+        6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+        9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6,
+        10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5,
+        11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
+        12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0
+    ];
+}
+
+fn xor32(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 8 {
+        hasil = hasil + tabel[(x % 16) * 16 + y % 16]
+            * pangkat;
+        x = x / 16;
+        y = y / 16;
+        pangkat = pangkat * 16;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn dan32(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
+    return (a + b - xor32(a, b, tabel)) / 2;
+}
+
+fn atau32(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
+    return xor32(a, b, tabel) + dan32(a, b, tabel);
+}
+
+fn pangkat_dua(n: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        hasil = hasil * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn rotl32(a: i64, n: i64) -> i64 {
+    let p: i64 = pangkat_dua(n);
+    return (a * p) % 4294967296 + a / pangkat_dua(32 - n);
+}
+
+fn tambah32(a: i64, b: i64) -> i64 {
+    return (a + b) % 4294967296;
+}
+
+fn md5_byte(pesan_awal: Vec<i64>) -> Vec<i64> {
+    let tabel: Vec<i64> = tabel_xor_nibble();
+    let konstanta: Vec<i64> = [
+        3614090360, 3905402710, 606105819, 3250441966,
+        4118548399, 1200080426, 2821735955, 4249261313,
+        1770035416, 2336552879, 4294925233, 2304563134,
+        1804603682, 4254626195, 2792965006, 1236535329,
+        4129170786, 3225465664, 643717713, 3921069994,
+        3593408605, 38016083, 3634488961, 3889429448,
+        568446438, 3275163606, 4107603335, 1163531501,
+        2850285829, 4243563512, 1735328473, 2368359562,
+        4294588738, 2272392833, 1839030562, 4259657740,
+        2763975236, 1272893353, 4139469664, 3200236656,
+        681279174, 3936430074, 3572445317, 76029189,
+        3654602809, 3873151461, 530742520, 3299628645,
+        4096336452, 1126891415, 2878612391, 4237533241,
+        1700485571, 2399980690, 4293915773, 2240044497,
+        1873313359, 4264355552, 2734768916, 1309151649,
+        4149444226, 3174756917, 718787259, 3951481745
+    ];
+    let geser: Vec<i64> = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        6, 10, 15, 21
+    ];
+    let mut pesan: Vec<i64> = pesan_awal.clone();
+    let panjang_bit: i64 = jumlah_vec(&pesan) * 8;
+    pesan.push(128);
+    while jumlah_vec(&pesan) % 64 != 56 {
+        pesan.push(0);
+    }
+    let mut i: i64 = 0;
+    while i < 8 {
+        pesan.push(panjang_bit / pangkat_dua(i * 8) % 256);
+        i = i + 1;
+    }
+    let mut a0: i64 = 1732584193;
+    let mut b0: i64 = 4023233417;
+    let mut c0: i64 = 2562383102;
+    let mut d0: i64 = 271733878;
+    let mut blok: i64 = 0;
+    while blok < jumlah_vec(&pesan) {
+        let mut m: Vec<i64> = Vec::new();
+        let mut j: i64 = 0;
+        while j < 16 {
+            let dasar: i64 = blok + j * 4;
+            m.push(pesan[dasar] + pesan[dasar + 1] * 256
+                + pesan[dasar + 2] * 65536
+                + pesan[dasar + 3] * 16777216);
+            j = j + 1;
+        }
+        let mut a: i64 = a0;
+        let mut b: i64 = b0;
+        let mut c: i64 = c0;
+        let mut d: i64 = d0;
+        let mut k: i64 = 0;
+        while k < 64 {
+            let mut f: i64 = 0;
+            let mut g: i64 = 0;
+            if k < 16 {
+                f = atau32(dan32(b, c, &tabel),
+                    dan32(4294967295 - b, d, &tabel),
+                    &tabel);
+                g = k;
+            } else if k < 32 {
+                f = atau32(dan32(d, b, &tabel),
+                    dan32(4294967295 - d, c, &tabel),
+                    &tabel);
+                g = (5 * k + 1) % 16;
+            } else if k < 48 {
+                f = xor32(xor32(b, c, &tabel), d, &tabel);
+                g = (3 * k + 5) % 16;
+            } else {
+                f = xor32(c, atau32(b, 4294967295 - d,
+                    &tabel), &tabel);
+                g = (7 * k) % 16;
+            }
+            let jumlah: i64 = tambah32(tambah32(
+                tambah32(f, a), konstanta[k]), m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = tambah32(b, rotl32(jumlah, geser[k]));
+            k = k + 1;
+        }
+        a0 = tambah32(a0, a);
+        b0 = tambah32(b0, b);
+        c0 = tambah32(c0, c);
+        d0 = tambah32(d0, d);
+        blok = blok + 64;
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    let kata: Vec<i64> = [a0, b0, c0, d0];
+    let mut w: usize = 0;
+    while w < kata.len() {
+        let mut q: i64 = 0;
+        while q < 4 {
+            hasil.push(kata[w] / pangkat_dua(q * 8) % 256);
+            q = q + 1;
+        }
+        w = w + 1;
+    }
+    return hasil;
+}
+
+// MD5 teks sebagai 32 digit hex huruf kecil. Hanya untuk
+// autentikasi MD5 PostgreSQL warisan; jangan pakai MD5
+// untuk menyimpan kata sandi (pakai stdlib::auth).
+pub fn md5_hex(teks: String) -> String {
+    let daftar: Vec<i64> = md5_byte(byte_dari_teks(teks));
+    return hex_dari_byte(&daftar);
+}
+
+// --- HMAC-SHA256 byte (untuk SCRAM) ---------------------------------------------
+
+fn xor8(a: i64, b: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 8 {
+        if x % 2 != y % 2 {
+            hasil = hasil + pangkat;
+        }
+        x = x / 2;
+        y = y / 2;
+        pangkat = pangkat * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn hmac_sha256_byte(kunci: Vec<i64>, pesan: Vec<i64>)
+        -> Vec<i64> {
+    let mut k: Vec<i64> = kunci.clone();
+    if jumlah_vec(&k) > 64 {
+        k = byte_dari_hex(sha256::hex_byte(k));
+    }
+    let mut dalam: Vec<i64> = Vec::new();
+    let mut luar: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 64 {
+        let mut kb: i64 = 0;
+        if i < jumlah_vec(&k) {
+            kb = k[i];
+        }
+        dalam.push(xor8(kb, 54));
+        luar.push(xor8(kb, 92));
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < pesan.len() {
+        dalam.push(pesan[j]);
+        j = j + 1;
+    }
+    let hash_dalam: Vec<i64> =
+        byte_dari_hex(sha256::hex_byte(dalam));
+    let mut m: usize = 0;
+    while m < hash_dalam.len() {
+        luar.push(hash_dalam[m]);
+        m = m + 1;
+    }
+    return byte_dari_hex(sha256::hex_byte(luar));
+}
+
+fn byte_acak(jumlah: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut buf: bytes::Bytes = bytes::dengan_kapasitas(
+        jumlah);
+    buf.cadangkan(jumlah);
+    if getrandom(buf.data, jumlah, 0) != jumlah {
+        return hasil;
+    }
+    buf.len = jumlah;
+    return buf.ke_daftar();
+}
+
+fn base64_dari_byte(daftar: &Vec<i64>) -> String {
+    let b: bytes::Bytes = bytes::dari_daftar_longgar(daftar);
+    return base64::encode(&b);
+}
+
+// Ambil nilai kunci=... dari pesan SCRAM berkoma
+// (nilai base64 boleh mengandung '=' tetapi bukan ',').
+fn scram_nilai(pesan: String, kunci: String) -> String {
+    let bagian: Vec<String> = split(pesan, ",");
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        if bagian[i].starts_with(kunci.clone() + "=") {
+            return potong_teks(&bagian[i],
+                jumlah_karakter(&kunci) + 1,
+                jumlah_karakter(&bagian[i]));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// --- Sambung + autentikasi ---------------------------------------------------------------
+
+fn hasil_kosong() -> Hasil {
+    return Hasil { kolom: Vec::new(), tipe_kolom: Vec::new(),
+        baris: Vec::new(), ada: Vec::new(),
+        lebar_baris: Vec::new(), tag: "", galat: "",
+        sqlstate: "" };
+}
+
+// Urai ErrorResponse/NoticeResponse: field berkode satu
+// byte + cstring, diakhiri byte 0.
+struct GalatServer {
+    pesan: String,
+    sqlstate: String,
+    detail: String
+}
+
+fn urai_galat_server(isi: &bytes::Bytes) -> GalatServer {
+    let mut hasil: GalatServer = GalatServer { pesan: "",
+        sqlstate: "", detail: "" };
+    let mut pos: i64 = 0;
+    while pos < isi.panjang() {
+        let kode: i64 = isi.ambil(pos);
+        pos = pos + 1;
+        if kode == 0 {
+            break;
+        }
+        let nilai: Cstring = baca_cstring(isi, pos);
+        pos = nilai.berikut;
+        if kode == 77 {
+            hasil.pesan = nilai.teks.clone();
+        } else if kode == 67 {
+            hasil.sqlstate = nilai.teks.clone();
+        } else if kode == 68 {
+            hasil.detail = nilai.teks.clone();
+        }
+    }
+    return hasil;
+}
+
+fn teks_galat_server(g: &GalatServer) -> String {
+    let mut teks: String = g.pesan.clone();
+    if g.detail.clone() != "" {
+        teks.push_str(" (" + g.detail.clone() + ")");
+    }
+    if g.sqlstate.clone() != "" {
+        teks.push_str(" [SQLSTATE " + g.sqlstate.clone()
+            + "]");
+    }
+    return teks;
+}
+
+// Catat ParameterStatus / BackendKeyData / Notice.
+fn catat_pesan_samping(klien: &mut Klien, pesan: &Pesan) {
+    if pesan.jenis == 83 {
+        // 'S' ParameterStatus
+        let nama: Cstring = baca_cstring(&pesan.isi, 0);
+        let nilai: Cstring = baca_cstring(&pesan.isi,
+            nama.berikut);
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        let mut ketemu: bool = false;
+        while i < klien.param_nama.len() {
+            if klien.param_nama[i] == nama.teks.clone() {
+                klien.param_nilai.set(n, nilai.teks.clone());
+                ketemu = true;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        if !ketemu {
+            klien.param_nama.push(nama.teks.clone());
+            klien.param_nilai.push(nilai.teks.clone());
+        }
+    } else if pesan.jenis == 75 {
+        // 'K' BackendKeyData
+        klien.pid_backend = baca_i32be(&pesan.isi, 0);
+        klien.kunci_backend = baca_i32be(&pesan.isi, 4);
+    } else if pesan.jenis == 78 {
+        // 'N' NoticeResponse
+        let g: GalatServer = urai_galat_server(&pesan.isi);
+        klien.pemberitahuan_terakhir = g.pesan.clone();
+    }
+}
+
+struct KeadaanScram {
+    nonce_klien: String,
+    pesan_pertama_telanjang: String,
+    kata_sandi_terasinkan: Vec<i64>,
+    pesan_auth: String,
+    aktif: bool
+}
+
+// Tangani satu pesan Authentication ('R'); mengembalikan
+// galat "" bila lanjut. scram menyimpan keadaan antar
+// pesan SASL.
+fn tangani_auth(klien: &mut Klien, pesan: &Pesan,
+        scram: &mut KeadaanScram) -> String {
+    let jenis_auth: i64 = baca_i32be(&pesan.isi, 0);
+    if jenis_auth == 0 {
+        return "";
+    }
+    if jenis_auth == 3 {
+        // CleartextPassword
+        let mut isi: bytes::Bytes = bytes::baru();
+        tambah_cstring(&mut isi,
+            klien.konfig.kata_sandi.clone());
+        if !kirim_pesan(klien, 112, &isi) {
+            return "gagal mengirim kata sandi ke PostgreSQL";
+        }
+        return "";
+    }
+    if jenis_auth == 5 {
+        // MD5Password: md5(md5(sandi+pengguna)+salt)
+        let salt: bytes::Bytes = pesan.isi.potong(4, 8);
+        let dalam: String = md5_hex(
+            klien.konfig.kata_sandi.clone()
+            + klien.konfig.pengguna.clone());
+        let mut bahan: Vec<i64> = byte_dari_teks(dalam);
+        let salt_daftar: Vec<i64> = salt.ke_daftar();
+        let mut i: usize = 0;
+        while i < salt_daftar.len() {
+            bahan.push(salt_daftar[i]);
+            i = i + 1;
+        }
+        let luar: Vec<i64> = md5_byte(bahan);
+        let mut isi: bytes::Bytes = bytes::baru();
+        tambah_cstring(&mut isi,
+            "md5" + hex_dari_byte(&luar));
+        if !kirim_pesan(klien, 112, &isi) {
+            return "gagal mengirim kata sandi MD5 ke "
+                + "PostgreSQL";
+        }
+        return "";
+    }
+    if jenis_auth == 10 {
+        // SASL: daftar mekanisme cstring berakhir kosong.
+        let mut pos: i64 = 4;
+        let mut ada_scram: bool = false;
+        let mut daftar: Vec<String> = Vec::new();
+        while pos < pesan.isi.panjang() {
+            let mekanisme: Cstring =
+                baca_cstring(&pesan.isi, pos);
+            pos = mekanisme.berikut;
+            if mekanisme.teks.clone() == "" {
+                break;
+            }
+            daftar.push(mekanisme.teks.clone());
+            if mekanisme.teks == "SCRAM-SHA-256" {
+                ada_scram = true;
+            }
+        }
+        if !ada_scram {
+            return "server PostgreSQL hanya menawarkan "
+                + "SASL " + join(daftar, ", ")
+                + "; klien ini mendukung SCRAM-SHA-256 "
+                + "tanpa channel binding";
+        }
+        let nonce_byte: Vec<i64> = byte_acak(18);
+        if jumlah_vec(&nonce_byte) != 18 {
+            return "gagal membuat nonce acak SCRAM "
+                + "(getrandom)";
+        }
+        scram.nonce_klien = base64_dari_byte(&nonce_byte);
+        scram.pesan_pertama_telanjang = "n=,r="
+            + scram.nonce_klien.clone();
+        scram.aktif = true;
+        let pertama: String = "n,,"
+            + scram.pesan_pertama_telanjang.clone();
+        let mut isi: bytes::Bytes = bytes::baru();
+        tambah_cstring(&mut isi, "SCRAM-SHA-256");
+        tambah_i32be(&mut isi, strlen(pertama.clone()));
+        isi.push_string(&pertama);
+        if !kirim_pesan(klien, 112, &isi) {
+            return "gagal mengirim pesan pertama SCRAM";
+        }
+        return "";
+    }
+    if jenis_auth == 11 {
+        // SASLContinue: server-first r=,s=,i=
+        if !scram.aktif {
+            return "server mengirim SASLContinue tanpa "
+                + "SASL awal";
+        }
+        let server_pertama: String =
+            pesan.isi.potong(4, pesan.isi.panjang())
+                .ke_string();
+        let nonce_server: String =
+            scram_nilai(server_pertama.clone(), "r");
+        let salt_b64: String =
+            scram_nilai(server_pertama.clone(), "s");
+        let iterasi: i64 = parse_i64(
+            scram_nilai(server_pertama.clone(), "i"))
+            .unwrap_or(0);
+        if !nonce_server.starts_with(
+                scram.nonce_klien.clone()) {
+            return "nonce server SCRAM tidak diawali "
+                + "nonce klien";
+        }
+        if iterasi < 1 || iterasi > 1000000 {
+            return "iterasi SCRAM server "
+                + to_string(iterasi) + " tidak sah";
+        }
+        let salt: bytes::Hasil = base64::decode(&salt_b64);
+        if salt.galat.clone() != "" {
+            return "salt SCRAM server bukan base64 sah: "
+                + salt.galat.clone();
+        }
+        let terasinkan_hex: String = auth::pbkdf2_hex(
+            klien.konfig.kata_sandi.clone(),
+            salt.data.hex(), iterasi, 32);
+        if terasinkan_hex.clone() == "" {
+            return "gagal menghitung PBKDF2 SCRAM";
+        }
+        scram.kata_sandi_terasinkan =
+            byte_dari_hex(terasinkan_hex);
+        let akhir_tanpa_bukti: String = "c=biws,r="
+            + nonce_server.clone();
+        scram.pesan_auth =
+            scram.pesan_pertama_telanjang.clone() + ","
+            + server_pertama.clone() + ","
+            + akhir_tanpa_bukti.clone();
+        let kunci_klien: Vec<i64> = hmac_sha256_byte(
+            scram.kata_sandi_terasinkan.clone(),
+            byte_dari_teks("Client Key"));
+        let kunci_tersimpan: Vec<i64> = byte_dari_hex(
+            sha256::hex_byte(kunci_klien.clone()));
+        let tanda_klien: Vec<i64> = hmac_sha256_byte(
+            kunci_tersimpan,
+            byte_dari_teks(scram.pesan_auth.clone()));
+        let mut bukti: Vec<i64> = Vec::new();
+        let mut i: usize = 0;
+        while i < kunci_klien.len() {
+            bukti.push(xor8(kunci_klien[i],
+                tanda_klien[i]));
+            i = i + 1;
+        }
+        let akhir: String = akhir_tanpa_bukti + ",p="
+            + base64_dari_byte(&bukti);
+        let mut isi: bytes::Bytes = bytes::baru();
+        isi.push_string(&akhir);
+        if !kirim_pesan(klien, 112, &isi) {
+            return "gagal mengirim bukti SCRAM";
+        }
+        return "";
+    }
+    if jenis_auth == 12 {
+        // SASLFinal: v=tanda tangan server / e=galat
+        let server_akhir: String =
+            pesan.isi.potong(4, pesan.isi.panjang())
+                .ke_string();
+        let galat_scram: String =
+            scram_nilai(server_akhir.clone(), "e");
+        if galat_scram.clone() != "" {
+            return "autentikasi SCRAM ditolak server: "
+                + galat_scram;
+        }
+        let verifikator: String =
+            scram_nilai(server_akhir.clone(), "v");
+        let kunci_server: Vec<i64> = hmac_sha256_byte(
+            scram.kata_sandi_terasinkan.clone(),
+            byte_dari_teks("Server Key"));
+        let tanda_server: Vec<i64> = hmac_sha256_byte(
+            kunci_server,
+            byte_dari_teks(scram.pesan_auth.clone()));
+        if verifikator.clone()
+                != base64_dari_byte(&tanda_server) {
+            return "tanda tangan server SCRAM tidak cocok "
+                + "(server mungkin bukan yang asli)";
+        }
+        scram.aktif = false;
+        return "";
+    }
+    return "metode autentikasi PostgreSQL "
+        + to_string(jenis_auth)
+        + " tidak didukung klien ini (didukung: trust, "
+        + "cleartext, MD5, SCRAM-SHA-256)";
+}
+
+// Sambung + startup + autentikasi sampai ReadyForQuery.
+pub fn sambung(konfig: Konfig) -> Klien {
+    let mut klien: Klien = Klien { fd: 0 - 1,
+        konfig: konfig.clone(), sisa: bytes::baru(), pos: 0,
+        galat: "", param_nama: Vec::new(),
+        param_nilai: Vec::new(), pid_backend: 0,
+        kunci_backend: 0, pemberitahuan_terakhir: "" };
+    if trim(konfig.host.clone()) == "" {
+        klien.galat = "host PostgreSQL kosong";
+        return klien;
+    }
+    if konfig.port < 1 || konfig.port > 65535 {
+        klien.galat = "port PostgreSQL "
+            + to_string(konfig.port) + " tidak sah";
+        return klien;
+    }
+    if trim(konfig.pengguna.clone()) == "" {
+        klien.galat = "pengguna PostgreSQL kosong";
+        return klien;
+    }
+    let fd: i32 = sambung_tcp(konfig.host.clone(),
+        konfig.port, konfig.batas_detik);
+    if fd < 0 {
+        klien.galat = "tidak bisa menyambung ke "
+            + "PostgreSQL di " + konfig.host.clone() + ":"
+            + to_string(konfig.port)
+            + " (host tidak dikenal, koneksi ditolak, "
+            + "atau timeout)";
+        return klien;
+    }
+    klien.fd = fd;
+    let mut basis_data: String = konfig.basis_data.clone();
+    if basis_data.clone() == "" {
+        basis_data = konfig.pengguna.clone();
+    }
+    let mut isi: bytes::Bytes = bytes::baru();
+    tambah_i32be(&mut isi, 196608);
+    tambah_cstring(&mut isi, "user");
+    tambah_cstring(&mut isi, konfig.pengguna.clone());
+    tambah_cstring(&mut isi, "database");
+    tambah_cstring(&mut isi, basis_data);
+    if konfig.nama_aplikasi.clone() != "" {
+        tambah_cstring(&mut isi, "application_name");
+        tambah_cstring(&mut isi,
+            konfig.nama_aplikasi.clone());
+    }
+    tambah_cstring(&mut isi, "client_encoding");
+    tambah_cstring(&mut isi, "UTF8");
+    isi.push(0);
+    let mut startup: bytes::Bytes = bytes::baru();
+    tambah_i32be(&mut startup, isi.panjang() + 4);
+    startup.push_bytes(&isi);
+    if !kirim_bytes(klien.fd, &startup) {
+        klien.galat = "gagal mengirim pesan startup "
+            + "PostgreSQL";
+        tutup_paksa(&mut klien);
+        return klien;
+    }
+    let mut scram: KeadaanScram = KeadaanScram {
+        nonce_klien: "", pesan_pertama_telanjang: "",
+        kata_sandi_terasinkan: Vec::new(), pesan_auth: "",
+        aktif: false };
+    loop {
+        let pesan: Pesan = baca_pesan(&mut klien);
+        if pesan.galat.clone() != "" {
+            klien.galat = pesan.galat.clone();
+            tutup_paksa(&mut klien);
+            return klien;
+        }
+        if pesan.jenis == 82 {
+            // 'R' Authentication
+            let galat: String = tangani_auth(&mut klien,
+                &pesan, &mut scram);
+            if galat.clone() != "" {
+                klien.galat = galat;
+                tutup_paksa(&mut klien);
+                return klien;
+            }
+        } else if pesan.jenis == 69 {
+            // 'E' ErrorResponse
+            let g: GalatServer =
+                urai_galat_server(&pesan.isi);
+            klien.galat = "PostgreSQL menolak koneksi: "
+                + teks_galat_server(&g);
+            tutup_paksa(&mut klien);
+            return klien;
+        } else if pesan.jenis == 90 {
+            // 'Z' ReadyForQuery
+            return klien;
+        } else {
+            catat_pesan_samping(&mut klien, &pesan);
+        }
+    }
+    return klien;
+}
+
+fn tutup_paksa(klien: &mut Klien) {
+    if klien.fd >= 0 {
+        close(klien.fd);
+        klien.fd = 0 - 1;
+    }
+}
+
+// Minta server membatalkan kueri yang sedang jalan pada
+// koneksi lain (CancelRequest). "" bila terkirim.
+pub fn batalkan(konfig: Konfig, pid_backend: i64,
+        kunci_backend: i64) -> String {
+    let fd: i32 = sambung_tcp(konfig.host.clone(),
+        konfig.port, konfig.batas_detik);
+    if fd < 0 {
+        return "tidak bisa menyambung untuk membatalkan "
+            + "kueri PostgreSQL";
+    }
+    let mut isi: bytes::Bytes = bytes::baru();
+    tambah_i32be(&mut isi, 16);
+    tambah_i32be(&mut isi, 80877102);
+    tambah_i32be(&mut isi, pid_backend);
+    tambah_i32be(&mut isi, kunci_backend);
+    let terkirim: bool = kirim_bytes(fd, &isi);
+    close(fd);
+    if !terkirim {
+        return "gagal mengirim CancelRequest PostgreSQL";
+    }
+    return "";
+}
+
+// --- Kueri ---------------------------------------------------------------------------------
+
+// Baca balasan kueri sampai ReadyForQuery ke dalam Hasil.
+fn baca_hasil_kueri(klien: &mut Klien) -> Hasil {
+    let mut hasil: Hasil = hasil_kosong();
+    loop {
+        let pesan: Pesan = baca_pesan(klien);
+        if pesan.galat.clone() != "" {
+            hasil.galat = pesan.galat.clone();
+            klien.galat = pesan.galat.clone();
+            tutup_paksa(klien);
+            return hasil;
+        }
+        if pesan.jenis == 84 {
+            // 'T' RowDescription
+            let jumlah: i64 = baca_i16be(&pesan.isi, 0);
+            let mut pos: i64 = 2;
+            let mut kolom: Vec<String> = Vec::new();
+            let mut tipe: Vec<i64> = Vec::new();
+            let mut i: i64 = 0;
+            while i < jumlah {
+                let nama: Cstring =
+                    baca_cstring(&pesan.isi, pos);
+                pos = nama.berikut;
+                kolom.push(nama.teks.clone());
+                // tableOID(4) attr(2) typeOID(4) len(2)
+                // typmod(4) format(2) = 18 byte
+                tipe.push(baca_i32be(&pesan.isi, pos + 6));
+                pos = pos + 18;
+                i = i + 1;
+            }
+            hasil.kolom = kolom;
+            hasil.tipe_kolom = tipe;
+        } else if pesan.jenis == 68 {
+            // 'D' DataRow
+            let jumlah: i64 = baca_i16be(&pesan.isi, 0);
+            let mut pos: i64 = 2;
+            let mut lebar: i64 = 0;
+            let mut i: i64 = 0;
+            while i < jumlah {
+                let panjang: i64 =
+                    baca_i32be(&pesan.isi, pos);
+                pos = pos + 4;
+                if panjang < 0 {
+                    hasil.baris.push("");
+                    hasil.ada.push(false);
+                } else {
+                    let nilai: bytes::Bytes =
+                        pesan.isi.potong(pos, pos + panjang);
+                    hasil.baris.push(nilai.ke_string());
+                    hasil.ada.push(true);
+                    pos = pos + panjang;
+                }
+                lebar = lebar + 1;
+                i = i + 1;
+            }
+            hasil.lebar_baris.push(lebar);
+        } else if pesan.jenis == 67 {
+            // 'C' CommandComplete
+            let tag: Cstring = baca_cstring(&pesan.isi, 0);
+            hasil.tag = tag.teks.clone();
+        } else if pesan.jenis == 69 {
+            // 'E' ErrorResponse: catat, tetap baca sampai Z
+            // supaya koneksi bisa dipakai lagi.
+            let g: GalatServer =
+                urai_galat_server(&pesan.isi);
+            hasil.galat = "PostgreSQL menolak kueri: "
+                + teks_galat_server(&g);
+            hasil.sqlstate = g.sqlstate.clone();
+        } else if pesan.jenis == 90 {
+            // 'Z' ReadyForQuery
+            return hasil;
+        } else if pesan.jenis == 71 || pesan.jenis == 72
+                || pesan.jenis == 87 {
+            // CopyIn/CopyOut/CopyBoth
+            hasil.galat = "COPY tidak didukung klien "
+                + "PostgreSQL DZECK";
+        } else {
+            // '1'/'2'/'t'/'n'/'s'/'I' dan pesan samping.
+            catat_pesan_samping(klien, &pesan);
+        }
+    }
+    return hasil;
+}
+
+impl Klien {
+    pub fn tersambung(&self) -> bool {
+        return self.fd >= 0 && self.galat.clone() == "";
+    }
+
+    // Kirim Terminate lalu tutup socket.
+    pub fn tutup(&mut self) {
+        if self.fd >= 0 {
+            let kosong: bytes::Bytes = bytes::baru();
+            kirim_pesan(&mut self, 88, &kosong);
+        }
+        tutup_paksa(&mut self);
+    }
+
+    // Kueri sederhana (simple query protocol). Boleh
+    // berisi banyak statement; baris digabung, kolom/tag
+    // dari statement terakhir.
+    pub fn kueri(&mut self, sql: String) -> Hasil {
+        if self.fd < 0 {
+            let mut hasil: Hasil = hasil_kosong();
+            hasil.galat = "koneksi PostgreSQL sudah "
+                + "tertutup";
+            if self.galat.clone() != "" {
+                hasil.galat = self.galat.clone();
+            }
+            return hasil;
+        }
+        let mut isi: bytes::Bytes = bytes::baru();
+        tambah_cstring(&mut isi, sql);
+        if !kirim_pesan(&mut self, 81, &isi) {
+            let mut hasil: Hasil = hasil_kosong();
+            hasil.galat = "gagal mengirim kueri ke "
+                + "PostgreSQL";
+            self.galat = hasil.galat.clone();
+            tutup_paksa(&mut self);
+            return hasil;
+        }
+        return baca_hasil_kueri(&mut self);
+    }
+
+    // Kueri berparameter $1..$n (extended protocol,
+    // parameter teks). Semua nilai dianggap ada (bukan
+    // NULL); pakai kueri_param_null untuk NULL.
+    pub fn kueri_param(&mut self, sql: String,
+            nilai: Vec<String>) -> Hasil {
+        let mut ada: Vec<bool> = Vec::new();
+        let mut i: i64 = 0;
+        while i < jumlah_teks(&nilai) {
+            ada.push(true);
+            i = i + 1;
+        }
+        return self.kueri_param_null(sql, nilai, ada);
+    }
+
+    pub fn kueri_param_null(&mut self, sql: String,
+            nilai: Vec<String>, ada: Vec<bool>) -> Hasil {
+        if self.fd < 0 {
+            let mut hasil: Hasil = hasil_kosong();
+            hasil.galat = "koneksi PostgreSQL sudah "
+                + "tertutup";
+            if self.galat.clone() != "" {
+                hasil.galat = self.galat.clone();
+            }
+            return hasil;
+        }
+        if jumlah_teks(&nilai) != jumlah_bool(&ada) {
+            let mut hasil: Hasil = hasil_kosong();
+            hasil.galat = "jumlah nilai parameter ("
+                + to_string(jumlah_teks(&nilai))
+                + ") tidak sama dengan jumlah penanda ada ("
+                + to_string(jumlah_bool(&ada)) + ")";
+            return hasil;
+        }
+        // Parse: statement "", sql, 0 tipe parameter.
+        let mut parse: bytes::Bytes = bytes::baru();
+        tambah_cstring(&mut parse, "");
+        tambah_cstring(&mut parse, sql);
+        tambah_i16be(&mut parse, 0);
+        // Bind: portal "", statement "", 0 kode format,
+        // parameter, 0 kode format hasil (teks).
+        let mut bind: bytes::Bytes = bytes::baru();
+        tambah_cstring(&mut bind, "");
+        tambah_cstring(&mut bind, "");
+        tambah_i16be(&mut bind, 0);
+        tambah_i16be(&mut bind, jumlah_teks(&nilai));
+        let mut i: i64 = 0;
+        while i < jumlah_teks(&nilai) {
+            if ada[i] {
+                tambah_i32be(&mut bind,
+                    strlen(nilai[i].clone()));
+                bind.push_string(&nilai[i]);
+            } else {
+                tambah_i32be(&mut bind, 0 - 1);
+            }
+            i = i + 1;
+        }
+        tambah_i16be(&mut bind, 0);
+        // Describe statement "".
+        let mut describe: bytes::Bytes = bytes::baru();
+        describe.push(83);
+        tambah_cstring(&mut describe, "");
+        // Execute portal "", 0 = semua baris.
+        let mut execute: bytes::Bytes = bytes::baru();
+        tambah_cstring(&mut execute, "");
+        tambah_i32be(&mut execute, 0);
+        let kosong: bytes::Bytes = bytes::baru();
+        let terkirim: bool = kirim_pesan(&mut self, 80, &parse)
+            && kirim_pesan(&mut self, 66, &bind)
+            && kirim_pesan(&mut self, 68, &describe)
+            && kirim_pesan(&mut self, 69, &execute)
+            && kirim_pesan(&mut self, 83, &kosong);
+        if !terkirim {
+            let mut hasil: Hasil = hasil_kosong();
+            hasil.galat = "gagal mengirim kueri "
+                + "berparameter ke PostgreSQL";
+            self.galat = hasil.galat.clone();
+            tutup_paksa(&mut self);
+            return hasil;
+        }
+        return baca_hasil_kueri(&mut self);
+    }
+}

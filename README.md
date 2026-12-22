@@ -41,8 +41,9 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 | 10 | Concurrency/async, package manager, formatter, LSP, debugger | **SELESAI** (0.10.0) |
 | 11 | Pengujian produksi, stabilisasi, dokumentasi, rilis DZECK 1.0 | **SELESAI** (1.0.0) |
 
-> **Jujur soal status (2.1.0 dirilis 2026-12-22; Batch A-F
-> menuju 2.2.0 belum dirilis):** compiler,
+> **Jujur soal status (2.2.0 dirilis 2026-12-22 sebagai
+> artefak lokal `dist/`; belum diunggah ke GitHub
+> Releases/CI saat catatan ini ditulis):** compiler,
 > assembler, linker, standard library lapisan atas, dan tools
 > kini ditulis dalam DZECK sendiri dan rantai kompilasinya
 > berjalan **tanpa `cc` dan tanpa Rust**:
@@ -95,13 +96,13 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > dan registry paket online sudah ada dan teruji
 > (backend 12/12, backend2 15/15, kerangka 19/19,
 > registry 15/15, target 20/20, target native 14/14).
-> Backend produksi (belum dirilis): `stdlib/server.dzeck`
+> Backend produksi: `stdlib/server.dzeck`
 > concurrent + keep-alive + rate limit per IP + CORS + gzip
 > + HTTPS TLS dan `stdlib/session.dzeck` session SQLite
 > persisten + kedaluwarsa, contoh
 > `examples/server_produksi.dzeck`
 > (`scripts/backend-produksi-test.sh` 17/17).
-> CLI/tools (belum dirilis): `stdlib/argumen.dzeck` parser
+> CLI/tools: `stdlib/argumen.dzeck` parser
 > argumen (bendera/opsi `--nama=nilai`/pendek gabungan/
 > subcommand/`--`, `--help` Indonesia exit 0, galat exit 2),
 > `stdlib/terminal.dzeck` warna ANSI sadar TTY
@@ -110,7 +111,7 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > berbaris, `stdlib/log.dzeck` logging terstruktur
 > teks/JSON ke stderr, contoh `examples/cli.dzeck`
 > (`scripts/cli-test.sh` 35/35). Compiler tidak berubah.
-> Data/biner (belum dirilis): `stdlib/bytes.dzeck` byte
+> Data/biner: `stdlib/bytes.dzeck` byte
 > mentah tanpa batas NUL + berkas biner, `base64.dzeck`
 > RFC 4648/MIME/URL-safe, `peta.dzeck` hash map kunci
 > String/i64/Bytes (FNV-1a), `xml.dzeck`/`yaml.dzeck`
@@ -119,7 +120,7 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > (`scripts/data-biner-test.sh` 132/132). Compiler
 > diperbaiki untuk modul bersarang dan bibit bootstrap
 > dibangun ulang genA=genB identik.
-> GUI/game dasar (belum dirilis): `stdlib/tui.dzeck`
+> GUI/game dasar: `stdlib/tui.dzeck`
 > terminal layar-penuh (layar alternatif, buffer sel +
 > render diff, kotak/teks berwarna, ukuran ioctl, mode
 > mentah termios, tombol panah/WASD/q) dan
@@ -131,7 +132,7 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > deterministik/`--uji` logika) dan
 > `examples/jendela_sdl.dzeck`
 > (`scripts/tui-test.sh` 24/24). Compiler tidak berubah.
-> Support all lanjutan (belum dirilis): frontend subset
+> Support all lanjutan: frontend subset
 > bertambah TypeScript, Kotlin, Swift, Dart (total 12
 > bahasa; contoh `examples/frontend/fib.ts|fib.kt|fib.swift|
 > fib.dart`), jembatan `ruby_eval`/`php_eval` (+`_arg`/
@@ -142,7 +143,7 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > (`scripts/support-all2-test.sh` 19/19). Compiler tidak
 > berubah; katalog 280 entri tetap visi, bukan 280 bahasa
 > jalan.
-> Stdlib produksi tahap 2 (belum dirilis):
+> Stdlib produksi tahap 2:
 > `stdlib/antrean.dzeck` antrean pekerjaan SQLite
 > (prioritas/tunda/coba ulang/dead-letter/pulihkan
 > terbengkalai), `cache.dzeck` TTL + eviksi LRU,
@@ -155,7 +156,7 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > `docs/PRODUKSI.md` (`scripts/produksi2-test.sh` 49/49,
 > server SMTP Python lokal + integrasi HTTP curl).
 > Compiler tidak berubah.
-> Tools produksi (belum dirilis): `tools/fmt.dzeck`
+> Tools produksi: `tools/fmt.dzeck`
 > formatter penuh token-aware (indentasi + spasi operator/
 > koma, generik/uner rapat, idempoten, `-i`/`--check`),
 > `stdlib/uji.dzeck` kerangka pengujian (Penguji
@@ -173,22 +174,78 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > `02dcf4c4...`; asm/link identik). Tesnya
 > `scripts/tools-produksi-test.sh` 52/52.
 >
-> **Batch F integrasi (belum dirilis):** semua
-> `scripts/*-test.sh` + `scripts/lsp-test.py` berurutan
-> satu putaran, semua exit 0 tanpa regresi: async 4/4, backend-produksi 17/17, backend 12/12,
-> backend2 15/15, bootstrap gen1=gen2 identik, cli 35/35,
-> data-biner 132/132, ekosistem 23/23, keandalan-registry
-> 25/25, kematangan2 15/15, kematangan3 28/28, kerangka
-> 19/19, oauth-github 13/13 (mock lokal), paritas 39/39,
-> proxy-https 5/5, registry 15/15, support-all 24/24,
-> support-all2 19/19, target-native 14/14, target 20/20,
-> tui 24/24, website OK, lsp 50/50
-> (548 pemeriksaan bernama + bukti bootstrap/website).
-> Bibit: hash `bootstrap/SHA256SUMS` cocok, assembly
-> gen1=gen2 identik byte-per-byte; dibanding 2.1.0 hanya
-> `dzeckc-dzeck` berubah (824.920 -> 829.016 byte,
-> `1357a164...` -> `c7857d3c...`, Batch C),
-> `asm-dzeck`/`link-dzeck` identik.
+> Keamanan/installer/toko: `stdlib/auth.dzeck`
+> PBKDF2-HMAC-SHA256 + `stdlib/peran.dzeck` RBAC +
+> contoh login aman dan rate limit/reset token registry
+> (`scripts/keamanan-test.sh` 41/41); `install.sh`
+> installer satu perintah fail-closed hash
+> (`scripts/installer-test.sh` 8/8 offline; aset rilis
+> belum terbit di GitHub Releases, lihat batas);
+> `examples/toko/` toko SQLite + keranjang session +
+> checkout (`scripts/toko-test.sh` 22/22);
+> [docs/FASE_100.md](docs/FASE_100.md) 100 fase sisa
+> (66 selesai sebagian, 27 belum, 7 butuh perangkat).
+> Keamanan2: CSRF double-submit + header keamanan
+> bawaan kerangka (`app.pakai_csrf()`/
+> `app.pakai_header_keamanan()`), SHA-256 cepat,
+> PBKDF2 bawaan 16384, JWT HS256 ketat
+> `stdlib/jwt.dzeck` (RFC 7515 A.1)
+> (`scripts/keamanan2-test.sh` 15/15).
+> Stdlib2: `stdlib/regex.dzeck` mesin regex sendiri
+> berbatas langkah, `stdlib/waktu.dzeck` tanggal/zona/
+> DST/format-parse, `stdlib/desimal.dzeck` desimal
+> presisi eksak, `stdlib/iterator.dzeck` iterator malas
+> + adapter, `stdlib/hasil.dzeck` Hasil/Option
+> (`scripts/stdlib2-test.sh` 102/102).
+> Web API: `stdlib/graphql.dzeck` GraphQL subset
+> query/mutation resolver peta (tanpa SDL/introspeksi/
+> subscription), `stdlib/openapi.dzeck` generator
+> OpenAPI 3.0.3 JSON dari rute, klien protokol murni
+> `stdlib/postgres.dzeck`/`mysql.dzeck`/`redis.dzeck`
+> — teruji lawan **mock server protokol lokal**, belum
+> server asli; panduan [docs/WEB_API.md](docs/WEB_API.md)
+> (`scripts/webapi-test.sh` 109/109).
+> Tools2: `tools/lint.dzeck` linter terkonfigurasi,
+> `tools/cakupan.dzeck` cakupan baris,
+> `tools/profil.dzeck` profiler fn tingkat atas, cache
+> inkremental `scripts/rantai-dzeck.sh` (kunci hash
+> sumber+modul+binary; `DZECK_TANPA_CACHE=1` melewati)
+> (`scripts/tools2-test.sh` 48/48).
+> Media: `stdlib/arsip.dzeck` DEFLATE/zlib/gzip/tar/zip
+> murni DZECK + `stdlib/png.dzeck` PNG encoder 8 bit &
+> decoder color type 0/2/3/4/6 (termasuk Adam7), dua
+> arah lawan Python (`scripts/media-test.sh` 86/86).
+> Compiler tidak berubah di lima batch terakhir, jadi
+> bibit tidak dibangun ulang.
+>
+> **Integrasi 2.2.0:** semua `scripts/*-test.sh`
+> (32 skrip) + `scripts/lsp-test.py` berurutan satu
+> putaran dengan `DZECK_TANPA_CACHE=1`, semua exit 0
+> tanpa regresi dan tanpa perbaikan kode: async 4/4,
+> backend-produksi 17/17, backend 12/12, backend2
+> 15/15, bootstrap gen1=gen2 identik, cli 35/35,
+> data-biner 132/132, ekosistem 23/23, installer 8/8
+> (offline), keamanan 41/41, keamanan2 15/15,
+> keandalan-registry 25/25, kematangan2 15/15,
+> kematangan3 28/28, kerangka 19/19, media 86/86,
+> oauth-github 13/13 (mock lokal), paritas 39/39,
+> produksi2 49/49, proxy-https 5/5, registry 15/15,
+> stdlib2 102/102, support-all 24/24, support-all2
+> 19/19, target-native 14/14, target 20/20, toko
+> 22/22, tools-produksi 52/52, tools2 48/48, tui
+> 24/24, webapi 109/109 (mock DB lokal), website OK,
+> lsp 50/50 (1.080 pemeriksaan bernama + bukti
+> bootstrap/website). Bibit: `sha256sum -c
+> bootstrap/SHA256SUMS` cocok ketiganya, assembly
+> gen1=gen2 identik byte-per-byte (4.009.734 byte);
+> dibanding 2.1.0 hanya `dzeckc-dzeck` berubah
+> (824.920 -> 845.400 byte, `1357a164...` ->
+> `02dcf4c4...`, modul bersarang Batch C + saran nama
+> mirip), `asm-dzeck`/`link-dzeck` identik. Artefak
+> `dist/` 2.2.0 dibangun `scripts/rilis.sh 2.2.0`
+> (tarball sumber, deb amd64 fungsional, deb Termux
+> struktur-saja, zip Windows + tarball macOS
+> struktur-saja, `dist/SHA256SUMS`); belum diunggah.
 
 ### Penyempurnaan batch 1-4 (2.1.0, dirilis 2026-12-22)
 
@@ -232,7 +289,7 @@ lsp 50/50 — semua exit 0 sesudah perbaikan `web.dzeck` di
 atas (putaran pertama: backend2 7/15 dan kerangka 5/19,
 akar yang sama).
 
-**Batas tersisa, persis (2.2.0 belum dirilis):** bibit
+**Batas tersisa, persis (2.2.0):** bibit
 bootstrap hanya Linux x86-64 glibc; assembler/linker
 subset Linux x86-64 (satu `.o`, non-PIE); builtin inti
 masih runtime assembly di compiler; `i128` tanpa
@@ -256,14 +313,23 @@ saja (belum tekstur/font/audio/GPU, butuh libSDL2,
 terbukti headless dummy); target non-Linux subset dan
 belum jalan di OS/CPU asli, ARM64/Termux belum terbukti
 di perangkat; paket Windows/macOS/Termux di `dist/`
-masih struktur saja dan artefak `dist/` masih 2.1.0
-(2.2.0 belum dibangun/dirilis); registry publik di
-HostKB: persistensi volume saat redeploy/restart belum
+masih struktur saja, artefak `dist/` 2.2.0 dibangun
+lokal tetapi belum diunggah ke GitHub Releases/CI
+(aset installer `curl | sh` bawaan belum hidup sampai
+diunggah); klien PostgreSQL/MySQL/Redis baru teruji
+lawan mock protokol lokal, belum server asli, tanpa
+TLS/pool; GraphQL tanpa SDL/introspeksi/subscription,
+OpenAPI JSON saja dari rute manual; regex tanpa
+lookahead/lookbehind, zona waktu bukan tzdata penuh,
+PBKDF2 bawaan 16384 masih jauh di bawah rekomendasi
+OWASP 600.000, CSRF double-submit belum terikat
+session server; registry publik di HostKB:
+persistensi volume saat redeploy/restart belum
 terbukti (DB pernah hilang saat redeploy; backup berkala
 + restore pengamannya), handler terserialisasi satu
-mutex, belum verifikasi email/reset token/rate-limit/
-pencabutan token, paket lama tanpa namespace masih bisa
-terbit tanpa token.
+mutex, belum verifikasi email/pencabutan token tanpa
+pengganti (rate limit + reset token kini ada), paket
+lama tanpa namespace masih bisa terbit tanpa token.
 
 ## Online publik
 
@@ -383,6 +449,8 @@ error[E0102]: diduga ';' untuk menutup 'let', ditemukan 'let'
 
 - [Roadmap murni + universal](docs/ROADMAP.md)
 - [100 fase sisa](docs/FASE_100.md)
+- [Web API: GraphQL/OpenAPI/Redis/PostgreSQL/MySQL](docs/WEB_API.md)
+- [Produksi: antrean/cache/email/webhook/metrik/migrasi](docs/PRODUKSI.md)
 - [Contoh toko nyata](examples/toko/README.md)
 - [Katalog Kompatibilitas](docs/KATALOG_KOMPATIBILITAS.md)
 - [Grammar resmi (EBNF) + aturan semantik](docs/GRAMMAR.md)

@@ -1,0 +1,512 @@
+// tools/cakupan.dzeck — cakupan baris (coverage) DZECK,
+// ditulis dalam DZECK.
+//
+// Pakai:
+//     cakupan <berkas.dzeck> [--gagal-di-bawah <persen>]
+//             [-- <argumen program>...]
+//     cakupan --help
+//
+// Cara kerja: salinan sumber diinstrumentasi dengan penanda
+// println("__DZECK_CAKUPAN__:<baris>") sebelum tiap baris
+// pernyataan (baris di dalam blok yang diawali pernyataan
+// dan baris sebelumnya berakhir ';', '{', atau '}'), lalu
+// dikompilasi lewat rantai DZECK, dijalankan, dan penanda
+// yang muncul dihitung. Keluaran program dicetak apa adanya
+// tanpa baris penanda, diikuti laporan:
+//
+//     cakupan: 7 dari 9 baris pernyataan tercakup (77.7%)
+//       belum tercakup: baris 12: println("tidak pernah");
+//
+// Exit 0 bila program selesai normal (dan cakupan mencapai
+// --gagal-di-bawah bila diminta), 1 bila kompilasi gagal
+// atau cakupan di bawah ambang, selain itu exit code program
+// diteruskan. Rantai dicari dari env
+// DZECKC_DZECK/ASM_DZECK/LINK_DZECK, lalu bootstrap/ relatif
+// cwd, lalu folder executable ini, terakhir nama di PATH.
+//
+// Batas jujur: cakupan baris pernyataan gaya heuristik,
+// bukan cakupan cabang/kondisi compiler. Pernyataan yang
+// sebaris dengan kurung pembuka (if x { println(1); }),
+// lengan match sebaris, dan baris lanjutan ekspresi tidak
+// dihitung sebagai baris tersendiri. Salinan instrumentasi
+// tinggal di folder sementara, jadi `mod` relatif terhadap
+// berkas asli bisa tidak ditemukan (use stdlib:: tetap
+// jalan lewat DZECK_STDLIB). Keluaran program yang persis
+// berbentuk penanda akan ikut terhitung penanda.
+
+extern "C" {
+    fn _exit(kode: i64);
+    fn fflush(aliran: *mut i64) -> i32;
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn ke_stderr(pesan: String) {
+    write(2, pesan.clone() + "\n", pesan.len() + 1);
+}
+
+fn ke_i64(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+fn kutip(s: String) -> String {
+    let mut hasil: String = "'";
+    let cs: Vec<char> = chars(s);
+    let mut i: i64 = 0;
+    while i < ke_i64(cs.len()) {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+fn dir_dari(path: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut i: i64 = ke_i64(cs.len());
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            let mut hasil: String = "";
+            let mut j: i64 = 0;
+            while j < i {
+                hasil.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            if hasil == "" {
+                return "/";
+            }
+            return hasil;
+        }
+    }
+    return "";
+}
+
+fn cari_alat(env_nama: String, nama: String,
+    dir_exe: String) -> String {
+    let dari_env: Option<String> = env_var(env_nama);
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    if file_exists("bootstrap/" + nama.clone()) {
+        return "bootstrap/" + nama;
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/../bootstrap/"
+        + nama.clone()) {
+        return dir_exe + "/../bootstrap/" + nama;
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/" + nama.clone()) {
+        return dir_exe + "/" + nama;
+    }
+    return nama;
+}
+
+// Awalan env DZECK_STDLIB untuk kompilasi; "" bila env sudah
+// disetel atau stdlib tidak ditemukan dekat cwd/executable.
+fn awalan_stdlib(dir_exe: String, dzeckc: String) -> String {
+    let dari_env: Option<String> = env_var("DZECK_STDLIB");
+    if dari_env.is_some() && dari_env.unwrap_or("") != "" {
+        return "";
+    }
+    let dir_dzeckc: String = dir_dari(dzeckc);
+    let kandidat: Vec<String> = [
+        "stdlib",
+        dir_dzeckc.clone() + "/../stdlib",
+        dir_exe.clone() + "/../stdlib",
+        dir_exe.clone() + "/stdlib"
+    ];
+    let mut i: i64 = 0;
+    while i < ke_i64(kandidat.len()) {
+        if file_exists(kandidat[i].clone() + "/uji.dzeck") {
+            return "DZECK_STDLIB=" + kutip(kandidat[i].clone())
+                + " ";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Jalankan perintah shell, kembalikan [keluaran, kode_exit].
+fn jalan(perintah: String, tmp: String) -> Vec<String> {
+    let log: String = tmp.clone() + "/keluaran.log";
+    let kode: String = tmp.clone() + "/kode.txt";
+    run_command(perintah + " > " + kutip(log.clone())
+        + " 2>&1; echo $? > " + kutip(kode.clone()));
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(read_file(log).unwrap_or(""));
+    hasil.push(trim(read_file(kode).unwrap_or("-1")));
+    return hasil;
+}
+
+// Kompilasi berkas sumber jadi executable di tmp/program.
+// Mengembalikan "" bila beres, pesan galat bila gagal.
+fn kompilasi(masukan: String, tmp: String, dir_exe: String)
+    -> String {
+    let dzeckc: String = cari_alat("DZECKC_DZECK",
+        "dzeckc-dzeck", dir_exe.clone());
+    let asm: String = cari_alat("ASM_DZECK", "asm-dzeck",
+        dir_exe.clone());
+    let link: String = cari_alat("LINK_DZECK", "link-dzeck",
+        dir_exe.clone());
+    let awalan: String = awalan_stdlib(dir_exe, dzeckc.clone());
+    let tahap1: Vec<String> = jalan(awalan + kutip(dzeckc)
+        + " " + kutip(masukan) + " "
+        + kutip(tmp.clone() + "/program.s"), tmp.clone());
+    if tahap1[1] != "0" {
+        return "kompilasi GAGAL (dzeckc-dzeck exit "
+            + tahap1[1].clone() + "):\n" + tahap1[0].clone();
+    }
+    let tahap2: Vec<String> = jalan(kutip(asm) + " "
+        + kutip(tmp.clone() + "/program.s") + " "
+        + kutip(tmp.clone() + "/program.o"), tmp.clone());
+    if tahap2[1] != "0" {
+        return "rakit GAGAL (asm-dzeck exit " + tahap2[1].clone()
+            + "):\n" + tahap2[0].clone();
+    }
+    let tahap3: Vec<String> = jalan(kutip(link) + " "
+        + kutip(tmp.clone() + "/program.o") + " "
+        + kutip(tmp.clone() + "/program"), tmp.clone());
+    if tahap3[1] != "0" {
+        return "taut GAGAL (link-dzeck exit " + tahap3[1].clone()
+            + "):\n" + tahap3[0].clone();
+    }
+    run_command("chmod +x " + kutip(tmp + "/program"));
+    return "";
+}
+
+struct HasilInstrumen {
+    sumber: String,
+    baris_pernyataan: Vec<i64>
+}
+
+// Buang isi string/char/komentar satu baris (untuk hitung
+// kurung dan akhir baris). dalam_blok dibawa antar-baris.
+fn bersihkan_baris(baris: String, dalam_blok: &mut bool)
+    -> String {
+    let cs: Vec<char> = chars(baris);
+    let n: i64 = ke_i64(cs.len());
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < n {
+        if *dalam_blok {
+            if cs[i] == '*' && i + 1 < n && cs[i + 1] == '/' {
+                *dalam_blok = false;
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+        } else if cs[i] == '/' && i + 1 < n && cs[i + 1] == '/' {
+            break;
+        } else if cs[i] == '/' && i + 1 < n && cs[i + 1] == '*' {
+            *dalam_blok = true;
+            i = i + 2;
+        } else if cs[i] == '"' {
+            i = i + 1;
+            while i < n && cs[i] != '"' {
+                if cs[i] == '\\' && i + 1 < n {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if i < n {
+                i = i + 1;
+            }
+            hasil.push_str("\"\"");
+        } else if cs[i] == '\'' && i + 2 < n && cs[i + 2] == '\'' {
+            hasil.push_str("'k'");
+            i = i + 3;
+        } else {
+            hasil.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+fn berakhir_dengan(s: String, akhiran: String) -> bool {
+    let t: String = trim(s);
+    let cs: Vec<char> = chars(t);
+    let ca: Vec<char> = chars(akhiran);
+    if ke_i64(ca.len()) > ke_i64(cs.len()) {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < ke_i64(ca.len()) {
+        if cs[ke_i64(cs.len()) - ke_i64(ca.len()) + i] != ca[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Baris yang diawali deklarasi/item bukan pernyataan.
+fn awal_deklarasi(bersih: String) -> bool {
+    let kata: Vec<String> = [
+        "fn ", "pub ", "extern ", "struct ", "enum ",
+        "trait ", "impl ", "impl{", "const ", "use ", "mod ",
+        "type ", "static ", "#[", "where "
+    ];
+    let mut i: i64 = 0;
+    while i < ke_i64(kata.len()) {
+        if bersih.starts_with(kata[i].clone()) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return bersih == "fn" || bersih == "pub";
+}
+
+// Sisipkan penanda sebelum tiap baris pernyataan.
+fn instrumentasi(sumber: String) -> HasilInstrumen {
+    let baris: Vec<String> = split(sumber, "\n");
+    let mut hasil: String = "";
+    let mut pernyataan: Vec<i64> = Vec::new();
+    let mut prev_akhir: String = "{";
+    let mut kedalaman: i64 = 0;
+    let mut dalam_blok: bool = false;
+    let mut i: i64 = 0;
+    while i < ke_i64(baris.len()) {
+        let nomor: i64 = i + 1;
+        let bersih: String = trim(bersihkan_baris(
+            baris[i].clone(), &mut dalam_blok));
+        // Lengan match (=>) dan field literal (nama:) bukan
+        // awal pernyataan; keduanya tidak boleh disisipi.
+        let lengan_match: bool = bersih.contains("=>")
+            && !bersih.starts_with("let ")
+            && !bersih.starts_with("return");
+        let layak: bool = kedalaman >= 1 && bersih != ""
+            && bersih != "{"
+            && !bersih.starts_with("}")
+            && !bersih.starts_with("else")
+            && !awal_deklarasi(bersih.clone())
+            && !lengan_match
+            && (prev_akhir == ";" || prev_akhir == "{"
+            || prev_akhir == "}");
+        if layak {
+            // Field struct literal "nama: nilai," lolos dari
+            // prev "{"; kenali dari pola ident + ':' tunggal.
+            let cs: Vec<char> = chars(bersih.clone());
+            let mut j: i64 = 0;
+            while j < ke_i64(cs.len())
+                && ((cs[j] >= 'a' && cs[j] <= 'z')
+                || (cs[j] >= 'A' && cs[j] <= 'Z')
+                || (cs[j] >= '0' && cs[j] <= '9')
+                || cs[j] == '_') {
+                j = j + 1;
+            }
+            let field_literal: bool = j > 0
+                && j < ke_i64(cs.len()) && cs[j] == ':'
+                && !(j + 1 < ke_i64(cs.len()) && cs[j + 1] == ':');
+            if !field_literal {
+                pernyataan.push(nomor);
+                hasil.push_str("println(\"__DZECK_CAKUPAN__:"
+                    + to_string(nomor) + "\");\n");
+            }
+        }
+        hasil.push_str(baris[i].clone());
+        hasil.push_str("\n");
+        let cs_baris: Vec<char> = chars(bersih.clone());
+        let mut k: i64 = 0;
+        while k < ke_i64(cs_baris.len()) {
+            if cs_baris[k] == '{' {
+                kedalaman = kedalaman + 1;
+            } else if cs_baris[k] == '}' {
+                kedalaman = kedalaman - 1;
+            }
+            k = k + 1;
+        }
+        if bersih != "" {
+            if berakhir_dengan(bersih.clone(), ";") {
+                prev_akhir = ";";
+            } else if berakhir_dengan(bersih.clone(), "{") {
+                prev_akhir = "{";
+            } else if berakhir_dengan(bersih.clone(), "}") {
+                prev_akhir = "}";
+            } else {
+                prev_akhir = "lain";
+            }
+        }
+        i = i + 1;
+    }
+    return HasilInstrumen {
+        sumber: hasil,
+        baris_pernyataan: pernyataan
+    };
+}
+
+fn pakai() {
+    println("pakai: cakupan <berkas.dzeck> "
+        + "[--gagal-di-bawah <persen>] [-- <argumen>...]");
+    println("  instrumentasi baris pernyataan, kompilasi "
+        + "rantai DZECK, jalankan, laporkan cakupan baris");
+    println("  --gagal-di-bawah N  exit 1 bila cakupan < N%");
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if ke_i64(a.len()) < 2 {
+        pakai();
+        exit(2);
+    }
+    if a[1] == "--help" || a[1] == "-h" {
+        pakai();
+        exit(0);
+    }
+    let sumber_path: String = a[1].clone();
+    let mut ambang: i64 = -1;
+    let mut arg_program: Vec<String> = Vec::new();
+    let mut i: i64 = 2;
+    let mut sesudah_strip: bool = false;
+    while i < ke_i64(a.len()) {
+        if sesudah_strip {
+            arg_program.push(a[i].clone());
+        } else if a[i] == "--" {
+            sesudah_strip = true;
+        } else if a[i] == "--gagal-di-bawah"
+            && i + 1 < ke_i64(a.len()) {
+            i = i + 1;
+            let n: Option<i64> = parse_i64(a[i].clone());
+            if n.is_none() {
+                ke_stderr("error: --gagal-di-bawah butuh "
+                    + "angka persen, dapat: " + a[i].clone());
+                exit(2);
+            }
+            ambang = n.unwrap_or(-1);
+        } else {
+            ke_stderr("error: argumen tidak dikenal: "
+                + a[i].clone());
+            pakai();
+            exit(2);
+        }
+        i = i + 1;
+    }
+
+    let sumber_opt: Option<String> = read_file(
+        sumber_path.clone());
+    if sumber_opt.is_none() {
+        ke_stderr("error: berkas tidak ditemukan: "
+            + sumber_path);
+        exit(1);
+    }
+    let sumber: String = sumber_opt.unwrap_or("");
+    let instrumen: HasilInstrumen = instrumentasi(
+        sumber.clone());
+    let total: i64 = ke_i64(instrumen.baris_pernyataan.len());
+    if total == 0 {
+        ke_stderr("error: tidak ada baris pernyataan yang "
+            + "dapat diinstrumentasi di " + sumber_path);
+        exit(1);
+    }
+
+    let dir_exe: String = dir_dari(a[0].clone());
+    let tmp: String = trim(run_command("mktemp -d"));
+    let masukan: String = tmp.clone() + "/sumber-cakupan.dzeck";
+    if !write_file(masukan.clone(), instrumen.sumber.clone()) {
+        ke_stderr("error: gagal menulis sumber instrumentasi");
+        run_command("rm -rf " + kutip(tmp));
+        exit(1);
+    }
+    let galat: String = kompilasi(masukan, tmp.clone(), dir_exe);
+    if galat != "" {
+        ke_stderr("[cakupan] " + galat);
+        run_command("rm -rf " + kutip(tmp));
+        exit(1);
+    }
+
+    let mut perintah: String = kutip(tmp.clone() + "/program");
+    let mut k: i64 = 0;
+    while k < ke_i64(arg_program.len()) {
+        perintah = perintah + " " + kutip(arg_program[k].clone());
+        k = k + 1;
+    }
+    let hasil: Vec<String> = jalan(perintah + " < /dev/null",
+        tmp.clone());
+    let kode: i64 = parse_i64(hasil[1].clone()).unwrap_or(-1);
+    run_command("rm -rf " + kutip(tmp));
+
+    // Pisahkan penanda dari keluaran program.
+    let mut tercakup: Vec<i64> = Vec::new();
+    let mut keluaran: String = "";
+    let baris_keluar: Vec<String> = split(hasil[0].clone(), "\n");
+    let mut b: i64 = 0;
+    while b < ke_i64(baris_keluar.len()) {
+        let baris_ini: String = baris_keluar[b].clone();
+        if baris_ini.starts_with("__DZECK_CAKUPAN__:") {
+            let bagian: Vec<String> = split(baris_ini.clone(),
+                ":");
+            if ke_i64(bagian.len()) == 2 {
+                let nomor: i64 = parse_i64(
+                    bagian[1].clone()).unwrap_or(-1);
+                let mut sudah: bool = false;
+                let mut c: i64 = 0;
+                while c < ke_i64(tercakup.len()) {
+                    if tercakup[c] == nomor {
+                        sudah = true;
+                    }
+                    c = c + 1;
+                }
+                if nomor > 0 && !sudah {
+                    tercakup.push(nomor);
+                }
+            }
+        } else if !(b == ke_i64(baris_keluar.len()) - 1
+            && baris_ini == "") {
+            keluaran = keluaran + baris_ini + "\n";
+        }
+        b = b + 1;
+    }
+
+    println("--- keluaran program ---");
+    print(keluaran);
+    println("--- akhir keluaran ---");
+    if kode != 0 {
+        println("[cakupan] program selesai dengan exit code "
+            + to_string(kode));
+    }
+    let kena: i64 = ke_i64(tercakup.len());
+    let persen10: i64 = kena * 1000 / total;
+    println("cakupan: " + to_string(kena) + " dari "
+        + to_string(total) + " baris pernyataan tercakup ("
+        + to_string(persen10 / 10) + "."
+        + to_string(persen10 % 10) + "%)");
+    let baris_sumber: Vec<String> = split(sumber, "\n");
+    let mut p: i64 = 0;
+    while p < total {
+        let nomor: i64 = instrumen.baris_pernyataan[p];
+        let mut sudah: bool = false;
+        let mut c: i64 = 0;
+        while c < kena {
+            if tercakup[c] == nomor {
+                sudah = true;
+            }
+            c = c + 1;
+        }
+        if !sudah {
+            let teks: String = trim(
+                baris_sumber[nomor - 1].clone());
+            println("  belum tercakup: baris "
+                + to_string(nomor) + ": " + teks);
+        }
+        p = p + 1;
+    }
+    if ambang >= 0 && kena * 100 < ambang * total {
+        println("[cakupan] di bawah ambang "
+            + to_string(ambang) + "%");
+        exit(1);
+    }
+    if kode != 0 {
+        fflush(null);
+        _exit(kode);
+    }
+    exit(0);
+}

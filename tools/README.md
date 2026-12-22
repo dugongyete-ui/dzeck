@@ -73,3 +73,40 @@ sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
   [--jejak] [--break <baris>]...` kompilasi rantai DZECK,
   jalankan, laporan exit/panic(101)/sinyal; jejak/breakpoint
   lewat instrumentasi sumber (bukan ptrace/inspect variabel).
+- `lint.dzeck` — linter: `lint [--config <berkas>]
+  [--tolak|--peringatan|--izinkan <aturan>]... <berkas>...`
+  Aturan `tidak-terpakai` (let/for/parameter tak dirujuk,
+  awalan `_` dikecualikan), `bayangan` (deklarasi menutupi
+  nama aktif, termasuk parameter), `nama` (snake_case
+  fn/variabel, PascalCase struct/enum/trait,
+  UPPER_SNAKE_CASE const). Tingkat per aturan dari
+  `--config`/`./dzeck-lint.toml` (`aturan = "tolak"`) atau
+  CLI; `// lint-izinkan: <aturan>` mengecualikan baris
+  berikutnya. Analisis token satu berkas, bukan scope/tipe
+  compiler; binding pola match dan parameter closure belum
+  diperiksa. Tes `scripts/tools2-test.sh`.
+- `cakupan.dzeck` — cakupan baris: `cakupan <berkas.dzeck>
+  [--gagal-di-bawah <persen>] [-- <argumen>...]` menyisipkan
+  penanda sebelum tiap baris pernyataan, kompilasi rantai
+  DZECK, jalankan, laporkan persen tercakup + baris yang
+  belum. Heuristik baris pernyataan, bukan cakupan cabang;
+  pernyataan sebaris dengan kurung pembuka dan lengan match
+  sebaris tidak dihitung tersendiri.
+- `profil.dzeck` — profiler sederhana: `profil
+  <berkas.dzeck> [-- <argumen>...]` membungkus fn tingkat
+  atas dengan pencatat `time_ms()`, laporkan panggilan/
+  total/rata-rata/maks per fungsi (waktu inklusif, resolusi
+  1 ms). Metode impl, fn bersarang, dan pola parameter
+  dilewati (dilaporkan jumlahnya); fungsi yang keluar lewat
+  `exit()`/panic tidak tercatat; bukan sampling CPU/memori
+  dan tanpa flamegraph.
+
+Cache inkremental rantai ada di `scripts/rantai-dzeck.sh`:
+kunci SHA-256 atas isi sumber, modul transitif
+(`mod`/`use`/`use stdlib::`), path, dan hash ketiga binary
+rantai; build kedua menyalin executable identik dari
+`$DZECK_CACHE_DIR` atau `${XDG_CACHE_HOME:-$HOME/.cache}/
+dzeck-rantai` tanpa kompilasi ulang. Ubah sumber/modul/
+binary mengubah kunci. `DZECK_TANPA_CACHE=1` mematikan
+cache (wajib untuk tes paritas yang membuktikan kompilasi
+ulang sungguhan).

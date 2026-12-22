@@ -1,0 +1,855 @@
+// tools/profil.dzeck — profiler sederhana DZECK, ditulis
+// dalam DZECK.
+//
+// Pakai:
+//     profil <berkas.dzeck> [-- <argumen program>...]
+//     profil --help
+//
+// Cara kerja: tiap fn tingkat atas dibungkus (wrapper).
+// Badan aslinya diganti nama jadi __profil_asli_<nama>, dan
+// pembungkus bernama sama mencatat waktu masuk/keluar
+// dengan builtin time_ms(), lalu mencetak penanda
+// __DZECK_PROFIL__:<nama>:<ms> yang dikumpulkan alat ini:
+//
+//     profil (waktu inklusif per fungsi, resolusi 1 ms):
+//       kerja_berat: 1 panggilan, total 42 ms, rata-rata
+//         42000 us, maks 42 ms, 91% dari total inklusif
+//
+// Waktu bersifat inklusif: panggilan bersarang/rekursif
+// dihitung di dalam pemanggilnya juga, jadi persen adalah
+// dari jumlah total inklusif semua fungsi, bukan dinding
+// program. Keluaran program dicetak tanpa baris penanda.
+// Exit code program diteruskan; kompilasi gagal exit 1.
+// Rantai dicari dari env DZECKC_DZECK/ASM_DZECK/LINK_DZECK,
+// lalu bootstrap/ relatif cwd, lalu folder executable ini,
+// terakhir nama di PATH.
+//
+// Batas jujur: hanya fn tingkat atas dengan parameter
+// bernama sederhana yang diprofil; metode impl/trait dan
+// fn bersarang dilewati (jumlahnya dilaporkan), begitu pula
+// fn dengan pola parameter. Resolusi 1 milidetik: fungsi
+// sangat cepat terbaca 0 ms. Fungsi yang keluar lewat
+// exit()/panic tidak sempat mencatat (pembungkusnya tidak
+// pernah kembali), jadi panggilan itu tidak muncul. Tiap
+// panggilan mencetak satu baris penanda, jadi program yang
+// memanggil fungsi jutaan kali akan lambat dan keluarannya
+// besar. Bukan profiler
+// sampling CPU/memori dan tanpa flamegraph. Sumber yang
+// sudah memakai nama berawalan __profil_ ditolak supaya
+// tidak bentrok dengan pembungkus.
+
+extern "C" {
+    fn _exit(kode: i64);
+    fn fflush(aliran: *mut i64) -> i32;
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn ke_stderr(pesan: String) {
+    write(2, pesan.clone() + "\n", pesan.len() + 1);
+}
+
+fn ke_i64(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+fn kutip(s: String) -> String {
+    let mut hasil: String = "'";
+    let cs: Vec<char> = chars(s);
+    let mut i: i64 = 0;
+    while i < ke_i64(cs.len()) {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+fn dir_dari(path: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut i: i64 = ke_i64(cs.len());
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            let mut hasil: String = "";
+            let mut j: i64 = 0;
+            while j < i {
+                hasil.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            if hasil == "" {
+                return "/";
+            }
+            return hasil;
+        }
+    }
+    return "";
+}
+
+fn cari_alat(env_nama: String, nama: String,
+    dir_exe: String) -> String {
+    let dari_env: Option<String> = env_var(env_nama);
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    if file_exists("bootstrap/" + nama.clone()) {
+        return "bootstrap/" + nama;
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/../bootstrap/"
+        + nama.clone()) {
+        return dir_exe + "/../bootstrap/" + nama;
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/" + nama.clone()) {
+        return dir_exe + "/" + nama;
+    }
+    return nama;
+}
+
+fn awalan_stdlib(dir_exe: String, dzeckc: String) -> String {
+    let dari_env: Option<String> = env_var("DZECK_STDLIB");
+    if dari_env.is_some() && dari_env.unwrap_or("") != "" {
+        return "";
+    }
+    let dir_dzeckc: String = dir_dari(dzeckc);
+    let kandidat: Vec<String> = [
+        "stdlib",
+        dir_dzeckc.clone() + "/../stdlib",
+        dir_exe.clone() + "/../stdlib",
+        dir_exe.clone() + "/stdlib"
+    ];
+    let mut i: i64 = 0;
+    while i < ke_i64(kandidat.len()) {
+        if file_exists(kandidat[i].clone() + "/uji.dzeck") {
+            return "DZECK_STDLIB=" + kutip(kandidat[i].clone())
+                + " ";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn jalan(perintah: String, tmp: String) -> Vec<String> {
+    let log: String = tmp.clone() + "/keluaran.log";
+    let kode: String = tmp.clone() + "/kode.txt";
+    run_command(perintah + " > " + kutip(log.clone())
+        + " 2>&1; echo $? > " + kutip(kode.clone()));
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(read_file(log).unwrap_or(""));
+    hasil.push(trim(read_file(kode).unwrap_or("-1")));
+    return hasil;
+}
+
+fn kompilasi(masukan: String, tmp: String, dir_exe: String)
+    -> String {
+    let dzeckc: String = cari_alat("DZECKC_DZECK",
+        "dzeckc-dzeck", dir_exe.clone());
+    let asm: String = cari_alat("ASM_DZECK", "asm-dzeck",
+        dir_exe.clone());
+    let link: String = cari_alat("LINK_DZECK", "link-dzeck",
+        dir_exe.clone());
+    let awalan: String = awalan_stdlib(dir_exe, dzeckc.clone());
+    let tahap1: Vec<String> = jalan(awalan + kutip(dzeckc)
+        + " " + kutip(masukan) + " "
+        + kutip(tmp.clone() + "/program.s"), tmp.clone());
+    if tahap1[1] != "0" {
+        return "kompilasi GAGAL (dzeckc-dzeck exit "
+            + tahap1[1].clone() + "):\n" + tahap1[0].clone();
+    }
+    let tahap2: Vec<String> = jalan(kutip(asm) + " "
+        + kutip(tmp.clone() + "/program.s") + " "
+        + kutip(tmp.clone() + "/program.o"), tmp.clone());
+    if tahap2[1] != "0" {
+        return "rakit GAGAL (asm-dzeck exit " + tahap2[1].clone()
+            + "):\n" + tahap2[0].clone();
+    }
+    let tahap3: Vec<String> = jalan(kutip(link) + " "
+        + kutip(tmp.clone() + "/program.o") + " "
+        + kutip(tmp.clone() + "/program"), tmp.clone());
+    if tahap3[1] != "0" {
+        return "taut GAGAL (link-dzeck exit " + tahap3[1].clone()
+            + "):\n" + tahap3[0].clone();
+    }
+    run_command("chmod +x " + kutip(tmp + "/program"));
+    return "";
+}
+
+fn apakah_digit(c: char) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+fn apakah_alpha(c: char) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || c == '_';
+}
+
+fn potong(cs: &Vec<char>, awal: i64, akhir: i64) -> String {
+    let mut hasil: String = "";
+    let mut i: i64 = awal;
+    while i < akhir {
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Salinan sumber dengan isi string/char/komentar diganti
+// spasi (panjang dan newline sama), supaya pemindaian
+// struktur tidak tertipu kurung di dalam teks.
+fn topeng(sumber: String) -> Vec<char> {
+    let cs: Vec<char> = chars(sumber);
+    let n: i64 = ke_i64(cs.len());
+    let mut hasil: Vec<char> = Vec::new();
+    let mut i: i64 = 0;
+    while i < n {
+        hasil.push(cs[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        if cs[i] == '/' && i + 1 < n && cs[i + 1] == '/' {
+            while i < n && cs[i] != '\n' {
+                hasil[i] = ' ';
+                i = i + 1;
+            }
+        } else if cs[i] == '/' && i + 1 < n && cs[i + 1] == '*' {
+            let mut dalam: i64 = 0;
+            while i < n {
+                if cs[i] == '/' && i + 1 < n
+                    && cs[i + 1] == '*' {
+                    dalam = dalam + 1;
+                    hasil[i] = ' ';
+                    hasil[i + 1] = ' ';
+                    i = i + 2;
+                } else if cs[i] == '*' && i + 1 < n
+                    && cs[i + 1] == '/' {
+                    dalam = dalam - 1;
+                    hasil[i] = ' ';
+                    hasil[i + 1] = ' ';
+                    i = i + 2;
+                    if dalam == 0 {
+                        break;
+                    }
+                } else {
+                    if cs[i] != '\n' {
+                        hasil[i] = ' ';
+                    }
+                    i = i + 1;
+                }
+            }
+        } else if cs[i] == 'r' && i + 1 < n
+            && (cs[i + 1] == '"' || cs[i + 1] == '#')
+            && (i == 0 || !(apakah_alpha(cs[i - 1])
+            || apakah_digit(cs[i - 1]))) {
+            let mut j: i64 = i + 1;
+            let mut pagar: i64 = 0;
+            while j < n && cs[j] == '#' {
+                pagar = pagar + 1;
+                j = j + 1;
+            }
+            if j < n && cs[j] == '"' {
+                j = j + 1;
+                let mut selesai: bool = false;
+                while j < n && !selesai {
+                    if cs[j] == '"' {
+                        let mut cocok: bool = true;
+                        let mut k: i64 = 0;
+                        while k < pagar {
+                            if j + 1 + k >= n
+                                || cs[j + 1 + k] != '#' {
+                                cocok = false;
+                            }
+                            k = k + 1;
+                        }
+                        if cocok {
+                            j = j + 1 + pagar;
+                            selesai = true;
+                        } else {
+                            j = j + 1;
+                        }
+                    } else {
+                        j = j + 1;
+                    }
+                }
+                while i < j {
+                    if cs[i] != '\n' {
+                        hasil[i] = ' ';
+                    }
+                    i = i + 1;
+                }
+            } else {
+                i = i + 1;
+            }
+        } else if cs[i] == '"' {
+            hasil[i] = ' ';
+            i = i + 1;
+            while i < n && cs[i] != '"' && cs[i] != '\n' {
+                if cs[i] == '\\' && i + 1 < n {
+                    hasil[i] = ' ';
+                    hasil[i + 1] = ' ';
+                    i = i + 2;
+                } else {
+                    hasil[i] = ' ';
+                    i = i + 1;
+                }
+            }
+            if i < n && cs[i] == '"' {
+                hasil[i] = ' ';
+                i = i + 1;
+            }
+        } else if cs[i] == '\'' && i + 2 < n && cs[i + 2] == '\'' {
+            hasil[i] = ' ';
+            hasil[i + 1] = ' ';
+            hasil[i + 2] = ' ';
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+struct FungsiProfil {
+    nama: String,
+    awal: i64,
+    nama_awal: i64,
+    nama_akhir: i64,
+    param_awal: i64,
+    param_akhir: i64,
+    badan_awal: i64,
+    badan_akhir: i64,
+    ada_hasil: bool,
+    argumen: String,
+    layak: bool
+}
+
+struct HasilBungkus {
+    sumber: String,
+    diprofil: i64,
+    dilewati: i64,
+    galat: String
+}
+
+// Nama parameter dari rentang kurung; "" bila ada pola/self
+// yang tidak bisa diteruskan apa adanya. Hasil "-" untuk
+// tanpa parameter.
+fn nama_parameter(mask: &Vec<char>, awal: i64, akhir: i64)
+    -> String {
+    let mut hasil: String = "";
+    let mut segmen: i64 = awal + 1;
+    let mut dalam: i64 = 0;
+    let mut i: i64 = awal + 1;
+    while i <= akhir {
+        if i < akhir && (mask[i] == '(' || mask[i] == '['
+            || mask[i] == '<') {
+            dalam = dalam + 1;
+        } else if i < akhir && (mask[i] == ')' || mask[i] == ']'
+            || mask[i] == '>') {
+            dalam = dalam - 1;
+        }
+        if i == akhir || (dalam == 0 && mask[i] == ',') {
+            let teks: String = trim(potong(mask, segmen, i));
+            if teks != "" {
+                let cs: Vec<char> = chars(teks.clone());
+                let mut j: i64 = 0;
+                // Lewati "mut " di depan.
+                if teks.starts_with("mut ") {
+                    j = 4;
+                    while j < ke_i64(cs.len()) && cs[j] == ' ' {
+                        j = j + 1;
+                    }
+                }
+                let mulai_nama: i64 = j;
+                while j < ke_i64(cs.len())
+                    && (apakah_alpha(cs[j])
+                    || apakah_digit(cs[j])) {
+                    j = j + 1;
+                }
+                let nama: String = potong(&cs, mulai_nama, j);
+                let mut k: i64 = j;
+                while k < ke_i64(cs.len()) && cs[k] == ' ' {
+                    k = k + 1;
+                }
+                if nama == "" || nama == "self" || nama == "mut"
+                    || k >= ke_i64(cs.len()) || cs[k] != ':' {
+                    return "";
+                }
+                if hasil != "" {
+                    hasil = hasil + ", ";
+                }
+                hasil = hasil + nama;
+            }
+            segmen = i + 1;
+        }
+        i = i + 1;
+    }
+    if hasil == "" {
+        return "-";
+    }
+    return hasil;
+}
+
+// Bungkus semua fn tingkat atas berbadan.
+fn bungkus(sumber: String) -> HasilBungkus {
+    let asli: Vec<char> = chars(sumber.clone());
+    let mask: Vec<char> = topeng(sumber.clone());
+    let n: i64 = ke_i64(mask.len());
+    if potong(&mask, 0, n).contains("__profil_") {
+        return HasilBungkus {
+            sumber: "",
+            diprofil: 0,
+            dilewati: 0,
+            galat: "sumber sudah memakai nama berawalan "
+                + "__profil_; ganti nama itu dulu supaya "
+                + "tidak bentrok dengan pembungkus profil"
+        };
+    }
+    let mut fungsis: Vec<FungsiProfil> = Vec::new();
+    let mut dilewati: i64 = 0;
+    let mut kedalaman: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        if mask[i] == '{' {
+            kedalaman = kedalaman + 1;
+            i = i + 1;
+        } else if mask[i] == '}' {
+            kedalaman = kedalaman - 1;
+            i = i + 1;
+        } else if apakah_alpha(mask[i]) {
+            let awal_kata: i64 = i;
+            while i < n && (apakah_alpha(mask[i])
+                || apakah_digit(mask[i])) {
+                i = i + 1;
+            }
+            let kata: String = potong(&mask, awal_kata, i);
+            if kata == "fn" {
+                if kedalaman > 0 {
+                    dilewati = dilewati + 1;
+                } else {
+                    // Nama fungsi sesudah kata fn.
+                    let mut j: i64 = i;
+                    while j < n && (mask[j] == ' '
+                        || mask[j] == '\t' || mask[j] == '\n'
+                        || mask[j] == '\r') {
+                        j = j + 1;
+                    }
+                    let nama_awal: i64 = j;
+                    while j < n && (apakah_alpha(mask[j])
+                        || apakah_digit(mask[j])) {
+                        j = j + 1;
+                    }
+                    let nama: String = potong(&mask, nama_awal, j);
+                    // Kurung parameter pertama; ";" sebelum
+                    // badan berarti deklarasi extern/trait.
+                    let mut p: i64 = j;
+                    let mut param_awal: i64 = -1;
+                    let mut param_akhir: i64 = -1;
+                    while p < n && mask[p] != '{'
+                        && mask[p] != ';' {
+                        if mask[p] == '(' {
+                            param_awal = p;
+                            let mut dalam: i64 = 0;
+                            let mut q: i64 = p;
+                            while q < n {
+                                if mask[q] == '(' {
+                                    dalam = dalam + 1;
+                                } else if mask[q] == ')' {
+                                    dalam = dalam - 1;
+                                    if dalam == 0 {
+                                        param_akhir = q;
+                                        break;
+                                    }
+                                }
+                                q = q + 1;
+                            }
+                            break;
+                        }
+                        p = p + 1;
+                    }
+                    if nama != "" && param_awal >= 0
+                        && param_akhir > param_awal {
+                        let mut q: i64 = param_akhir + 1;
+                        let mut badan_awal: i64 = -1;
+                        while q < n {
+                            if mask[q] == '{' {
+                                badan_awal = q;
+                                break;
+                            }
+                            if mask[q] == ';' {
+                                break;
+                            }
+                            q = q + 1;
+                        }
+                        if badan_awal >= 0 {
+                            let mut dalam: i64 = 0;
+                            let mut badan_akhir: i64 = -1;
+                            let mut r: i64 = badan_awal;
+                            while r < n {
+                                if mask[r] == '{' {
+                                    dalam = dalam + 1;
+                                } else if mask[r] == '}' {
+                                    dalam = dalam - 1;
+                                    if dalam == 0 {
+                                        badan_akhir = r;
+                                        break;
+                                    }
+                                }
+                                r = r + 1;
+                            }
+                            if badan_akhir >= 0 {
+                                // Tipe hasil sesudah parameter.
+                                let ekor: String = trim(potong(
+                                    &mask, param_akhir + 1,
+                                    badan_awal));
+                                let ekor_cs: Vec<char> = chars(
+                                    ekor.clone());
+                                let ada_hasil: bool =
+                                    ekor.starts_with("->")
+                                    && trim(potong(&ekor_cs, 2,
+                                    ke_i64(ekor_cs.len())))
+                                    != "()";
+                                let argumen: String =
+                                    nama_parameter(&mask,
+                                    param_awal, param_akhir);
+                                // Awal deklarasi termasuk pub.
+                                let mut awal: i64 = awal_kata;
+                                let mut mundur: i64 = awal_kata;
+                                while mundur > 0
+                                    && (mask[mundur - 1] == ' '
+                                    || mask[mundur - 1] == '\t') {
+                                    mundur = mundur - 1;
+                                }
+                                if mundur >= 3
+                                    && potong(&mask, mundur - 3,
+                                    mundur) == "pub"
+                                    && (mundur == 3
+                                    || !(apakah_alpha(
+                                        mask[mundur - 4])
+                                        || apakah_digit(
+                                            mask[mundur - 4]))) {
+                                    awal = mundur - 3;
+                                }
+                                fungsis.push(FungsiProfil {
+                                    nama: nama,
+                                    awal: awal,
+                                    nama_awal: nama_awal,
+                                    nama_akhir: j,
+                                    param_awal: param_awal,
+                                    param_akhir: param_akhir,
+                                    badan_awal: badan_awal,
+                                    badan_akhir: badan_akhir,
+                                    ada_hasil: ada_hasil,
+                                    argumen: argumen.clone(),
+                                    layak: argumen != ""
+                                });
+                                // Lompat ke akhir badan; fn
+                                // bersarang di dalamnya dihitung
+                                // dilewati terpisah di bawah.
+                                let mut s: i64 = badan_awal;
+                                let mut dalam2: i64 = 0;
+                                while s <= badan_akhir {
+                                    if mask[s] == '{' {
+                                        dalam2 = dalam2 + 1;
+                                    } else if mask[s] == '}' {
+                                        dalam2 = dalam2 - 1;
+                                    } else if dalam2 >= 1
+                                        && apakah_alpha(mask[s]) {
+                                        let aw: i64 = s;
+                                        while s <= badan_akhir
+                                            && (apakah_alpha(
+                                            mask[s])
+                                            || apakah_digit(
+                                                mask[s])) {
+                                            s = s + 1;
+                                        }
+                                        if potong(&mask, aw, s)
+                                            == "fn" {
+                                            dilewati = dilewati + 1;
+                                        }
+                                        s = s - 1;
+                                    }
+                                    s = s + 1;
+                                }
+                                i = badan_akhir + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+
+    let mut hasil: String = "fn __profil_ms() -> i64 {\n"
+        + "    return time_ms();\n}\n";
+    let mut posisi: i64 = 0;
+    let mut diprofil: i64 = 0;
+    let mut f: i64 = 0;
+    while f < ke_i64(fungsis.len()) {
+        hasil = hasil + potong(&asli, posisi, fungsis[f].awal);
+        if fungsis[f].layak {
+            diprofil = diprofil + 1;
+            let tanda_tangan: String = potong(&asli,
+                fungsis[f].awal, fungsis[f].badan_awal);
+            let tanda_asli: String = potong(&asli,
+                fungsis[f].awal, fungsis[f].nama_awal)
+                + "__profil_asli_" + fungsis[f].nama.clone()
+                + potong(&asli, fungsis[f].nama_akhir,
+                fungsis[f].badan_awal);
+            let mut argumen: String = fungsis[f].argumen.clone();
+            if argumen == "-" {
+                argumen = "";
+            }
+            hasil = hasil + tanda_tangan + "{\n"
+                + "    let __profil_mulai: i64 = __profil_ms();\n";
+            if fungsis[f].ada_hasil {
+                hasil = hasil + "    let __profil_hasil = "
+                    + "__profil_asli_" + fungsis[f].nama.clone()
+                    + "(" + argumen.clone() + ");\n";
+            } else {
+                hasil = hasil + "    __profil_asli_"
+                    + fungsis[f].nama.clone() + "("
+                    + argumen.clone() + ");\n";
+            }
+            hasil = hasil
+                + "    println(\"__DZECK_PROFIL__:"
+                + fungsis[f].nama.clone()
+                + ":\" + to_string(__profil_ms() "
+                + "- __profil_mulai));\n";
+            if fungsis[f].ada_hasil {
+                hasil = hasil + "    return __profil_hasil;\n";
+            }
+            hasil = hasil + "}\n" + tanda_asli
+                + potong(&asli, fungsis[f].badan_awal,
+                fungsis[f].badan_akhir + 1)
+                + "\n";
+        } else {
+            dilewati = dilewati + 1;
+            hasil = hasil + potong(&asli, fungsis[f].awal,
+                fungsis[f].badan_akhir + 1);
+        }
+        posisi = fungsis[f].badan_akhir + 1;
+        f = f + 1;
+    }
+    hasil = hasil + potong(&asli, posisi, n);
+    return HasilBungkus {
+        sumber: hasil,
+        diprofil: diprofil,
+        dilewati: dilewati,
+        galat: ""
+    };
+}
+
+struct BarisProfil {
+    nama: String,
+    panggilan: i64,
+    total_ms: i64,
+    maks_ms: i64
+}
+
+fn pakai() {
+    println("pakai: profil <berkas.dzeck> "
+        + "[-- <argumen program>...]");
+    println("  bungkus fn tingkat atas dengan pencatat "
+        + "waktu, kompilasi rantai DZECK, jalankan,");
+    println("  laporkan panggilan/total/rata-rata/maks "
+        + "per fungsi (inklusif, resolusi 1 ms)");
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if ke_i64(a.len()) < 2 {
+        pakai();
+        exit(2);
+    }
+    if a[1] == "--help" || a[1] == "-h" {
+        pakai();
+        exit(0);
+    }
+    let sumber_path: String = a[1].clone();
+    let mut arg_program: Vec<String> = Vec::new();
+    let mut i: i64 = 2;
+    let mut sesudah_strip: bool = false;
+    while i < ke_i64(a.len()) {
+        if sesudah_strip {
+            arg_program.push(a[i].clone());
+        } else if a[i] == "--" {
+            sesudah_strip = true;
+        } else {
+            ke_stderr("error: argumen tidak dikenal: "
+                + a[i].clone());
+            pakai();
+            exit(2);
+        }
+        i = i + 1;
+    }
+
+    let sumber_opt: Option<String> = read_file(
+        sumber_path.clone());
+    if sumber_opt.is_none() {
+        ke_stderr("error: berkas tidak ditemukan: "
+            + sumber_path);
+        exit(1);
+    }
+    let bungkus_hasil: HasilBungkus = bungkus(
+        sumber_opt.unwrap_or(""));
+    if bungkus_hasil.galat != "" {
+        ke_stderr("error: " + bungkus_hasil.galat.clone());
+        exit(1);
+    }
+    if bungkus_hasil.diprofil == 0 {
+        ke_stderr("error: tidak ada fn tingkat atas yang "
+            + "dapat diprofil di " + sumber_path);
+        exit(1);
+    }
+
+    let dir_exe: String = dir_dari(a[0].clone());
+    let tmp: String = trim(run_command("mktemp -d"));
+    let masukan: String = tmp.clone() + "/sumber-profil.dzeck";
+    if !write_file(masukan.clone(), bungkus_hasil.sumber.clone()) {
+        ke_stderr("error: gagal menulis sumber profil");
+        run_command("rm -rf " + kutip(tmp));
+        exit(1);
+    }
+    let galat: String = kompilasi(masukan, tmp.clone(), dir_exe);
+    if galat != "" {
+        ke_stderr("[profil] " + galat);
+        run_command("rm -rf " + kutip(tmp));
+        exit(1);
+    }
+
+    let mut perintah: String = kutip(tmp.clone() + "/program");
+    let mut k: i64 = 0;
+    while k < ke_i64(arg_program.len()) {
+        perintah = perintah + " " + kutip(arg_program[k].clone());
+        k = k + 1;
+    }
+    let hasil: Vec<String> = jalan(perintah + " < /dev/null",
+        tmp.clone());
+    let kode: i64 = parse_i64(hasil[1].clone()).unwrap_or(-1);
+    run_command("rm -rf " + kutip(tmp));
+
+    let mut profil: Vec<BarisProfil> = Vec::new();
+    let mut keluaran: String = "";
+    let baris_keluar: Vec<String> = split(hasil[0].clone(), "\n");
+    let mut b: i64 = 0;
+    while b < ke_i64(baris_keluar.len()) {
+        let baris_ini: String = baris_keluar[b].clone();
+        if baris_ini.starts_with("__DZECK_PROFIL__:") {
+            let bagian: Vec<String> = split(baris_ini.clone(),
+                ":");
+            if ke_i64(bagian.len()) == 3 {
+                let nama: String = bagian[1].clone();
+                let ms: i64 = parse_i64(bagian[2].clone())
+                    .unwrap_or(0);
+                let mut ketemu: i64 = -1;
+                let mut c: i64 = 0;
+                while c < ke_i64(profil.len()) {
+                    if profil[c].nama == nama {
+                        ketemu = c;
+                    }
+                    c = c + 1;
+                }
+                if ketemu >= 0 {
+                    profil[ketemu].panggilan =
+                        profil[ketemu].panggilan + 1;
+                    profil[ketemu].total_ms =
+                        profil[ketemu].total_ms + ms;
+                    if ms > profil[ketemu].maks_ms {
+                        profil[ketemu].maks_ms = ms;
+                    }
+                } else {
+                    profil.push(BarisProfil {
+                        nama: nama,
+                        panggilan: 1,
+                        total_ms: ms,
+                        maks_ms: ms
+                    });
+                }
+            }
+        } else if !(b == ke_i64(baris_keluar.len()) - 1
+            && baris_ini == "") {
+            keluaran = keluaran + baris_ini + "\n";
+        }
+        b = b + 1;
+    }
+
+    println("--- keluaran program ---");
+    print(keluaran);
+    println("--- akhir keluaran ---");
+    if kode != 0 {
+        println("[profil] program selesai dengan exit code "
+            + to_string(kode));
+    }
+    // Urutkan total menurun, lalu panggilan menurun.
+    let mut x: i64 = 0;
+    while x < ke_i64(profil.len()) {
+        let mut y: i64 = x + 1;
+        while y < ke_i64(profil.len()) {
+            if profil[y].total_ms > profil[x].total_ms
+                || (profil[y].total_ms == profil[x].total_ms
+                && profil[y].panggilan > profil[x].panggilan) {
+                let simpan: BarisProfil = BarisProfil {
+                    nama: profil[x].nama.clone(),
+                    panggilan: profil[x].panggilan,
+                    total_ms: profil[x].total_ms,
+                    maks_ms: profil[x].maks_ms
+                };
+                profil[x] = BarisProfil {
+                    nama: profil[y].nama.clone(),
+                    panggilan: profil[y].panggilan,
+                    total_ms: profil[y].total_ms,
+                    maks_ms: profil[y].maks_ms
+                };
+                profil[y] = simpan;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    let mut jumlah_total: i64 = 0;
+    let mut c: i64 = 0;
+    while c < ke_i64(profil.len()) {
+        jumlah_total = jumlah_total + profil[c].total_ms;
+        c = c + 1;
+    }
+    println("profil (waktu inklusif per fungsi, "
+        + "resolusi 1 ms):");
+    if ke_i64(profil.len()) == 0 {
+        println("  (tidak ada panggilan tercatat)");
+    }
+    c = 0;
+    while c < ke_i64(profil.len()) {
+        let rata_us: i64 = profil[c].total_ms * 1000
+            / profil[c].panggilan;
+        let mut persen: i64 = 0;
+        if jumlah_total > 0 {
+            persen = profil[c].total_ms * 100 / jumlah_total;
+        }
+        println("  " + profil[c].nama.clone() + ": "
+            + to_string(profil[c].panggilan) + " panggilan, "
+            + "total " + to_string(profil[c].total_ms) + " ms, "
+            + "rata-rata " + to_string(rata_us) + " us, "
+            + "maks " + to_string(profil[c].maks_ms) + " ms, "
+            + to_string(persen) + "% dari total inklusif");
+        c = c + 1;
+    }
+    if bungkus_hasil.dilewati > 0 {
+        println("catatan: " + to_string(bungkus_hasil.dilewati)
+            + " metode/fn bersarang/pola parameter tidak "
+            + "diprofil (hanya fn tingkat atas)");
+    }
+    if kode != 0 {
+        fflush(null);
+        _exit(kode);
+    }
+    exit(0);
+}

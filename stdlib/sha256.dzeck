@@ -1,30 +1,56 @@
 // stdlib/sha256.dzeck — SHA-256 (FIPS 180-4) murni DZECK.
-// Dipakai registry/pkg untuk hash token dan checksum payload.
+// Dipakai registry/pkg untuk hash token dan checksum payload,
+// dan stdlib/auth.dzeck untuk HMAC/PBKDF2.
 //
 //     use stdlib::sha256;
 //     println(sha256::hex("abc"));
 //     // ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 //
-// hex_byte(byte) adalah bentuk byte mentahnya (Vec<i64>
-// bernilai 0..255, byte 0x00 ikut ter-hash) untuk pemakai
-// yang bekerja di level byte seperti HMAC/PBKDF2 di
-// stdlib/auth.dzeck; hex(teks) hanyalah pembungkusnya
-// di atas byte UTF-8 teks.
+// Bentuk-bentuknya:
+// - hex(teks) / hex_byte(Vec<i64>): sekali jalan. hex_byte
+//   adalah bentuk byte mentah (tiap elemen 0..255, byte 0x00
+//   ikut ter-hash); hex(teks) pembungkusnya di atas byte
+//   UTF-8 teks dan berhenti di NUL pertama (String DZECK
+//   berakhir NUL).
+// - byte(Vec<i64>): digest mentah 32 byte, tanpa bolak-balik
+//   hex (jalur HMAC/PBKDF2 memakai ini).
+// - Sha256 inkremental: baru() lalu tambah()/tambah_teks()
+//   berkali-kali, selesai() mengembalikan digest 32 byte
+//   tanpa mengubah keadaan (boleh diteruskan sesudahnya).
+//   selesai_dengan(tambahan) adalah digest awalan yang sudah
+//   dimasukkan ditambah byte tambahan, juga tanpa mengubah
+//   keadaan: inilah yang membuat HMAC bisa memakai ulang
+//   keadaan sesudah blok bantalan ipad/opad (midstate)
+//   sehingga tiap iterasi PBKDF2 hanya mengompresi 2 blok,
+//   bukan 4.
+// - baru_cepat(): sama seperti baru(), tetapi tabel XOR-nya
+//   tabel byte 65536 entri (dibangun sekali, beberapa
+//   milidetik, ~512 KiB) alih-alih tabel nibble 256 entri.
+//   Hanya untung bila satu objek dipakai untuk ribuan hash
+//   (PBKDF2); untuk satu hash pakai baru()/hex().
 //
 // DZECK belum punya operator bitwise, jadi XOR dihitung
-// per nibble lewat tabel, AND dari identitas aritmetika,
-// rotasi dari pembagian/perkalian pangkat dua. Benar,
-// tetapi tidak cepat untuk payload megabita; payload paket
-// registry dibatasi 8 MiB dan checksum dihitung sekali per
-// publish/install. Masukan String berakhir NUL: byte sesudah
-// NUL pertama tidak ikut ter-hash.
+// lewat tabel (nibble ter-unroll, atau byte pada
+// baru_cepat), AND dari identitas aritmetika
+// a+b = (a XOR b) + 2*(a AND b), rotasi dari
+// pembagian/perkalian konstanta. Jauh lebih cepat dari
+// versi awal (PBKDF2 terukur di scripts/keamanan2-test.sh),
+// tetapi tetap jauh di bawah SHA-256 native untuk payload
+// megabita; payload paket registry dibatasi 8 MiB dan
+// checksum dihitung sekali per publish/install.
 
 extern "C" {
     fn strlen(s: String) -> i64;
-    fn strncpy(dst: *mut i64, src: String, n: i64) -> *mut i64;
+    // Tipe kembali sengaja fn sama persis dengan
+    // stdlib::http/email/kerangka supaya modul ini bisa
+    // diimpor bersama mereka (tanda tangan extern nama sama
+    // yang berbeda membuat ssl_ctrl http salah tipe);
+    // nilai kembalinya tidak dipakai di sini.
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
 }
 
-fn panjang(v: &Vec<i64>) -> i64 {
+fn jumlah(v: &Vec<i64>) -> i64 {
     let mut n: i64 = 0;
     let mut i: usize = 0;
     while i < v.len() {
@@ -75,49 +101,8 @@ fn byte_teks(s: String) -> Vec<i64> {
     return hasil;
 }
 
-// 2^n untuk n 0..32 (tabel, bukan loop: dipanggil tiap
-// rotasi di tiap putaran kompresi).
-fn pangkat_dua(n: i64) -> i64 {
-    if n <= 0 { return 1; }
-    if n == 1 { return 2; }
-    if n == 2 { return 4; }
-    if n == 3 { return 8; }
-    if n == 4 { return 16; }
-    if n == 5 { return 32; }
-    if n == 6 { return 64; }
-    if n == 7 { return 128; }
-    if n == 8 { return 256; }
-    if n == 9 { return 512; }
-    if n == 10 { return 1024; }
-    if n == 11 { return 2048; }
-    if n == 12 { return 4096; }
-    if n == 13 { return 8192; }
-    if n == 14 { return 16384; }
-    if n == 15 { return 32768; }
-    if n == 16 { return 65536; }
-    if n == 17 { return 131072; }
-    if n == 18 { return 262144; }
-    if n == 19 { return 524288; }
-    if n == 20 { return 1048576; }
-    if n == 21 { return 2097152; }
-    if n == 22 { return 4194304; }
-    if n == 23 { return 8388608; }
-    if n == 24 { return 16777216; }
-    if n == 25 { return 33554432; }
-    if n == 26 { return 67108864; }
-    if n == 27 { return 134217728; }
-    if n == 28 { return 268435456; }
-    if n == 29 { return 536870912; }
-    if n == 30 { return 1073741824; }
-    if n == 31 { return 2147483648; }
-    return 4294967296;
-}
-
 // Tabel XOR dua nibble: indeks a*16+b, nilai a XOR b
-// untuk a, b 0..15. Tanpa operator bitwise, XOR 32-bit
-// dihitung 8 nibble lewat tabel ini (jauh lebih cepat
-// dari loop 32 bit, dan PBKDF2 di stdlib/auth.dzeck
-// memanggil hash ini ribuan kali per login).
+// untuk a, b 0..15.
 fn tabel_xor_nibble() -> Vec<i64> {
     return [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -139,34 +124,81 @@ fn tabel_xor_nibble() -> Vec<i64> {
     ];
 }
 
-fn xor32(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
-    let mut hasil: i64 = 0;
-    let mut pangkat: i64 = 1;
-    let mut x: i64 = a;
-    let mut y: i64 = b;
-    let mut i: i64 = 0;
-    while i < 8 {
-        hasil = hasil + tabel[(x % 16) * 16 + y % 16] * pangkat;
-        x = x / 16;
-        y = y / 16;
-        pangkat = pangkat * 16;
-        i = i + 1;
+// Tabel XOR dua byte: indeks a*256+b. Dibangun dari tabel
+// nibble; hanya untuk baru_cepat() yang diamortisasi
+// ribuan hash.
+fn tabel_xor_byte() -> Vec<i64> {
+    let nibble: Vec<i64> = tabel_xor_nibble();
+    let mut tabel: Vec<i64> = Vec::new();
+    let mut a: i64 = 0;
+    while a < 256 {
+        let mut b: i64 = 0;
+        while b < 256 {
+            tabel.push(nibble[(a % 16) * 16 + b % 16]
+                + nibble[(a / 16) * 16 + b / 16] * 16);
+            b = b + 1;
+        }
+        a = a + 1;
     }
-    return hasil;
+    return tabel;
 }
 
-// AND dari identitas a + b = (a XOR b) + 2 * (a AND b).
-fn dan32(a: i64, b: i64, tabel: &Vec<i64>) -> i64 {
-    return (a + b - xor32(a, b, tabel)) / 2;
+// XOR 32-bit ter-unroll (tanpa loop): 8 pencarian nibble,
+// atau 4 pencarian byte bila mode_byte.
+fn xor32(a: i64, b: i64, tabel: &Vec<i64>,
+        mode_byte: bool) -> i64 {
+    if mode_byte {
+        return tabel[(a % 256) * 256 + b % 256]
+            + tabel[(a / 256 % 256) * 256 + b / 256 % 256] * 256
+            + tabel[(a / 65536 % 256) * 256
+                + b / 65536 % 256] * 65536
+            + tabel[(a / 16777216) * 256 + b / 16777216]
+                * 16777216;
+    }
+    return tabel[(a % 16) * 16 + b % 16]
+        + tabel[(a / 16 % 16) * 16 + b / 16 % 16] * 16
+        + tabel[(a / 256 % 16) * 16 + b / 256 % 16] * 256
+        + tabel[(a / 4096 % 16) * 16 + b / 4096 % 16] * 4096
+        + tabel[(a / 65536 % 16) * 16 + b / 65536 % 16] * 65536
+        + tabel[(a / 1048576 % 16) * 16
+            + b / 1048576 % 16] * 1048576
+        + tabel[(a / 16777216 % 16) * 16
+            + b / 16777216 % 16] * 16777216
+        + tabel[(a / 268435456) * 16 + b / 268435456]
+            * 268435456;
 }
 
-fn rotr32(a: i64, n: i64) -> i64 {
-    let p: i64 = pangkat_dua(n);
-    return a / p + (a % p) * pangkat_dua(32 - n);
+// a AND b dari XOR yang sudah diketahui:
+// a + b = (a XOR b) + 2 * (a AND b).
+fn dan_dari_xor(a: i64, b: i64, xor_ab: i64) -> i64 {
+    return (a + b - xor_ab) / 2;
 }
 
-fn shr32(a: i64, n: i64) -> i64 {
-    return a / pangkat_dua(n);
+// Rotasi kanan konstanta (tanpa tabel pangkat dua dan
+// tanpa panggilan fungsi pangkat per rotasi).
+fn rotr2(a: i64) -> i64 { return a / 4 + (a % 4) * 1073741824; }
+fn rotr6(a: i64) -> i64 { return a / 64 + (a % 64) * 67108864; }
+fn rotr7(a: i64) -> i64 { return a / 128 + (a % 128) * 33554432; }
+fn rotr11(a: i64) -> i64 {
+    return a / 2048 + (a % 2048) * 2097152;
+}
+fn rotr13(a: i64) -> i64 {
+    return a / 8192 + (a % 8192) * 524288;
+}
+fn rotr17(a: i64) -> i64 {
+    return a / 131072 + (a % 131072) * 32768;
+}
+fn rotr18(a: i64) -> i64 {
+    return a / 262144 + (a % 262144) * 16384;
+}
+fn rotr19(a: i64) -> i64 {
+    return a / 524288 + (a % 524288) * 8192;
+}
+fn rotr22(a: i64) -> i64 {
+    return a / 4194304 + (a % 4194304) * 1024;
+}
+fn rotr25(a: i64) -> i64 {
+    return a / 33554432 + (a % 33554432) * 128;
 }
 
 fn tambah32(a: i64, b: i64) -> i64 {
@@ -194,133 +226,273 @@ fn konstanta_k() -> Vec<i64> {
     ];
 }
 
-/// Hash SHA-256 byte mentah (tiap elemen 0..255; nilai di
-/// luar rentang itu dinormalisasi modulo 256) sebagai 64
-/// digit heksadesimal huruf kecil. Byte 0x00 ikut ter-hash,
-/// tidak seperti hex(teks) yang berhenti di NUL pertama.
-pub fn hex_byte(pesan_awal: Vec<i64>) -> String {
-    let mut pesan: Vec<i64> = Vec::new();
-    let mut awal: usize = 0;
-    while awal < pesan_awal.len() {
-        let mut b: i64 = pesan_awal[awal] % 256;
-        if b < 0 {
-            b = b + 256;
-        }
-        pesan.push(b);
-        awal = awal + 1;
-    }
-    let panjang_bit: i64 = panjang(&pesan) * 8;
-    pesan.push(128);
-    while panjang(&pesan) % 64 != 56 {
-        pesan.push(0);
-    }
-    let mut sisa_bit: i64 = panjang_bit;
-    let mut ekor: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
-    let mut e: i64 = 7;
-    while e >= 0 {
-        ekor.set(e, sisa_bit % 256);
-        sisa_bit = sisa_bit / 256;
-        e = e - 1;
-    }
-    let mut j: usize = 0;
-    while j < ekor.len() {
-        pesan.push(ekor[j]);
-        j = j + 1;
-    }
-
-    let k: Vec<i64> = konstanta_k();
-    let tabel: Vec<i64> = tabel_xor_nibble();
-    let total_pesan: i64 = panjang(&pesan);
-    let mut h: Vec<i64> = [
+fn h_awal() -> Vec<i64> {
+    return [
         1779033703, 3144134277, 1013904242, 2773480762,
         1359893119, 2600822924, 528734635, 1541459225
     ];
-    let mut blok: i64 = 0;
-    while blok * 64 < total_pesan {
-        let mut w: Vec<i64> = Vec::new();
-        let mut t: i64 = 0;
-        while t < 16 {
-            let dasar: i64 = blok * 64 + t * 4;
-            w.push(pesan[dasar] * 16777216 + pesan[dasar + 1] * 65536
-                + pesan[dasar + 2] * 256 + pesan[dasar + 3]);
-            t = t + 1;
-        }
-        while t < 64 {
-            let s0: i64 = xor32(xor32(rotr32(w[t - 15], 7),
-                rotr32(w[t - 15], 18), &tabel),
-                shr32(w[t - 15], 3), &tabel);
-            let s1: i64 = xor32(xor32(rotr32(w[t - 2], 17),
-                rotr32(w[t - 2], 19), &tabel),
-                shr32(w[t - 2], 10), &tabel);
-            let nilai: i64 = (w[t - 16] + s0 + w[t - 7] + s1)
-                % 4294967296;
-            w.push(nilai);
-            t = t + 1;
-        }
-        let mut a: i64 = h[0];
-        let mut b: i64 = h[1];
-        let mut c: i64 = h[2];
-        let mut d: i64 = h[3];
-        let mut e2: i64 = h[4];
-        let mut f: i64 = h[5];
-        let mut g: i64 = h[6];
-        let mut hh: i64 = h[7];
-        t = 0;
-        while t < 64 {
-            let besar_s1: i64 = xor32(xor32(rotr32(e2, 6),
-                rotr32(e2, 11), &tabel), rotr32(e2, 25), &tabel);
-            // Ch(e,f,g) = g XOR (e AND (f XOR g)).
-            let ch: i64 = xor32(g,
-                dan32(e2, xor32(f, g, &tabel), &tabel), &tabel);
-            let temp1: i64 = (hh + besar_s1 + ch + k[t] + w[t])
-                % 4294967296;
-            let besar_s0: i64 = xor32(xor32(rotr32(a, 2),
-                rotr32(a, 13), &tabel), rotr32(a, 22), &tabel);
-            // Maj(a,b,c) = (a AND b) XOR (c AND (a XOR b)).
-            let maj: i64 = xor32(dan32(a, b, &tabel),
-                dan32(c, xor32(a, b, &tabel), &tabel), &tabel);
-            let temp2: i64 = (besar_s0 + maj) % 4294967296;
-            hh = g;
-            g = f;
-            f = e2;
-            e2 = tambah32(d, temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = tambah32(temp1, temp2);
-            t = t + 1;
-        }
-        h.set(0, tambah32(h[0], a));
-        h.set(1, tambah32(h[1], b));
-        h.set(2, tambah32(h[2], c));
-        h.set(3, tambah32(h[3], d));
-        h.set(4, tambah32(h[4], e2));
-        h.set(5, tambah32(h[5], f));
-        h.set(6, tambah32(h[6], g));
-        h.set(7, tambah32(h[7], hh));
-        blok = blok + 1;
+}
+
+// Satu blok kompresi 64 byte dari data[awal..awal+64];
+// mengembalikan keadaan h baru (8 kata 32-bit).
+fn kompresi(h: Vec<i64>, data: &Vec<i64>, awal: i64,
+        tabel: &Vec<i64>, k: &Vec<i64>,
+        mode_byte: bool) -> Vec<i64> {
+    let mut w: Vec<i64> = Vec::new();
+    let mut t: i64 = 0;
+    while t < 16 {
+        let dasar: i64 = awal + t * 4;
+        w.push(data[dasar] * 16777216 + data[dasar + 1] * 65536
+            + data[dasar + 2] * 256 + data[dasar + 3]);
+        t = t + 1;
     }
+    while t < 64 {
+        let x15: i64 = w[t - 15];
+        let s0: i64 = xor32(xor32(rotr7(x15), rotr18(x15),
+            tabel, mode_byte), x15 / 8, tabel, mode_byte);
+        let x2: i64 = w[t - 2];
+        let s1: i64 = xor32(xor32(rotr17(x2), rotr19(x2),
+            tabel, mode_byte), x2 / 1024, tabel, mode_byte);
+        w.push((w[t - 16] + s0 + w[t - 7] + s1) % 4294967296);
+        t = t + 1;
+    }
+    let mut a: i64 = h[0];
+    let mut b: i64 = h[1];
+    let mut c: i64 = h[2];
+    let mut d: i64 = h[3];
+    let mut e: i64 = h[4];
+    let mut f: i64 = h[5];
+    let mut g: i64 = h[6];
+    let mut hh: i64 = h[7];
+    t = 0;
+    while t < 64 {
+        let besar_s1: i64 = xor32(xor32(rotr6(e), rotr11(e),
+            tabel, mode_byte), rotr25(e), tabel, mode_byte);
+        // Ch(e,f,g) = g XOR (e AND (f XOR g)).
+        let fg: i64 = xor32(f, g, tabel, mode_byte);
+        let ch: i64 = xor32(g,
+            dan_dari_xor(e, fg, xor32(e, fg, tabel, mode_byte)),
+            tabel, mode_byte);
+        let temp1: i64 = (hh + besar_s1 + ch + k[t] + w[t])
+            % 4294967296;
+        let besar_s0: i64 = xor32(xor32(rotr2(a), rotr13(a),
+            tabel, mode_byte), rotr22(a), tabel, mode_byte);
+        // Maj(a,b,c) = (a AND b) XOR (c AND (a XOR b)).
+        let ab: i64 = xor32(a, b, tabel, mode_byte);
+        let maj: i64 = xor32(dan_dari_xor(a, b, ab),
+            dan_dari_xor(c, ab, xor32(c, ab, tabel, mode_byte)),
+            tabel, mode_byte);
+        let temp2: i64 = (besar_s0 + maj) % 4294967296;
+        hh = g;
+        g = f;
+        f = e;
+        e = tambah32(d, temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = tambah32(temp1, temp2);
+        t = t + 1;
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    hasil.push(tambah32(h[0], a));
+    hasil.push(tambah32(h[1], b));
+    hasil.push(tambah32(h[2], c));
+    hasil.push(tambah32(h[3], d));
+    hasil.push(tambah32(h[4], e));
+    hasil.push(tambah32(h[5], f));
+    hasil.push(tambah32(h[6], g));
+    hasil.push(tambah32(h[7], hh));
+    return hasil;
+}
+
+fn normalisasi(b: i64) -> i64 {
+    let mut nilai: i64 = b % 256;
+    if nilai < 0 {
+        nilai = nilai + 256;
+    }
+    return nilai;
+}
+
+// --- API inkremental ---------------------------------------------------
+
+/// Keadaan SHA-256 inkremental. Buat dengan baru() atau
+/// baru_cepat(), masukkan byte dengan tambah(), ambil
+/// digest dengan selesai()/selesai_dengan() (keduanya
+/// tidak mengubah keadaan).
+pub struct Sha256 {
+    h: Vec<i64>,
+    buf: Vec<i64>,
+    total: i64,
+    tabel: Vec<i64>,
+    k: Vec<i64>,
+    mode_byte: bool
+}
+
+/// SHA-256 inkremental baru (tabel XOR nibble).
+pub fn baru() -> Sha256 {
+    let kosong: Vec<i64> = Vec::new();
+    return Sha256 {
+        h: h_awal(),
+        buf: kosong,
+        total: 0,
+        tabel: tabel_xor_nibble(),
+        k: konstanta_k(),
+        mode_byte: false
+    };
+}
+
+/// Seperti baru(), tetapi tabel XOR byte 65536 entri
+/// dibangun di muka (beberapa milidetik, ~512 KiB):
+/// hanya untung bila objek yang sama dipakai untuk
+/// ribuan hash, misalnya PBKDF2 di stdlib/auth.
+pub fn baru_cepat() -> Sha256 {
+    let kosong: Vec<i64> = Vec::new();
+    return Sha256 {
+        h: h_awal(),
+        buf: kosong,
+        total: 0,
+        tabel: tabel_xor_byte(),
+        k: konstanta_k(),
+        mode_byte: true
+    };
+}
+
+impl Sha256 {
+    /// Masukkan byte (nilai di luar 0..255 dinormalisasi
+    /// modulo 256; byte 0x00 ikut ter-hash). Blok penuh
+    /// langsung dikompresi, sisanya (<64 byte) ditahan.
+    pub fn tambah(&mut self, data: Vec<i64>) {
+        let mut gabung: Vec<i64> = self.buf.clone();
+        let mut i: usize = 0;
+        while i < data.len() {
+            gabung.push(normalisasi(data[i]));
+            i = i + 1;
+        }
+        self.total = self.total + jumlah(&data);
+        let total_gabung: i64 = jumlah(&gabung);
+        let mut awal: i64 = 0;
+        while total_gabung - awal >= 64 {
+            self.h = kompresi(self.h.clone(), &gabung, awal,
+                &self.tabel, &self.k, self.mode_byte);
+            awal = awal + 64;
+        }
+        let mut sisa: Vec<i64> = Vec::new();
+        let mut j: i64 = awal;
+        while j < total_gabung {
+            sisa.push(gabung[j]);
+            j = j + 1;
+        }
+        self.buf = sisa;
+    }
+
+    /// Masukkan byte UTF-8 teks (berhenti di NUL pertama).
+    pub fn tambah_teks(&mut self, teks: String) {
+        self.tambah(byte_teks(teks));
+    }
+
+    /// Jumlah byte yang sudah dimasukkan lewat tambah().
+    pub fn total_byte(&self) -> i64 {
+        return self.total;
+    }
+
+    /// Digest 32 byte dari awalan yang sudah dimasukkan
+    /// ditambah byte tambahan, tanpa mengubah keadaan:
+    /// objek yang sama bisa dipakai ulang untuk tambahan
+    /// lain (midstate HMAC). Tambahan dinormalisasi
+    /// modulo 256 seperti tambah().
+    pub fn selesai_dengan(&self,
+            tambahan: Vec<i64>) -> Vec<i64> {
+        let mut data: Vec<i64> = self.buf.clone();
+        let mut i: usize = 0;
+        while i < tambahan.len() {
+            data.push(normalisasi(tambahan[i]));
+            i = i + 1;
+        }
+        let total: i64 = self.total + jumlah(&tambahan);
+        let mut panjang_data: i64 = jumlah(&data);
+        data.push(128);
+        panjang_data = panjang_data + 1;
+        while panjang_data % 64 != 56 {
+            data.push(0);
+            panjang_data = panjang_data + 1;
+        }
+        // Panjang bit 64-bit big-endian (total < 2^61 byte).
+        let mut sisa_bit: i64 = total * 8;
+        let mut ekor: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+        let mut e: i64 = 7;
+        while e >= 0 {
+            ekor.set(e, sisa_bit % 256);
+            sisa_bit = sisa_bit / 256;
+            e = e - 1;
+        }
+        let mut j: usize = 0;
+        while j < ekor.len() {
+            data.push(ekor[j]);
+            j = j + 1;
+        }
+        let mut h: Vec<i64> = self.h.clone();
+        let total_data: i64 = jumlah(&data);
+        let mut awal: i64 = 0;
+        while awal < total_data {
+            h = kompresi(h, &data, awal, &self.tabel, &self.k,
+                self.mode_byte);
+            awal = awal + 64;
+        }
+        let mut hasil: Vec<i64> = Vec::new();
+        let mut m: usize = 0;
+        while m < h.len() {
+            let kata: i64 = h[m];
+            hasil.push(kata / 16777216);
+            hasil.push(kata / 65536 % 256);
+            hasil.push(kata / 256 % 256);
+            hasil.push(kata % 256);
+            m = m + 1;
+        }
+        return hasil;
+    }
+
+    /// Digest 32 byte dari yang sudah dimasukkan, tanpa
+    /// mengubah keadaan (tambah() boleh diteruskan).
+    pub fn selesai(&self) -> Vec<i64> {
+        let kosong: Vec<i64> = Vec::new();
+        return self.selesai_dengan(kosong);
+    }
+
+    /// selesai() sebagai 64 digit heksadesimal huruf kecil.
+    pub fn hex_selesai(&self) -> String {
+        return hex_dari_byte(self.selesai());
+    }
+}
+
+/// Byte (0..255) sebagai heksadesimal huruf kecil,
+/// 2 digit per byte.
+pub fn hex_dari_byte(byte: Vec<i64>) -> String {
     let digit: String = "0123456789abcdef";
     let dcs: Vec<char> = chars(digit);
     let mut hasil: String = "";
     let mut i: usize = 0;
-    while i < h.len() {
-        let mut nilai: i64 = h[i];
-        let mut nibble: Vec<i64> = Vec::new();
-        let mut n: i64 = 0;
-        while n < 8 {
-            nibble.push(nilai % 16);
-            nilai = nilai / 16;
-            n = n + 1;
-        }
-        let mut m: i64 = 7;
-        while m >= 0 {
-            hasil.push_str(to_string(dcs[nibble[m]]));
-            m = m - 1;
-        }
+    while i < byte.len() {
+        let b: i64 = normalisasi(byte[i]);
+        hasil.push_str(to_string(dcs[b / 16]));
+        hasil.push_str(to_string(dcs[b % 16]));
         i = i + 1;
     }
     return hasil;
+}
+
+/// Digest SHA-256 mentah 32 byte dari byte pesan (tiap
+/// elemen dinormalisasi modulo 256; byte 0x00 ikut
+/// ter-hash).
+pub fn byte(pesan: Vec<i64>) -> Vec<i64> {
+    let mut s: Sha256 = baru();
+    s.tambah(pesan);
+    return s.selesai();
+}
+
+/// Hash SHA-256 byte mentah sebagai 64 digit
+/// heksadesimal huruf kecil.
+pub fn hex_byte(pesan: Vec<i64>) -> String {
+    return hex_dari_byte(byte(pesan));
 }
 
 /// Hash SHA-256 teks sebagai 64 digit heksadesimal huruf

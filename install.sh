@@ -11,7 +11,7 @@
 #   sh install.sh
 #
 #   # 2) Satu perintah dari internet (sesudah aset rilis
-#   #    dzeck-2.1.0.tar.gz terbit di GitHub Releases):
+#   #    dzeck-2.2.0.tar.gz terbit di GitHub Releases):
 #   curl -fsSL https://raw.githubusercontent.com/dugongyete-ui/dzeck/main/install.sh | sh
 #
 #   # 3) Kanal main (arsip cabang main; hash tarball tidak
@@ -28,7 +28,7 @@
 # Env lain:
 #   DZECK_HOME=/path/lain     tujuan pasang (bawaan ~/.local/dzeck)
 #   DZECK_SOURCE_DIR=/path    pakai checkout lokal tertentu
-#   DZECK_VERSION=2.1.0       versi aset rilis bawaan
+#   DZECK_VERSION=2.2.0       versi aset rilis bawaan
 #   DZECK_NO_MODIFY_PATH=1    jangan sentuh ~/.profile dkk.
 #
 # Keamanan:
@@ -52,11 +52,11 @@
 set -eu
 umask 022
 
-VERSI="${DZECK_VERSION:-2.1.0}"
+VERSI="${DZECK_VERSION:-2.2.0}"
 TUJUAN="${DZECK_HOME:-$HOME/.local/dzeck}"
-# SHA-256 dzeck-2.1.0.tar.gz (dist/SHA256SUMS saat rilis
+# SHA-256 dzeck-2.2.0.tar.gz (dist/SHA256SUMS saat rilis
 # dibangun). Perbarui bersama VERSI setiap rilis baru.
-PIN_SHA256_2_1_0="d1cbfae4c588a9326937e8c7c7671942ab9996f8fb0d03bdf4d3677919218c96"
+PIN_SHA256_2_2_0="369f851711d2647df075cc830d36ae5552236ac576eab1d0ee3dc2bd8d588faa"
 URL_RILIS="https://github.com/dugongyete-ui/dzeck/releases/download/v$VERSI/dzeck-$VERSI.tar.gz"
 URL_MAIN="https://github.com/dugongyete-ui/dzeck/archive/refs/heads/main.tar.gz"
 
@@ -190,8 +190,8 @@ elif [ "${DZECK_CHANNEL:-}" = "main" ]; then
     unduh "$URL_MAIN" "$TMP/dzeck.tar.gz"
     ekstrak_aman "$TMP/dzeck.tar.gz"
 else
-    if [ "$VERSI" = "2.1.0" ]; then
-        HASH_DIHARAPKAN="${DZECK_TARBALL_SHA256:-$PIN_SHA256_2_1_0}"
+    if [ "$VERSI" = "2.2.0" ]; then
+        HASH_DIHARAPKAN="${DZECK_TARBALL_SHA256:-$PIN_SHA256_2_2_0}"
     else
         [ -n "${DZECK_TARBALL_SHA256:-}" ] \
             || gagal "DZECK_VERSION=$VERSI belum punya hash pin di skrip ini; beri DZECK_TARBALL_SHA256."

@@ -1,0 +1,200 @@
+// Contoh keamanan web DZECK: token CSRF + header
+// keamanan kerangka (fase 39) dan JWT HS256 stdlib/jwt.
+//
+// Jalankan:  ./keamanan_web [port]     (bawaan 18086)
+// Env:
+//   DZECK_JWT_KUNCI  kunci JWT minimal 32 byte (rahasia
+//                    server; buat acak, mis. openssl
+//                    rand -hex 32). Bila kosong dibuat
+//                    kunci sementara per proses: token
+//                    gugur saat server restart.
+//   DZECK_HTTPS=1    situs di belakang HTTPS: cookie
+//                    CSRF Secure + header HSTS menyala.
+//
+//   GET  /           form pesan (field _csrf otomatis)
+//   POST /kirim      form pesan + _csrf -> terima kasih
+//                    (tanpa token sah: 403)
+//   POST /token      form nama + _csrf -> {token} JWT
+//                    HS256 berlaku 1 jam
+//   GET  /api/profil Authorization: Bearer <token> ->
+//                    {sub, exp} / 401
+//   POST /api/sapa   Bearer + JSON; dikecualikan CSRF
+//                    karena tidak memakai cookie
+//
+// Semua respons (termasuk 403/404) membawa header
+// keamanan bawaan kerangka: nosniff, anti-framing, CSP
+// ketat, referrer, permissions, COOP/CORP.
+
+use stdlib::auth;
+use stdlib::json;
+use stdlib::jwt;
+use stdlib::kerangka;
+use stdlib::server;
+
+extern "C" {
+    fn setenv(nama: String, nilai: String, timpa: i32) -> i32;
+}
+
+fn env_atau(nama: String, bawaan: String) -> String {
+    let nilai: Option<String> = env_var(nama);
+    if nilai.is_some() {
+        let isi: String = nilai.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return bawaan;
+}
+
+// Kunci JWT dari env; sementara per proses bila kosong
+// (token acak dibuat sekali di main lalu disimpan di
+// environ proses supaya semua pekerja server memakai
+// kunci yang sama).
+fn kunci_jwt() -> String {
+    let dari_env: String = env_atau("DZECK_JWT_KUNCI", "");
+    if dari_env.clone() != "" {
+        return dari_env;
+    }
+    let sementara: String =
+        env_atau("DZECK_JWT_KUNCI_SEMENTARA", "");
+    if sementara.clone() != "" {
+        return sementara;
+    }
+    let acak: String = auth::token_acak(32);
+    setenv("DZECK_JWT_KUNCI_SEMENTARA", acak.clone(), 1);
+    return acak;
+}
+
+fn beranda(ctx: kerangka::Konteks) -> String {
+    let token: String = kerangka::csrf_token(&ctx);
+    let body: String = "<!DOCTYPE html><html lang=\"id\">"
+        + "<head><meta charset=\"utf-8\">"
+        + kerangka::csrf_meta(token.clone())
+        + "<title>Keamanan Web DZECK</title></head><body>"
+        + "<h1>Keamanan Web DZECK</h1>"
+        + "<form method=\"post\" action=\"/kirim\">"
+        + kerangka::csrf_field(token.clone())
+        + "<label>Pesan <input name=\"pesan\"></label>"
+        + "<button type=\"submit\">Kirim</button></form>"
+        + "<form method=\"post\" action=\"/token\">"
+        + kerangka::csrf_field(token)
+        + "<label>Nama <input name=\"nama\"></label>"
+        + "<button type=\"submit\">Buat token JWT</button>"
+        + "</form></body></html>";
+    return kerangka::html(200, body);
+}
+
+fn kirim(ctx: kerangka::Konteks) -> String {
+    let pesan: String = kerangka::form(&ctx, "pesan");
+    return kerangka::html(200,
+        "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Terkirim</title>"
+        + "</head><body><p>Terima kasih, pesan diterima: "
+        + kerangka::escape_html(pesan)
+        + "</p></body></html>");
+}
+
+fn buat_token(ctx: kerangka::Konteks) -> String {
+    let nama: String = trim(kerangka::form(&ctx, "nama"));
+    let hasil: jwt::Hasil =
+        jwt::buat_dengan_exp(kunci_jwt(), nama, 3600);
+    if hasil.galat != "" {
+        let mut objek: json::Json = json::objek_kosong();
+        objek = json::tambah_field(objek, "galat",
+            json::dari_teks(hasil.galat.clone()));
+        return kerangka::json(400, json::stringify(objek));
+    }
+    let mut objek: json::Json = json::objek_kosong();
+    objek = json::tambah_field(objek, "token",
+        json::dari_teks(hasil.token.clone()));
+    return kerangka::json(200, json::stringify(objek));
+}
+
+// Token Bearer dari header Authorization; "" bila tidak
+// ada/bentuknya salah.
+fn token_bearer(ctx: &kerangka::Konteks) -> String {
+    let nilai: String = kerangka::header(ctx, "authorization");
+    if !nilai.starts_with("Bearer ") {
+        return "";
+    }
+    let cs: Vec<char> = chars(nilai.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 7;
+    while i < cs.len() {
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return trim(hasil);
+}
+
+fn profil_api(ctx: kerangka::Konteks) -> String {
+    let periksa: jwt::Hasil =
+        jwt::verifikasi(kunci_jwt(), token_bearer(&ctx));
+    if periksa.galat != "" {
+        // Pesan generik: rincian galat JWT tidak
+        // dibocorkan ke klien.
+        return kerangka::json(401,
+            "{\"galat\":\"token tidak sah atau "
+            + "kedaluwarsa\"}");
+    }
+    let mut objek: json::Json = json::objek_kosong();
+    objek = json::tambah_field(objek, "sub",
+        json::dari_teks(jwt::klaim_teks(&periksa, "sub")));
+    objek = json::tambah_field(objek, "exp",
+        json::dari_bulat(jwt::klaim_bulat(&periksa, "exp", 0)));
+    return kerangka::json(200, json::stringify(objek));
+}
+
+fn sapa_api(ctx: kerangka::Konteks) -> String {
+    let periksa: jwt::Hasil =
+        jwt::verifikasi(kunci_jwt(), token_bearer(&ctx));
+    if periksa.galat != "" {
+        return kerangka::json(401,
+            "{\"galat\":\"token tidak sah atau "
+            + "kedaluwarsa\"}");
+    }
+    let mut objek: json::Json = json::objek_kosong();
+    objek = json::tambah_field(objek, "sapa",
+        json::dari_teks("halo "
+            + jwt::klaim_teks(&periksa, "sub")));
+    return kerangka::json(200, json::stringify(objek));
+}
+
+fn handler(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.pakai_csrf();
+    app.pakai_header_keamanan();
+    if env_atau("DZECK_HTTPS", "") == "1" {
+        app.pakai_csrf_aman();
+        app.pakai_hsts();
+    }
+    // API Bearer tidak memakai cookie: CSRF tidak
+    // relevan di sana, autentikasinya token JWT.
+    app.csrf_kecuali("/api");
+    app.get("/", beranda);
+    app.post("/kirim", kirim);
+    app.post("/token", buat_token);
+    app.get("/api/profil", profil_api);
+    app.post("/api/sapa", sapa_api);
+    return app.tangani(request);
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18086;
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(18086);
+    }
+    if env_atau("DZECK_JWT_KUNCI", "") == "" {
+        println("peringatan: DZECK_JWT_KUNCI kosong, "
+            + "memakai kunci JWT sementara per proses");
+    }
+    // Panaskan kunci sementara sebelum melayani supaya
+    // semua pekerja memakai kunci yang sama.
+    kunci_jwt();
+    println("Keamanan web DZECK di http://127.0.0.1:"
+        + to_string(port));
+    if !server::layani(port, handler) {
+        exit(1);
+    }
+}

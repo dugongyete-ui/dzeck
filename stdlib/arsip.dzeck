@@ -1,0 +1,2322 @@
+// stdlib/arsip.dzeck — kompresi & arsip murni DZECK (fase 35):
+// CRC32, Adler-32, DEFLATE (RFC 1951), zlib (RFC 1950),
+// gzip (RFC 1952), tar ustar, dan zip, di atas stdlib::bytes
+// sehingga byte 0x00/0xff utuh. Tidak ada libz/libarchive:
+// semua bit dibaca/ditulis kode DZECK di berkas ini
+// (DZECK belum punya operator bitwise, jadi XOR/shift
+// dihitung aritmetika per bit/nibble seperti sha256).
+//
+//     use stdlib::arsip;
+//     use stdlib::bytes;
+//     fn main() {
+//         let teks: String = "halo halo halo DZECK";
+//         let data: bytes::Bytes = bytes::dari_string(&teks);
+//         let gz: bytes::Hasil =
+//             arsip::gzip_encode(&data, "");
+//         let balik: bytes::Hasil =
+//             arsip::gzip_decode(&gz.data);
+//         println(balik.data.ke_string());
+//         let mut zip: arsip::PembuatZip =
+//             arsip::zip_pembuat();
+//         zip.tambah_teks("halo.txt", "isi berkas");
+//         let arsip_zip: bytes::Hasil = zip.buat();
+//         let baca: arsip::HasilZip =
+//             arsip::zip_baca(&arsip_zip.data);
+//         println(baca.nama[0].clone());
+//     }
+//
+// DEFLATE: inflate membaca blok stored, fixed-Huffman, dan
+// dynamic-Huffman (jadi keluaran zlib/gzip/zip/PNG alat lain
+// seperti Python terbaca). Encoder menulis satu blok
+// fixed-Huffman dengan pencarian match LZ77 hash-chain
+// (jendela 32 KiB, match 3..258), atau blok stored bila itu
+// lebih kecil — hasilnya selalu DEFLATE sah, tetapi rasio
+// kompresinya di bawah zlib level 6 (tanpa dynamic Huffman
+// dan tanpa lazy matching).
+//
+// Batas jujur:
+// - Semua di memori sekaligus (tidak streaming); hasil
+//   dekompresi dibatasi 256 MiB supaya arsip jahat
+//   (zip-bomb) tidak menghabiskan memori diam-diam.
+// - zlib: kamus preset (FDICT) ditolak dengan galat jelas.
+// - gzip: multi-member dibaca; header FEXTRA/FNAME/
+//   FCOMMENT/FHCRC dibaca, encoder hanya menulis FNAME
+//   opsional dan MTIME 0 (deterministik).
+// - tar: ustar berkas biasa + direktori; baca juga pax
+//   header 'x' (path/size), GNU longname 'L', dan ukuran
+//   base-256. Link/device/fifo/sparse ditolak jelas.
+//   Nama absolut atau mengandung komponen ".." ditolak.
+// - zip: metode store (0) dan deflate (8); baca arsip
+//   dengan data descriptor (flag bit 3) lewat direktori
+//   pusat. Zip64, enkripsi, multi-disk, arsip berdata
+//   tambahan di depan (self-extracting), dan metode lain
+//   (bzip2/lzma/dll) ditolak jelas. Tanggal DOS encoder
+//   tetap 1980-01-01 (deterministik).
+// - Lambat dibanding native: byte diakses satu-satu lewat
+//   Bytes.ambil/push. Cocok untuk berkas kecil-menengah,
+//   bukan pengganti zlib untuk payload puluhan megabita.
+
+use stdlib::bytes;
+
+// Batas hasil dekompresi satu panggilan (256 MiB).
+fn batas_hasil() -> i64 {
+    return 268435456;
+}
+
+fn jumlah_vec(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn galat_hasil(pesan: String) -> bytes::Hasil {
+    return bytes::Hasil { data: bytes::baru(), galat: pesan };
+}
+
+fn ok_hasil(data: bytes::Bytes) -> bytes::Hasil {
+    return bytes::Hasil { data: data, galat: "" };
+}
+
+// 2^n untuk n 0..40 (loop, bukan tabel: jarang dipanggil
+// di jalur panas selain baca/tulis bit kecil).
+fn pangkat_dua(n: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        hasil = hasil * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// XOR dua nilai non-negatif selebar bit bit (tanpa operator
+// bitwise). Dipakai CRC32 (32 bit) dan cek header.
+fn xor_nilai(a: i64, b: i64, bit: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < bit {
+        if x % 2 != y % 2 {
+            hasil = hasil + pangkat;
+        }
+        x = x / 2;
+        y = y / 2;
+        pangkat = pangkat * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- CRC32 (IEEE, polinomial terbalik 0xEDB88320) ----------
+
+fn tabel_crc32() -> Vec<i64> {
+    let mut tabel: Vec<i64> = Vec::new();
+    let mut n: i64 = 0;
+    while n < 256 {
+        let mut c: i64 = n;
+        let mut k: i64 = 0;
+        while k < 8 {
+            if c % 2 == 1 {
+                c = xor_nilai(3988292384, c / 2, 32);
+            } else {
+                c = c / 2;
+            }
+            k = k + 1;
+        }
+        tabel.push(c);
+        n = n + 1;
+    }
+    return tabel;
+}
+
+fn crc32_vec(data: &Vec<i64>, mulai: i64, akhir: i64) -> i64 {
+    let tabel: Vec<i64> = tabel_crc32();
+    let mut crc: i64 = 4294967295;
+    let mut i: i64 = mulai;
+    while i < akhir {
+        let idx: i64 = xor_nilai(crc % 256, data[i], 8);
+        crc = xor_nilai(tabel[idx], crc / 256, 32);
+        i = i + 1;
+    }
+    return 4294967295 - crc;
+}
+
+// CRC32 seluruh byte, hasil 0..4294967295 dalam i64.
+// crc32("123456789") = 3421780262 (0xCBF43926).
+pub fn crc32(data: &bytes::Bytes) -> i64 {
+    let v: Vec<i64> = data.ke_daftar();
+    return crc32_vec(&v, 0, data.panjang());
+}
+
+// CRC32 byte UTF-8 sebuah String.
+pub fn crc32_teks(s: &String) -> i64 {
+    let b: bytes::Bytes = bytes::dari_string(s);
+    return crc32(&b);
+}
+
+// --- Adler-32 (RFC 1950) -----------------------------------
+
+fn adler32_vec(data: &Vec<i64>) -> i64 {
+    let mut a: i64 = 1;
+    let mut b: i64 = 0;
+    let mut i: i64 = 0;
+    let n: i64 = jumlah_vec(data);
+    while i < n {
+        // 5552 byte sekali modulo: batas klasik Adler agar
+        // a/b tidak meluap; di i64 sebenarnya jauh lebih
+        // longgar, angka ini dipertahankan agar tetap aman.
+        let mut sisa: i64 = n - i;
+        if sisa > 5552 { sisa = 5552; }
+        let mut k: i64 = 0;
+        while k < sisa {
+            a = a + data[i];
+            b = b + a;
+            i = i + 1;
+            k = k + 1;
+        }
+        a = a % 65521;
+        b = b % 65521;
+    }
+    return b * 65536 + a;
+}
+
+// Adler-32 seluruh byte, hasil 0..4294967295 dalam i64.
+// adler32("Wikipedia") = 300286872 (0x11E60398).
+pub fn adler32(data: &bytes::Bytes) -> i64 {
+    let v: Vec<i64> = data.ke_daftar();
+    return adler32_vec(&v);
+}
+
+// --- Pembaca bit DEFLATE (LSB dulu) --------------------------
+
+struct PembacaBit {
+    pub data: Vec<i64>,
+    pub jumlah: i64,
+    pub pos: i64,
+    pub bitbuf: i64,
+    pub bitcnt: i64,
+    pub galat: String
+}
+
+impl PembacaBit {
+    // Baca n bit (0..16) LSB-dulu; -1 dan galat terisi bila
+    // data habis.
+    fn baca_bit(&mut self, n: i64) -> i64 {
+        while self.bitcnt < n {
+            if self.pos >= self.jumlah {
+                self.galat =
+                    "data DEFLATE terpotong di tengah blok";
+                return 0 - 1;
+            }
+            self.bitbuf = self.bitbuf
+                + self.data[self.pos] * pangkat_dua(self.bitcnt);
+            self.pos = self.pos + 1;
+            self.bitcnt = self.bitcnt + 8;
+        }
+        let nilai: i64 = self.bitbuf % pangkat_dua(n);
+        self.bitbuf = self.bitbuf / pangkat_dua(n);
+        self.bitcnt = self.bitcnt - n;
+        return nilai;
+    }
+
+    // Buang bit sampai batas byte (blok stored).
+    fn sejajar_byte(&mut self) {
+        let buang: i64 = self.bitcnt % 8;
+        self.bitbuf = self.bitbuf / pangkat_dua(buang);
+        self.bitcnt = self.bitcnt - buang;
+    }
+
+    // Posisi byte sesudah bit yang sudah dikonsumsi, untuk
+    // memeriksa sisa sesudah aliran DEFLATE (zlib/gzip/zip).
+    fn posisi_byte(&self) -> i64 {
+        return self.pos - self.bitcnt / 8;
+    }
+}
+
+// --- Huffman kanonis -----------------------------------------
+
+struct Huffman {
+    pub hitung: Vec<i64>,
+    pub simbol: Vec<i64>
+}
+
+// Bangun tabel dekode dari panjang kode per simbol.
+// Mengembalikan galat Indonesia bila kode kelebihan
+// (over-subscribed) atau tidak lengkap, kecuali kasus sah
+// DEFLATE: satu kode panjang 1, atau tabel kosong (hanya
+// untuk jarak yang tidak pernah dipakai).
+fn huffman_bangun(panjang: &Vec<i64>)
+        -> Huffman {
+    let mut hitung: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 16 {
+        hitung.push(0);
+        i = i + 1;
+    }
+    let jumlah_simbol: i64 = jumlah_vec(panjang);
+    i = 0;
+    while i < jumlah_simbol {
+        let p: i64 = panjang[i];
+        if p < 0 || p > 15 {
+            hitung[0] = 0 - 1;
+            return Huffman {
+                hitung: hitung, simbol: Vec::new()
+            };
+        }
+        hitung[p] = hitung[p] + 1;
+        i = i + 1;
+    }
+    if hitung[0] == jumlah_simbol {
+        // Tabel kosong: ditandai hitung[1] = -1 supaya
+        // dekode yang benar-benar memakainya gagal jelas.
+        hitung[1] = 0 - 1;
+        return Huffman { hitung: hitung, simbol: Vec::new() };
+    }
+    // Cek kelengkapan ala puff.c: sisa ruang kode.
+    let mut sisa: i64 = 1;
+    let mut len: i64 = 1;
+    while len <= 15 {
+        sisa = sisa * 2 - hitung[len];
+        if sisa < 0 {
+            hitung[0] = 0 - 2;
+            return Huffman {
+                hitung: hitung, simbol: Vec::new()
+            };
+        }
+        len = len + 1;
+    }
+    if sisa > 0 {
+        // Tidak lengkap hanya sah bila tepat satu kode
+        // panjang 1 (kasus satu jarak pada dynamic).
+        let mut total_kode: i64 = 0;
+        len = 1;
+        while len <= 15 {
+            total_kode = total_kode + hitung[len];
+            len = len + 1;
+        }
+        if !(total_kode == 1 && hitung[1] == 1) {
+            hitung[0] = 0 - 3;
+            return Huffman {
+                hitung: hitung, simbol: Vec::new()
+            };
+        }
+    }
+    let mut offset: Vec<i64> = Vec::new();
+    i = 0;
+    while i < 16 {
+        offset.push(0);
+        i = i + 1;
+    }
+    len = 1;
+    while len < 15 {
+        offset[len + 1] = offset[len] + hitung[len];
+        len = len + 1;
+    }
+    let mut simbol: Vec<i64> = Vec::new();
+    i = 0;
+    while i < jumlah_simbol - hitung[0] {
+        simbol.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < jumlah_simbol {
+        if panjang[i] != 0 {
+            simbol[offset[panjang[i]]] = i;
+            offset[panjang[i]] = offset[panjang[i]] + 1;
+        }
+        i = i + 1;
+    }
+    return Huffman { hitung: hitung, simbol: simbol };
+}
+
+fn huffman_galat(h: &Huffman) -> String {
+    if h.hitung[0] == 0 - 1 {
+        return "panjang kode Huffman DEFLATE di luar 0..15";
+    }
+    if h.hitung[0] == 0 - 2 {
+        return "kode Huffman DEFLATE kelebihan "
+            + "(over-subscribed)";
+    }
+    if h.hitung[0] == 0 - 3 {
+        return "kode Huffman DEFLATE tidak lengkap";
+    }
+    return "";
+}
+
+// Dekode satu simbol (bit Huffman dibaca MSB-dulu, satu
+// bit sekali jalan). -1 + galat pembaca bila rusak.
+fn huffman_dekode(pembaca: &mut PembacaBit, h: &Huffman)
+        -> i64 {
+    if h.hitung[1] == 0 - 1 {
+        pembaca.galat = "kode Huffman DEFLATE kosong dipakai";
+        return 0 - 1;
+    }
+    let mut kode: i64 = 0;
+    let mut pertama: i64 = 0;
+    let mut indeks: i64 = 0;
+    let mut len: i64 = 1;
+    while len <= 15 {
+        let bit: i64 = pembaca.baca_bit(1);
+        if bit < 0 {
+            return 0 - 1;
+        }
+        kode = kode * 2 + bit;
+        let hitung: i64 = h.hitung[len];
+        if kode - pertama < hitung {
+            return h.simbol[indeks + (kode - pertama)];
+        }
+        indeks = indeks + hitung;
+        pertama = (pertama + hitung) * 2;
+        len = len + 1;
+    }
+    pembaca.galat = "kode Huffman DEFLATE tidak dikenal";
+    return 0 - 1;
+}
+
+// --- Inflate -------------------------------------------------
+
+struct HasilVec {
+    pub data: Vec<i64>,
+    pub galat: String,
+    pub terpakai: i64
+}
+
+fn panjang_basis() -> Vec<i64> {
+    return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19,
+        23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+        163, 195, 227, 258];
+}
+
+fn panjang_extra() -> Vec<i64> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+}
+
+fn jarak_basis() -> Vec<i64> {
+    return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65,
+        97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+        3073, 4097, 6145, 8193, 12289, 16385, 24577];
+}
+
+fn jarak_extra() -> Vec<i64> {
+    return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+}
+
+// Satu blok terkompresi (fixed/dynamic) sampai simbol 256.
+// Keluaran ditambah ke hasil; galat "" berarti berhasil.
+fn inflate_blok(pembaca: &mut PembacaBit, lit: &Huffman,
+        dist: &Huffman, hasil: &mut Vec<i64>, batas: i64)
+        -> String {
+    let basis_p: Vec<i64> = panjang_basis();
+    let extra_p: Vec<i64> = panjang_extra();
+    let basis_j: Vec<i64> = jarak_basis();
+    let extra_j: Vec<i64> = jarak_extra();
+    let mut sudah: i64 = jumlah_vec(hasil);
+    let mut selesai: bool = false;
+    while !selesai {
+        let simbol: i64 = huffman_dekode(pembaca, lit);
+        if simbol < 0 {
+            return pembaca.galat.clone();
+        }
+        if simbol < 256 {
+            hasil.push(simbol);
+            sudah = sudah + 1;
+            if sudah > batas {
+                return "hasil dekompresi melebihi batas "
+                    + to_string(batas) + " byte";
+            }
+        } else if simbol == 256 {
+            selesai = true;
+        } else if simbol <= 285 {
+            let idx: i64 = simbol - 257;
+            let mut panjang: i64 = basis_p[idx];
+            if extra_p[idx] > 0 {
+                let tambah: i64 = pembaca.baca_bit(extra_p[idx]);
+                if tambah < 0 {
+                    return pembaca.galat.clone();
+                }
+                panjang = panjang + tambah;
+            }
+            let simbol_jarak: i64 =
+                huffman_dekode(pembaca, dist);
+            if simbol_jarak < 0 {
+                return pembaca.galat.clone();
+            }
+            if simbol_jarak > 29 {
+                return "simbol jarak DEFLATE "
+                    + to_string(simbol_jarak)
+                    + " tidak sah (maksimum 29)";
+            }
+            let mut jarak: i64 = basis_j[simbol_jarak];
+            if extra_j[simbol_jarak] > 0 {
+                let tambah: i64 =
+                    pembaca.baca_bit(extra_j[simbol_jarak]);
+                if tambah < 0 {
+                    return pembaca.galat.clone();
+                }
+                jarak = jarak + tambah;
+            }
+            if jarak > sudah {
+                return "jarak salin DEFLATE "
+                    + to_string(jarak)
+                    + " melebihi keluaran yang sudah ada ("
+                    + to_string(sudah) + " byte)";
+            }
+            if sudah + panjang > batas {
+                return "hasil dekompresi melebihi batas "
+                    + to_string(batas) + " byte";
+            }
+            let mut k: i64 = 0;
+            while k < panjang {
+                hasil.push(hasil[sudah - jarak]);
+                sudah = sudah + 1;
+                k = k + 1;
+            }
+        } else {
+            return "simbol literal/panjang DEFLATE "
+                + to_string(simbol) + " tidak sah";
+        }
+    }
+    return "";
+}
+
+fn panjang_fixed_lit() -> Vec<i64> {
+    let mut p: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 288 {
+        if i < 144 {
+            p.push(8);
+        } else if i < 256 {
+            p.push(9);
+        } else if i < 280 {
+            p.push(7);
+        } else {
+            p.push(8);
+        }
+        i = i + 1;
+    }
+    return p;
+}
+
+fn panjang_fixed_dist() -> Vec<i64> {
+    let mut p: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 32 {
+        p.push(5);
+        i = i + 1;
+    }
+    return p;
+}
+
+// Kepala blok dynamic: baca panjang kode literal+jarak.
+fn inflate_dynamic(pembaca: &mut PembacaBit,
+        hasil: &mut Vec<i64>, batas: i64) -> String {
+    let hlit: i64 = pembaca.baca_bit(5);
+    let hdist: i64 = pembaca.baca_bit(5);
+    let hclen: i64 = pembaca.baca_bit(4);
+    if hlit < 0 || hdist < 0 || hclen < 0 {
+        return pembaca.galat.clone();
+    }
+    let jumlah_lit: i64 = hlit + 257;
+    let jumlah_dist: i64 = hdist + 1;
+    if jumlah_lit > 288 || jumlah_dist > 32 {
+        return "jumlah kode dynamic DEFLATE tidak sah (HLIT "
+            + to_string(jumlah_lit) + ", HDIST "
+            + to_string(jumlah_dist) + ")";
+    }
+    let urutan: Vec<i64> = [16, 17, 18, 0, 8, 7, 9, 6, 10,
+        5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let mut panjang_kode: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 19 {
+        panjang_kode.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < hclen + 4 {
+        let v: i64 = pembaca.baca_bit(3);
+        if v < 0 {
+            return pembaca.galat.clone();
+        }
+        panjang_kode[urutan[i]] = v;
+        i = i + 1;
+    }
+    let h_kode: Huffman = huffman_bangun(&panjang_kode);
+    let galat_kode: String = huffman_galat(&h_kode);
+    if galat_kode != "" {
+        return galat_kode;
+    }
+    let total: i64 = jumlah_lit + jumlah_dist;
+    let mut panjang: Vec<i64> = Vec::new();
+    while jumlah_vec(&panjang) < total {
+        let simbol: i64 = huffman_dekode(pembaca, &h_kode);
+        if simbol < 0 {
+            return pembaca.galat.clone();
+        }
+        if simbol < 16 {
+            panjang.push(simbol);
+        } else if simbol == 16 {
+            if jumlah_vec(&panjang) == 0 {
+                return "pengulangan panjang kode DEFLATE "
+                    + "tanpa kode sebelumnya";
+            }
+            let tambah: i64 = pembaca.baca_bit(2);
+            if tambah < 0 {
+                return pembaca.galat.clone();
+            }
+            let ulangi: i64 = 3 + tambah;
+            if jumlah_vec(&panjang) + ulangi > total {
+                return "pengulangan panjang kode DEFLATE "
+                    + "melebihi jumlah kode";
+            }
+            let nilai: i64 =
+                panjang[jumlah_vec(&panjang) - 1];
+            let mut k: i64 = 0;
+            while k < ulangi {
+                panjang.push(nilai);
+                k = k + 1;
+            }
+        } else {
+            let mut bit_extra: i64 = 3;
+            let mut basis: i64 = 3;
+            if simbol == 18 {
+                bit_extra = 7;
+                basis = 11;
+            }
+            let tambah: i64 = pembaca.baca_bit(bit_extra);
+            if tambah < 0 {
+                return pembaca.galat.clone();
+            }
+            let ulangi: i64 = basis + tambah;
+            if jumlah_vec(&panjang) + ulangi > total {
+                return "pengulangan nol panjang kode "
+                    + "DEFLATE melebihi jumlah kode";
+            }
+            let mut k: i64 = 0;
+            while k < ulangi {
+                panjang.push(0);
+                k = k + 1;
+            }
+        }
+    }
+    if panjang[256] == 0 {
+        return "kode akhir blok (256) DEFLATE tidak ada";
+    }
+    let mut panjang_lit: Vec<i64> = Vec::new();
+    i = 0;
+    while i < jumlah_lit {
+        panjang_lit.push(panjang[i]);
+        i = i + 1;
+    }
+    let mut panjang_dist: Vec<i64> = Vec::new();
+    i = 0;
+    while i < jumlah_dist {
+        panjang_dist.push(panjang[jumlah_lit + i]);
+        i = i + 1;
+    }
+    let lit: Huffman = huffman_bangun(&panjang_lit);
+    let galat_lit: String = huffman_galat(&lit);
+    if galat_lit != "" {
+        return galat_lit;
+    }
+    let dist: Huffman = huffman_bangun(&panjang_dist);
+    let galat_dist: String = huffman_galat(&dist);
+    if galat_dist != "" {
+        return galat_dist;
+    }
+    return inflate_blok(pembaca, &lit, &dist, hasil, batas);
+}
+
+// Inflate aliran DEFLATE mentah mulai byte mulai; terpakai
+// adalah byte pertama sesudah aliran (sejajar byte).
+fn inflate_vec(data: &Vec<i64>, mulai: i64, batas: i64)
+        -> HasilVec {
+    let mut salinan: Vec<i64> = Vec::new();
+    let jumlah: i64 = jumlah_vec(data);
+    let mut i: i64 = mulai;
+    while i < jumlah {
+        salinan.push(data[i]);
+        i = i + 1;
+    }
+    let mut pembaca: PembacaBit = PembacaBit {
+        data: salinan,
+        jumlah: jumlah - mulai,
+        pos: 0,
+        bitbuf: 0,
+        bitcnt: 0,
+        galat: ""
+    };
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut akhir: bool = false;
+    while !akhir {
+        let bfinal: i64 = pembaca.baca_bit(1);
+        let btype: i64 = pembaca.baca_bit(2);
+        if bfinal < 0 || btype < 0 {
+            return HasilVec {
+                data: Vec::new(),
+                galat: pembaca.galat.clone(),
+                terpakai: mulai
+            };
+        }
+        if bfinal == 1 {
+            akhir = true;
+        }
+        if btype == 0 {
+            pembaca.sejajar_byte();
+            let len_lo: i64 = pembaca.baca_bit(8);
+            let len_hi: i64 = pembaca.baca_bit(8);
+            let nlen_lo: i64 = pembaca.baca_bit(8);
+            let nlen_hi: i64 = pembaca.baca_bit(8);
+            if len_lo < 0 || len_hi < 0 || nlen_lo < 0
+                || nlen_hi < 0 {
+                return HasilVec {
+                    data: Vec::new(),
+                    galat: pembaca.galat.clone(),
+                    terpakai: mulai
+                };
+            }
+            let len: i64 = len_lo + len_hi * 256;
+            let nlen: i64 = nlen_lo + nlen_hi * 256;
+            if len + nlen != 65535 {
+                return HasilVec {
+                    data: Vec::new(),
+                    galat: "blok stored DEFLATE rusak: LEN "
+                        + to_string(len) + " dan NLEN "
+                        + to_string(nlen)
+                        + " bukan komplemen",
+                    terpakai: mulai
+                };
+            }
+            if jumlah_vec(&hasil) + len > batas {
+                // jumlah_vec di sini sekali per blok stored,
+                // bukan per byte.
+                return HasilVec {
+                    data: Vec::new(),
+                    galat: "hasil dekompresi melebihi batas "
+                        + to_string(batas) + " byte",
+                    terpakai: mulai
+                };
+            }
+            let mut k: i64 = 0;
+            while k < len {
+                let v: i64 = pembaca.baca_bit(8);
+                if v < 0 {
+                    return HasilVec {
+                        data: Vec::new(),
+                        galat: pembaca.galat.clone(),
+                        terpakai: mulai
+                    };
+                }
+                hasil.push(v);
+                k = k + 1;
+            }
+        } else if btype == 1 {
+            let pf_lit: Vec<i64> = panjang_fixed_lit();
+            let pf_dist: Vec<i64> = panjang_fixed_dist();
+            let lit: Huffman = huffman_bangun(&pf_lit);
+            let dist: Huffman = huffman_bangun(&pf_dist);
+            let galat: String = inflate_blok(
+                &mut pembaca, &lit, &dist, &mut hasil, batas);
+            if galat != "" {
+                return HasilVec {
+                    data: Vec::new(), galat: galat,
+                    terpakai: mulai
+                };
+            }
+        } else if btype == 2 {
+            let galat: String = inflate_dynamic(
+                &mut pembaca, &mut hasil, batas);
+            if galat != "" {
+                return HasilVec {
+                    data: Vec::new(), galat: galat,
+                    terpakai: mulai
+                };
+            }
+        } else {
+            return HasilVec {
+                data: Vec::new(),
+                galat: "tipe blok DEFLATE 3 dicadangkan "
+                    + "dan tidak sah",
+                terpakai: mulai
+            };
+        }
+    }
+    return HasilVec {
+        data: hasil, galat: "",
+        terpakai: mulai + pembaca.posisi_byte()
+    };
+}
+
+fn vec_ke_bytes(v: &Vec<i64>) -> bytes::Bytes {
+    let mut b: bytes::Bytes =
+        bytes::dengan_kapasitas(jumlah_vec(v));
+    let mut i: i64 = 0;
+    let n: i64 = jumlah_vec(v);
+    while i < n {
+        b.push(v[i]);
+        i = i + 1;
+    }
+    return b;
+}
+
+// Dekompresi DEFLATE mentah (tanpa kepala zlib/gzip).
+// Blok stored/fixed/dynamic semua dibaca; hasil dibatasi
+// 256 MiB. Sisa byte sesudah aliran adalah galat.
+pub fn inflate(data: &bytes::Bytes) -> bytes::Hasil {
+    return inflate_dengan_batas(data, batas_hasil());
+}
+
+// Seperti inflate tetapi batas hasil eksplisit (mis. ukuran
+// yang diharapkan dari kepala zip/PNG).
+pub fn inflate_dengan_batas(data: &bytes::Bytes, batas: i64)
+        -> bytes::Hasil {
+    let v: Vec<i64> = data.ke_daftar();
+    let hasil: HasilVec = inflate_vec(&v, 0, batas);
+    if hasil.galat != "" {
+        return galat_hasil(hasil.galat.clone());
+    }
+    if hasil.terpakai != data.panjang() {
+        return galat_hasil(
+            "ada " + to_string(data.panjang() - hasil.terpakai)
+            + " byte sisa sesudah aliran DEFLATE");
+    }
+    return ok_hasil(vec_ke_bytes(&hasil.data));
+}
+
+// --- Deflate (encoder fixed-Huffman + LZ77) ------------------
+
+struct PenulisBit {
+    // Vec, bukan Bytes: Bytes tidak bisa dipindahkan keluar
+    // field, dan clone()-nya menyalin penunjuk.
+    pub data: Vec<i64>,
+    pub bitbuf: i64,
+    pub bitcnt: i64
+}
+
+impl PenulisBit {
+    // Tulis n bit LSB-dulu (kepala blok, bit extra).
+    fn tulis(&mut self, nilai: i64, n: i64) {
+        self.bitbuf = self.bitbuf
+            + nilai * pangkat_dua(self.bitcnt);
+        self.bitcnt = self.bitcnt + n;
+        while self.bitcnt >= 8 {
+            self.data.push(self.bitbuf % 256);
+            self.bitbuf = self.bitbuf / 256;
+            self.bitcnt = self.bitcnt - 8;
+        }
+    }
+
+    // Tulis kode Huffman MSB-dulu: bit dibalik dulu lalu
+    // ditulis LSB-dulu ke aliran.
+    fn tulis_huffman(&mut self, kode: i64, n: i64) {
+        let mut balik: i64 = 0;
+        let mut x: i64 = kode;
+        let mut i: i64 = 0;
+        while i < n {
+            balik = balik * 2 + x % 2;
+            x = x / 2;
+            i = i + 1;
+        }
+        self.tulis(balik, n);
+    }
+
+    fn sejajar_byte(&mut self) {
+        if self.bitcnt > 0 {
+            self.data.push(self.bitbuf % 256);
+            self.bitbuf = 0;
+            self.bitcnt = 0;
+        }
+    }
+}
+
+// Kode kanonis dari panjang kode (untuk encoder).
+fn kode_kanonis(panjang: &Vec<i64>) -> Vec<i64> {
+    let mut hitung: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 16 {
+        hitung.push(0);
+        i = i + 1;
+    }
+    let n: i64 = jumlah_vec(panjang);
+    i = 0;
+    while i < n {
+        if panjang[i] > 0 {
+            hitung[panjang[i]] = hitung[panjang[i]] + 1;
+        }
+        i = i + 1;
+    }
+    let mut kode_berikut: Vec<i64> = Vec::new();
+    i = 0;
+    while i < 16 {
+        kode_berikut.push(0);
+        i = i + 1;
+    }
+    let mut kode: i64 = 0;
+    let mut len: i64 = 1;
+    while len <= 15 {
+        kode = (kode + hitung[len - 1]) * 2;
+        kode_berikut[len] = kode;
+        len = len + 1;
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    i = 0;
+    while i < n {
+        if panjang[i] > 0 {
+            hasil.push(kode_berikut[panjang[i]]);
+            kode_berikut[panjang[i]] =
+                kode_berikut[panjang[i]] + 1;
+        } else {
+            hasil.push(0);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn hash3(data: &Vec<i64>, pos: i64) -> i64 {
+    return ((data[pos] * 256 + data[pos + 1]) * 256
+        + data[pos + 2]) % 16384;
+}
+
+// Satu blok fixed-Huffman untuk seluruh data. Pencarian
+// match hash-chain: kepala per hash 3 byte, rantai posisi
+// sebelumnya, maksimal 64 kandidat dan jendela 32 KiB.
+fn deflate_tetap(data: &Vec<i64>) -> bytes::Bytes {
+    let n: i64 = jumlah_vec(data);
+    let panjang_lit: Vec<i64> = panjang_fixed_lit();
+    let panjang_dist: Vec<i64> = panjang_fixed_dist();
+    let kode_lit: Vec<i64> = kode_kanonis(&panjang_lit);
+    let kode_dist: Vec<i64> = kode_kanonis(&panjang_dist);
+    let basis_p: Vec<i64> = panjang_basis();
+    let extra_p: Vec<i64> = panjang_extra();
+    let basis_j: Vec<i64> = jarak_basis();
+    let extra_j: Vec<i64> = jarak_extra();
+    let mut penulis: PenulisBit = PenulisBit {
+        data: Vec::new(), bitbuf: 0, bitcnt: 0
+    };
+    penulis.tulis(1, 1);
+    penulis.tulis(1, 2);
+    let mut kepala: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 16384 {
+        kepala.push(0 - 1);
+        i = i + 1;
+    }
+    let mut sebelum: Vec<i64> = Vec::new();
+    i = 0;
+    while i < n {
+        sebelum.push(0 - 1);
+        i = i + 1;
+    }
+    let mut pos: i64 = 0;
+    while pos < n {
+        let mut match_panjang: i64 = 0;
+        let mut match_jarak: i64 = 0;
+        if pos + 2 < n {
+            let h: i64 = hash3(data, pos);
+            let mut kandidat: i64 = kepala[h];
+            let mut dicoba: i64 = 0;
+            let mut maks: i64 = n - pos;
+            if maks > 258 { maks = 258; }
+            while kandidat >= 0 && dicoba < 64
+                && pos - kandidat <= 32768 {
+                let mut l: i64 = 0;
+                while l < maks
+                    && data[kandidat + l] == data[pos + l] {
+                    l = l + 1;
+                }
+                if l >= 3 && l > match_panjang {
+                    match_panjang = l;
+                    match_jarak = pos - kandidat;
+                    if l >= maks {
+                        kandidat = 0 - 1;
+                    }
+                }
+                if kandidat >= 0 {
+                    kandidat = sebelum[kandidat];
+                }
+                dicoba = dicoba + 1;
+            }
+        }
+        if match_panjang >= 3 {
+            let mut idx: i64 = 28;
+            while idx > 0 && basis_p[idx] > match_panjang {
+                idx = idx - 1;
+            }
+            let simbol: i64 = 257 + idx;
+            penulis.tulis_huffman(
+                kode_lit[simbol], panjang_lit[simbol]);
+            if extra_p[idx] > 0 {
+                penulis.tulis(
+                    match_panjang - basis_p[idx], extra_p[idx]);
+            }
+            let mut jdx: i64 = 29;
+            while jdx > 0 && basis_j[jdx] > match_jarak {
+                jdx = jdx - 1;
+            }
+            penulis.tulis_huffman(
+                kode_dist[jdx], panjang_dist[jdx]);
+            if extra_j[jdx] > 0 {
+                penulis.tulis(
+                    match_jarak - basis_j[jdx], extra_j[jdx]);
+            }
+            // Sisipkan posisi-posisi di dalam match ke rantai
+            // hash supaya match berikutnya tetap ketemu.
+            let mut k: i64 = 0;
+            while k < match_panjang {
+                if pos + k + 2 < n {
+                    let h: i64 = hash3(data, pos + k);
+                    sebelum[pos + k] = kepala[h];
+                    kepala[h] = pos + k;
+                }
+                k = k + 1;
+            }
+            pos = pos + match_panjang;
+        } else {
+            penulis.tulis_huffman(
+                kode_lit[data[pos]], panjang_lit[data[pos]]);
+            if pos + 2 < n {
+                let h: i64 = hash3(data, pos);
+                sebelum[pos] = kepala[h];
+                kepala[h] = pos;
+            }
+            pos = pos + 1;
+        }
+    }
+    penulis.tulis_huffman(kode_lit[256], panjang_lit[256]);
+    penulis.sejajar_byte();
+    return vec_ke_bytes(&penulis.data);
+}
+
+// Blok stored (tanpa kompresi), potongan 65535 byte.
+fn deflate_stored_vec(data: &Vec<i64>) -> bytes::Bytes {
+    let n: i64 = jumlah_vec(data);
+    let mut hasil: bytes::Bytes = bytes::baru();
+    let mut pos: i64 = 0;
+    let mut selesai: bool = false;
+    while !selesai {
+        let mut len: i64 = n - pos;
+        if len > 65535 { len = 65535; }
+        let akhir: bool = pos + len >= n;
+        if akhir {
+            hasil.push(1);
+        } else {
+            hasil.push(0);
+        }
+        hasil.push(len % 256);
+        hasil.push(len / 256);
+        let nlen: i64 = 65535 - len;
+        hasil.push(nlen % 256);
+        hasil.push(nlen / 256);
+        let mut k: i64 = 0;
+        while k < len {
+            hasil.push(data[pos + k]);
+            k = k + 1;
+        }
+        pos = pos + len;
+        if akhir {
+            selesai = true;
+        }
+    }
+    return hasil;
+}
+
+// Kompresi DEFLATE mentah: blok fixed-Huffman LZ77, atau
+// stored bila itu lebih kecil (data acak tidak membengkak
+// lebih dari 5 byte per 65535).
+pub fn deflate(data: &bytes::Bytes) -> bytes::Bytes {
+    let v: Vec<i64> = data.ke_daftar();
+    let tetap: bytes::Bytes = deflate_tetap(&v);
+    let stored: bytes::Bytes = deflate_stored_vec(&v);
+    if stored.panjang() < tetap.panjang() {
+        return stored;
+    }
+    return tetap;
+}
+
+// DEFLATE stored saja (tanpa kompresi, selalu sah).
+pub fn deflate_stored(data: &bytes::Bytes) -> bytes::Bytes {
+    let v: Vec<i64> = data.ke_daftar();
+    return deflate_stored_vec(&v);
+}
+
+// --- zlib (RFC 1950) -----------------------------------------
+
+fn dorong_u32be(b: &mut bytes::Bytes, nilai: i64) {
+    b.push(nilai / 16777216);
+    b.push((nilai / 65536) % 256);
+    b.push((nilai / 256) % 256);
+    b.push(nilai % 256);
+}
+
+fn baca_u32be(data: &Vec<i64>, pos: i64) -> i64 {
+    return data[pos] * 16777216 + data[pos + 1] * 65536
+        + data[pos + 2] * 256 + data[pos + 3];
+}
+
+// Bungkus DEFLATE dengan kepala zlib + Adler-32.
+pub fn zlib_encode(data: &bytes::Bytes) -> bytes::Bytes {
+    let v: Vec<i64> = data.ke_daftar();
+    let mut hasil: bytes::Bytes = bytes::baru();
+    hasil.push(120);
+    hasil.push(156);
+    let isi: bytes::Bytes = deflate(data);
+    hasil.push_bytes(&isi);
+    dorong_u32be(&mut hasil, adler32_vec(&v));
+    return hasil;
+}
+
+// Buka zlib: kepala diperiksa (CM/CINFO/FCHECK), kamus
+// preset ditolak, Adler-32 di ujung diverifikasi.
+pub fn zlib_decode(data: &bytes::Bytes) -> bytes::Hasil {
+    return zlib_decode_batas(data, batas_hasil());
+}
+
+pub fn zlib_decode_batas(data: &bytes::Bytes, batas: i64)
+        -> bytes::Hasil {
+    let v: Vec<i64> = data.ke_daftar();
+    let n: i64 = data.panjang();
+    if n < 6 {
+        return galat_hasil(
+            "data zlib terlalu pendek (" + to_string(n)
+            + " byte, minimum 6)");
+    }
+    let cmf: i64 = v[0];
+    let flg: i64 = v[1];
+    if (cmf * 256 + flg) % 31 != 0 {
+        return galat_hasil(
+            "kepala zlib rusak: cek FCHECK tidak cocok");
+    }
+    if cmf % 16 != 8 {
+        return galat_hasil(
+            "metode kompresi zlib " + to_string(cmf % 16)
+            + " tidak didukung (hanya DEFLATE=8)");
+    }
+    if cmf / 16 > 7 {
+        return galat_hasil(
+            "ukuran jendela zlib (CINFO " + to_string(cmf / 16)
+            + ") melebihi 32 KiB");
+    }
+    if (flg / 32) % 2 == 1 {
+        return galat_hasil(
+            "zlib dengan kamus preset (FDICT) tidak didukung");
+    }
+    let hasil: HasilVec = inflate_vec(&v, 2, batas);
+    if hasil.galat != "" {
+        return galat_hasil(hasil.galat.clone());
+    }
+    if hasil.terpakai != n - 4 {
+        return galat_hasil(
+            "panjang aliran DEFLATE zlib tidak cocok dengan "
+            + "posisi Adler-32 di ujung");
+    }
+    let adler_tersimpan: i64 = baca_u32be(&v, n - 4);
+    let adler_hitung: i64 = adler32_vec(&hasil.data);
+    if adler_tersimpan != adler_hitung {
+        return galat_hasil(
+            "Adler-32 zlib tidak cocok (tersimpan "
+            + to_string(adler_tersimpan) + ", terhitung "
+            + to_string(adler_hitung) + ")");
+    }
+    return ok_hasil(vec_ke_bytes(&hasil.data));
+}
+
+// --- gzip (RFC 1952) -----------------------------------------
+
+fn dorong_u16le(b: &mut bytes::Bytes, nilai: i64) {
+    b.push(nilai % 256);
+    b.push((nilai / 256) % 256);
+}
+
+fn dorong_u32le(b: &mut bytes::Bytes, nilai: i64) {
+    b.push(nilai % 256);
+    b.push((nilai / 256) % 256);
+    b.push((nilai / 65536) % 256);
+    b.push(nilai / 16777216);
+}
+
+fn baca_u16le(data: &Vec<i64>, pos: i64) -> i64 {
+    return data[pos] + data[pos + 1] * 256;
+}
+
+fn baca_u32le(data: &Vec<i64>, pos: i64) -> i64 {
+    return data[pos] + data[pos + 1] * 256
+        + data[pos + 2] * 65536 + data[pos + 3] * 16777216;
+}
+
+// Bungkus gzip satu member; nama boleh "" (tanpa FNAME),
+// MTIME 0 supaya keluaran deterministik. Nama ber-NUL atau
+// data >= 4 GiB adalah galat.
+pub fn gzip_encode(data: &bytes::Bytes, nama: String)
+        -> bytes::Hasil {
+    if data.panjang() >= 4294967296 {
+        return galat_hasil(
+            "data terlalu besar untuk gzip subset ini "
+            + "(>= 4 GiB)");
+    }
+    let nama_bytes: bytes::Bytes = bytes::dari_string(&nama);
+    if nama_bytes.ada_nul() {
+        return galat_hasil(
+            "nama berkas gzip mengandung byte 0x00");
+    }
+    let v: Vec<i64> = data.ke_daftar();
+    let mut hasil: bytes::Bytes = bytes::baru();
+    hasil.push(31);
+    hasil.push(139);
+    hasil.push(8);
+    if nama == "" {
+        hasil.push(0);
+    } else {
+        hasil.push(8);
+    }
+    dorong_u32le(&mut hasil, 0);
+    hasil.push(0);
+    hasil.push(255);
+    if nama != "" {
+        hasil.push_bytes(&nama_bytes);
+        hasil.push(0);
+    }
+    let isi: bytes::Bytes = deflate(data);
+    hasil.push_bytes(&isi);
+    dorong_u32le(&mut hasil, crc32_vec(&v, 0, jumlah_vec(&v)));
+    dorong_u32le(&mut hasil, data.panjang());
+    return ok_hasil(hasil);
+}
+
+// Buka gzip, termasuk multi-member (member berurutan
+// digabung). CRC32 dan ISIZE tiap member diverifikasi.
+pub fn gzip_decode(data: &bytes::Bytes) -> bytes::Hasil {
+    let v: Vec<i64> = data.ke_daftar();
+    let n: i64 = data.panjang();
+    let mut semua: Vec<i64> = Vec::new();
+    let mut pos: i64 = 0;
+    let mut member: i64 = 0;
+    while pos < n {
+        member = member + 1;
+        if n - pos < 18 {
+            return galat_hasil(
+                "data gzip terpotong pada member ke-"
+                + to_string(member));
+        }
+        if v[pos] != 31 || v[pos + 1] != 139 {
+            return galat_hasil(
+                "bukan data gzip: magic 1f 8b tidak ada pada "
+                + "byte " + to_string(pos));
+        }
+        if v[pos + 2] != 8 {
+            return galat_hasil(
+                "metode kompresi gzip " + to_string(v[pos + 2])
+                + " tidak didukung (hanya DEFLATE=8)");
+        }
+        let flg: i64 = v[pos + 3];
+        if flg / 32 != 0 {
+            return galat_hasil(
+                "flag gzip dicadangkan terisi (FLG="
+                + to_string(flg) + "), data rusak");
+        }
+        let mut p: i64 = pos + 10;
+        if (flg / 4) % 2 == 1 {
+            if p + 2 > n {
+                return galat_hasil(
+                    "kepala gzip terpotong pada FEXTRA");
+            }
+            let xlen: i64 = baca_u16le(&v, p);
+            p = p + 2 + xlen;
+            if p > n {
+                return galat_hasil(
+                    "kepala gzip terpotong pada FEXTRA");
+            }
+        }
+        if (flg / 8) % 2 == 1 {
+            while p < n && v[p] != 0 {
+                p = p + 1;
+            }
+            if p >= n {
+                return galat_hasil(
+                    "kepala gzip terpotong pada FNAME");
+            }
+            p = p + 1;
+        }
+        if (flg / 16) % 2 == 1 {
+            while p < n && v[p] != 0 {
+                p = p + 1;
+            }
+            if p >= n {
+                return galat_hasil(
+                    "kepala gzip terpotong pada FCOMMENT");
+            }
+            p = p + 1;
+        }
+        if (flg / 2) % 2 == 1 {
+            if p + 2 > n {
+                return galat_hasil(
+                    "kepala gzip terpotong pada FHCRC");
+            }
+            let tersimpan: i64 = baca_u16le(&v, p);
+            let terhitung: i64 =
+                crc32_vec(&v, pos, p) % 65536;
+            if tersimpan != terhitung {
+                return galat_hasil(
+                    "CRC kepala gzip (FHCRC) tidak cocok");
+            }
+            p = p + 2;
+        }
+        let sisa_batas: i64 = batas_hasil() - jumlah_vec(&semua);
+        let hasil: HasilVec = inflate_vec(&v, p, sisa_batas);
+        if hasil.galat != "" {
+            return galat_hasil(hasil.galat.clone());
+        }
+        let ekor: i64 = hasil.terpakai;
+        if ekor + 8 > n {
+            return galat_hasil(
+                "data gzip terpotong: CRC32/ISIZE tidak ada");
+        }
+        let crc_tersimpan: i64 = baca_u32le(&v, ekor);
+        let crc_hitung: i64 = crc32_vec(
+            &hasil.data, 0, jumlah_vec(&hasil.data));
+        if crc_tersimpan != crc_hitung {
+            return galat_hasil(
+                "CRC32 gzip tidak cocok (tersimpan "
+                + to_string(crc_tersimpan) + ", terhitung "
+                + to_string(crc_hitung) + ")");
+        }
+        let isize: i64 = baca_u32le(&v, ekor + 4);
+        if isize != jumlah_vec(&hasil.data) % 4294967296 {
+            return galat_hasil(
+                "ISIZE gzip tidak cocok (tersimpan "
+                + to_string(isize) + ", hasil "
+                + to_string(jumlah_vec(&hasil.data))
+                + " byte)");
+        }
+        let mut i: i64 = 0;
+        let m: i64 = jumlah_vec(&hasil.data);
+        while i < m {
+            semua.push(hasil.data[i]);
+            i = i + 1;
+        }
+        pos = ekor + 8;
+    }
+    if member == 0 {
+        return galat_hasil("data gzip kosong");
+    }
+    return ok_hasil(vec_ke_bytes(&semua));
+}
+
+// --- Nama arsip ----------------------------------------------
+
+// Galat "" bila nama entri arsip aman dipakai: relatif,
+// tanpa komponen "..", tanpa NUL/backslash. Nama absolut
+// dan ".." ditolak supaya hasil ekstraksi pemakai tidak
+// bisa keluar direktori tujuan (path traversal).
+fn nama_arsip_galat(nama: String) -> String {
+    if nama == "" {
+        return "nama entri arsip kosong";
+    }
+    let b: bytes::Bytes = bytes::dari_string(&nama);
+    if b.ada_nul() {
+        return "nama entri arsip mengandung byte 0x00";
+    }
+    let v: Vec<i64> = b.ke_daftar();
+    let n: i64 = jumlah_vec(&v);
+    if v[0] == 47 {
+        return "nama entri arsip '" + nama
+            + "' absolut; hanya nama relatif yang didukung";
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        if v[i] == 92 {
+            return "nama entri arsip '" + nama
+                + "' mengandung backslash; pakai '/'";
+        }
+        if v[i] == 46 && i + 1 < n && v[i + 1] == 46 {
+            let kiri_ok: bool = i == 0 || v[i - 1] == 47;
+            let kanan_ok: bool =
+                i + 2 >= n || v[i + 2] == 47;
+            if kiri_ok && kanan_ok {
+                return "nama entri arsip '" + nama
+                    + "' mengandung komponen '..'";
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn berakhiran_garis(nama: String) -> bool {
+    let b: bytes::Bytes = bytes::dari_string(&nama);
+    if b.panjang() == 0 {
+        return false;
+    }
+    return b.ambil(b.panjang() - 1) == 47;
+}
+
+fn teks_dari_byte(v: &Vec<i64>, mulai: i64, akhir: i64)
+        -> String {
+    let mut b: bytes::Bytes = bytes::baru();
+    let mut i: i64 = mulai;
+    while i < akhir {
+        b.push(v[i]);
+        i = i + 1;
+    }
+    return b.ke_string();
+}
+
+// --- tar ustar -----------------------------------------------
+
+pub struct PembuatTar {
+    pub nama: Vec<String>,
+    pub isi: Vec<bytes::Bytes>,
+    pub mode: Vec<i64>,
+    pub mtime: Vec<i64>,
+    pub direktori: Vec<i64>
+}
+
+pub fn tar_pembuat() -> PembuatTar {
+    return PembuatTar {
+        nama: Vec::new(), isi: Vec::new(), mode: Vec::new(),
+        mtime: Vec::new(), direktori: Vec::new()
+    };
+}
+
+impl PembuatTar {
+    // Tambah berkas biasa (mode 0644, mtime 0). false bila
+    // nama tidak sah (lihat nama_arsip_galat); isi disalin.
+    pub fn tambah(&mut self, nama: String,
+            data: &bytes::Bytes) -> bool {
+        return self.tambah_dengan(nama, data, 420, 0);
+    }
+
+    pub fn tambah_dengan(&mut self, nama: String,
+            data: &bytes::Bytes, mode: i64, mtime: i64)
+            -> bool {
+        if nama_arsip_galat(nama.clone()) != ""
+            || mode < 0 || mode > 4095 || mtime < 0 {
+            return false;
+        }
+        self.nama.push(nama);
+        self.isi.push(data.salin());
+        self.mode.push(mode);
+        self.mtime.push(mtime);
+        self.direktori.push(0);
+        return true;
+    }
+
+    pub fn tambah_teks(&mut self, nama: String, teks: String)
+            -> bool {
+        let data: bytes::Bytes = bytes::dari_string(&teks);
+        return self.tambah(nama, &data);
+    }
+
+    // Tambah entri direktori (mode 0755); '/' di ujung
+    // ditambah bila belum ada.
+    pub fn tambah_direktori(&mut self, nama: String) -> bool {
+        let mut n: String = nama;
+        if !berakhiran_garis(n.clone()) {
+            n = n + "/";
+        }
+        if nama_arsip_galat(n.clone()) != "" {
+            return false;
+        }
+        self.nama.push(n);
+        self.isi.push(bytes::baru());
+        self.mode.push(493);
+        self.mtime.push(0);
+        self.direktori.push(1);
+        return true;
+    }
+
+    pub fn jumlah(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.nama.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // Rangkai arsip tar ustar. Nama > 100 byte dipecah ke
+    // field prefix (total <= 255); lebih dari itu galat.
+    pub fn buat(&self) -> bytes::Hasil {
+        let mut hasil: bytes::Bytes = bytes::baru();
+        let jumlah: i64 = self.jumlah();
+        let mut e: i64 = 0;
+        while e < jumlah {
+            let nama: String = self.nama[e].clone();
+            let nama_b: bytes::Bytes =
+                bytes::dari_string(&nama);
+            let nama_v: Vec<i64> = nama_b.ke_daftar();
+            let nama_len: i64 = jumlah_vec(&nama_v);
+            let mut potong: i64 = 0 - 1;
+            if nama_len > 100 {
+                let mut i: i64 = 0;
+                while i < nama_len {
+                    if nama_v[i] == 47 && i <= 155
+                        && nama_len - i - 1 <= 100
+                        && nama_len - i - 1 > 0 {
+                        potong = i;
+                    }
+                    i = i + 1;
+                }
+                if potong < 0 {
+                    return galat_hasil(
+                        "nama tar '" + nama + "' terlalu "
+                        + "panjang untuk ustar (maksimum "
+                        + "255 byte dengan prefix)");
+                }
+            }
+            let mut kepala: bytes::Bytes =
+                bytes::ulangi(0, 512);
+            let mut mulai_nama: i64 = 0;
+            if potong >= 0 {
+                mulai_nama = potong + 1;
+                let mut i: i64 = 0;
+                while i < potong {
+                    kepala.taruh(345 + i, nama_v[i]);
+                    i = i + 1;
+                }
+            }
+            let mut i: i64 = mulai_nama;
+            while i < nama_len {
+                kepala.taruh(i - mulai_nama, nama_v[i]);
+                i = i + 1;
+            }
+            tar_tulis_oktal(&mut kepala, 100, 8, self.mode[e]);
+            tar_tulis_oktal(&mut kepala, 108, 8, 0);
+            tar_tulis_oktal(&mut kepala, 116, 8, 0);
+            let ukuran: i64 = self.isi[e].panjang();
+            if ukuran >= 8589934592 {
+                return galat_hasil(
+                    "berkas tar '" + nama + "' >= 8 GiB, "
+                    + "di luar subset ustar ini");
+            }
+            tar_tulis_oktal(&mut kepala, 124, 12, ukuran);
+            tar_tulis_oktal(&mut kepala, 136, 12,
+                self.mtime[e]);
+            i = 148;
+            while i < 156 {
+                kepala.taruh(i, 32);
+                i = i + 1;
+            }
+            if self.direktori[e] == 1 {
+                kepala.taruh(156, 53);
+            } else {
+                kepala.taruh(156, 48);
+            }
+            let magic: String = "ustar";
+            let magic_b: bytes::Bytes =
+                bytes::dari_string(&magic);
+            let magic_v: Vec<i64> = magic_b.ke_daftar();
+            i = 0;
+            while i < 5 {
+                kepala.taruh(257 + i, magic_v[i]);
+                i = i + 1;
+            }
+            kepala.taruh(263, 48);
+            kepala.taruh(264, 48);
+            let kepala_v: Vec<i64> = kepala.ke_daftar();
+            let mut jumlah_cek: i64 = 0;
+            i = 0;
+            while i < 512 {
+                jumlah_cek = jumlah_cek + kepala_v[i];
+                i = i + 1;
+            }
+            tar_tulis_oktal(&mut kepala, 148, 7, jumlah_cek);
+            kepala.taruh(155, 32);
+            hasil.push_bytes(&kepala);
+            hasil.push_bytes(&self.isi[e]);
+            let sisa: i64 = (512 - ukuran % 512) % 512;
+            if sisa > 0 {
+                let pad: bytes::Bytes = bytes::ulangi(0, sisa);
+                hasil.push_bytes(&pad);
+            }
+            e = e + 1;
+        }
+        let akhir: bytes::Bytes = bytes::ulangi(0, 1024);
+        hasil.push_bytes(&akhir);
+        return ok_hasil(hasil);
+    }
+}
+
+fn tar_tulis_oktal(kepala: &mut bytes::Bytes, pos: i64,
+        lebar: i64, nilai: i64) {
+    let mut sisa: i64 = nilai;
+    let mut i: i64 = lebar - 2;
+    while i >= 0 {
+        kepala.taruh(pos + i, 48 + sisa % 8);
+        sisa = sisa / 8;
+        i = i - 1;
+    }
+    kepala.taruh(pos + lebar - 1, 0);
+}
+
+// Urai field oktal tar; -1 bila ada digit bukan oktal.
+fn tar_baca_oktal(v: &Vec<i64>, pos: i64, lebar: i64) -> i64 {
+    if lebar > 0 && v[pos] >= 128 {
+        // Ukuran base-256 (GNU/pax untuk berkas besar).
+        let mut nilai: i64 = v[pos] % 128;
+        let mut i: i64 = 1;
+        while i < lebar {
+            nilai = nilai * 256 + v[pos + i];
+            if nilai > batas_hasil() * 4 {
+                return batas_hasil() * 4;
+            }
+            i = i + 1;
+        }
+        return nilai;
+    }
+    let mut nilai: i64 = 0;
+    let mut ada: bool = false;
+    let mut i: i64 = 0;
+    while i < lebar {
+        let c: i64 = v[pos + i];
+        if c >= 48 && c <= 55 {
+            nilai = nilai * 8 + (c - 48);
+            ada = true;
+        } else if c == 32 || c == 0 {
+            if ada {
+                return nilai;
+            }
+        } else {
+            return 0 - 1;
+        }
+        i = i + 1;
+    }
+    return nilai;
+}
+
+pub struct HasilTar {
+    pub nama: Vec<String>,
+    pub isi: Vec<bytes::Bytes>,
+    pub mode: Vec<i64>,
+    pub mtime: Vec<i64>,
+    pub direktori: Vec<i64>,
+    pub galat: String
+}
+
+impl HasilTar {
+    pub fn jumlah(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.nama.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // Indeks entri bernama persis nama, -1 bila tidak ada.
+    pub fn cari(&self, nama: String) -> i64 {
+        let mut i: i64 = 0;
+        while i < self.jumlah() {
+            if self.nama[i] == nama {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    // Salinan isi entri ke-i (kosong bila di luar rentang).
+    pub fn data_ke(&self, i: i64) -> bytes::Bytes {
+        if i < 0 || i >= self.jumlah() {
+            return bytes::baru();
+        }
+        return self.isi[i].salin();
+    }
+}
+
+fn hasil_tar_galat(pesan: String) -> HasilTar {
+    return HasilTar {
+        nama: Vec::new(), isi: Vec::new(), mode: Vec::new(),
+        mtime: Vec::new(), direktori: Vec::new(),
+        galat: pesan
+    };
+}
+
+// Urai pax header: cari path=/size= untuk entri berikutnya.
+// Mengembalikan galat "" dan menulis lewat vektor keluaran
+// [ada_path, ada_size, size] + nama lewat HasilTar semu:
+// di sini dipakai struct kecil agar tidak perlu tuple.
+struct PaxHasil {
+    pub nama: String,
+    pub ada_nama: i64,
+    pub ukuran: i64,
+    pub galat: String
+}
+
+fn tar_urai_pax(v: &Vec<i64>, mulai: i64, ukuran: i64)
+        -> PaxHasil {
+    let mut hasil: PaxHasil = PaxHasil {
+        nama: "", ada_nama: 0, ukuran: 0 - 1, galat: ""
+    };
+    let akhir: i64 = mulai + ukuran;
+    let mut pos: i64 = mulai;
+    while pos < akhir {
+        let mut spasi: i64 = pos;
+        while spasi < akhir && v[spasi] != 32 {
+            spasi = spasi + 1;
+        }
+        if spasi >= akhir || spasi == pos {
+            hasil.galat = "pax header tar rusak: panjang "
+                + "catatan tidak terbaca";
+            return hasil;
+        }
+        let mut panjang: i64 = 0;
+        let mut i: i64 = pos;
+        while i < spasi {
+            if v[i] < 48 || v[i] > 57 {
+                hasil.galat = "pax header tar rusak: "
+                    + "panjang catatan bukan angka";
+                return hasil;
+            }
+            panjang = panjang * 10 + (v[i] - 48);
+            i = i + 1;
+        }
+        if panjang <= 0 || pos + panjang > akhir {
+            hasil.galat = "pax header tar rusak: panjang "
+                + "catatan melebihi header";
+            return hasil;
+        }
+        let mut sama: i64 = spasi + 1;
+        while sama < pos + panjang && v[sama] != 61 {
+            sama = sama + 1;
+        }
+        if sama < pos + panjang {
+            let kunci: String =
+                teks_dari_byte(v, spasi + 1, sama);
+            let mut nilai_akhir: i64 = pos + panjang;
+            if nilai_akhir > sama + 1
+                && v[nilai_akhir - 1] == 10 {
+                nilai_akhir = nilai_akhir - 1;
+            }
+            if kunci == "path" {
+                hasil.nama =
+                    teks_dari_byte(v, sama + 1, nilai_akhir);
+                hasil.ada_nama = 1;
+            } else if kunci == "size" {
+                let teks: String =
+                    teks_dari_byte(v, sama + 1, nilai_akhir);
+                let tb: bytes::Bytes =
+                    bytes::dari_string(&teks);
+                let tv: Vec<i64> = tb.ke_daftar();
+                let mut nilai: i64 = 0;
+                let mut j: i64 = 0;
+                let tn: i64 = jumlah_vec(&tv);
+                let mut sah: bool = tn > 0;
+                while j < tn {
+                    if tv[j] < 48 || tv[j] > 57 {
+                        sah = false;
+                    } else {
+                        nilai = nilai * 10 + (tv[j] - 48);
+                    }
+                    j = j + 1;
+                }
+                if !sah {
+                    hasil.galat = "pax header tar rusak: "
+                        + "size bukan angka";
+                    return hasil;
+                }
+                hasil.ukuran = nilai;
+            }
+        }
+        pos = pos + panjang;
+    }
+    return hasil;
+}
+
+// Baca arsip tar (ustar/v7, pax 'x'/'g', GNU longname 'L').
+// Berkas biasa dan direktori saja; checksum tiap header
+// diverifikasi. Nama absolut/'..' ditolak.
+pub fn tar_baca(data: &bytes::Bytes) -> HasilTar {
+    let v: Vec<i64> = data.ke_daftar();
+    let n: i64 = data.panjang();
+    let mut hasil: HasilTar = HasilTar {
+        nama: Vec::new(), isi: Vec::new(), mode: Vec::new(),
+        mtime: Vec::new(), direktori: Vec::new(), galat: ""
+    };
+    let mut pos: i64 = 0;
+    let mut nama_pax: String = "";
+    let mut ada_nama_pax: bool = false;
+    let mut ukuran_pax: i64 = 0 - 1;
+    let mut selesai: bool = false;
+    while !selesai {
+        if pos + 512 > n {
+            if pos == n && hasil.jumlah() > 0 {
+                selesai = true;
+            } else if pos == n {
+                return hasil_tar_galat(
+                    "arsip tar kosong");
+            } else {
+                return hasil_tar_galat(
+                    "arsip tar terpotong pada header byte "
+                    + to_string(pos));
+            }
+        } else {
+            let mut nol_semua: bool = true;
+            let mut i: i64 = 0;
+            while i < 512 {
+                if v[pos + i] != 0 {
+                    nol_semua = false;
+                }
+                i = i + 1;
+            }
+            if nol_semua {
+                selesai = true;
+            } else {
+                let cek_tersimpan: i64 =
+                    tar_baca_oktal(&v, pos + 148, 8);
+                let mut cek: i64 = 0;
+                let mut cek_bertanda: i64 = 0;
+                i = 0;
+                while i < 512 {
+                    let mut c: i64 = v[pos + i];
+                    if i >= 148 && i < 156 {
+                        c = 32;
+                    }
+                    cek = cek + c;
+                    if c >= 128 {
+                        cek_bertanda = cek_bertanda + c - 256;
+                    } else {
+                        cek_bertanda = cek_bertanda + c;
+                    }
+                    i = i + 1;
+                }
+                if cek_tersimpan < 0
+                    || (cek_tersimpan != cek
+                        && cek_tersimpan != cek_bertanda) {
+                    return hasil_tar_galat(
+                        "checksum header tar tidak cocok pada "
+                        + "byte " + to_string(pos));
+                }
+                let mut nama_akhir: i64 = pos;
+                while nama_akhir < pos + 100
+                    && v[nama_akhir] != 0 {
+                    nama_akhir = nama_akhir + 1;
+                }
+                let mut nama: String =
+                    teks_dari_byte(&v, pos, nama_akhir);
+                let magic: String =
+                    teks_dari_byte(&v, pos + 257, pos + 262);
+                if magic == "ustar" {
+                    let mut pref_akhir: i64 = pos + 345;
+                    while pref_akhir < pos + 500
+                        && v[pref_akhir] != 0 {
+                        pref_akhir = pref_akhir + 1;
+                    }
+                    if pref_akhir > pos + 345 {
+                        nama = teks_dari_byte(
+                            &v, pos + 345, pref_akhir)
+                            + "/" + nama;
+                    }
+                }
+                let mode: i64 =
+                    tar_baca_oktal(&v, pos + 100, 8);
+                let mut ukuran: i64 =
+                    tar_baca_oktal(&v, pos + 124, 12);
+                let mtime: i64 =
+                    tar_baca_oktal(&v, pos + 136, 12);
+                if mode < 0 || ukuran < 0 || mtime < 0 {
+                    return hasil_tar_galat(
+                        "field oktal header tar rusak pada "
+                        + "byte " + to_string(pos));
+                }
+                if ukuran_pax >= 0 {
+                    ukuran = ukuran_pax;
+                }
+                let tipe: i64 = v[pos + 156];
+                let data_mulai: i64 = pos + 512;
+                let blok: i64 = (ukuran + 511) / 512 * 512;
+                if data_mulai + blok > n {
+                    return hasil_tar_galat(
+                        "arsip tar terpotong pada isi '"
+                        + nama + "'");
+                }
+                if tipe == 120 || tipe == 103 {
+                    // 'x' pax per-berkas, 'g' pax global.
+                    if tipe == 120 {
+                        let pax: PaxHasil = tar_urai_pax(
+                            &v, data_mulai, ukuran);
+                        if pax.galat != "" {
+                            return hasil_tar_galat(
+                                pax.galat.clone());
+                        }
+                        if pax.ada_nama == 1 {
+                            nama_pax = pax.nama.clone();
+                            ada_nama_pax = true;
+                        }
+                        if pax.ukuran >= 0 {
+                            ukuran_pax = pax.ukuran;
+                        }
+                    }
+                } else if tipe == 76 {
+                    // 'L' GNU longname untuk entri berikut.
+                    let mut akhir_nama: i64 = data_mulai;
+                    while akhir_nama < data_mulai + ukuran
+                        && v[akhir_nama] != 0 {
+                        akhir_nama = akhir_nama + 1;
+                    }
+                    nama_pax = teks_dari_byte(
+                        &v, data_mulai, akhir_nama);
+                    ada_nama_pax = true;
+                } else if tipe == 75 {
+                    // 'K' GNU longlink: abaikan, link sendiri
+                    // akan ditolak saat entri-nya tiba.
+                } else if tipe == 48 || tipe == 0 || tipe == 53 {
+                    if ada_nama_pax {
+                        nama = nama_pax.clone();
+                    }
+                    let galat_nama: String =
+                        nama_arsip_galat(nama.clone());
+                    if galat_nama != "" {
+                        return hasil_tar_galat(galat_nama);
+                    }
+                    let mut isi: bytes::Bytes = bytes::baru();
+                    i = 0;
+                    while i < ukuran {
+                        isi.push(v[data_mulai + i]);
+                        i = i + 1;
+                    }
+                    hasil.nama.push(nama);
+                    hasil.isi.push(isi);
+                    hasil.mode.push(mode);
+                    hasil.mtime.push(mtime);
+                    if tipe == 53 {
+                        hasil.direktori.push(1);
+                    } else {
+                        hasil.direktori.push(0);
+                    }
+                    ada_nama_pax = false;
+                    nama_pax = "";
+                    ukuran_pax = 0 - 1;
+                } else {
+                    let mut tipe_teks: String = "?";
+                    if tipe >= 32 && tipe < 127 {
+                        tipe_teks = teks_dari_byte(
+                            &v, pos + 156, pos + 157);
+                    }
+                    return hasil_tar_galat(
+                        "tipe entri tar '" + tipe_teks
+                        + "' (" + to_string(tipe)
+                        + ") tidak didukung subset ini; "
+                        + "hanya berkas biasa dan direktori");
+                }
+                pos = data_mulai + blok;
+            }
+        }
+    }
+    return hasil;
+}
+
+// --- zip -----------------------------------------------------
+
+pub struct PembuatZip {
+    pub nama: Vec<String>,
+    pub isi: Vec<bytes::Bytes>,
+    // -1 otomatis (deflate bila lebih kecil), 0 store, 8 deflate.
+    pub metode: Vec<i64>
+}
+
+pub fn zip_pembuat() -> PembuatZip {
+    return PembuatZip {
+        nama: Vec::new(), isi: Vec::new(), metode: Vec::new()
+    };
+}
+
+impl PembuatZip {
+    // Tambah berkas; metode dipilih otomatis. false bila
+    // nama tidak sah; isi disalin.
+    pub fn tambah(&mut self, nama: String,
+            data: &bytes::Bytes) -> bool {
+        return self.tambah_metode(nama, data, 0 - 1);
+    }
+
+    // Tambah berkas tanpa kompresi (store).
+    pub fn tambah_simpan(&mut self, nama: String,
+            data: &bytes::Bytes) -> bool {
+        return self.tambah_metode(nama, data, 0);
+    }
+
+    pub fn tambah_teks(&mut self, nama: String, teks: String)
+            -> bool {
+        let data: bytes::Bytes = bytes::dari_string(&teks);
+        return self.tambah(nama, &data);
+    }
+
+    pub fn tambah_direktori(&mut self, nama: String) -> bool {
+        let mut n: String = nama;
+        if !berakhiran_garis(n.clone()) {
+            n = n + "/";
+        }
+        let kosong: bytes::Bytes = bytes::baru();
+        return self.tambah_metode(n, &kosong, 0);
+    }
+
+    fn tambah_metode(&mut self, nama: String,
+            data: &bytes::Bytes, metode: i64) -> bool {
+        if nama_arsip_galat(nama.clone()) != "" {
+            return false;
+        }
+        self.nama.push(nama);
+        self.isi.push(data.salin());
+        self.metode.push(metode);
+        return true;
+    }
+
+    pub fn jumlah(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.nama.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // Rangkai zip: header lokal + direktori pusat + EOCD.
+    // Tanggal DOS tetap 1980-01-01, flag UTF-8, atribut
+    // Unix 0644/0755. Zip64 tidak ditulis: entri >= 4 GiB
+    // atau > 65535 entri adalah galat.
+    pub fn buat(&self) -> bytes::Hasil {
+        let jumlah: i64 = self.jumlah();
+        if jumlah > 65535 {
+            return galat_hasil(
+                "terlalu banyak entri zip (" + to_string(jumlah)
+                + " > 65535) untuk subset tanpa Zip64");
+        }
+        let mut hasil: bytes::Bytes = bytes::baru();
+        let mut pusat: bytes::Bytes = bytes::baru();
+        let mut e: i64 = 0;
+        while e < jumlah {
+            let nama: String = self.nama[e].clone();
+            let nama_b: bytes::Bytes =
+                bytes::dari_string(&nama);
+            if nama_b.panjang() > 65535 {
+                return galat_hasil(
+                    "nama entri zip '" + nama
+                    + "' terlalu panjang (> 65535 byte)");
+            }
+            let ukuran: i64 = self.isi[e].panjang();
+            if ukuran >= 4294967295 {
+                return galat_hasil(
+                    "berkas zip '" + nama + "' >= 4 GiB, "
+                    + "butuh Zip64 yang tidak didukung");
+            }
+            let isi_v: Vec<i64> = self.isi[e].ke_daftar();
+            let crc: i64 = crc32_vec(&isi_v, 0, ukuran);
+            let mut metode: i64 = self.metode[e];
+            let mut terkompresi: bytes::Bytes = bytes::baru();
+            if metode == 8 || metode < 0 {
+                terkompresi = deflate(&self.isi[e]);
+                if metode < 0
+                    && terkompresi.panjang() >= ukuran {
+                    metode = 0;
+                } else {
+                    metode = 8;
+                }
+            }
+            if metode == 0 {
+                terkompresi = self.isi[e].salin();
+            }
+            let ukuran_kompresi: i64 = terkompresi.panjang();
+            let offset: i64 = hasil.panjang();
+            let mut versi_butuh: i64 = 10;
+            if metode == 8 {
+                versi_butuh = 20;
+            }
+            // Header lokal.
+            dorong_u32le(&mut hasil, 67324752);
+            dorong_u16le(&mut hasil, versi_butuh);
+            dorong_u16le(&mut hasil, 2048);
+            dorong_u16le(&mut hasil, metode);
+            dorong_u16le(&mut hasil, 0);
+            dorong_u16le(&mut hasil, 33);
+            dorong_u32le(&mut hasil, crc);
+            dorong_u32le(&mut hasil, ukuran_kompresi);
+            dorong_u32le(&mut hasil, ukuran);
+            dorong_u16le(&mut hasil, nama_b.panjang());
+            dorong_u16le(&mut hasil, 0);
+            hasil.push_bytes(&nama_b);
+            hasil.push_bytes(&terkompresi);
+            // Direktori pusat.
+            dorong_u32le(&mut pusat, 33639248);
+            dorong_u16le(&mut pusat, 788);
+            dorong_u16le(&mut pusat, versi_butuh);
+            dorong_u16le(&mut pusat, 2048);
+            dorong_u16le(&mut pusat, metode);
+            dorong_u16le(&mut pusat, 0);
+            dorong_u16le(&mut pusat, 33);
+            dorong_u32le(&mut pusat, crc);
+            dorong_u32le(&mut pusat, ukuran_kompresi);
+            dorong_u32le(&mut pusat, ukuran);
+            dorong_u16le(&mut pusat, nama_b.panjang());
+            dorong_u16le(&mut pusat, 0);
+            dorong_u16le(&mut pusat, 0);
+            dorong_u16le(&mut pusat, 0);
+            dorong_u16le(&mut pusat, 0);
+            if berakhiran_garis(nama.clone()) {
+                dorong_u32le(&mut pusat, 1106051088);
+            } else {
+                dorong_u32le(&mut pusat, 2175008768);
+            }
+            dorong_u32le(&mut pusat, offset);
+            pusat.push_bytes(&nama_b);
+            e = e + 1;
+        }
+        let offset_pusat: i64 = hasil.panjang();
+        hasil.push_bytes(&pusat);
+        dorong_u32le(&mut hasil, 101010256);
+        dorong_u16le(&mut hasil, 0);
+        dorong_u16le(&mut hasil, 0);
+        dorong_u16le(&mut hasil, jumlah);
+        dorong_u16le(&mut hasil, jumlah);
+        dorong_u32le(&mut hasil, pusat.panjang());
+        dorong_u32le(&mut hasil, offset_pusat);
+        dorong_u16le(&mut hasil, 0);
+        return ok_hasil(hasil);
+    }
+}
+
+pub struct HasilZip {
+    pub nama: Vec<String>,
+    pub isi: Vec<bytes::Bytes>,
+    pub metode: Vec<i64>,
+    pub crc: Vec<i64>,
+    pub galat: String
+}
+
+impl HasilZip {
+    pub fn jumlah(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.nama.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    pub fn cari(&self, nama: String) -> i64 {
+        let mut i: i64 = 0;
+        while i < self.jumlah() {
+            if self.nama[i] == nama {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    pub fn data_ke(&self, i: i64) -> bytes::Bytes {
+        if i < 0 || i >= self.jumlah() {
+            return bytes::baru();
+        }
+        return self.isi[i].salin();
+    }
+}
+
+fn hasil_zip_galat(pesan: String) -> HasilZip {
+    return HasilZip {
+        nama: Vec::new(), isi: Vec::new(), metode: Vec::new(),
+        crc: Vec::new(), galat: pesan
+    };
+}
+
+// Baca zip lewat direktori pusat (jadi data descriptor
+// flag bit 3 ikut terbaca). Metode store/deflate saja;
+// CRC32 dan ukuran tiap entri diverifikasi. Zip64,
+// enkripsi, dan multi-disk ditolak jelas.
+pub fn zip_baca(data: &bytes::Bytes) -> HasilZip {
+    let v: Vec<i64> = data.ke_daftar();
+    let n: i64 = data.panjang();
+    if n < 22 {
+        return hasil_zip_galat(
+            "data zip terlalu pendek (" + to_string(n)
+            + " byte, minimum 22)");
+    }
+    let mut mulai_cari: i64 = n - 22 - 65535;
+    if mulai_cari < 0 {
+        mulai_cari = 0;
+    }
+    let mut eocd: i64 = 0 - 1;
+    let mut pos: i64 = n - 22;
+    while pos >= mulai_cari && eocd < 0 {
+        if baca_u32le(&v, pos) == 101010256
+            && pos + 22 + baca_u16le(&v, pos + 20) == n {
+            eocd = pos;
+        }
+        pos = pos - 1;
+    }
+    if eocd < 0 {
+        return hasil_zip_galat(
+            "bukan data zip: catatan akhir direktori pusat "
+            + "(EOCD) tidak ditemukan");
+    }
+    if baca_u16le(&v, eocd + 4) != 0
+        || baca_u16le(&v, eocd + 6) != 0 {
+        return hasil_zip_galat(
+            "zip multi-disk tidak didukung subset ini");
+    }
+    let jumlah: i64 = baca_u16le(&v, eocd + 10);
+    if baca_u16le(&v, eocd + 8) != jumlah {
+        return hasil_zip_galat(
+            "jumlah entri zip di EOCD tidak konsisten "
+            + "(multi-disk?)");
+    }
+    let ukuran_pusat: i64 = baca_u32le(&v, eocd + 12);
+    let offset_pusat: i64 = baca_u32le(&v, eocd + 16);
+    if jumlah == 65535 || ukuran_pusat == 4294967295
+        || offset_pusat == 4294967295 {
+        return hasil_zip_galat(
+            "zip Zip64 tidak didukung subset ini");
+    }
+    if offset_pusat + ukuran_pusat != eocd {
+        return hasil_zip_galat(
+            "direktori pusat zip tidak berakhir tepat "
+            + "sebelum EOCD (arsip rusak atau ada data "
+            + "tambahan di depan)");
+    }
+    let mut hasil: HasilZip = HasilZip {
+        nama: Vec::new(), isi: Vec::new(), metode: Vec::new(),
+        crc: Vec::new(), galat: ""
+    };
+    let mut p: i64 = offset_pusat;
+    let mut e: i64 = 0;
+    let mut total_hasil: i64 = 0;
+    while e < jumlah {
+        if p + 46 > eocd || baca_u32le(&v, p) != 33639248 {
+            return hasil_zip_galat(
+                "direktori pusat zip rusak pada entri ke-"
+                + to_string(e + 1));
+        }
+        let flag: i64 = baca_u16le(&v, p + 8);
+        let metode: i64 = baca_u16le(&v, p + 10);
+        let crc: i64 = baca_u32le(&v, p + 16);
+        let ukuran_kompresi: i64 = baca_u32le(&v, p + 20);
+        let ukuran: i64 = baca_u32le(&v, p + 24);
+        let nama_len: i64 = baca_u16le(&v, p + 28);
+        let extra_len: i64 = baca_u16le(&v, p + 30);
+        let komentar_len: i64 = baca_u16le(&v, p + 32);
+        let disk_mulai: i64 = baca_u16le(&v, p + 34);
+        let offset_lokal: i64 = baca_u32le(&v, p + 42);
+        if p + 46 + nama_len + extra_len + komentar_len
+            > eocd {
+            return hasil_zip_galat(
+                "direktori pusat zip terpotong pada entri "
+                + "ke-" + to_string(e + 1));
+        }
+        let nama: String =
+            teks_dari_byte(&v, p + 46, p + 46 + nama_len);
+        if disk_mulai != 0 {
+            return hasil_zip_galat(
+                "zip multi-disk tidak didukung subset ini");
+        }
+        if flag % 2 == 1 {
+            return hasil_zip_galat(
+                "entri zip '" + nama + "' terenkripsi; "
+                + "dekripsi tidak didukung subset ini");
+        }
+        if ukuran == 4294967295
+            || ukuran_kompresi == 4294967295
+            || offset_lokal == 4294967295 {
+            return hasil_zip_galat(
+                "entri zip '" + nama + "' memakai Zip64; "
+                + "tidak didukung subset ini");
+        }
+        if metode != 0 && metode != 8 {
+            return hasil_zip_galat(
+                "metode kompresi zip " + to_string(metode)
+                + " pada '" + nama + "' tidak didukung "
+                + "(hanya store=0 dan deflate=8)");
+        }
+        let galat_nama: String = nama_arsip_galat(nama.clone());
+        if galat_nama != "" {
+            return hasil_zip_galat(galat_nama);
+        }
+        if ukuran > batas_hasil() - total_hasil {
+            return hasil_zip_galat(
+                "total hasil zip melebihi batas "
+                + to_string(batas_hasil()) + " byte");
+        }
+        if offset_lokal + 30 > n
+            || baca_u32le(&v, offset_lokal) != 67324752 {
+            return hasil_zip_galat(
+                "header lokal zip '" + nama + "' tidak ada "
+                + "pada offset " + to_string(offset_lokal));
+        }
+        let nama_len_lokal: i64 =
+            baca_u16le(&v, offset_lokal + 26);
+        let extra_len_lokal: i64 =
+            baca_u16le(&v, offset_lokal + 28);
+        let data_mulai: i64 = offset_lokal + 30
+            + nama_len_lokal + extra_len_lokal;
+        if data_mulai + ukuran_kompresi > n {
+            return hasil_zip_galat(
+                "data zip '" + nama + "' terpotong");
+        }
+        let mut isi: bytes::Bytes = bytes::baru();
+        if metode == 0 {
+            if ukuran_kompresi != ukuran {
+                return hasil_zip_galat(
+                    "entri zip store '" + nama + "' ukuran "
+                    + "kompresi dan asli berbeda");
+            }
+            let mut i: i64 = 0;
+            while i < ukuran {
+                isi.push(v[data_mulai + i]);
+                i = i + 1;
+            }
+        } else {
+            let hasil_inflate: HasilVec =
+                inflate_vec(&v, data_mulai, ukuran);
+            if hasil_inflate.galat != "" {
+                return hasil_zip_galat(
+                    "entri zip '" + nama + "': "
+                    + hasil_inflate.galat.clone());
+            }
+            if hasil_inflate.terpakai
+                != data_mulai + ukuran_kompresi {
+                return hasil_zip_galat(
+                    "ukuran terkompresi entri zip '" + nama
+                    + "' tidak cocok dengan aliran DEFLATE");
+            }
+            isi = vec_ke_bytes(&hasil_inflate.data);
+        }
+        if isi.panjang() != ukuran {
+            return hasil_zip_galat(
+                "ukuran hasil entri zip '" + nama
+                + "' tidak cocok (tersimpan "
+                + to_string(ukuran) + ", hasil "
+                + to_string(isi.panjang()) + ")");
+        }
+        let isi_v: Vec<i64> = isi.ke_daftar();
+        let crc_hitung: i64 = crc32_vec(&isi_v, 0, ukuran);
+        if crc_hitung != crc {
+            return hasil_zip_galat(
+                "CRC32 entri zip '" + nama + "' tidak cocok "
+                + "(tersimpan " + to_string(crc)
+                + ", terhitung " + to_string(crc_hitung)
+                + ")");
+        }
+        total_hasil = total_hasil + ukuran;
+        hasil.nama.push(nama);
+        hasil.isi.push(isi);
+        hasil.metode.push(metode);
+        hasil.crc.push(crc);
+        p = p + 46 + nama_len + extra_len + komentar_len;
+        e = e + 1;
+    }
+    if p != eocd {
+        return hasil_zip_galat(
+            "direktori pusat zip punya sisa byte yang tidak "
+            + "terjelaskan");
+    }
+    return hasil;
+}

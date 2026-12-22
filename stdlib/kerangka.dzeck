@@ -15,6 +15,8 @@
 //     fn buat_app() -> kerangka::Aplikasi {
 //         let mut app: kerangka::Aplikasi = kerangka::baru();
 //         app.pakai(middleware_log);
+//         app.pakai_csrf();
+//         app.pakai_header_keamanan();
 //         app.get("/", beranda);
 //         app.get("/profil/[id]", profil);
 //         app.get("/arsip/[...sisa]", profil);
@@ -46,6 +48,10 @@
 //   belum didukung compiler (E0208, terverifikasi); impor namanya
 //   (use stdlib::kerangka::middleware_log; app.pakai(middleware_log);),
 //   bungkus dengan fn lokal, atau pakai app.pakai_log().
+// - CSRF (app.pakai_csrf) dan header keamanan
+//   (app.pakai_header_keamanan) opt-in, tidak menyala
+//   sendiri: aplikasi lama tidak berubah perilakunya.
+//   Rincian + batasnya di bagian CSRF di bawah.
 // - Middleware berjalan sesudah rute dicari (parameter rute sudah
 //   terisi) tetapi sebelum handler, termasuk untuk 404/405,
 //   supaya log/auth melihat semua request. Middleware yang
@@ -60,6 +66,7 @@ extern "C" {
     // tidak dipakai, hanya efek menyalin byte-nya.
     fn strncpy(dst: *mut i64, src: String, n: i64)
         -> fn(i64, i64, i64, String) -> i64;
+    fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
 }
 
 // --- Util teks internal (berbasis karakter) --------------------------
@@ -349,6 +356,163 @@ pub fn teks(status: i64, body: String) -> String {
         body, kosong);
 }
 
+// Respons lengkap dengan header tambahan (tiap elemen
+// "Nama: nilai"; baris tanpa titik dua atau mengandung
+// CR/LF dibuang supaya tidak bisa menyuntikkan header).
+pub fn respon_dengan_header(status: i64, tipe_konten: String,
+        body: String, header: Vec<String>) -> String {
+    return respon_manual(status, tipe_konten, body, header);
+}
+
+// Sisipkan satu baris header ("Nama: nilai") ke respons
+// HTTP lengkap yang sudah jadi, tepat sebelum baris
+// kosong pemisah body. Respons bukan HTTP, tanpa pemisah
+// kepala/body, atau baris tidak sah dikembalikan apa
+// adanya.
+pub fn tambah_header(respons: String, baris: String) -> String {
+    let bersih: String = bersih_header(trim(baris));
+    if cari(&bersih, ":", 0) <= 0
+            || !respons.starts_with("HTTP/") {
+        return respons;
+    }
+    let total: i64 = jumlah_karakter(&respons);
+    let batas: i64 = cari(&respons, "\r\n\r\n", 0);
+    if batas >= 0 {
+        return potong(&respons, 0, batas) + "\r\n" + bersih
+            + potong(&respons, batas, total);
+    }
+    let batas_lf: i64 = cari(&respons, "\n\n", 0);
+    if batas_lf >= 0 {
+        return potong(&respons, 0, batas_lf) + "\n" + bersih
+            + potong(&respons, batas_lf, total);
+    }
+    return respons;
+}
+
+// Kepala respons (sebelum baris kosong); seluruh respons
+// bila pemisahnya tidak ada.
+fn kepala_respons(respons: &String) -> String {
+    let batas: i64 = cari(respons, "\r\n\r\n", 0);
+    if batas >= 0 {
+        return potong(respons, 0, batas);
+    }
+    let batas_lf: i64 = cari(respons, "\n\n", 0);
+    if batas_lf >= 0 {
+        return potong(respons, 0, batas_lf);
+    }
+    return respons.clone();
+}
+
+fn ada_header_respons(respons: &String, nama: String) -> bool {
+    let kepala: String = kepala_respons(respons);
+    let baris: Vec<String> = split(kepala, "\n");
+    let dicari: String = lower(trim(nama));
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let titik: i64 = cari(&baris[i], ":", 0);
+        if titik > 0 && lower(trim(potong(&baris[i], 0, titik)))
+                == dicari.clone() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// True bila respons sudah membawa Set-Cookie untuk nama
+// cookie itu (handler merotasi token sendiri, dsb.).
+fn ada_set_cookie(respons: &String, nama: String) -> bool {
+    let kepala: String = kepala_respons(respons);
+    let baris: Vec<String> = split(kepala, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let titik: i64 = cari(&baris[i], ":", 0);
+        if titik > 0 && lower(trim(potong(&baris[i], 0, titik)))
+                == "set-cookie" {
+            let nilai: String = trim(potong(&baris[i],
+                titik + 1, jumlah_karakter(&baris[i])));
+            if nilai.starts_with(nama.clone() + "=") {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Daftar header keamanan bawaan. csp "" berarti CSP
+// bawaan di bawah, "-" berarti tanpa CSP, selain itu
+// dipakai apa adanya. HSTS hanya bila hsts true: jangan
+// nyalakan sebelum situs benar-benar dilayani HTTPS,
+// browser akan menolak HTTP sesudahnya.
+//
+// CSP bawaan ketat: skrip/gaya seasal, gaya inline boleh,
+// skrip inline TIDAK boleh. Aplikasi yang masih memakai
+// skrip inline harus memindahkannya ke berkas atau
+// meng-override CSP lewat app.atur_csp(...).
+fn header_keamanan_dengan(csp: String,
+        hsts: bool) -> Vec<String> {
+    let mut daftar: Vec<String> = [
+        "X-Content-Type-Options: nosniff",
+        "X-Frame-Options: DENY",
+        "Referrer-Policy: strict-origin-when-cross-origin",
+        "Permissions-Policy: camera=(), microphone=(), "
+            + "geolocation=()",
+        "Cross-Origin-Opener-Policy: same-origin",
+        "Cross-Origin-Resource-Policy: same-origin"
+    ];
+    if csp.clone() == "" {
+        daftar.push("Content-Security-Policy: "
+            + "default-src 'self'; script-src 'self'; "
+            + "style-src 'self' 'unsafe-inline'; "
+            + "img-src 'self' data:; font-src 'self' data:; "
+            + "connect-src 'self'; base-uri 'self'; "
+            + "frame-ancestors 'none'; form-action 'self'");
+    } else if csp.clone() != "-" {
+        daftar.push("Content-Security-Policy: "
+            + bersih_header(csp));
+    }
+    if hsts {
+        daftar.push("Strict-Transport-Security: "
+            + "max-age=31536000; includeSubDomains");
+    }
+    return daftar;
+}
+
+/// Header keamanan bawaan kerangka (tanpa HSTS; lihat
+/// app.pakai_hsts() untuk HTTPS): nosniff, anti-framing,
+/// referrer, permissions, COOP/CORP, dan CSP ketat.
+pub fn header_keamanan() -> Vec<String> {
+    return header_keamanan_dengan("", false);
+}
+
+// Tambahkan header keamanan yang BELUM ada di respons
+// (header pilihan handler tidak ditimpa/digandakan).
+fn tambah_header_keamanan_dengan(respons: String,
+        csp: String, hsts: bool) -> String {
+    let daftar: Vec<String> = header_keamanan_dengan(csp, hsts);
+    let mut hasil: String = respons;
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        let baris: String = daftar[i].clone();
+        let titik: i64 = cari(&baris, ":", 0);
+        if !ada_header_respons(&hasil,
+                potong(&baris, 0, titik)) {
+            hasil = tambah_header(hasil, baris);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+/// Tambahkan header keamanan bawaan (header_keamanan())
+/// yang belum ada ke respons HTTP lengkap. Untuk pemakai
+/// handler manual; pemakai Aplikasi cukup
+/// app.pakai_header_keamanan().
+pub fn tambah_header_keamanan(respons: String) -> String {
+    return tambah_header_keamanan_dengan(respons, "", false);
+}
+
 // Alihkan (302) ke lokasi lain; body kecil berbahasa Indonesia
 // untuk klien yang tidak mengikuti header Location.
 pub fn alih(lokasi: String) -> String {
@@ -535,6 +699,270 @@ pub fn cookie(ctx: &Konteks, nama: String) -> String {
         i = i + 1;
     }
     return "";
+}
+
+// --- CSRF (double-submit cookie) ---------------------------------------
+//
+// Pola synchronizer token double-submit: token acak
+// 256-bit disimpan di cookie "csrf" (HttpOnly, SameSite=
+// Lax) dan wajib dikirim ulang oleh klien pada request
+// yang mengubah keadaan (POST/PUT/PATCH/DELETE) sebagai
+// field form "_csrf" atau header "X-CSRF-Token". Situs
+// penyerang bisa membuat browser mengirim cookie, tetapi
+// tidak bisa membaca tokennya (same-origin policy) untuk
+// mengisi field/header, jadi request palsu ditolak 403.
+//
+// Cara pakai termudah: app.pakai_csrf() — token dibuat
+// dan di-Set-Cookie otomatis bila belum ada, handler
+// form tinggal menyisipkan kerangka::csrf_field(
+// kerangka::csrf_token(&ctx)), dan POST tanpa token sah
+// ditolak sebelum handler jalan. Rute API yang tidak
+// memakai cookie (mis. Authorization Bearer) dikecualikan
+// lewat app.csrf_kecuali("/api"). Body multipart tidak
+// diurai form()-nya: kirim token lewat header untuk
+// unggahan. Rotasi token sesudah login/logout:
+// Set-Cookie csrf_cookie(csrf_token_baru(), aman) dari
+// handler (respons yang sudah membawa Set-Cookie csrf
+// tidak ditimpa token otomatis).
+//
+// Batas: double-submit mengandalkan cookie yang tidak
+// bisa ditanam subdomain lain; bila aplikasi berbagi
+// domain induk dengan aplikasi tak tepercaya, pakai
+// token terikat session di sisi server. Pemeriksaan
+// Origin/Referer tidak dilakukan.
+
+fn hex2(n: i64) -> String {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut hasil: String = to_string(cs[n / 16]);
+    hasil.push_str(to_string(cs[n % 16]));
+    return hasil;
+}
+
+// Token CSRF sah bentuknya: 64 digit hex (32 byte).
+fn token_csrf_format_sah(token: &String) -> bool {
+    let cs: Vec<char> = chars(token.clone());
+    if cs.len() != 64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if nilai_hex(cs[i]) < 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Token CSRF baru: 32 byte getrandom sebagai 64 digit
+/// hex. "" bila getrandom gagal (tolak request-nya,
+/// jangan pakai token tebakan).
+pub fn csrf_token_baru() -> String {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if getrandom(&mut buf[0], 32, 0) != 32 {
+        return "";
+    }
+    let mut token: String = "";
+    let mut offset: i64 = 0;
+    while offset < 32 {
+        let mut kata: i64 = buf[offset / 8];
+        let mut geser: i64 = 0;
+        while geser < offset % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        token.push_str(hex2(b));
+        offset = offset + 1;
+    }
+    return token;
+}
+
+/// Token CSRF dari cookie request; "" bila tidak ada
+/// atau bentuknya tidak sah.
+pub fn csrf_token(ctx: &Konteks) -> String {
+    let token: String = cookie(ctx, "csrf");
+    if token_csrf_format_sah(&token) {
+        return token;
+    }
+    return "";
+}
+
+fn buat_cookie_csrf(token: String, aman: bool) -> String {
+    if !token_csrf_format_sah(&token) {
+        return "";
+    }
+    let mut hasil: String = "csrf=" + token
+        + "; HttpOnly; Path=/; SameSite=Lax; Max-Age=86400";
+    if aman {
+        hasil.push_str("; Secure");
+    }
+    return hasil;
+}
+
+/// Nilai Set-Cookie untuk token CSRF (HttpOnly, Path=/,
+/// SameSite=Lax, Max-Age sehari; aman=true menambah
+/// Secure, wajib di belakang HTTPS). "" bila token
+/// bentuknya tidak sah.
+pub fn csrf_cookie(token: String, aman: bool) -> String {
+    return buat_cookie_csrf(token, aman);
+}
+
+/// Nilai Set-Cookie untuk menghapus cookie CSRF.
+pub fn csrf_cookie_hapus() -> String {
+    return "csrf=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0";
+}
+
+/// Field tersembunyi form berisi token:
+/// <input type="hidden" name="_csrf" value="...">.
+/// "" bila token bentuknya tidak sah.
+pub fn csrf_field(token: String) -> String {
+    if !token_csrf_format_sah(&token) {
+        return "";
+    }
+    return "<input type=\"hidden\" name=\"_csrf\" value=\""
+        + escape_html(token) + "\">";
+}
+
+/// Meta tag token untuk JavaScript (kirim ulang sebagai
+/// header X-CSRF-Token pada fetch/ajax). "" bila token
+/// bentuknya tidak sah.
+pub fn csrf_meta(token: String) -> String {
+    if !token_csrf_format_sah(&token) {
+        return "";
+    }
+    return "<meta name=\"csrf-token\" content=\""
+        + escape_html(token) + "\">";
+}
+
+// Perbandingan teks waktu-konstan (kuadrat selisih byte,
+// tanpa berhenti di beda pertama).
+fn sama_konstan_teks(a: &String, b: &String) -> bool {
+    let ba: Vec<i64> = byte_teks(a.clone());
+    let bb: Vec<i64> = byte_teks(b.clone());
+    let mut beda: i64 = 0;
+    if ba.len() != bb.len() {
+        beda = 1;
+    }
+    let mut i: usize = 0;
+    while i < ba.len() || i < bb.len() {
+        let mut x: i64 = 0;
+        let mut y: i64 = 0;
+        if i < ba.len() { x = ba[i]; }
+        if i < bb.len() { y = bb[i]; }
+        beda = beda + (x - y) * (x - y);
+        i = i + 1;
+    }
+    return beda == 0;
+}
+
+/// True bila request lolos CSRF: method aman
+/// (GET/HEAD/OPTIONS) selalu lolos; method lain wajib
+/// membawa token cookie yang sama persis (waktu-konstan)
+/// dengan field form "_csrf" atau header
+/// "X-CSRF-Token".
+pub fn csrf_sah(ctx: &Konteks) -> bool {
+    if ctx.method.clone() == "GET"
+            || ctx.method.clone() == "HEAD"
+            || ctx.method.clone() == "OPTIONS" {
+        return true;
+    }
+    let token: String = csrf_token(ctx);
+    if token.clone() == "" {
+        return false;
+    }
+    let dari_form: String = form(ctx, "_csrf");
+    if dari_form.clone() != ""
+            && sama_konstan_teks(&token, &dari_form) {
+        return true;
+    }
+    let dari_header: String = header(ctx, "x-csrf-token");
+    if dari_header.clone() != ""
+            && sama_konstan_teks(&token, &dari_header) {
+        return true;
+    }
+    return false;
+}
+
+fn galat403_csrf(ctx: &Konteks) -> String {
+    let pesan: String = "Token CSRF tidak ada atau tidak "
+        + "sah. Muat ulang halaman lalu coba lagi.";
+    if ctx.path.starts_with("/api/")
+            || header(ctx, "accept")
+                .contains("application/json") {
+        return json(403, "{\"galat\":\"" + pesan + "\"}");
+    }
+    return html(403, "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<title>403 — Token CSRF Tidak Sah</title></head>"
+        + "<body><h1>403 — Token CSRF Tidak Sah</h1><p>"
+        + escape_html(pesan)
+        + "</p></body></html>");
+}
+
+/// Middleware CSRF untuk app.pakai(...): "" (lanjut)
+/// bila csrf_sah(), respons 403 berbahasa Indonesia
+/// bila tidak. Token tidak dibuat otomatis di jalur ini;
+/// untuk itu pakai app.pakai_csrf().
+pub fn middleware_csrf(ctx: Konteks) -> String {
+    if csrf_sah(&ctx) {
+        return "";
+    }
+    return galat403_csrf(&ctx);
+}
+
+// Ganti/tambah cookie csrf pada konteks (token otomatis
+// app.pakai_csrf): cookie csrf lama yang tidak sah
+// dibuang supaya csrf_token(ctx) membaca yang baru.
+fn suntik_cookie_csrf(ctx: &mut Konteks, token: String) {
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < ctx.nama_header.len() {
+        if ctx.nama_header[i] == "cookie" {
+            let pasangan: Vec<String> =
+                split(ctx.nilai_header[i].clone(), ";");
+            let mut bersih: String = "";
+            let mut j: usize = 0;
+            while j < pasangan.len() {
+                let potong_kue: String =
+                    trim(pasangan[j].clone());
+                if potong_kue.clone() != ""
+                        && !potong_kue.starts_with("csrf=") {
+                    if bersih.clone() != "" {
+                        bersih.push_str("; ");
+                    }
+                    bersih.push_str(potong_kue);
+                }
+                j = j + 1;
+            }
+            if bersih.clone() != "" {
+                bersih.push_str("; ");
+            }
+            bersih.push_str("csrf=" + token);
+            ctx.nilai_header.set(n, bersih);
+            return;
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    ctx.nama_header.push("cookie");
+    ctx.nilai_header.push("csrf=" + token);
 }
 
 // --- Parser request (mandiri, lihat catatan modul) -------------------
@@ -777,14 +1205,31 @@ fn cocokkan(pola: String, path: String) -> HasilCocok {
 
 pub struct Aplikasi {
     rute: Vec<Rute>,
-    middleware: Vec<Lapisan>
+    middleware: Vec<Lapisan>,
+    csrf_aktif: bool,
+    csrf_aman: bool,
+    csrf_kecuali: Vec<String>,
+    keamanan_aktif: bool,
+    keamanan_csp: String,
+    keamanan_hsts: bool
 }
 
-// Aplikasi kosong tanpa rute/middleware.
+// Aplikasi kosong tanpa rute/middleware; CSRF dan header
+// keamanan mati sampai dinyalakan eksplisit.
 pub fn baru() -> Aplikasi {
     let rute: Vec<Rute> = Vec::new();
     let middleware: Vec<Lapisan> = Vec::new();
-    return Aplikasi { rute: rute, middleware: middleware };
+    let kecuali: Vec<String> = Vec::new();
+    return Aplikasi {
+        rute: rute,
+        middleware: middleware,
+        csrf_aktif: false,
+        csrf_aman: false,
+        csrf_kecuali: kecuali,
+        keamanan_aktif: false,
+        keamanan_csp: "",
+        keamanan_hsts: false
+    };
 }
 
 // Middleware log bawaan: cetak "[kerangka] METHOD path" ke
@@ -836,11 +1281,117 @@ impl Aplikasi {
         self.pakai(middleware_log);
     }
 
+    // Nyalakan perlindungan CSRF double-submit (lihat
+    // bagian CSRF): token dibuat + di-Set-Cookie otomatis
+    // bila cookie csrf belum ada/tidak sah, handler form
+    // menyisipkan csrf_field(csrf_token(&ctx)), request
+    // POST/PUT/PATCH/DELETE ke rute terdaftar tanpa token
+    // sah ditolak 403 sebelum handler. Rute tak terdaftar
+    // tetap 404/405 seperti biasa.
+    pub fn pakai_csrf(&mut self) {
+        self.csrf_aktif = true;
+    }
+
+    // Cookie CSRF diberi Secure (hanya terkirim lewat
+    // HTTPS). Nyalakan di belakang HTTPS/TLS; di HTTP
+    // polos browser tidak akan mengirim cookienya dan
+    // semua POST ditolak.
+    pub fn pakai_csrf_aman(&mut self) {
+        self.csrf_aman = true;
+    }
+
+    // Kecualikan awalan path dari CSRF, untuk rute API
+    // yang tidak memakai cookie (mis. "/api" untuk
+    // Authorization Bearer). "/api" mengecualikan "/api"
+    // dan "/api/..." tetapi tidak "/apixyz".
+    pub fn csrf_kecuali(&mut self, awalan: String) {
+        let bersih: String = normalisasi_path(awalan);
+        self.csrf_kecuali.push(bersih);
+    }
+
+    // Tambahkan header keamanan bawaan (header_keamanan())
+    // ke semua respons, termasuk 404/405/500 dan respons
+    // potongan middleware. Header yang sudah dipasang
+    // handler tidak ditimpa.
+    pub fn pakai_header_keamanan(&mut self) {
+        self.keamanan_aktif = true;
+    }
+
+    // Ganti Content-Security-Policy bawaan: "" kembali ke
+    // bawaan ketat, "-" mematikan CSP saja (header lain
+    // tetap), selain itu dipakai apa adanya.
+    pub fn atur_csp(&mut self, csp: String) {
+        self.keamanan_csp = csp;
+    }
+
+    // Tambahkan Strict-Transport-Security. Hanya untuk
+    // situs yang benar-benar dilayani HTTPS (langsung
+    // atau di belakang proxy TLS tepercaya); sesudah
+    // header ini diterima browser menolak HTTP untuk
+    // domain itu selama max-age.
+    pub fn pakai_hsts(&mut self) {
+        self.keamanan_hsts = true;
+    }
+
+    fn csrf_dikecualikan(&self, path: String) -> bool {
+        let mut i: usize = 0;
+        while i < self.csrf_kecuali.len() {
+            let awalan: String = self.csrf_kecuali[i].clone();
+            if path.clone() == awalan.clone()
+                    || path.starts_with(awalan + "/") {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // Sentuhan akhir semua respons: header keamanan dan
+    // Set-Cookie token CSRF otomatis (kecuali handler
+    // sudah memasang Set-Cookie csrf sendiri, mis.
+    // rotasi sesudah login).
+    fn selesai_respons(&self, respons: String,
+            set_cookie_csrf: String) -> String {
+        let mut hasil: String = respons;
+        if self.keamanan_aktif {
+            hasil = tambah_header_keamanan_dengan(hasil,
+                self.keamanan_csp.clone(), self.keamanan_hsts);
+        }
+        if set_cookie_csrf.clone() != ""
+                && !ada_set_cookie(&hasil, "csrf") {
+            hasil = tambah_header(hasil,
+                "Set-Cookie: " + set_cookie_csrf);
+        }
+        return hasil;
+    }
+
     // Tangani satu request mentah -> respons HTTP lengkap.
     // Path cocok tetapi method tidak -> 405; tidak ada rute
     // cocok -> 404; handler mengembalikan "" -> 500.
+    // Bila CSRF aktif dan cookie token belum ada/tidak
+    // sah, token baru dibuat, disuntikkan ke konteks
+    // (csrf_token(&ctx) di handler langsung berisi token
+    // itu untuk form pertama) dan di-Set-Cookie pada
+    // respons; getrandom gagal -> 500.
     pub fn tangani(&self, request: String) -> String {
         let mut ctx: Konteks = urai_request(request);
+        let mut set_cookie_csrf: String = "";
+        if self.csrf_aktif && csrf_token(&ctx) == "" {
+            let token: String = csrf_token_baru();
+            if token.clone() == "" {
+                return self.selesai_respons(galat500(
+                    "Gagal membuat token CSRF; "
+                    + "silakan coba lagi."), "");
+            }
+            suntik_cookie_csrf(&mut ctx, token.clone());
+            set_cookie_csrf =
+                buat_cookie_csrf(token, self.csrf_aman);
+        }
+        let respons: String = self.tangani_konteks(ctx);
+        return self.selesai_respons(respons, set_cookie_csrf);
+    }
+
+    fn tangani_konteks(&self, mut ctx: Konteks) -> String {
         let mut terpilih: i64 = 0 - 1;
         let mut path_cocok: bool = false;
         let mut diizinkan: Vec<String> = Vec::new();
@@ -888,6 +1439,11 @@ impl Aplikasi {
                 return potong_respons;
             }
             m = m + 1;
+        }
+        if terpilih >= 0 && self.csrf_aktif
+                && !self.csrf_dikecualikan(ctx.path.clone())
+                && !csrf_sah(&ctx) {
+            return galat403_csrf(&ctx);
         }
         if terpilih < 0 {
             if path_cocok {

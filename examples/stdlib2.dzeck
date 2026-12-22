@@ -1,0 +1,96 @@
+// Contoh stdlib batch 2: regex mesin sendiri, tanggal/
+// waktu zona+format/parse, desimal presisi, iterator,
+// dan Hasil/Option idiomatik.
+//
+//     dzeckc examples/stdlib2.dzeck -o stdlib2 && ./stdlib2
+//
+// Keluaran deterministik (tidak memakai jam sekarang)
+// supaya bisa dites scripts/stdlib2-test.sh.
+
+use stdlib::regex;
+use stdlib::waktu;
+use stdlib::desimal;
+use stdlib::iterator;
+use stdlib::hasil;
+use stdlib::iterator::dari_vec;
+use stdlib::hasil::opsi_petakan;
+
+fn bagi(a: i64, b: i64) -> hasil::Hasil<i64, String> {
+    if b == 0 {
+        return hasil::Hasil::Err(
+            "pembagi tidak boleh nol");
+    }
+    return hasil::Hasil::Ok(a / b);
+}
+
+fn main() {
+    // --- regex: ekstrak + ganti ---
+    let re: regex::Regex = regex::kompile(
+        "(?P<kata>[A-Za-z]+)@(\\d+)");
+    let h: regex::HasilCari =
+        re.cari("hubungi ani@123 atau budi@45");
+    println("regex.teks=" + h.cocok.teks);
+    println("regex.kata=" + h.cocok.grup_bernama("kata"));
+    println("regex.nomor=" + h.cocok.grup_n(2));
+    println("regex.ganti=" + re.ganti(
+        "ani@123 budi@45", "$kata#$2").teks);
+    println("regex.valid="
+        + to_string(regex::valid("[a-z]+\\d*")));
+
+    // --- waktu: epoch -> WIB, format, parse, DST ---
+    let w: waktu::TanggalWaktu =
+        waktu::dari_epoch_detik(1766397600, waktu::wib());
+    println("waktu.iso=" + w.format_iso());
+    println("waktu.panjang="
+        + w.format("dddd, D MMMM YYYY HH:mm"));
+    let p: waktu::HasilParse = waktu::parse_pola(
+        "29 Februari 2024", "D MMMM YYYY");
+    println("waktu.parse=" + p.nilai.format_tanggal());
+    let jan31: waktu::TanggalWaktu =
+        waktu::parse_iso("2025-01-31").nilai.clone();
+    println("waktu.tambah_bulan="
+        + jan31.tambah_bulan(1).format_tanggal());
+    let london: waktu::Zona =
+        waktu::zona_dari_nama("Europe/London").nilai.clone();
+    println("waktu.dst_london=" + waktu::dari_epoch_detik(
+        1743296400, london).format_iso());
+
+    // --- desimal: presisi eksak, format Indonesia ---
+    let a: desimal::Desimal =
+        desimal::parse("0.1").nilai.clone();
+    let b: desimal::Desimal =
+        desimal::parse("0.2").nilai.clone();
+    println("desimal.jumlah=" + a.tambah(b.clone())
+        .ke_string());
+    let harga: desimal::Desimal =
+        desimal::parse("1.234,56").nilai.clone();
+    println("desimal.harga3=" + harga.kali_bulat(3)
+        .format_skala(2));
+    println("desimal.harga_id=" + harga.ke_string_id());
+    let sepertiga: desimal::Desimal =
+        desimal::parse("1").nilai.clone()
+            .bagi(desimal::parse("3").nilai.clone(), 10)
+            .nilai.clone();
+    println("desimal.sepertiga=" + sepertiga.ke_string());
+
+    // --- iterator: saring + petakan malas, rentang ---
+    let v: Vec<i64> = [1, 2, 3, 4, 5, 6];
+    let mut it: iterator::Saring<i64> = dari_vec(v.clone())
+        .saring(|x: i64| -> bool { return x % 2 == 0; });
+    println("iterator.berikutnya="
+        + to_string(it.berikutnya().unwrap_or(0)));
+    let sisa: Vec<i64> = it.kumpulkan();
+    println("iterator.sisa=" + to_string(sisa[0]) + ","
+        + to_string(sisa[1]));
+    let mut r: iterator::Rentang = iterator::rentang(1, 101);
+    println("iterator.jumlah_1_100="
+        + to_string(r.lipat(0, |x, y| x + y)));
+
+    // --- hasil: rantai Ok/Err + Option ---
+    println("hasil.ok=" + to_string(
+        bagi(84, 2).petakan(|x| x + 1).ambil_atau(0)));
+    println("hasil.err=" + bagi(1, 0).galat_atau(""));
+    let o: Option<i64> = Option::Some(5);
+    println("hasil.opsi=" + to_string(
+        opsi_petakan(o.clone(), |x| x * 3).unwrap_or(0)));
+}

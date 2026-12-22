@@ -1,0 +1,851 @@
+// stdlib/png.dzeck — PNG (ISO/IEC 15948) subset murni DZECK
+// di atas stdlib::arsip (zlib/DEFLATE + CRC32) dan
+// stdlib::bytes. Tidak ada libpng: chunk, filter, dan
+// unpacking sampel semuanya kode DZECK di berkas ini.
+//
+//     use stdlib::png;
+//     use stdlib::bytes;
+//     fn main() {
+//         // Gambar RGB 2x1: merah, hijau.
+//         let piksel: Vec<i64> = [255, 0, 0, 0, 255, 0];
+//         let data: bytes::Bytes =
+//             bytes::dari_daftar(&piksel);
+//         let hasil: bytes::Hasil = png::buat(2, 1, 3, &data);
+//         hasil.data.tulis_ke_berkas("gambar.png");
+//         let baca: png::HasilGambar = png::baca(&hasil.data);
+//         println(to_string(baca.gambar.lebar));   // 2
+//         println(to_string(baca.gambar.nilai(0, 0, 0))); // 255
+//     }
+//
+// Representasi dalam selalu 8 bit per kanal, kanal 1
+// (abu), 2 (abu+alfa), 3 (RGB), atau 4 (RGBA), piksel
+// baris-demi-baris kiri-ke-kanan tanpa padding.
+//
+// Encoder (buat): color type 0/4/2/6 sesuai kanal, bit
+// depth 8, tanpa interlace, satu IDAT zlib DEFLATE
+// stdlib::arsip. Filter tiap baris dipilih dari
+// None/Sub/Up/Average/Paeth dengan skor jumlah nilai
+// mutlak byte bertanda terkecil (heuristik umum).
+//
+// Decoder (baca) membaca PNG alat lain:
+// - Color type 0 (abu), 2 (RGB), 3 (palet PLTE, tRNS
+//   menjadi alfa), 4 (abu+alfa), 6 (RGBA).
+// - Bit depth 1/2/4 (abu & palet, di-unpack dan diskala
+//   ke 0..255), 8, dan 16 (diambil byte tingginya).
+// - tRNS abu/RGB menjadi kanal alfa.
+// - Interlace Adam7.
+// - Semua filter 0..4, IDAT banyak, chunk ancillary
+//   (gAMA, tEXt, dll) dilewati, CRC tiap chunk
+//   diverifikasi.
+//
+// Batas jujur:
+// - Hasil selalu 8 bit: PNG 16 bit kehilangan byte rendah,
+//   dan buat() hanya menulis 8 bit. Palet tidak ditulis
+//   (selalu truecolor/abu), tidak ada interlace saat
+//   menulis, tidak ada chunk teks/gamma yang ditulis
+//   maupun dikembalikan saat membaca.
+// - Semua di memori sekaligus; lebar*tinggi dibatasi
+//   67108864 piksel (64 Mpx) supaya kepala jahat tidak
+//   memesan memori raksasa.
+// - Chunk critical tak dikenal ditolak jelas (sesuai
+//   spesifikasi), bukan dilewati diam-diam.
+
+use stdlib::bytes;
+use stdlib::arsip;
+
+pub struct Gambar {
+    pub lebar: i64,
+    pub tinggi: i64,
+    // 1 abu, 2 abu+alfa, 3 RGB, 4 RGBA.
+    pub kanal: i64,
+    // lebar*tinggi*kanal byte, 8 bit per kanal.
+    pub piksel: bytes::Bytes
+}
+
+pub struct HasilGambar {
+    pub gambar: Gambar,
+    pub galat: String
+}
+
+impl Gambar {
+    // Nilai kanal c piksel (x, y), 0..255; -1 bila di luar
+    // rentang.
+    pub fn nilai(&self, x: i64, y: i64, c: i64) -> i64 {
+        if x < 0 || x >= self.lebar || y < 0
+            || y >= self.tinggi || c < 0 || c >= self.kanal {
+            return 0 - 1;
+        }
+        return self.piksel.ambil(
+            (y * self.lebar + x) * self.kanal + c);
+    }
+
+    // Ganti nilai kanal c piksel (x, y). false bila di luar
+    // rentang atau nilai bukan 0..255.
+    pub fn taruh(&mut self, x: i64, y: i64, c: i64,
+            nilai: i64) -> bool {
+        if x < 0 || x >= self.lebar || y < 0
+            || y >= self.tinggi || c < 0 || c >= self.kanal {
+            return false;
+        }
+        return self.piksel.taruh(
+            (y * self.lebar + x) * self.kanal + c, nilai);
+    }
+}
+
+fn gambar_kosong() -> Gambar {
+    return Gambar {
+        lebar: 0, tinggi: 0, kanal: 0, piksel: bytes::baru()
+    };
+}
+
+fn galat_gambar(pesan: String) -> HasilGambar {
+    return HasilGambar { gambar: gambar_kosong(), galat: pesan };
+}
+
+fn jumlah_vec(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn baca_u32be(v: &Vec<i64>, pos: i64) -> i64 {
+    return v[pos] * 16777216 + v[pos + 1] * 65536
+        + v[pos + 2] * 256 + v[pos + 3];
+}
+
+fn dorong_u32be(b: &mut bytes::Bytes, nilai: i64) {
+    b.push(nilai / 16777216);
+    b.push((nilai / 65536) % 256);
+    b.push((nilai / 256) % 256);
+    b.push(nilai % 256);
+}
+
+fn tanda_tangan() -> Vec<i64> {
+    return [137, 80, 78, 71, 13, 10, 26, 10];
+}
+
+// Satu chunk: panjang BE + tipe + data + CRC32(tipe+data).
+fn dorong_chunk(hasil: &mut bytes::Bytes, tipe: String,
+        data: &bytes::Bytes) {
+    dorong_u32be(hasil, data.panjang());
+    let tipe_b: bytes::Bytes = bytes::dari_string(&tipe);
+    hasil.push_bytes(&tipe_b);
+    hasil.push_bytes(data);
+    let mut untuk_crc: bytes::Bytes = bytes::baru();
+    untuk_crc.push_bytes(&tipe_b);
+    untuk_crc.push_bytes(data);
+    dorong_u32be(hasil, arsip::crc32(&untuk_crc));
+}
+
+fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p: i64 = a + b - c;
+    let mut pa: i64 = p - a;
+    if pa < 0 { pa = 0 - pa; }
+    let mut pb: i64 = p - b;
+    if pb < 0 { pb = 0 - pb; }
+    let mut pc: i64 = p - c;
+    if pc < 0 { pc = 0 - pc; }
+    if pa <= pb && pa <= pc {
+        return a;
+    }
+    if pb <= pc {
+        return b;
+    }
+    return c;
+}
+
+// Byte terfilter satu baris dengan filter f (0..4).
+// baris/atas adalah Vec byte mentah sepanjang lebar_baris,
+// bpp = byte per piksel untuk Sub/Average/Paeth.
+fn filter_baris(f: i64, baris: &Vec<i64>, atas: &Vec<i64>,
+        bpp: i64) -> Vec<i64> {
+    let n: i64 = jumlah_vec(baris);
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < n {
+        let mut kiri: i64 = 0;
+        let mut kiri_atas: i64 = 0;
+        if i >= bpp {
+            kiri = baris[i - bpp];
+            kiri_atas = atas[i - bpp];
+        }
+        let mut prediktor: i64 = 0;
+        if f == 1 {
+            prediktor = kiri;
+        } else if f == 2 {
+            prediktor = atas[i];
+        } else if f == 3 {
+            prediktor = (kiri + atas[i]) / 2;
+        } else if f == 4 {
+            prediktor = paeth(kiri, atas[i], kiri_atas);
+        }
+        let mut v: i64 = (baris[i] - prediktor) % 256;
+        if v < 0 { v = v + 256; }
+        hasil.push(v);
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Skor heuristik filter: jumlah |byte sebagai i8|.
+fn skor_filter(baris: &Vec<i64>) -> i64 {
+    let mut skor: i64 = 0;
+    let n: i64 = jumlah_vec(baris);
+    let mut i: i64 = 0;
+    while i < n {
+        if baris[i] < 128 {
+            skor = skor + baris[i];
+        } else {
+            skor = skor + 256 - baris[i];
+        }
+        i = i + 1;
+    }
+    return skor;
+}
+
+// Buat PNG 8 bit dari piksel mentah lebar*tinggi*kanal
+// byte. kanal 1=abu, 2=abu+alfa, 3=RGB, 4=RGBA.
+pub fn buat(lebar: i64, tinggi: i64, kanal: i64,
+        piksel: &bytes::Bytes) -> bytes::Hasil {
+    if lebar <= 0 || tinggi <= 0 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "ukuran PNG harus positif, dapat "
+                + to_string(lebar) + "x" + to_string(tinggi)
+        };
+    }
+    if kanal < 1 || kanal > 4 {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "kanal PNG harus 1..4, dapat "
+                + to_string(kanal)
+        };
+    }
+    if lebar > 67108864 / tinggi {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "gambar PNG melebihi batas 67108864 piksel"
+        };
+    }
+    let perlu: i64 = lebar * tinggi * kanal;
+    if piksel.panjang() != perlu {
+        return bytes::Hasil {
+            data: bytes::baru(),
+            galat: "piksel PNG harus " + to_string(perlu)
+                + " byte (" + to_string(lebar) + "x"
+                + to_string(tinggi) + "x" + to_string(kanal)
+                + "), dapat " + to_string(piksel.panjang())
+        };
+    }
+    let v: Vec<i64> = piksel.ke_daftar();
+    let lebar_baris: i64 = lebar * kanal;
+    let mut mentah: bytes::Bytes = bytes::baru();
+    let mut atas: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < lebar_baris {
+        atas.push(0);
+        i = i + 1;
+    }
+    let mut y: i64 = 0;
+    while y < tinggi {
+        let mut baris: Vec<i64> = Vec::new();
+        i = 0;
+        while i < lebar_baris {
+            baris.push(v[y * lebar_baris + i]);
+            i = i + 1;
+        }
+        let mut filter_terbaik: i64 = 0;
+        let mut baris_terbaik: Vec<i64> =
+            filter_baris(0, &baris, &atas, kanal);
+        let mut skor_terbaik: i64 = skor_filter(&baris_terbaik);
+        let mut f: i64 = 1;
+        while f <= 4 {
+            let calon: Vec<i64> =
+                filter_baris(f, &baris, &atas, kanal);
+            let skor: i64 = skor_filter(&calon);
+            if skor < skor_terbaik {
+                skor_terbaik = skor;
+                filter_terbaik = f;
+                baris_terbaik = calon;
+            }
+            f = f + 1;
+        }
+        mentah.push(filter_terbaik);
+        i = 0;
+        while i < lebar_baris {
+            mentah.push(baris_terbaik[i]);
+            i = i + 1;
+        }
+        atas = baris;
+        y = y + 1;
+    }
+    let mut hasil: bytes::Bytes = bytes::baru();
+    let tanda: Vec<i64> = tanda_tangan();
+    i = 0;
+    while i < 8 {
+        hasil.push(tanda[i]);
+        i = i + 1;
+    }
+    let mut ihdr: bytes::Bytes = bytes::baru();
+    dorong_u32be(&mut ihdr, lebar);
+    dorong_u32be(&mut ihdr, tinggi);
+    ihdr.push(8);
+    if kanal == 1 {
+        ihdr.push(0);
+    } else if kanal == 2 {
+        ihdr.push(4);
+    } else if kanal == 3 {
+        ihdr.push(2);
+    } else {
+        ihdr.push(6);
+    }
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+    dorong_chunk(&mut hasil, "IHDR", &ihdr);
+    let idat: bytes::Bytes = arsip::zlib_encode(&mentah);
+    dorong_chunk(&mut hasil, "IDAT", &idat);
+    let kosong: bytes::Bytes = bytes::baru();
+    dorong_chunk(&mut hasil, "IEND", &kosong);
+    return bytes::Hasil { data: hasil, galat: "" };
+}
+
+// Buat PNG lalu tulis ke berkas. true hanya bila buat dan
+// tulis sama-sama berhasil; pakai buat() bila pesan galat
+// rinci dibutuhkan.
+pub fn buat_ke_berkas(jalur: String, lebar: i64, tinggi: i64,
+        kanal: i64, piksel: &bytes::Bytes) -> bool {
+    let hasil: bytes::Hasil = buat(lebar, tinggi, kanal, piksel);
+    if hasil.galat != "" {
+        return false;
+    }
+    return hasil.data.tulis_ke_berkas(jalur);
+}
+
+// --- Decoder -------------------------------------------------
+
+// Sampel mentah ke-idx dari baris ter-unfilter (bit depth
+// 1/2/4 dikemas MSB-dulu, 16 dua byte big-endian).
+fn sampel_baris(baris: &Vec<i64>, idx: i64, depth: i64) -> i64 {
+    if depth == 8 {
+        return baris[idx];
+    }
+    if depth == 16 {
+        return baris[idx * 2] * 256 + baris[idx * 2 + 1];
+    }
+    let bitpos: i64 = idx * depth;
+    let byte: i64 = baris[bitpos / 8];
+    let geser: i64 = 8 - depth - bitpos % 8;
+    let mut pembagi: i64 = 1;
+    let mut i: i64 = 0;
+    while i < geser {
+        pembagi = pembagi * 2;
+        i = i + 1;
+    }
+    let mut modulo: i64 = 1;
+    i = 0;
+    while i < depth {
+        modulo = modulo * 2;
+        i = i + 1;
+    }
+    return (byte / pembagi) % modulo;
+}
+
+fn skala_sampel(nilai: i64, depth: i64) -> i64 {
+    if depth == 1 {
+        return nilai * 255;
+    }
+    if depth == 2 {
+        return nilai * 85;
+    }
+    if depth == 4 {
+        return nilai * 17;
+    }
+    if depth == 16 {
+        return nilai / 256;
+    }
+    return nilai;
+}
+
+fn kanal_sumber(tipe_warna: i64) -> i64 {
+    if tipe_warna == 2 {
+        return 3;
+    }
+    if tipe_warna == 4 {
+        return 2;
+    }
+    if tipe_warna == 6 {
+        return 4;
+    }
+    return 1;
+}
+
+fn depth_sah(tipe_warna: i64, depth: i64) -> bool {
+    if tipe_warna == 0 {
+        return depth == 1 || depth == 2 || depth == 4
+            || depth == 8 || depth == 16;
+    }
+    if tipe_warna == 3 {
+        return depth == 1 || depth == 2 || depth == 4
+            || depth == 8;
+    }
+    if tipe_warna == 2 || tipe_warna == 4 || tipe_warna == 6 {
+        return depth == 8 || depth == 16;
+    }
+    return false;
+}
+
+// Baca PNG dari byte. Lihat kepala berkas untuk color
+// type/bit depth/interlace yang didukung; semua galat
+// berbahasa Indonesia dan menyebut chunk/penyebabnya.
+pub fn baca(data: &bytes::Bytes) -> HasilGambar {
+    let v: Vec<i64> = data.ke_daftar();
+    let n: i64 = data.panjang();
+    if n < 8 {
+        return galat_gambar(
+            "data PNG terlalu pendek (" + to_string(n)
+            + " byte)");
+    }
+    let tanda: Vec<i64> = tanda_tangan();
+    let mut i: i64 = 0;
+    while i < 8 {
+        if v[i] != tanda[i] {
+            return galat_gambar(
+                "bukan data PNG: tanda tangan 8 byte pertama "
+                + "tidak cocok");
+        }
+        i = i + 1;
+    }
+    let mut lebar: i64 = 0;
+    let mut tinggi: i64 = 0;
+    let mut depth: i64 = 0;
+    let mut tipe_warna: i64 = 0 - 1;
+    let mut interlace: i64 = 0;
+    let mut ada_ihdr: bool = false;
+    let mut ada_plte: bool = false;
+    let mut ada_trns: bool = false;
+    let mut ada_idat: bool = false;
+    let mut ada_iend: bool = false;
+    let mut palet: Vec<i64> = Vec::new();
+    let mut trns: Vec<i64> = Vec::new();
+    let mut idat: bytes::Bytes = bytes::baru();
+    let mut pos: i64 = 8;
+    let mut chunk_ke: i64 = 0;
+    while pos < n && !ada_iend {
+        chunk_ke = chunk_ke + 1;
+        if pos + 12 > n {
+            return galat_gambar(
+                "chunk PNG ke-" + to_string(chunk_ke)
+                + " terpotong pada byte " + to_string(pos));
+        }
+        let panjang: i64 = baca_u32be(&v, pos);
+        if panjang > 2147483647 || pos + 12 + panjang > n {
+            return galat_gambar(
+                "chunk PNG ke-" + to_string(chunk_ke)
+                + " pada byte " + to_string(pos)
+                + " panjangnya " + to_string(panjang)
+                + " melebihi sisa data");
+        }
+        let tipe: String = teks_chunk(&v, pos + 4);
+        let data_mulai: i64 = pos + 8;
+        let crc_tersimpan: i64 =
+            baca_u32be(&v, data_mulai + panjang);
+        let untuk_crc: bytes::Bytes =
+            data.potong(pos + 4, data_mulai + panjang);
+        let crc_hitung: i64 = arsip::crc32(&untuk_crc);
+        if crc_tersimpan != crc_hitung {
+            return galat_gambar(
+                "CRC32 chunk PNG " + tipe + " tidak cocok "
+                + "(tersimpan " + to_string(crc_tersimpan)
+                + ", terhitung " + to_string(crc_hitung) + ")");
+        }
+        if chunk_ke == 1 && tipe != "IHDR" {
+            return galat_gambar(
+                "chunk PNG pertama harus IHDR, dapat " + tipe);
+        }
+        if tipe == "IHDR" {
+            if ada_ihdr {
+                return galat_gambar("chunk IHDR PNG ganda");
+            }
+            if panjang != 13 {
+                return galat_gambar(
+                    "chunk IHDR PNG harus 13 byte, dapat "
+                    + to_string(panjang));
+            }
+            lebar = baca_u32be(&v, data_mulai);
+            tinggi = baca_u32be(&v, data_mulai + 4);
+            depth = v[data_mulai + 8];
+            tipe_warna = v[data_mulai + 9];
+            if lebar <= 0 || tinggi <= 0 {
+                return galat_gambar(
+                    "ukuran PNG tidak sah: "
+                    + to_string(lebar) + "x"
+                    + to_string(tinggi));
+            }
+            if lebar > 67108864 / tinggi {
+                return galat_gambar(
+                    "gambar PNG " + to_string(lebar) + "x"
+                    + to_string(tinggi)
+                    + " melebihi batas 67108864 piksel");
+            }
+            if !depth_sah(tipe_warna, depth) {
+                return galat_gambar(
+                    "kombinasi color type "
+                    + to_string(tipe_warna) + " dan bit depth "
+                    + to_string(depth) + " PNG tidak sah/"
+                    + "tidak didukung");
+            }
+            if v[data_mulai + 10] != 0 {
+                return galat_gambar(
+                    "metode kompresi PNG "
+                    + to_string(v[data_mulai + 10])
+                    + " tidak didukung (hanya 0=DEFLATE)");
+            }
+            if v[data_mulai + 11] != 0 {
+                return galat_gambar(
+                    "metode filter PNG "
+                    + to_string(v[data_mulai + 11])
+                    + " tidak didukung (hanya 0)");
+            }
+            interlace = v[data_mulai + 12];
+            if interlace != 0 && interlace != 1 {
+                return galat_gambar(
+                    "metode interlace PNG "
+                    + to_string(interlace)
+                    + " tidak didukung (hanya 0 dan 1=Adam7)");
+            }
+            ada_ihdr = true;
+        } else if tipe == "PLTE" {
+            if ada_plte {
+                return galat_gambar("chunk PLTE PNG ganda");
+            }
+            if ada_idat {
+                return galat_gambar(
+                    "chunk PLTE PNG sesudah IDAT");
+            }
+            if panjang == 0 || panjang % 3 != 0
+                || panjang > 768 {
+                return galat_gambar(
+                    "chunk PLTE PNG harus kelipatan 3 byte "
+                    + "maksimum 768, dapat "
+                    + to_string(panjang));
+            }
+            i = 0;
+            while i < panjang {
+                palet.push(v[data_mulai + i]);
+                i = i + 1;
+            }
+            ada_plte = true;
+        } else if tipe == "tRNS" {
+            if ada_trns {
+                return galat_gambar("chunk tRNS PNG ganda");
+            }
+            if ada_idat {
+                return galat_gambar(
+                    "chunk tRNS PNG sesudah IDAT");
+            }
+            if tipe_warna == 4 || tipe_warna == 6 {
+                return galat_gambar(
+                    "chunk tRNS PNG tidak sah untuk color "
+                    + "type beralfa " + to_string(tipe_warna));
+            }
+            if tipe_warna == 0 && panjang != 2 {
+                return galat_gambar(
+                    "chunk tRNS PNG abu harus 2 byte");
+            }
+            if tipe_warna == 2 && panjang != 6 {
+                return galat_gambar(
+                    "chunk tRNS PNG RGB harus 6 byte");
+            }
+            if tipe_warna == 3
+                && (panjang == 0
+                    || panjang > jumlah_vec(&palet) / 3) {
+                return galat_gambar(
+                    "chunk tRNS PNG palet panjangnya "
+                    + to_string(panjang)
+                    + " melebihi entri PLTE");
+            }
+            i = 0;
+            while i < panjang {
+                trns.push(v[data_mulai + i]);
+                i = i + 1;
+            }
+            ada_trns = true;
+        } else if tipe == "IDAT" {
+            if tipe_warna == 3 && !ada_plte {
+                return galat_gambar(
+                    "PNG palet tanpa chunk PLTE sebelum IDAT");
+            }
+            let potongan: bytes::Bytes =
+                data.potong(data_mulai, data_mulai + panjang);
+            idat.push_bytes(&potongan);
+            ada_idat = true;
+        } else if tipe == "IEND" {
+            if panjang != 0 {
+                return galat_gambar(
+                    "chunk IEND PNG harus kosong");
+            }
+            ada_iend = true;
+            if pos + 12 != n {
+                return galat_gambar(
+                    "ada " + to_string(n - pos - 12)
+                    + " byte sisa sesudah chunk IEND PNG");
+            }
+        } else if v[pos + 4] >= 65 && v[pos + 4] <= 90 {
+            return galat_gambar(
+                "chunk critical PNG " + tipe
+                + " tidak dikenal/tidak didukung");
+        } else {
+            // Chunk ancillary (gAMA, tEXt, pHYs, dll):
+            // dilewati; isinya tidak dikembalikan.
+        }
+        pos = pos + 12 + panjang;
+    }
+    if !ada_ihdr {
+        return galat_gambar("PNG tanpa chunk IHDR");
+    }
+    if !ada_idat {
+        return galat_gambar("PNG tanpa chunk IDAT");
+    }
+    if !ada_iend {
+        return galat_gambar("PNG tanpa chunk IEND");
+    }
+    let kanal_in: i64 = kanal_sumber(tipe_warna);
+    let mut kanal_out: i64 = kanal_in;
+    if tipe_warna == 3 {
+        if ada_trns {
+            kanal_out = 4;
+        } else {
+            kanal_out = 3;
+        }
+    } else if tipe_warna == 0 && ada_trns {
+        kanal_out = 2;
+    } else if tipe_warna == 2 && ada_trns {
+        kanal_out = 4;
+    }
+    // Ukuran data mentah yang diharapkan (filter per baris
+    // tiap pass Adam7).
+    let x_mulai: Vec<i64> = [0, 4, 0, 2, 0, 1, 0];
+    let y_mulai: Vec<i64> = [0, 0, 4, 0, 2, 0, 1];
+    let x_langkah: Vec<i64> = [8, 8, 4, 4, 2, 2, 1];
+    let y_langkah: Vec<i64> = [8, 8, 8, 4, 4, 2, 2];
+    let mut jumlah_pass: i64 = 1;
+    if interlace == 1 {
+        jumlah_pass = 7;
+    }
+    let mut harap: i64 = 0;
+    let mut pass: i64 = 0;
+    while pass < jumlah_pass {
+        let pw: i64 = lebar_pass(
+            lebar, interlace, x_mulai[pass], x_langkah[pass]);
+        let ph: i64 = lebar_pass(
+            tinggi, interlace, y_mulai[pass], y_langkah[pass]);
+        if pw > 0 && ph > 0 {
+            harap = harap
+                + ph * (1 + (pw * kanal_in * depth + 7) / 8);
+        }
+        pass = pass + 1;
+    }
+    let mentah_hasil: bytes::Hasil =
+        arsip::zlib_decode_batas(&idat, harap);
+    if mentah_hasil.galat != "" {
+        return galat_gambar(
+            "IDAT PNG rusak: " + mentah_hasil.galat.clone());
+    }
+    if mentah_hasil.data.panjang() != harap {
+        return galat_gambar(
+            "data piksel PNG " 
+            + to_string(mentah_hasil.data.panjang())
+            + " byte, diharapkan " + to_string(harap)
+            + " byte untuk " + to_string(lebar) + "x"
+            + to_string(tinggi));
+    }
+    let mentah: Vec<i64> = mentah_hasil.data.ke_daftar();
+    let mut piksel: bytes::Bytes =
+        bytes::ulangi(0, lebar * tinggi * kanal_out);
+    let mut bpp: i64 = (kanal_in * depth + 7) / 8;
+    if bpp < 1 {
+        bpp = 1;
+    }
+    let mut kursor: i64 = 0;
+    pass = 0;
+    while pass < jumlah_pass {
+        let pw: i64 = lebar_pass(
+            lebar, interlace, x_mulai[pass], x_langkah[pass]);
+        let ph: i64 = lebar_pass(
+            tinggi, interlace, y_mulai[pass], y_langkah[pass]);
+        if pw > 0 && ph > 0 {
+            let lebar_baris: i64 =
+                (pw * kanal_in * depth + 7) / 8;
+            let mut atas: Vec<i64> = Vec::new();
+            i = 0;
+            while i < lebar_baris {
+                atas.push(0);
+                i = i + 1;
+            }
+            let mut py: i64 = 0;
+            while py < ph {
+                let f: i64 = mentah[kursor];
+                kursor = kursor + 1;
+                if f > 4 {
+                    return galat_gambar(
+                        "tipe filter PNG " + to_string(f)
+                        + " tidak sah (0..4)");
+                }
+                let mut baris: Vec<i64> = Vec::new();
+                i = 0;
+                while i < lebar_baris {
+                    let mut kiri: i64 = 0;
+                    let mut kiri_atas: i64 = 0;
+                    if i >= bpp {
+                        kiri = baris[i - bpp];
+                        kiri_atas = atas[i - bpp];
+                    }
+                    let mut prediktor: i64 = 0;
+                    if f == 1 {
+                        prediktor = kiri;
+                    } else if f == 2 {
+                        prediktor = atas[i];
+                    } else if f == 3 {
+                        prediktor = (kiri + atas[i]) / 2;
+                    } else if f == 4 {
+                        prediktor =
+                            paeth(kiri, atas[i], kiri_atas);
+                    }
+                    baris.push(
+                        (mentah[kursor + i] + prediktor) % 256);
+                    i = i + 1;
+                }
+                kursor = kursor + lebar_baris;
+                let mut px: i64 = 0;
+                while px < pw {
+                    let mut x: i64 = px;
+                    let mut y: i64 = py;
+                    if interlace == 1 {
+                        x = x_mulai[pass] + px * x_langkah[pass];
+                        y = y_mulai[pass] + py * y_langkah[pass];
+                    }
+                    let galat: String = taruh_piksel(
+                        &mut piksel, lebar, kanal_out, x, y,
+                        &baris, px, tipe_warna, depth, &palet,
+                        &trns, ada_trns);
+                    if galat != "" {
+                        return galat_gambar(galat);
+                    }
+                    px = px + 1;
+                }
+                atas = baris;
+                py = py + 1;
+            }
+        }
+        pass = pass + 1;
+    }
+    return HasilGambar {
+        gambar: Gambar {
+            lebar: lebar, tinggi: tinggi,
+            kanal: kanal_out, piksel: piksel
+        },
+        galat: ""
+    };
+}
+
+fn teks_chunk(v: &Vec<i64>, pos: i64) -> String {
+    let mut b: bytes::Bytes = bytes::baru();
+    let mut i: i64 = 0;
+    while i < 4 {
+        b.push(v[pos + i]);
+        i = i + 1;
+    }
+    return b.ke_string();
+}
+
+fn lebar_pass(ukuran: i64, interlace: i64, mulai: i64,
+        langkah: i64) -> i64 {
+    if interlace == 0 {
+        return ukuran;
+    }
+    if ukuran <= mulai {
+        return 0;
+    }
+    return (ukuran - mulai + langkah - 1) / langkah;
+}
+
+// Tulis satu piksel hasil unpacking ke keluaran 8 bit.
+// Mengembalikan galat "" atau pesan (indeks palet liar).
+fn taruh_piksel(piksel: &mut bytes::Bytes, lebar: i64,
+        kanal_out: i64, x: i64, y: i64, baris: &Vec<i64>,
+        px: i64, tipe_warna: i64, depth: i64,
+        palet: &Vec<i64>, trns: &Vec<i64>, ada_trns: bool)
+        -> String {
+    let dasar: i64 = (y * lebar + x) * kanal_out;
+    let kanal_in: i64 = kanal_sumber(tipe_warna);
+    if tipe_warna == 3 {
+        let idx: i64 = sampel_baris(baris, px, depth);
+        if idx * 3 + 2 >= jumlah_vec(palet) {
+            return "indeks palet PNG " + to_string(idx)
+                + " di luar PLTE ("
+                + to_string(jumlah_vec(palet) / 3)
+                + " entri)";
+        }
+        piksel.taruh(dasar, palet[idx * 3]);
+        piksel.taruh(dasar + 1, palet[idx * 3 + 1]);
+        piksel.taruh(dasar + 2, palet[idx * 3 + 2]);
+        if kanal_out == 4 {
+            if idx < jumlah_vec(trns) {
+                piksel.taruh(dasar + 3, trns[idx]);
+            } else {
+                piksel.taruh(dasar + 3, 255);
+            }
+        }
+        return "";
+    }
+    let mut mentah: Vec<i64> = Vec::new();
+    let mut c: i64 = 0;
+    while c < kanal_in {
+        mentah.push(sampel_baris(baris, px * kanal_in + c,
+            depth));
+        c = c + 1;
+    }
+    c = 0;
+    while c < kanal_in {
+        piksel.taruh(dasar + c, skala_sampel(mentah[c], depth));
+        c = c + 1;
+    }
+    if ada_trns && tipe_warna == 0 {
+        let tembus: i64 = trns[0] * 256 + trns[1];
+        if mentah[0] == tembus {
+            piksel.taruh(dasar + 1, 0);
+        } else {
+            piksel.taruh(dasar + 1, 255);
+        }
+    }
+    if ada_trns && tipe_warna == 2 {
+        let mut sama: bool = true;
+        c = 0;
+        while c < 3 {
+            if mentah[c] != trns[c * 2] * 256 + trns[c * 2 + 1] {
+                sama = false;
+            }
+            c = c + 1;
+        }
+        if sama {
+            piksel.taruh(dasar + 3, 0);
+        } else {
+            piksel.taruh(dasar + 3, 255);
+        }
+    }
+    return "";
+}
+
+// Baca PNG dari berkas (galat berkas diteruskan apa adanya).
+pub fn baca_berkas(jalur: String) -> HasilGambar {
+    let hasil: bytes::Hasil = bytes::baca_berkas(jalur);
+    if hasil.galat != "" {
+        return galat_gambar(hasil.galat.clone());
+    }
+    return baca(&hasil.data);
+}

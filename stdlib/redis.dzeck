@@ -1,0 +1,1204 @@
+// stdlib/redis.dzeck — klien Redis protokol RESP2 murni
+// DZECK di atas socket libc + stdlib::bytes (tidak ada
+// hiredis di mesin ini; protokolnya ditulis sendiri,
+// pola socket stdlib::email/http).
+//
+//     use stdlib::redis;
+//
+//     fn main() {
+//         let mut klien: redis::Klien = redis::sambung(
+//             redis::konfig_dari_env());
+//         if klien.galat != "" {
+//             println("gagal sambung: " + klien.galat);
+//             return;
+//         }
+//         println(klien.set("sapa", "halo DZECK")); // ""
+//         let hasil: redis::HasilTeks = klien.get("sapa");
+//         println(hasil.nilai);                     // halo DZECK
+//         klien.tutup();
+//     }
+//
+// Perintah umum apa pun bisa lewat perintah(["SET", k, v])
+// atau perintah_bytes() untuk argumen biner ber-NUL;
+// pipeline() mengirim banyak perintah sekali jalan dan
+// membaca balasannya berurutan. Balasan RESP2 diurai
+// lengkap: status (+OK), galat server (-ERR ...), bulat
+// (:123), bulk string ($, termasuk null dan biner), dan
+// array bersarang (*, termasuk null).
+//
+// Batas jujur:
+// - RESP2 saja (tanpa HELLO 3/RESP3: map, set, double,
+//   dan push message RESP3 tidak diurai), TCP polos
+//   tanpa TLS (rediss:// ditolak galat jelas), IPv4 lewat
+//   gethostbyname seperti stdlib lain.
+// - Satu Klien satu koneksi, tidak aman dipakai serentak
+//   dari beberapa thread; buat Klien per thread/pekerja.
+// - Pub/sub tidak dibungkus khusus (SUBSCRIBE lewat
+//   perintah() akan memblokir membaca balasan berikutnya;
+//   pakai koneksi terpisah dan baca_balasan() manual),
+//   transaksi MULTI/EXEC bisa lewat perintah() biasa.
+// - Batas tunggu per operasi socket (batas_detik, bawaan
+//   30), bukan batas total; bulk string dibatasi 512 MiB
+//   dan kedalaman array 128 sebagai pengaman.
+
+use stdlib::bytes;
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    // send() diambil lewat dlsym: deklarasi extern
+    // send(String) menyalin argumen via strlen sehingga
+    // byte sesudah NUL pertama hilang, sedangkan
+    // send(*mut i64) bentrok tanda tangan dengan
+    // stdlib::http/email. dlopen/dlsym sama persis
+    // dengan modul-modul itu.
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn gethostbyname(nama: String) -> *mut i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+}
+
+// Konfigurasi koneksi Redis.
+pub struct Konfig {
+    pub host: String,
+    pub port: i64,
+    pub pengguna: String,
+    pub kata_sandi: String,
+    // -1 = tidak SELECT (basis data bawaan server 0).
+    pub basis_data: i64,
+    // Batas tunggu per operasi; <= 0 berarti 30 detik.
+    pub batas_detik: i64
+}
+
+// Konfig bawaan 127.0.0.1:6379 tanpa AUTH/SELECT.
+pub fn konfig_bawaan() -> Konfig {
+    return Konfig { host: "127.0.0.1", port: 6379,
+        pengguna: "", kata_sandi: "", basis_data: 0 - 1,
+        batas_detik: 30 };
+}
+
+// Konfig dari env: REDIS_URL bila ada, selain itu
+// DZECK_REDIS_HOST/PORT/PENGGUNA/KATA_SANDI/DB. URL yang
+// rusak menghasilkan host kosong sehingga sambung()
+// gagal bergalat jelas (pakai urai_url untuk pesannya).
+pub fn konfig_dari_env() -> Konfig {
+    let url: String = env_var("REDIS_URL").unwrap_or("");
+    if url.clone() != "" {
+        let hasil: HasilKonfig = urai_url(url);
+        if hasil.galat.clone() == "" {
+            return hasil.konfig.clone();
+        }
+        let mut rusak: Konfig = konfig_bawaan();
+        rusak.host = "";
+        return rusak;
+    }
+    let mut konfig: Konfig = konfig_bawaan();
+    let host: String =
+        env_var("DZECK_REDIS_HOST").unwrap_or("");
+    if host.clone() != "" {
+        konfig.host = host;
+    }
+    let port: String =
+        env_var("DZECK_REDIS_PORT").unwrap_or("");
+    if port.clone() != "" {
+        konfig.port = parse_i64(port).unwrap_or(6379);
+    }
+    konfig.pengguna =
+        env_var("DZECK_REDIS_PENGGUNA").unwrap_or("");
+    konfig.kata_sandi =
+        env_var("DZECK_REDIS_KATA_SANDI").unwrap_or("");
+    let db: String = env_var("DZECK_REDIS_DB").unwrap_or("");
+    if db.clone() != "" {
+        konfig.basis_data = parse_i64(db).unwrap_or(0 - 1);
+    }
+    return konfig;
+}
+
+// Hasil urai_url(): konfig terisi bila galat kosong.
+pub struct HasilKonfig {
+    pub konfig: Konfig,
+    pub galat: String
+}
+
+// Urai redis://[pengguna[:kata_sandi]@]host[:port][/db].
+// Pengguna/kata sandi boleh percent-encode. rediss://
+// ditolak: TLS belum didukung klien ini.
+pub fn urai_url(url: String) -> HasilKonfig {
+    let mut sisa: String = trim(url);
+    if sisa.starts_with("rediss://") {
+        return HasilKonfig { konfig: konfig_bawaan(),
+            galat: "rediss:// (TLS) belum didukung klien "
+                + "Redis DZECK; pakai redis:// polos atau "
+                + "terowongan TLS lokal" };
+    }
+    if !sisa.starts_with("redis://") {
+        return HasilKonfig { konfig: konfig_bawaan(),
+            galat: "URL Redis harus diawali redis://" };
+    }
+    sisa = potong_teks(&sisa, 8, jumlah_karakter(&sisa));
+    let mut konfig: Konfig = konfig_bawaan();
+    // Pisah jalur /db.
+    let garis: i64 = cari_teks(&sisa, "/", 0);
+    if garis >= 0 {
+        let jalur: String = potong_teks(&sisa, garis + 1,
+            jumlah_karakter(&sisa));
+        sisa = potong_teks(&sisa, 0, garis);
+        if jalur.clone() != "" {
+            let db: i64 = parse_i64(jalur.clone())
+                .unwrap_or(0 - 2);
+            if db < 0 {
+                return HasilKonfig { konfig: konfig,
+                    galat: "indeks basis data Redis '"
+                        + jalur + "' tidak sah" };
+            }
+            konfig.basis_data = db;
+        }
+    }
+    // Pisah info pengguna user:pass@.
+    let at: i64 = cari_teks_terakhir(&sisa, "@");
+    if at >= 0 {
+        let info: String = potong_teks(&sisa, 0, at);
+        sisa = potong_teks(&sisa, at + 1,
+            jumlah_karakter(&sisa));
+        let titik_dua: i64 = cari_teks(&info, ":", 0);
+        if titik_dua >= 0 {
+            konfig.pengguna = persen_decode(potong_teks(
+                &info, 0, titik_dua));
+            konfig.kata_sandi = persen_decode(potong_teks(
+                &info, titik_dua + 1,
+                jumlah_karakter(&info)));
+        } else {
+            konfig.pengguna = persen_decode(info);
+        }
+    }
+    // host[:port]
+    let titik_dua: i64 = cari_teks_terakhir(&sisa, ":");
+    if titik_dua >= 0 {
+        let port_teks: String = potong_teks(&sisa,
+            titik_dua + 1, jumlah_karakter(&sisa));
+        let port: i64 = parse_i64(port_teks.clone())
+            .unwrap_or(0);
+        if port < 1 || port > 65535 {
+            return HasilKonfig { konfig: konfig,
+                galat: "port Redis '" + port_teks
+                    + "' tidak sah" };
+        }
+        konfig.port = port;
+        sisa = potong_teks(&sisa, 0, titik_dua);
+    }
+    if sisa.clone() == "" {
+        return HasilKonfig { konfig: konfig,
+            galat: "host Redis kosong pada URL" };
+    }
+    konfig.host = sisa;
+    return HasilKonfig { konfig: konfig, galat: "" };
+}
+
+// Balasan RESP2. jenis: status|galat|bulat|bulk|array|
+// null. teks terisi untuk status/galat/bulk (terpotong
+// di byte NUL pertama), data byte utuh bulk, bulat untuk
+// jenis bulat, item untuk array. galat terisi hanya
+// untuk kegagalan transport/protokol (bukan -ERR server,
+// itu jenis "galat" dengan teks pesannya).
+pub struct Balasan {
+    pub jenis: String,
+    pub teks: String,
+    pub bulat: i64,
+    pub data: bytes::Bytes,
+    pub item: Vec<Balasan>,
+    pub galat: String
+}
+
+impl Balasan {
+    // true untuk +OK.
+    pub fn ok(&self) -> bool {
+        return self.jenis == "status" && self.teks == "OK";
+    }
+
+    pub fn adalah_galat_server(&self) -> bool {
+        return self.jenis == "galat";
+    }
+
+    pub fn adalah_null(&self) -> bool {
+        return self.jenis == "null";
+    }
+}
+
+// Hasil operasi teks: ada=false berarti kunci tidak ada
+// (nilai ""); galat terisi berarti operasi gagal.
+pub struct HasilTeks {
+    pub ada: bool,
+    pub nilai: String,
+    pub galat: String
+}
+
+pub struct HasilBulat {
+    pub nilai: i64,
+    pub galat: String
+}
+
+// Hasil daftar teks rata; ada[i]=false untuk elemen null.
+pub struct HasilDaftar {
+    pub item: Vec<String>,
+    pub ada: Vec<bool>,
+    pub galat: String
+}
+
+// Koneksi Redis. galat terisi bila sambung gagal; periksa
+// sebelum memakai. Sisa buffer balasan disimpan di sini
+// supaya pipeline/pub-sub tidak kehilangan byte.
+pub struct Klien {
+    pub fd: i32,
+    pub konfig: Konfig,
+    pub sisa: bytes::Bytes,
+    pub pos: i64,
+    pub galat: String
+}
+
+// Satu perintah untuk pipeline(): argumen[0] nama
+// perintahnya, sisanya argumen.
+pub struct Perintah {
+    pub argumen: Vec<String>
+}
+
+pub fn perintah_baru(argumen: Vec<String>) -> Perintah {
+    return Perintah { argumen: argumen };
+}
+
+// Kodekan perintah sebagai array bulk string RESP2.
+pub fn kodekan(perintah: Vec<String>) -> String {
+    let mut jumlah: i64 = 0;
+    let mut q: usize = 0;
+    while q < perintah.len() {
+        jumlah = jumlah + 1;
+        q = q + 1;
+    }
+    let mut hasil: String = "*" + to_string(jumlah)
+        + "\r\n";
+    let mut i: usize = 0;
+    while i < perintah.len() {
+        let arg: String = perintah[i].clone();
+        hasil.push_str("$" + to_string(strlen(arg.clone()))
+            + "\r\n" + arg + "\r\n");
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Kodekan perintah berargumen biner (byte 0x00 utuh).
+pub fn kodekan_bytes(perintah: &Vec<bytes::Bytes>)
+        -> bytes::Bytes {
+    let mut jumlah: i64 = 0;
+    let mut q: usize = 0;
+    while q < perintah.len() {
+        jumlah = jumlah + 1;
+        q = q + 1;
+    }
+    let kepala: String = "*" + to_string(jumlah) + "\r\n";
+    let mut hasil: bytes::Bytes =
+        bytes::dari_string(&kepala);
+    let mut i: usize = 0;
+    while i < perintah.len() {
+        let kepala: String = "$"
+            + to_string(perintah[i].panjang()) + "\r\n";
+        hasil.push_string(&kepala);
+        hasil.push_bytes(&perintah[i]);
+        let crlf: String = "\r\n";
+        hasil.push_string(&crlf);
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Util teks -----------------------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong_teks(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari_teks(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn cari_teks_terakhir(s: &String, pola: String) -> i64 {
+    let mut hasil: i64 = 0 - 1;
+    let mut dari: i64 = 0;
+    loop {
+        let ketemu: i64 = cari_teks(s, pola.clone(), dari);
+        if ketemu < 0 {
+            break;
+        }
+        hasil = ketemu;
+        dari = ketemu + 1;
+    }
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn persen_decode(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '%' && i + 2 < cs.len()
+                && nilai_hex(cs[i + 1]) >= 0
+                && nilai_hex(cs[i + 2]) >= 0 {
+            let kode: i64 = nilai_hex(cs[i + 1]) * 16
+                + nilai_hex(cs[i + 2]);
+            let mut buf: Vec<i64> = [kode];
+            hasil.push_str(strndup(&mut buf[0], 1));
+            i = i + 3;
+        } else {
+            hasil.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+// --- Socket ----------------------------------------------------------------------
+
+// Sambung TCP IPv4 (pola stdlib::email); fd >= 0 atau -1.
+fn sambung_tcp(host: String, port: i64,
+        batas_detik: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memmove(&mut daftar[0], ent[3], 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memmove(&mut alamat_ip[0], daftar[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0
+    ];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    let mut batas: i64 = batas_detik;
+    if batas <= 0 {
+        batas = 30;
+    }
+    let mut tv: Vec<i64> = [batas, 0];
+    setsockopt(fd, 1, 20, &mut tv[0], 16);
+    setsockopt(fd, 1, 21, &mut tv[0], 16);
+    return fd;
+}
+
+// Kirim semua byte (termasuk 0x00) ke socket.
+fn kirim_bytes(fd: i32, data: &bytes::Bytes) -> bool {
+    // send libc lewat dlsym dengan alamat buffer sebagai
+    // i64, supaya byte 0x00 di tengah terkirim utuh
+    // (lihat catatan extern di kepala berkas).
+    let mut env_send: Vec<i64> = [dlsym(null, "send"), 0];
+    if env_send[0] == 0 {
+        return false;
+    }
+    let send_fn: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_send[0], null, 0);
+    let total: i64 = data.panjang();
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let sisa: i64 = total - terkirim;
+        let n: i64 = send_fn(fd, labs(data.data) + terkirim,
+            sisa, 0);
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+// Terima sekali ke akhir buffer sisa; false bila koneksi
+// putus/timeout.
+fn terima_lagi(klien: &mut Klien) -> bool {
+    if !klien.sisa.cadangkan(klien.sisa.len + 65536) {
+        return false;
+    }
+    let n: i64 = recv(klien.fd,
+        llabs(labs(klien.sisa.data) + klien.sisa.len),
+        65536, 0);
+    if n <= 0 {
+        return false;
+    }
+    klien.sisa.len = klien.sisa.len + n;
+    return true;
+}
+
+// --- Pengurai RESP2 ----------------------------------------------------------------
+
+fn balasan_kosong() -> Balasan {
+    return Balasan { jenis: "null", teks: "", bulat: 0,
+        data: bytes::baru(), item: Vec::new(), galat: "" };
+}
+
+struct Urai {
+    balasan: Balasan,
+    berikut: i64,
+    lengkap: bool,
+    galat: String
+}
+
+// Baris CRLF mulai pos: isi tanpa CRLF + posisi sesudah;
+// lengkap=false bila CRLF belum tiba.
+struct Baris {
+    teks: String,
+    berikut: i64,
+    lengkap: bool
+}
+
+fn baca_baris(data: &bytes::Bytes, pos: i64) -> Baris {
+    let mut i: i64 = pos;
+    while i + 1 < data.panjang() {
+        if data.ambil(i) == 13 && data.ambil(i + 1) == 10 {
+            let potongan: bytes::Bytes = data.potong(pos, i);
+            return Baris { teks: potongan.ke_string(),
+                berikut: i + 2, lengkap: true };
+        }
+        i = i + 1;
+    }
+    if data.panjang() - pos > 1048576 {
+        // Baris status/galAT sepanjang ini pasti rusak;
+        // perlakukan lengkap supaya pengurai bergalat.
+        return Baris { teks: "", berikut: pos,
+            lengkap: true };
+    }
+    return Baris { teks: "", berikut: pos, lengkap: false };
+}
+
+fn urai_balasan(data: &bytes::Bytes, pos: i64,
+        kedalaman: i64) -> Urai {
+    if kedalaman > 128 {
+        return Urai { balasan: balasan_kosong(),
+            berikut: pos, lengkap: true,
+            galat: "balasan Redis bersarang terlalu dalam "
+                + "(batas 128)" };
+    }
+    if pos >= data.panjang() {
+        return Urai { balasan: balasan_kosong(),
+            berikut: pos, lengkap: false, galat: "" };
+    }
+    let jenis_byte: i64 = data.ambil(pos);
+    let baris: Baris = baca_baris(data, pos + 1);
+    if !baris.lengkap {
+        return Urai { balasan: balasan_kosong(),
+            berikut: pos, lengkap: false, galat: "" };
+    }
+    if jenis_byte == 43 || jenis_byte == 45 {
+        // +status / -galat
+        let mut b: Balasan = balasan_kosong();
+        if jenis_byte == 43 {
+            b.jenis = "status";
+        } else {
+            b.jenis = "galat";
+        }
+        b.teks = baris.teks.clone();
+        return Urai { balasan: b, berikut: baris.berikut,
+            lengkap: true, galat: "" };
+    }
+    if jenis_byte == 58 {
+        // :bulat
+        let mut b: Balasan = balasan_kosong();
+        b.jenis = "bulat";
+        b.bulat = parse_i64(baris.teks.clone())
+            .unwrap_or(0);
+        b.teks = baris.teks.clone();
+        return Urai { balasan: b, berikut: baris.berikut,
+            lengkap: true, galat: "" };
+    }
+    if jenis_byte == 36 {
+        // $bulk
+        let panjang: i64 = parse_i64(baris.teks.clone())
+            .unwrap_or(0 - 2);
+        if panjang == 0 - 1 {
+            return Urai { balasan: balasan_kosong(),
+                berikut: baris.berikut, lengkap: true,
+                galat: "" };
+        }
+        if panjang < 0 || panjang > 536870912 {
+            return Urai { balasan: balasan_kosong(),
+                berikut: pos, lengkap: true,
+                galat: "panjang bulk string Redis '"
+                    + baris.teks.clone() + "' tidak sah" };
+        }
+        if baris.berikut + panjang + 2 > data.panjang() {
+            return Urai { balasan: balasan_kosong(),
+                berikut: pos, lengkap: false, galat: "" };
+        }
+        if data.ambil(baris.berikut + panjang) != 13
+                || data.ambil(baris.berikut + panjang + 1)
+                    != 10 {
+            return Urai { balasan: balasan_kosong(),
+                berikut: pos, lengkap: true,
+                galat: "bulk string Redis tidak diakhiri "
+                    + "CRLF" };
+        }
+        let mut b: Balasan = balasan_kosong();
+        b.jenis = "bulk";
+        b.data = data.potong(baris.berikut,
+            baris.berikut + panjang);
+        b.teks = b.data.ke_string();
+        return Urai { balasan: b,
+            berikut: baris.berikut + panjang + 2,
+            lengkap: true, galat: "" };
+    }
+    if jenis_byte == 42 {
+        // *array
+        let jumlah: i64 = parse_i64(baris.teks.clone())
+            .unwrap_or(0 - 2);
+        if jumlah == 0 - 1 {
+            return Urai { balasan: balasan_kosong(),
+                berikut: baris.berikut, lengkap: true,
+                galat: "" };
+        }
+        if jumlah < 0 || jumlah > 1048576 {
+            return Urai { balasan: balasan_kosong(),
+                berikut: pos, lengkap: true,
+                galat: "jumlah elemen array Redis '"
+                    + baris.teks.clone() + "' tidak sah" };
+        }
+        let mut b: Balasan = balasan_kosong();
+        b.jenis = "array";
+        let mut berikut: i64 = baris.berikut;
+        let mut i: i64 = 0;
+        while i < jumlah {
+            let satu: Urai = urai_balasan(data, berikut,
+                kedalaman + 1);
+            if satu.galat.clone() != "" {
+                return satu;
+            }
+            if !satu.lengkap {
+                return Urai { balasan: balasan_kosong(),
+                    berikut: pos, lengkap: false,
+                    galat: "" };
+            }
+            b.item.push(satu.balasan.clone());
+            berikut = satu.berikut;
+            i = i + 1;
+        }
+        return Urai { balasan: b, berikut: berikut,
+            lengkap: true, galat: "" };
+    }
+    let mut buf: Vec<i64> = [jenis_byte];
+    return Urai { balasan: balasan_kosong(), berikut: pos,
+        lengkap: true,
+        galat: "byte awal balasan Redis '"
+            + strndup(&mut buf[0], 1)
+            + "' tidak dikenal (bukan RESP2)" };
+}
+
+// --- Klien ---------------------------------------------------------------------------
+
+// Sambung ke Redis + AUTH (bila kata sandi terisi) +
+// SELECT (bila basis_data >= 0). Kegagalan apa pun
+// mengembalikan Klien bergalat Indonesia dan fd tertutup.
+pub fn sambung(konfig: Konfig) -> Klien {
+    let mut klien: Klien = Klien { fd: 0 - 1,
+        konfig: konfig.clone(), sisa: bytes::baru(),
+        pos: 0, galat: "" };
+    if trim(konfig.host.clone()) == "" {
+        klien.galat = "host Redis kosong";
+        return klien;
+    }
+    if konfig.port < 1 || konfig.port > 65535 {
+        klien.galat = "port Redis " + to_string(konfig.port)
+            + " tidak sah";
+        return klien;
+    }
+    let fd: i32 = sambung_tcp(konfig.host.clone(),
+        konfig.port, konfig.batas_detik);
+    if fd < 0 {
+        klien.galat = "tidak bisa menyambung ke Redis di "
+            + konfig.host.clone() + ":"
+            + to_string(konfig.port)
+            + " (host tidak dikenal, koneksi ditolak, "
+            + "atau timeout)";
+        return klien;
+    }
+    klien.fd = fd;
+    if konfig.kata_sandi.clone() != "" {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("AUTH");
+        if konfig.pengguna.clone() != "" {
+            perintah.push(konfig.pengguna.clone());
+        }
+        perintah.push(konfig.kata_sandi.clone());
+        let balasan: Balasan = klien.perintah(perintah);
+        if balasan.galat.clone() != "" {
+            klien.galat = balasan.galat.clone();
+            klien.tutup_paksa();
+            return klien;
+        }
+        if balasan.jenis == "galat" {
+            klien.galat = "AUTH Redis ditolak server: "
+                + balasan.teks.clone();
+            klien.tutup_paksa();
+            return klien;
+        }
+    }
+    if konfig.basis_data >= 0 {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("SELECT");
+        perintah.push(to_string(konfig.basis_data));
+        let balasan: Balasan = klien.perintah(perintah);
+        if balasan.galat.clone() != "" {
+            klien.galat = balasan.galat.clone();
+            klien.tutup_paksa();
+            return klien;
+        }
+        if balasan.jenis == "galat" {
+            klien.galat = "SELECT basis data Redis "
+                + to_string(konfig.basis_data)
+                + " ditolak server: " + balasan.teks.clone();
+            klien.tutup_paksa();
+            return klien;
+        }
+    }
+    return klien;
+}
+
+impl Klien {
+    pub fn tersambung(&self) -> bool {
+        return self.fd >= 0 && self.galat.clone() == "";
+    }
+
+    fn tutup_paksa(&mut self) {
+        if self.fd >= 0 {
+            close(self.fd);
+            self.fd = 0 - 1;
+        }
+    }
+
+    // Kirim QUIT (sebaiknya) lalu tutup socket.
+    pub fn tutup(&mut self) {
+        if self.fd >= 0 {
+            let mut perintah: Vec<String> = Vec::new();
+            perintah.push("QUIT");
+            let terkode: String = kodekan(perintah);
+            let data: bytes::Bytes =
+                bytes::dari_string(&terkode);
+            kirim_bytes(self.fd, &data);
+        }
+        self.tutup_paksa();
+    }
+
+    // Baca satu balasan berikutnya dari koneksi (untuk
+    // pub/sub manual sesudah SUBSCRIBE). Kegagalan
+    // transport/protokol terisi di balasan.galat dan
+    // koneksi ditutup.
+    pub fn baca_balasan(&mut self) -> Balasan {
+        if self.fd < 0 {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "koneksi Redis sudah tertutup";
+            if self.galat.clone() != "" {
+                b.galat = self.galat.clone();
+            }
+            return b;
+        }
+        loop {
+            let hasil: Urai = urai_balasan(&self.sisa,
+                self.pos, 0);
+            if hasil.galat.clone() != "" {
+                let mut b: Balasan = balasan_kosong();
+                b.galat = hasil.galat.clone();
+                self.galat = hasil.galat.clone();
+                self.tutup_paksa();
+                return b;
+            }
+            if hasil.lengkap {
+                self.pos = hasil.berikut;
+                if self.pos >= self.sisa.panjang() {
+                    self.sisa.len = 0;
+                    self.pos = 0;
+                } else if self.pos > 1048576 {
+                    // Padatkan buffer sisa sesekali.
+                    let sisa: bytes::Bytes = self.sisa.potong(
+                        self.pos, self.sisa.panjang());
+                    self.sisa = sisa;
+                    self.pos = 0;
+                }
+                return hasil.balasan.clone();
+            }
+            if !terima_lagi(&mut self) {
+                let mut b: Balasan = balasan_kosong();
+                b.galat = "koneksi Redis terputus atau "
+                    + "timeout saat menunggu balasan dari "
+                    + self.konfig.host.clone() + ":"
+                    + to_string(self.konfig.port);
+                self.galat = b.galat.clone();
+                self.tutup_paksa();
+                return b;
+            }
+        }
+        return balasan_kosong();
+    }
+
+    // Kirim satu perintah teks dan baca balasannya.
+    pub fn perintah(&mut self, perintah: Vec<String>)
+            -> Balasan {
+        if perintah.len() == 0 {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "perintah Redis kosong";
+            return b;
+        }
+        if self.fd < 0 {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "koneksi Redis sudah tertutup";
+            if self.galat.clone() != "" {
+                b.galat = self.galat.clone();
+            }
+            return b;
+        }
+        let terkode: String = kodekan(perintah);
+        let data: bytes::Bytes =
+            bytes::dari_string(&terkode);
+        if !kirim_bytes(self.fd, &data) {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "gagal mengirim perintah ke Redis di "
+                + self.konfig.host.clone() + ":"
+                + to_string(self.konfig.port);
+            self.galat = b.galat.clone();
+            self.tutup_paksa();
+            return b;
+        }
+        return self.baca_balasan();
+    }
+
+    // Seperti perintah() tetapi argumen biner utuh.
+    pub fn perintah_bytes(&mut self,
+            perintah: Vec<bytes::Bytes>) -> Balasan {
+        if perintah.len() == 0 {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "perintah Redis kosong";
+            return b;
+        }
+        if self.fd < 0 {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "koneksi Redis sudah tertutup";
+            if self.galat.clone() != "" {
+                b.galat = self.galat.clone();
+            }
+            return b;
+        }
+        let data: bytes::Bytes = kodekan_bytes(&perintah);
+        if !kirim_bytes(self.fd, &data) {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "gagal mengirim perintah ke Redis di "
+                + self.konfig.host.clone() + ":"
+                + to_string(self.konfig.port);
+            self.galat = b.galat.clone();
+            self.tutup_paksa();
+            return b;
+        }
+        return self.baca_balasan();
+    }
+
+    // Pipeline: kirim semua perintah sekaligus, baca
+    // balasan berurutan sebanyak perintahnya. Kegagalan
+    // transport menghentikan sisa balasan (yang sudah
+    // terbaca tetap dikembalikan, terakhir bergalat).
+    // Perintah dibungkus struct Perintah karena
+    // Vec<Vec<String>> tidak terdukung penuh compiler.
+    pub fn pipeline(&mut self,
+            daftar: Vec<Perintah>) -> Vec<Balasan> {
+        let mut hasil: Vec<Balasan> = Vec::new();
+        if self.fd < 0 {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "koneksi Redis sudah tertutup";
+            if self.galat.clone() != "" {
+                b.galat = self.galat.clone();
+            }
+            hasil.push(b);
+            return hasil;
+        }
+        let mut gabungan: String = "";
+        let mut i: usize = 0;
+        while i < daftar.len() {
+            gabungan.push_str(kodekan(daftar[i].argumen.clone()));
+            i = i + 1;
+        }
+        let data: bytes::Bytes =
+            bytes::dari_string(&gabungan);
+        if !kirim_bytes(self.fd, &data) {
+            let mut b: Balasan = balasan_kosong();
+            b.galat = "gagal mengirim pipeline ke Redis";
+            self.galat = b.galat.clone();
+            self.tutup_paksa();
+            hasil.push(b);
+            return hasil;
+        }
+        i = 0;
+        while i < daftar.len() {
+            let balasan: Balasan = self.baca_balasan();
+            let gagal: bool = balasan.galat.clone() != "";
+            hasil.push(balasan);
+            if gagal {
+                break;
+            }
+            i = i + 1;
+        }
+        return hasil;
+    }
+
+    // --- Pembantu perintah umum ---------------------------------
+    // Semuanya mengembalikan galat Indonesia ("" = berhasil)
+    // atau Hasil* bergalat; galat server -ERR ikut terbawa.
+
+    pub fn ping(&mut self) -> HasilTeks {
+        let balasan: Balasan =
+            self.perintah(daftar1("PING"));
+        return hasil_teks_dari(&balasan);
+    }
+
+    pub fn set(&mut self, kunci: String, nilai: String)
+            -> String {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("SET");
+        perintah.push(kunci);
+        perintah.push(nilai);
+        let balasan: Balasan = self.perintah(perintah);
+        return galat_dari(&balasan);
+    }
+
+    // SET dengan kedaluwarsa detik (EX).
+    pub fn set_ex(&mut self, kunci: String, nilai: String,
+            detik: i64) -> String {
+        if detik <= 0 {
+            return "kedaluwarsa SET EX harus positif";
+        }
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("SET");
+        perintah.push(kunci);
+        perintah.push(nilai);
+        perintah.push("EX");
+        perintah.push(to_string(detik));
+        let balasan: Balasan = self.perintah(perintah);
+        return galat_dari(&balasan);
+    }
+
+    pub fn get(&mut self, kunci: String) -> HasilTeks {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("GET");
+        perintah.push(kunci);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_teks_dari(&balasan);
+    }
+
+    pub fn del(&mut self, kunci: Vec<String>) -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("DEL");
+        let mut i: usize = 0;
+        while i < kunci.len() {
+            perintah.push(kunci[i].clone());
+            i = i + 1;
+        }
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn exists(&mut self, kunci: String) -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("EXISTS");
+        perintah.push(kunci);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn incr(&mut self, kunci: String) -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("INCR");
+        perintah.push(kunci);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn expire(&mut self, kunci: String, detik: i64)
+            -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("EXPIRE");
+        perintah.push(kunci);
+        perintah.push(to_string(detik));
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn ttl(&mut self, kunci: String) -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("TTL");
+        perintah.push(kunci);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn hset(&mut self, kunci: String, field: String,
+            nilai: String) -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("HSET");
+        perintah.push(kunci);
+        perintah.push(field);
+        perintah.push(nilai);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn hget(&mut self, kunci: String, field: String)
+            -> HasilTeks {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("HGET");
+        perintah.push(kunci);
+        perintah.push(field);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_teks_dari(&balasan);
+    }
+
+    // Daftar rata [field, nilai, field, nilai, ...].
+    pub fn hgetall(&mut self, kunci: String) -> HasilDaftar {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("HGETALL");
+        perintah.push(kunci);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_daftar_dari(&balasan);
+    }
+
+    pub fn lpush(&mut self, kunci: String, nilai: String)
+            -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("LPUSH");
+        perintah.push(kunci);
+        perintah.push(nilai);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn rpush(&mut self, kunci: String, nilai: String)
+            -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("RPUSH");
+        perintah.push(kunci);
+        perintah.push(nilai);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn lrange(&mut self, kunci: String, mulai: i64,
+            akhir: i64) -> HasilDaftar {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("LRANGE");
+        perintah.push(kunci);
+        perintah.push(to_string(mulai));
+        perintah.push(to_string(akhir));
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_daftar_dari(&balasan);
+    }
+
+    pub fn sadd(&mut self, kunci: String, anggota: String)
+            -> HasilBulat {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("SADD");
+        perintah.push(kunci);
+        perintah.push(anggota);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_bulat_dari(&balasan);
+    }
+
+    pub fn smembers(&mut self, kunci: String)
+            -> HasilDaftar {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("SMEMBERS");
+        perintah.push(kunci);
+        let balasan: Balasan = self.perintah(perintah);
+        return hasil_daftar_dari(&balasan);
+    }
+
+    pub fn select(&mut self, basis_data: i64) -> String {
+        let mut perintah: Vec<String> = Vec::new();
+        perintah.push("SELECT");
+        perintah.push(to_string(basis_data));
+        let balasan: Balasan = self.perintah(perintah);
+        let galat: String = galat_dari(&balasan);
+        if galat.clone() == "" {
+            self.konfig.basis_data = basis_data;
+        }
+        return galat;
+    }
+}
+
+fn daftar1(satu: String) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(satu);
+    return hasil;
+}
+
+fn galat_dari(balasan: &Balasan) -> String {
+    if balasan.galat.clone() != "" {
+        return balasan.galat.clone();
+    }
+    if balasan.jenis == "galat" {
+        return "Redis menolak perintah: "
+            + balasan.teks.clone();
+    }
+    return "";
+}
+
+fn hasil_teks_dari(balasan: &Balasan) -> HasilTeks {
+    let galat: String = galat_dari(balasan);
+    if galat.clone() != "" {
+        return HasilTeks { ada: false, nilai: "",
+            galat: galat };
+    }
+    if balasan.jenis == "null" {
+        return HasilTeks { ada: false, nilai: "",
+            galat: "" };
+    }
+    if balasan.jenis == "bulk" || balasan.jenis == "status" {
+        return HasilTeks { ada: true,
+            nilai: balasan.teks.clone(), galat: "" };
+    }
+    if balasan.jenis == "bulat" {
+        return HasilTeks { ada: true,
+            nilai: to_string(balasan.bulat), galat: "" };
+    }
+    return HasilTeks { ada: false, nilai: "",
+        galat: "balasan Redis jenis '" + balasan.jenis.clone()
+            + "' bukan teks" };
+}
+
+fn hasil_bulat_dari(balasan: &Balasan) -> HasilBulat {
+    let galat: String = galat_dari(balasan);
+    if galat.clone() != "" {
+        return HasilBulat { nilai: 0, galat: galat };
+    }
+    if balasan.jenis == "bulat" {
+        return HasilBulat { nilai: balasan.bulat,
+            galat: "" };
+    }
+    if balasan.jenis == "bulk" || balasan.jenis == "status" {
+        return HasilBulat {
+            nilai: parse_i64(balasan.teks.clone())
+                .unwrap_or(0),
+            galat: "" };
+    }
+    return HasilBulat { nilai: 0,
+        galat: "balasan Redis jenis '" + balasan.jenis.clone()
+            + "' bukan bilangan bulat" };
+}
+
+fn hasil_daftar_dari(balasan: &Balasan) -> HasilDaftar {
+    let galat: String = galat_dari(balasan);
+    if galat.clone() != "" {
+        return HasilDaftar { item: Vec::new(),
+            ada: Vec::new(), galat: galat };
+    }
+    if balasan.jenis == "null" {
+        return HasilDaftar { item: Vec::new(),
+            ada: Vec::new(), galat: "" };
+    }
+    if balasan.jenis != "array" {
+        return HasilDaftar { item: Vec::new(),
+            ada: Vec::new(),
+            galat: "balasan Redis jenis '"
+                + balasan.jenis.clone() + "' bukan array" };
+    }
+    let mut item: Vec<String> = Vec::new();
+    let mut ada: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    while i < balasan.item.len() {
+        let satu: Balasan = balasan.item[i].clone();
+        if satu.jenis == "null" {
+            item.push("");
+            ada.push(false);
+        } else if satu.jenis == "bulat" {
+            item.push(to_string(satu.bulat));
+            ada.push(true);
+        } else {
+            item.push(satu.teks.clone());
+            ada.push(true);
+        }
+        i = i + 1;
+    }
+    return HasilDaftar { item: item, ada: ada, galat: "" };
+}
