@@ -27,20 +27,35 @@ sudah memakai DZECK.
 | 3 | Codegen native: DZECK IR, backend native sendiri (Linux x86-64 lebih dulu), executable asli, `print` nyata, ABI stabil + FFI C dasar | **SELESAI** (0.3.0) |
 | 4 | Struct, enum, `match`, generic terbatas, koleksi (`Vec`, `Map`, `String` penuh), sistem modul | **SELESAI** (0.4.2) |
 | 5 | Manajemen memori (ownership/borrowing), standard library inti, baca-tulis berkas, argumen CLI | **SELESAI** (0.5.0) |
-| 6 | Self-hosting subset inti: `selfhost/dzeckc.dzeck` mengompilasi dirinya sendiri | **SELESAI subset** (0.6.0); paritas penuh belum |
+| 6 | Self-hosting: `selfhost/dzeckc.dzeck` mengompilasi dirinya sendiri, diperluas sampai paritas bahasa inti + assembler/linker DZECK | **SELESAI paritas inti** (subset 0.6.0, paritas Tahap 2) |
 | 7 | Universal tingkat 1-2: FFI lengkap dan generator binding | **SELESAI** (0.7.0) |
 | 8 | Universal tingkat 3: jembatan runtime Python/JS/JVM/.NET, format data/query | **SELESAI** (0.8.0) |
 | 9 | Universal tingkat 4: frontend sumber bahasa lain dan target Windows/macOS/ARM/WebAssembly | **SELESAI** (0.9.0, subset) |
 | 10 | Concurrency/async, package manager, formatter, LSP, debugger | **SELESAI** (0.10.0) |
 | 11 | Pengujian produksi, stabilisasi, dokumentasi, rilis DZECK 1.0 | **SELESAI** (1.0.0) |
 
-Total tetap 11 fase. Koreksi jujur: kemurnian inti **belum**
-tercapai penuh pada Fase 6 — compiler DZECK baru subset inti dan
-bootstrap Rust masih compiler lengkap. Paritas self-hosting penuh
-(enum/match/impl/generik/Map/modul/FFI/closure/async/HTTP/SQLite,
-cek semantik/ownership/drop, stdlib dan tools dalam DZECK) adalah
-pekerjaan Tahap 2 berikutnya; Rust baru dibuang setelah paritas
-terbukti di CI.
+Total tetap 11 fase. Koreksi jujur: pada Fase 6 kemurnian inti
+**belum** tercapai penuh — compiler DZECK saat itu baru subset
+inti. Itu sudah dikerjakan pada Tahap 2: compiler DZECK
+(`selfhost/dzeckc.dzeck`, 9.420 baris) kini setara bahasa inti
+dengan bootstrap Rust (enum/match/impl/generik/Map/modul/FFI/
+closure/async/HTTP/SQLite, cek semantik/type checker,
+ownership/borrowing, drop otomatis), ditambah assembler
+(`tools/asm.dzeck`), linker ELF (`tools/link.dzeck`), stdlib
+kode `.dzeck`, dan tools fmt/pkg/lsp dalam DZECK. Rantai
+kompilasi berjalan tanpa `cc` dan tanpa Rust, dibuktikan
+`scripts/paritas-test.sh` (semua contoh resmi, website curl,
+tes negatif, stdlib, tools, generasi kedua identik
+byte-per-byte). Ayam-telur: satu bibit binary awal tetap perlu
+dan terlampir di `bootstrap/` dengan hash serta bangun ulang
+identik; CI memakainya tanpa Rust. Yang **belum**: bootstrap
+Rust di `compiler/` belum dihapus karena masih menyimpan
+fitur CLI yang belum ada di compiler DZECK (frontend
+Python/JS/C, bindgen, target Wasm/ARM/Windows/macOS,
+debugger); builtin inti stdlib masih runtime assembly;
+assembler/linker hanya subset Linux x86-64. Penghapusan Rust
+menunggu pemindahan fitur itu, lalu Tahap 3-5 (backend,
+framework, jangkauan platform) berjalan di atas rantai murni.
 
 ## Catatan kejujuran status
 

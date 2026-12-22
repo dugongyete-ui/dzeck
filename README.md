@@ -32,27 +32,43 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 | 3 | Codegen native: DZECK IR, backend sendiri, FFI C dasar | **SELESAI** (0.3.0) |
 | 4 | Struct, enum, match, generic terbatas, koleksi, modul | **SELESAI** (0.4.2) |
 | 5 | Ownership/borrowing, standard library inti, berkas, argumen CLI | **SELESAI** (0.5.0) |
-| 6 | Self-hosting subset inti: `selfhost/dzeckc.dzeck` mengompilasi dirinya sendiri (stage2=stage3 identik) | **SELESAI subset** (0.6.0); paritas penuh belum |
+| 6 | Self-hosting: `selfhost/dzeckc.dzeck` mengompilasi dirinya sendiri (stage2=stage3 identik), diperluas sampai paritas bahasa inti + assembler/linker DZECK | **SELESAI paritas inti** (subset 0.6.0, paritas Tahap 2) |
 | 7 | Universal tingkat 1-2: FFI lengkap dan generator binding | **SELESAI** (0.7.0) |
 | 8 | Universal tingkat 3: jembatan runtime Python/JS/JVM/.NET, format data/query | **SELESAI** (0.8.0) |
 | 9 | Universal tingkat 4: frontend sumber bahasa lain dan target Windows/macOS/ARM/WebAssembly | **SELESAI** (0.9.0, subset) |
 | 10 | Concurrency/async, package manager, formatter, LSP, debugger | **SELESAI** (0.10.0) |
 | 11 | Pengujian produksi, stabilisasi, dokumentasi, rilis DZECK 1.0 | **SELESAI** (1.0.0) |
 
-> **Jujur soal status (1.3.0):** program DZECK dikompilasi menjadi
-> executable native Linux x86-64 oleh backend dan assembler milik
-> DZECK sendiri; `cc` masih dipakai sebagai linker libc sementara.
-> Compiler DZECK di `selfhost/dzeckc.dzeck` (3.199 baris) baru
-> mengompilasi **subset inti** (fn/struct/let/if/while/for/String/
-> Vec/Option/borrow/stdlib dasar) dan terbukti mengompilasi dirinya
-> sendiri dengan assembly stage2 dan stage3 identik byte-per-byte
-> (`scripts/bootstrap-test.sh`, dijalankan di CI). Ia **belum**
-> setara compiler bootstrap Rust: enum/match, impl/metode pengguna,
-> generik pengguna, Map, modul, FFI extern, closure, async, HTTP,
-> SQLite, cek semantik/ownership, dan drop otomatis belum ada di
-> compiler DZECK. Jadi proyek **belum 100% murni DZECK**; bootstrap
-> Rust masih compiler lengkap sampai paritas terbukti. Target
-> selain Linux x86-64 masih subset (ARM64/Wasm/Windows/macOS).
+> **Jujur soal status (Tahap 2, sesudah 1.3.0):** compiler,
+> assembler, linker, standard library lapisan atas, dan tools
+> kini ditulis dalam DZECK sendiri dan rantai kompilasinya
+> berjalan **tanpa `cc` dan tanpa Rust**:
+> `selfhost/dzeckc.dzeck` (9.420 baris; enum/match, impl, Map,
+> generik, modul, FFI, closure, async, HTTP, SQLite, cek
+> semantik/type checker, ownership/borrowing, drop otomatis),
+> `tools/asm.dzeck` (assembler x86-64), `tools/link.dzeck`
+> (linker ELF), `stdlib/*.dzeck`, dan `tools/fmt|pkg|lsp.dzeck`.
+> Buktinya `scripts/paritas-test.sh`: semua contoh resmi +
+> website (curl) + 8 tes negatif berkode E + stdlib + tools +
+> generasi kedua rantai membangun dirinya lagi, assembly
+> generasi pertama dan kedua identik byte-per-byte.
+> Ayam-telur self-hosting: satu bibit binary awal tetap perlu;
+> bibitnya terlampir di [`bootstrap/`](bootstrap/README.md)
+> (Linux x86-64, dibangun rantai DZECK sendiri, hash tercatat,
+> bangun ulang identik byte-per-byte) dan CI memakainya tanpa
+> Rust. Rust di `compiler/` **belum dihapus**: ia tinggal
+> bootstrap awal sekaligus penyimpan fitur CLI yang belum ada
+> di compiler DZECK (frontend Python/JS/C, bindgen, target
+> Wasm/ARM/Windows/macOS, debugger). Jadi bahasa inti sudah
+> paritas dan murni, tetapi proyek **belum 100% murni DZECK**
+> selama `compiler/` Rust masih ada. Batas lain yang jujur:
+> assembler hanya subset assembly keluaran backend DZECK
+> (relokasi PC32/PLT32/GOTPCREL di `.text`); linker hanya satu
+> berkas `.o`, non-PIE Linux x86-64 glibc, DT_NEEDED selalu
+> libc/libm/libpthread/libdl; builtin inti stdlib (print,
+> berkas, HTTP, SQLite) masih runtime assembly di compiler,
+> `stdlib/*.dzeck` adalah lapisan DZECK di atasnya; target
+> selain Linux x86-64 dari compiler DZECK belum ada.
 
 ## Contoh kode
 
@@ -94,39 +110,41 @@ DZECK/
 │   │   ├── lib.rs          # pipeline fase 1-3
 │   │   └── main.rs         # CLI dzeckc
 │   └── tests/              # pengujian integrasi
+├── selfhost/               # compiler DZECK (dzeckc.dzeck)
+├── tools/                  # assembler, linker, fmt, pkg, lsp (.dzeck)
+├── stdlib/                 # standard library kode .dzeck
+├── bootstrap/              # bibit binary awal + SHA256SUMS
+├── scripts/                # rantai-dzeck.sh, paritas-test.sh, bootstrap-test.sh
 ├── examples/               # contoh program .dzeck
 ├── docs/                   # dokumentasi resmi
-├── Cargo.toml              # workspace
+├── Cargo.toml              # workspace bootstrap Rust (akan dihapus)
 ├── CHANGELOG.md
 ├── LICENSE                 # MIT
 └── README.md
 ```
 
-Direktori `runtime/`, `std/`, `tools/`, `package-manager/` ditambahkan
-pada fase masing-masing — tidak dibuat kosong sekarang (proyek ini
-tidak memakai struktur kosong tanpa isi).
-
 ## Prasyarat
 
-- Rust stabil (≥ 1.70) + Cargo — <https://rustup.rs>
-- `cc` (gcc/clang) sebagai assembler/linker sementara untuk
-  executable native; backend pembangkit kode dibangun sendiri,
-  bukan LLVM. Target saat ini Linux x86-64.
+- Untuk rantai DZECK murni: Linux x86-64 glibc saja. Bibit
+  binary di `bootstrap/` menjalankan compiler+assembler+linker
+  DZECK; tidak perlu Rust dan tidak perlu `cc`.
+- Untuk bootstrap Rust lama (`compiler/`): Rust stabil
+  (≥ 1.70) + Cargo dan `cc` sebagai linker libc-nya.
 
 ## Build dan pengujian
 
 ```bash
-# bangun library + binary dzeckc
-cargo build
+# bukti paritas penuh rantai DZECK murni dari bibit bootstrap/
+PARITAS_AWAL=bootstrap sh scripts/paritas-test.sh
 
-# bangun versi release
+# kompilasi program dengan rantai DZECK tanpa cc
+DZECKC_DZECK=bootstrap/dzeckc-dzeck ASM_DZECK=bootstrap/asm-dzeck \
+LINK_DZECK=bootstrap/link-dzeck \
+sh scripts/rantai-dzeck.sh examples/hello.dzeck hello && ./hello
+
+# bootstrap Rust lama (masih ada, akan dihapus)
 cargo build --release
-
-# jalankan seluruh pengujian (190 tes)
 cargo test
-
-# lihat semua target pengujian
-cargo test -- --nocapture
 ```
 
 ## Penggunaan dzeckc
