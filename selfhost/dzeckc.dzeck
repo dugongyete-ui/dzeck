@@ -1631,7 +1631,14 @@ fn ganti_ident(s: &String, lama: &String, baru: &String) -> String {
         if cocok && cl.len() > 0 && !awalan_path
                 && i + cl.len() < cs.len()
                 && adalah_ident_char(cs[i + cl.len()]) {
-            cocok = false;
+            // Pengecualian pemisah mangling "__": nama metode impl
+            // berbentuk Tipe__metode, jadi mengganti Tipe (rename
+            // modul) harus ikut mengganti awalannya, kalau tidak
+            // owner impl dan nama metode tidak konsisten.
+            let mangling: bool = cs[i + cl.len()] == '_'
+                && i + cl.len() + 1 < cs.len()
+                && cs[i + cl.len() + 1] == '_';
+            if !mangling { cocok = false; }
         }
         if cocok && cl.len() > 0 {
             hasil.push_str(baru.clone());
