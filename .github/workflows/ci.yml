@@ -7,28 +7,35 @@ on:
 
 jobs:
   tes:
-    name: Build + tes
+    name: Paritas DZECK murni (tanpa Rust/cc)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Pasang Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Tes
-        run: cargo test --release
-      - name: Build binary
-        run: cargo build --release
-      - name: Bukti self-hosting stage1-stage2-stage3 identik
-        run: sh scripts/bootstrap-test.sh
-      - name: Tes website jalan (curl)
-        run: sh scripts/website-test.sh
-      - name: Unggah binary dzeckc
+      - name: Verifikasi hash bibit bootstrap
+        run: |
+          cd bootstrap
+          sha256sum -c SHA256SUMS
+          chmod +x dzeckc-dzeck asm-dzeck link-dzeck
+      - name: Bukti paritas penuh dari bibit
+        run: PARITAS_AWAL=bootstrap sh scripts/paritas-test.sh
+      - name: Bangun ulang rantai dari sumber dan bandingkan dengan bibit
+        run: |
+          mkdir -p /tmp/rebuild
+          export DZECKC_DZECK="$PWD/bootstrap/dzeckc-dzeck"
+          export ASM_DZECK="$PWD/bootstrap/asm-dzeck"
+          export LINK_DZECK="$PWD/bootstrap/link-dzeck"
+          sh scripts/rantai-dzeck.sh selfhost/dzeckc.dzeck /tmp/rebuild/dzeckc-dzeck
+          sh scripts/rantai-dzeck.sh tools/asm.dzeck /tmp/rebuild/asm-dzeck
+          sh scripts/rantai-dzeck.sh tools/link.dzeck /tmp/rebuild/link-dzeck
+          cmp bootstrap/dzeckc-dzeck /tmp/rebuild/dzeckc-dzeck
+          cmp bootstrap/asm-dzeck /tmp/rebuild/asm-dzeck
+          cmp bootstrap/link-dzeck /tmp/rebuild/link-dzeck
+          echo "OK: binary hasil bangun ulang identik byte-per-byte dengan bibit bootstrap/"
+      - name: Unggah binary rantai DZECK
         uses: actions/upload-artifact@v4
         with:
-          name: dzeckc-linux-x86_64
-          path: target/release/dzeckc
+          name: dzeck-rantai-linux-x86_64
+          path: |
+            bootstrap/dzeckc-dzeck
+            bootstrap/asm-dzeck
+            bootstrap/link-dzeck
