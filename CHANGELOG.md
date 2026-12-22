@@ -8,6 +8,19 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
 ### Ditambah
 
+- Deploy gabungan ke aplikasi playground satu port
+  (`playground/server.py` + `deploy/playground/Dockerfile`):
+  playground tetap `/` + `/run`, platform deploy jalan internal
+  dan diproksi `/deploy/status`, `/api/deploy/*`,
+  `/a/<app-id>/...` (SSE streaming; WebSocket belum), supaya
+  HostKB tidak perlu aplikasi ketiga. Aktif hanya bila
+  `DZECK_DEPLOY_TOKEN(S)`/`DZECK_DEPLOY_REGISTRY` diatur (tanpa
+  itu `/deploy/status` 503 + alasan); `DZECK_DEPLOY_URL_BASIS`
+  membuat URL aplikasi `<basis>/a/<app-id>/`. Pemisahan uid
+  playground (10001) vs deploy+data (10002). Tes
+  `scripts/playground-deploy-test.sh` 7/7; panduan
+  `docs/DEPLOY.md` seksi gabungan playground.
+
 - `tools/tunnel.dzeck` + `dzeck tunnel|share <port>` /
   `dzeck tunnel-server`: reverse-tunnel koneksi keluar,
   subdomain acak, token hash tantangan, kuota 2/token,

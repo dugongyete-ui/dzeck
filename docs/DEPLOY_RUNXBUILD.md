@@ -9,7 +9,7 @@ platform dan bind `0.0.0.0`. Image wajib Linux x86-64 glibc
 | Layanan | Dockerfile | Volume | Env wajib |
 |---|---|---|---|
 | Registry | `deploy/registry/Dockerfile` | persisten ke `/data` | — (`PORT` dari platform) |
-| Playground | `deploy/playground/Dockerfile` | tidak perlu | — (`PORT` dari platform) |
+| Playground (+deploy gabungan) | `deploy/playground/Dockerfile` | `/data` bila deploy aktif | — (`PORT` dari platform); deploy: Secret `DZECK_DEPLOY_TOKEN` |
 | Tunnel | `deploy/tunnel/Dockerfile` | tidak perlu | Secret `DZECK_TUNNEL_TOKEN` |
 | Deploy | `deploy/deploy/Dockerfile` | persisten ke `/data` | Secret `DZECK_DEPLOY_TOKEN` (atau `DZECK_DEPLOY_REGISTRY`) |
 
@@ -44,9 +44,20 @@ platform dan bind `0.0.0.0`. Image wajib Linux x86-64 glibc
 Sama seperti registry, bedanya:
 
 - **Dockerfile Path: `deploy/playground/Dockerfile`**.
-- Tanpa volume (stateless).
-- Cek: `GET /healthz` → `{"ok": true}`, lalu coba jalankan
-  `println(6*7);` di editor → keluaran `42`.
+- Tanpa Secret deploy: playground saja, tanpa volume.
+- Cek: `GET /healthz` → `{"ok": true, "deploy": "nonaktif"}`,
+  lalu coba jalankan `println(6*7);` di editor → keluaran `42`.
+- **Deploy gabungan (HostKB, tanpa aplikasi ketiga):** di
+  aplikasi playground yang sudah ada tambahkan Secret
+  `DZECK_DEPLOY_TOKEN` (atau `DZECK_DEPLOY_REGISTRY`),
+  `DZECK_DEPLOY_SKEMA=https`, dan
+  `DZECK_DEPLOY_URL_BASIS=https://<host-playground>`, volume ke
+  `/data` bila ada, lalu redeploy aplikasi itu saja. Satu port
+  publik melayani playground `/`, status `/deploy/status`, API
+  `/api/deploy/*`, dan aplikasi `/a/<app-id>/`; klien memakai
+  `DZECK_DEPLOY_SERVER=https://<host-playground>`. Port internal
+  deploy (18096) jangan diekspos. Detail: `docs/DEPLOY.md`
+  seksi gabungan playground.
 
 ## 4. Domain
 
@@ -63,9 +74,11 @@ Sama seperti registry, bedanya:
 - Registry satu request berurutan; cukup untuk awal, bukan
   untuk trafik besar.
 - Playground menjalankan kode pengguna di dalam container
-  layanan itu; batas waktu/ukuran sudah ada di `server.py`,
-  tetapi jangan gabungkan playground satu container dengan
-  registry/DB.
+  layanan itu; batas waktu/ukuran sudah ada di `server.py`.
+  Jangan gabungkan playground satu container dengan registry/DB.
+  Deploy gabungan ke playground memisahkan uid kode playground
+  (10001) dari platform deploy + data/tokennya (10002), tetapi
+  aplikasi terdeploy tetap kode tepercaya sendiri.
 - Tier gratis dapat tidur/dibatasi; registry publik serius
   perlu layanan yang tidak tidur + volume persisten.
 - Build image belum terverifikasi dengan Docker sungguhan di

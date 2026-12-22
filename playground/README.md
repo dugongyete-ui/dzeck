@@ -48,7 +48,22 @@ curl -s -X POST http://localhost:8090/run \
 
 Endpoint: `GET /` (editor), `POST /run` dengan JSON `{"code": "..."}`
 membalas `{"ok": bool, "output": "..."}`, `GET /healthz` untuk
-health check platform.
+health check platform (termasuk `"deploy": "aktif|nonaktif"`).
+
+### Deploy gabungan satu port
+
+Bila `DZECK_DEPLOY_TOKEN` / `DZECK_DEPLOY_TOKENS` /
+`DZECK_DEPLOY_REGISTRY` diatur, server yang sama menjalankan
+platform deploy (`tools/deploy.dzeck`) di port internal dan
+memproksinya lewat port publik ini: `GET /deploy/status`,
+`/api/deploy/*`, dan aplikasi terdeploy di `/a/<app-id>/...`
+(SSE streaming diteruskan; WebSocket belum). Klien memakai URL
+playground sebagai `DZECK_DEPLOY_SERVER`; atur
+`DZECK_DEPLOY_URL_BASIS=https://<host-playground>` supaya URL
+aplikasi tercetak `https://<host>/a/<app-id>/`. Tanpa autentikasi
+deploy, `/deploy/status` membalas 503 + alasan dan playground
+jalan sendiri. Panduan HostKB: `docs/DEPLOY.md` seksi gabungan
+playground; bukti `sh scripts/playground-deploy-test.sh` 7/7.
 
 ### Variabel lingkungan
 
@@ -61,6 +76,12 @@ health check platform.
 | `MAX_CODE_BYTES` | `20000` | Batas ukuran kode per request (lebih → HTTP 413) |
 | `COMPILE_TIMEOUT` | `15` | Batas detik tiap tahap kompilasi/assembler/linker |
 | `RUN_TIMEOUT` | `5` | Batas detik menjalankan program hasil kompilasi |
+| `DZECK_DEPLOY_TOKEN` / `DZECK_DEPLOY_TOKENS` / `DZECK_DEPLOY_REGISTRY` | — | Autentikasi platform deploy gabungan (salah satu mengaktifkan deploy) |
+| `DZECK_DEPLOY_BIN` | `/usr/local/bin/dzeck-deploy` | Binary platform deploy |
+| `DZECK_DEPLOY_INTERNAL_PORT` | `18096` | Port internal deploy (jangan diekspos publik) |
+| `DZECK_DEPLOY_DATA` | `/data` | Folder data deploy (volume persisten) |
+| `DZECK_DEPLOY_URL_BASIS` | — | Basis URL publik aplikasi, mis. `https://<host-playground>` |
+| `DZECK_PLAYGROUND_UID` / `DZECK_DEPLOY_UID` | `10001` / `10002` | Pemisahan uid saat server root |
 
 Contoh lokasi rantai di tempat lain:
 
@@ -86,8 +107,13 @@ docker run --rm -p 8090:8090 dzeck-playground
 
 Base image `python:3.12-slim` (Debian, glibc, x86-64) dipilih persis
 karena bibit `bootstrap/` butuh glibc x86-64 — jangan ganti ke Alpine.
-Server berjalan sebagai user non-root `dzeck`, port dari env `PORT`
-(default 8090), health check ke `/healthz`.
+Server berjalan sebagai root hanya sebagai supervisor: kode
+playground diturunkan ke uid 10001, platform deploy + aplikasinya
+ke uid 10002 (`/data` 0700 milik deploy), jadi kode playground
+tidak bisa membaca token/data deploy. Port dari env `PORT`
+(default 8090), health check ke `/healthz`. Tanpa Secret deploy
+image ini playground saja; dengan Secret, deploy gabungan satu
+port aktif (lihat di atas).
 
 > Status bukti: Dockerfile ini **belum terbukti build** di mesin
 > pengembangan saat ditulis (docker tidak tersedia di sana). Yang sudah

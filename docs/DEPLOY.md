@@ -64,6 +64,57 @@ DZECK_DEPLOY_TOKEN=<token> dzeck deploy --produksi
 # aplikasi: https://<host-layanan>/a/<app-id>/
 ```
 
+## Gabung ke aplikasi playground (satu port, HostKB)
+
+Bila hosting membatasi jumlah aplikasi (mis. HostKB Free tidak
+memberi ukuran aplikasi ketiga), platform deploy bisa digabung
+ke aplikasi **playground yang sudah ada** — tidak perlu aplikasi
+baru. Image `deploy/playground/Dockerfile` menjalankan playground
+di port publik dan platform deploy internal
+(`DZECK_DEPLOY_INTERNAL_PORT`, bawaan 18096, jangan diekspos),
+diproksi `playground/server.py` lewat port yang sama:
+
+```
+GET  /                  editor playground
+POST /run               jalankan kode playground
+GET  /healthz           {"ok":true,"deploy":"aktif|nonaktif"}
+GET  /deploy/status     status platform deploy
+*    /api/deploy/*      API deploy (upload/daftar/log/...)
+*    /a/<app-id>/...    aplikasi terdeploy (SSE streaming jalan;
+                        WebSocket lewat proksi belum didukung)
+```
+
+Di aplikasi playground HostKB yang sudah ada, tambahkan env
+(Secret untuk token), lalu redeploy aplikasi itu saja:
+
+```
+DZECK_DEPLOY_TOKEN=<token-operator>        (atau DZECK_DEPLOY_REGISTRY)
+DZECK_DEPLOY_SKEMA=https
+DZECK_DEPLOY_URL_BASIS=https://<host-playground>
+```
+
+`DZECK_DEPLOY_URL_BASIS` membuat URL aplikasi tercetak benar:
+`https://<host-playground>/a/<app-id>/`. Dari proyek lokal:
+
+```sh
+DZECK_DEPLOY_SERVER=https://<host-playground> \
+DZECK_DEPLOY_TOKEN=<token> dzeck deploy --produksi
+# aplikasi: https://<host-playground>/a/<app-id>/
+curl https://<host-playground>/deploy/status
+```
+
+Tanpa autentikasi deploy, image yang sama playground saja
+seperti dulu dan `/deploy/status` membalas 503 + alasan. Data
+deploy di `/data` (volume persisten bila platform menyediakan;
+tanpa itu aplikasi hilang saat redeploy). Di container, kode
+playground jalan uid 10001 dan platform deploy + aplikasinya
+uid 10002 (`/data` 0700), jadi kode playground publik tidak bisa
+membaca token/data deploy; tetap bukan sandbox untuk aplikasi
+terdeploy (kode tepercaya sendiri). Bukti lokal:
+`sh scripts/playground-deploy-test.sh` **7/7** (tanpa token 503,
+satu port aktif, deploy lewat URL playground, `/a/<app>/`, SSE,
+auth API, restart memuat lagi aplikasi).
+
 Untuk URL subdomain `<nama>-<hash>.<domain>` operator
 perlu host ber-IP publik + DNS wildcard
 `*.apps.contoh.dev` + proxy TLS di depan port platform.

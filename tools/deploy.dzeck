@@ -851,7 +851,9 @@ fn kirim_galat(fd: i64, status: i64, pesan: String) {
 
 // --- Platform (server) -------------------------------------------------
 // State: 0 mutex, 48 data*, 56 domain*, 64 skema*, 72 port,
-// 80 token_daftar*, 88 registry*, 96 port_awal, 104 slot*.
+// 80 token_daftar*, 88 registry*, 96 port_awal, 104 slot*,
+// 112 url_basis* (mode gabungan satu port: URL aplikasi
+// <basis>/a/<label>/, mis. di belakang playground).
 // Slot (stride 256, 64 slot): 0 aktif, 8 pid, 16 port,
 // 24 app*, 32 nama*, 40 pemilik*, 48 rilis*, 56 mode*,
 // 64 url*.
@@ -865,6 +867,10 @@ fn data_dir(state: i64) -> String {
 }
 
 fn url_app(state: i64, label: String) -> String {
+    let basis: String = ambil_teks(baca_i64(state, 112));
+    if basis != "" {
+        return basis + "/a/" + label + "/";
+    }
     let domain: String = ambil_teks(baca_i64(state, 56));
     let skema: String = ambil_teks(baca_i64(state, 64));
     let port: i64 = baca_i64(state, 72);
@@ -2014,6 +2020,10 @@ fn cmd_server(port: i64, data: String) {
         "DZECK_DEPLOY_DOMAIN", "localhost"));
     let skema: String = lower(env_atau(
         "DZECK_DEPLOY_SKEMA", "http"));
+    // Mode gabungan satu port (mis. di dalam aplikasi
+    // playground): URL aplikasi <basis>/a/<label>/.
+    let url_basis: String = tanpa_garis_akhir(env_atau(
+        "DZECK_DEPLOY_URL_BASIS", ""));
     let port_awal: i64 = parse_i64(env_atau(
         "DZECK_DEPLOY_PORT_AWAL", "19000")).unwrap_or(19000);
     run_command("mkdir -p " + kutip_shell(data.clone()
@@ -2041,6 +2051,9 @@ fn cmd_server(port: i64, data: String) {
     tulis_i64(state, 88, registry_buf);
     tulis_i64(state, 96, port_awal);
     tulis_i64(state, 104, blok_baru(64 * 256));
+    let basis_buf: i64 = blok_baru(256);
+    simpan_teks(basis_buf, url_basis.clone());
+    tulis_i64(state, 112, basis_buf);
     let mut i: i64 = 0;
     while i < 64 {
         let sp: i64 = slot_ptr(state, i);
@@ -2607,7 +2620,7 @@ fn bantuan() {
     cetak("env: DZECK_DEPLOY_SERVER, DZECK_DEPLOY_TOKEN");
     cetak("     server: DZECK_DEPLOY_TOKEN(S) atau");
     cetak("             DZECK_DEPLOY_REGISTRY, "
-        + "DZECK_DEPLOY_DOMAIN,");
+        + "DZECK_DEPLOY_DOMAIN, DZECK_DEPLOY_URL_BASIS,");
     cetak("             DZECK_DEPLOY_DATA, PORT");
     cetak("");
     cetak("Catatan jujur: hosting publik DZECK belum live;");
