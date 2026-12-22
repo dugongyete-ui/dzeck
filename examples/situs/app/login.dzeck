@@ -1,0 +1,39 @@
+// metode: GET POST
+// /login — GET form nama, POST membuat session (stdlib::web),
+// mengirim Set-Cookie sesi, lalu alih ke /profil. Session di
+// memori proses: hilang saat server restart (batas jujur web).
+
+use stdlib::kerangka;
+use stdlib::web;
+
+fn form_login(pesan: String) -> String {
+    return "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Login</title></head>"
+        + "<body><h1>Login</h1>"
+        + "<p>" + kerangka::escape_html(pesan) + "</p>"
+        + "<form method=\"post\" action=\"/login\">"
+        + "<label>Nama <input name=\"nama\"></label> "
+        + "<button type=\"submit\">Masuk</button></form>"
+        + "</body></html>";
+}
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    if ctx.method == "POST" {
+        let nama: String = trim(kerangka::form(&ctx, "nama"));
+        if nama == "" {
+            return kerangka::html(400,
+                form_login("Nama wajib diisi."));
+        }
+        let token: String = web::sesi_buat(nama);
+        if token == "" {
+            return kerangka::galat500("gagal membuat sesi");
+        }
+        // Alih + cookie sekaligus: web::respon dengan header
+        // tambahan Location dan Set-Cookie.
+        return web::respon(302, "text/html; charset=utf-8",
+            "<p>Sudah masuk; lanjut ke <a href=\"/profil\">profil</a>.</p>",
+            ["Location: /profil",
+             "Set-Cookie: " + web::cookie_sesi(token)]);
+    }
+    return kerangka::html(200, form_login(""));
+}

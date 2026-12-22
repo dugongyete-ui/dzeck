@@ -1,0 +1,61 @@
+// metode: GET
+// Detail produk /produk/[id] — [id] adalah parameter rute,
+// dibaca dengan kerangka::param(&ctx, "id"). Produk tidak ada
+// (atau id bukan angka) -> 404 HTML.
+
+use stdlib::kerangka;
+use stdlib::db;
+
+fn basis_detail() -> db::Db {
+    let mut path: String = "produk.db";
+    let dari_env: Option<String> = env_var("DZECK_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    let b: db::Db = db::buka(path);
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;") == "0" {
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
+    }
+    return b;
+}
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let id: i64 = parse_i64(kerangka::param(&ctx, "id"))
+        .unwrap_or(0 - 1);
+    let b: db::Db = basis_detail();
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga"])
+        .where_eq_angka("id", id)
+        .jalankan();
+    let baris: Vec<String> = split(hasil, "\n");
+    if baris.len() == 0 || trim(baris[0].clone()) == "" {
+        return kerangka::html(404,
+            "<!DOCTYPE html><html lang=\"id\"><body>"
+            + "<h1>404 — produk tidak ditemukan</h1>"
+            + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+            + "</body></html>");
+    }
+    let kolom: Vec<String> = split(trim(baris[0].clone()), "|");
+    let mut data: kerangka::Data = kerangka::data_baru();
+    data.isi("nama", kolom[1].clone());
+    data.isi("harga", kolom[2].clone());
+    data.isi("id", kolom[0].clone());
+    let template: String = "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>{{nama}}</title></head>"
+        + "<body><h1>{{nama}}</h1>"
+        + "<p>Harga: Rp{{harga}} (id {{id}})</p>"
+        + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+        + "</body></html>";
+    return kerangka::html(200, kerangka::render(template, &data));
+}

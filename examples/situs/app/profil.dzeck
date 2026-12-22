@@ -1,0 +1,22 @@
+// metode: GET
+// /profil — membaca cookie sesi (kerangka::cookie) dan session
+// stdlib::web. Belum login -> alih ke /login; sudah -> nama.
+
+use stdlib::kerangka;
+use stdlib::web;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let nama: String = web::sesi_nama(kerangka::cookie(&ctx, "sesi"));
+    if nama == "" {
+        return kerangka::alih("/login");
+    }
+    let mut data: kerangka::Data = kerangka::data_baru();
+    data.isi("nama", nama);
+    let template: String = "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Profil</title></head>"
+        + "<body><h1>Halo, {{nama}}!</h1>"
+        + "<p>Anda sudah masuk.</p>"
+        + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+        + "</body></html>";
+    return kerangka::html(200, kerangka::render(template, &data));
+}

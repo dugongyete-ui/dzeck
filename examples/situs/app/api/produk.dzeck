@@ -1,0 +1,88 @@
+// metode: GET POST
+// API JSON /api/produk:
+//   GET  -> {"produk":[{"id":1,"nama":"Kopi Tubruk","harga":15000}]}
+//   POST -> body {"nama":"Susu","harga":12000} -> 201 produk baru,
+//           400 bila JSON rusak / nama kosong / harga <= 0.
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::db;
+
+fn basis_api() -> db::Db {
+    let mut path: String = "produk.db";
+    let dari_env: Option<String> = env_var("DZECK_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    let b: db::Db = db::buka(path);
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;") == "0" {
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
+    }
+    return b;
+}
+
+fn produk_json_api(id: i64, nama: String, harga: i64) -> json::Json {
+    let mut p: json::Json = json::objek_kosong();
+    p = json::tambah_field(p, "id", json::dari_bulat(id));
+    p = json::tambah_field(p, "nama", json::dari_teks(nama));
+    p = json::tambah_field(p, "harga", json::dari_bulat(harga));
+    return p;
+}
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis_api();
+    if ctx.method == "POST" {
+        if !json::valid(&ctx.body) {
+            return kerangka::json(400,
+                "{\"error\":\"body bukan JSON yang sah\"}");
+        }
+        let data: json::Json = json::parse(&ctx.body);
+        let nama: String = json::sebagai_teks(
+            json::field(&data, "nama"));
+        let harga: i64 = json::sebagai_bulat(
+            json::field(&data, "harga"));
+        if nama == "" || harga <= 0 {
+            return kerangka::json(400,
+                "{\"error\":\"nama dan harga positif wajib diisi\"}");
+        }
+        db::sisip(&b, "produk", ["nama", "harga"],
+            [nama.clone(), to_string(harga)]);
+        let id: i64 = parse_i64(db::nilai_tunggal(&b,
+            "SELECT MAX(id) FROM produk;")).unwrap_or(0);
+        return kerangka::json(201,
+            json::stringify(produk_json_api(id, nama, harga)));
+    }
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut daftar: json::Json = json::array_kosong();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> = split(baris[i].clone(), "|");
+            if kolom.len() >= 3 {
+                daftar = json::tambah_array(daftar, produk_json_api(
+                    parse_i64(kolom[0].clone()).unwrap_or(0),
+                    kolom[1].clone(),
+                    parse_i64(kolom[2].clone()).unwrap_or(0)));
+            }
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "produk", daftar);
+    return kerangka::json(200, json::stringify(bungkus));
+}

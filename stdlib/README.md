@@ -52,5 +52,14 @@ menyebut jalur-jalur itu.
   `http_post` untuk `http://` (belum TLS) dengan
   `status_dari_respons`/`body_dari_respons`.
 
+- `kerangka.dzeck` — framework web seperti Next.js: routing pola
+  `/produk/[id]` dan `/api/[...sisa]`, middleware, template SSR
+  `{{nama}}`/`{{#daftar}}{{.}}{{/daftar}}`, respons
+  html/json/teks/alih, 404/405/500 berbahasa Indonesia.
+
 Contoh backend lengkap: `examples/backend.dzeck` (API JSON produk
 di atas SQLite). Tesnya: `sh scripts/backend-test.sh`.
+Contoh situs framework: `examples/situs/` (routing berbasis
+berkas `app/`, alat `tools/kerangka.dzeck` mode buat/bangun/dev).
+Tutorialnya: `docs/TUTORIAL_KERANGKA.md`, tesnya:
+`sh scripts/kerangka-test.sh`.

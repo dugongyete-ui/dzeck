@@ -1,0 +1,371 @@
+// rute.dzeck — DIBANGKITKAN oleh `kerangka buat`, jangan disunting tangan.
+// Sumber: halaman di app/** (routing berbasis berkas).
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::db;
+use stdlib::web;
+use stdlib::http;
+
+// --- GET /  (examples/situs/app/index.dzeck)
+// metode: GET
+// Beranda / — SSR daftar produk dari SQLite memakai template
+// kerangka::render: {{judul}} ter-escape, {{#produk}}{{{.}}}
+// {{/produk}} mengulang daftar (item sudah HTML aman: nama
+// produk di-escape manual sebelum disisipkan mentah).
+
+
+// Helper harus unik antarhalaman (semua halaman disalin ke satu
+// rute.dzeck), makanya namanya basis_index, bukan basis.
+fn basis_index() -> db::Db {
+    let mut path: String = "produk.db";
+    let dari_env: Option<String> = env_var("DZECK_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    let b: db::Db = db::buka(path);
+    // Migrasi + seed idempoten: aman dipanggil tiap request.
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;") == "0" {
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
+    }
+    return b;
+}
+
+fn halaman_0(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis_index();
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut item: Vec<String> = Vec::new();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> = split(baris[i].clone(), "|");
+            if kolom.len() >= 3 {
+                item.push("<a href=\"/produk/" + kolom[0].clone()
+                    + "\">" + kerangka::escape_html(kolom[1].clone())
+                    + "</a> — Rp" + kolom[2].clone());
+            }
+        }
+        i = i + 1;
+    }
+    let mut data: kerangka::Data = kerangka::data_baru();
+    data.isi("judul", "Toko DZECK");
+    data.daftar("produk", item);
+    let template: String = "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>{{judul}}</title></head>"
+        + "<body><h1>{{judul}}</h1>"
+        + "<p>Daftar produk (SSR dari SQLite):</p><ul>"
+        + "{{#produk}}<li>{{{.}}}</li>{{/produk}}"
+        + "</ul><p><a href=\"/tambah\">Tambah produk</a> · "
+        + "<a href=\"/login\">Login</a> · "
+        + "<a href=\"/api/produk\">API JSON</a></p>"
+        + "</body></html>";
+    return kerangka::html(200, kerangka::render(template, &data));
+}
+
+
+// --- GET POST /api/produk  (examples/situs/app/api/produk.dzeck)
+// metode: GET POST
+// API JSON /api/produk:
+//   GET  -> {"produk":[{"id":1,"nama":"Kopi Tubruk","harga":15000}]}
+//   POST -> body {"nama":"Susu","harga":12000} -> 201 produk baru,
+//           400 bila JSON rusak / nama kosong / harga <= 0.
+
+
+fn basis_api() -> db::Db {
+    let mut path: String = "produk.db";
+    let dari_env: Option<String> = env_var("DZECK_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    let b: db::Db = db::buka(path);
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;") == "0" {
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
+    }
+    return b;
+}
+
+fn produk_json_api(id: i64, nama: String, harga: i64) -> json::Json {
+    let mut p: json::Json = json::objek_kosong();
+    p = json::tambah_field(p, "id", json::dari_bulat(id));
+    p = json::tambah_field(p, "nama", json::dari_teks(nama));
+    p = json::tambah_field(p, "harga", json::dari_bulat(harga));
+    return p;
+}
+
+fn halaman_1(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis_api();
+    if ctx.method == "POST" {
+        if !json::valid(&ctx.body) {
+            return kerangka::json(400,
+                "{\"error\":\"body bukan JSON yang sah\"}");
+        }
+        let data: json::Json = json::parse(&ctx.body);
+        let nama: String = json::sebagai_teks(
+            json::field(&data, "nama"));
+        let harga: i64 = json::sebagai_bulat(
+            json::field(&data, "harga"));
+        if nama == "" || harga <= 0 {
+            return kerangka::json(400,
+                "{\"error\":\"nama dan harga positif wajib diisi\"}");
+        }
+        db::sisip(&b, "produk", ["nama", "harga"],
+            [nama.clone(), to_string(harga)]);
+        let id: i64 = parse_i64(db::nilai_tunggal(&b,
+            "SELECT MAX(id) FROM produk;")).unwrap_or(0);
+        return kerangka::json(201,
+            json::stringify(produk_json_api(id, nama, harga)));
+    }
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut daftar: json::Json = json::array_kosong();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> = split(baris[i].clone(), "|");
+            if kolom.len() >= 3 {
+                daftar = json::tambah_array(daftar, produk_json_api(
+                    parse_i64(kolom[0].clone()).unwrap_or(0),
+                    kolom[1].clone(),
+                    parse_i64(kolom[2].clone()).unwrap_or(0)));
+            }
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "produk", daftar);
+    return kerangka::json(200, json::stringify(bungkus));
+}
+
+
+// --- GET POST /login  (examples/situs/app/login.dzeck)
+// metode: GET POST
+// /login — GET form nama, POST membuat session (stdlib::web),
+// mengirim Set-Cookie sesi, lalu alih ke /profil. Session di
+// memori proses: hilang saat server restart (batas jujur web).
+
+
+fn form_login(pesan: String) -> String {
+    return "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Login</title></head>"
+        + "<body><h1>Login</h1>"
+        + "<p>" + kerangka::escape_html(pesan) + "</p>"
+        + "<form method=\"post\" action=\"/login\">"
+        + "<label>Nama <input name=\"nama\"></label> "
+        + "<button type=\"submit\">Masuk</button></form>"
+        + "</body></html>";
+}
+
+fn halaman_2(ctx: kerangka::Konteks) -> String {
+    if ctx.method == "POST" {
+        let nama: String = trim(kerangka::form(&ctx, "nama"));
+        if nama == "" {
+            return kerangka::html(400,
+                form_login("Nama wajib diisi."));
+        }
+        let token: String = web::sesi_buat(nama);
+        if token == "" {
+            return kerangka::galat500("gagal membuat sesi");
+        }
+        // Alih + cookie sekaligus: web::respon dengan header
+        // tambahan Location dan Set-Cookie.
+        return web::respon(302, "text/html; charset=utf-8",
+            "<p>Sudah masuk; lanjut ke <a href=\"/profil\">profil</a>.</p>",
+            ["Location: /profil",
+             "Set-Cookie: " + web::cookie_sesi(token)]);
+    }
+    return kerangka::html(200, form_login(""));
+}
+
+
+// --- GET /profil  (examples/situs/app/profil.dzeck)
+// metode: GET
+// /profil — membaca cookie sesi (kerangka::cookie) dan session
+// stdlib::web. Belum login -> alih ke /login; sudah -> nama.
+
+
+fn halaman_3(ctx: kerangka::Konteks) -> String {
+    let nama: String = web::sesi_nama(kerangka::cookie(&ctx, "sesi"));
+    if nama == "" {
+        return kerangka::alih("/login");
+    }
+    let mut data: kerangka::Data = kerangka::data_baru();
+    data.isi("nama", nama);
+    let template: String = "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Profil</title></head>"
+        + "<body><h1>Halo, {{nama}}!</h1>"
+        + "<p>Anda sudah masuk.</p>"
+        + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+        + "</body></html>";
+    return kerangka::html(200, kerangka::render(template, &data));
+}
+
+
+// --- GET POST /tambah  (examples/situs/app/tambah.dzeck)
+// metode: GET POST
+// /tambah — GET menampilkan form HTML, POST membaca form
+// (kerangka::form), menyimpan ke SQLite, lalu alih ke /.
+
+
+fn basis_tambah() -> db::Db {
+    let mut path: String = "produk.db";
+    let dari_env: Option<String> = env_var("DZECK_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    let b: db::Db = db::buka(path);
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;") == "0" {
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
+    }
+    return b;
+}
+
+fn form_tambah(pesan: String) -> String {
+    return "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Tambah produk</title></head>"
+        + "<body><h1>Tambah produk</h1>"
+        + "<p>" + kerangka::escape_html(pesan) + "</p>"
+        + "<form method=\"post\" action=\"/tambah\">"
+        + "<label>Nama <input name=\"nama\"></label> "
+        + "<label>Harga <input name=\"harga\" type=\"number\"></label> "
+        + "<button type=\"submit\">Simpan</button></form>"
+        + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+        + "</body></html>";
+}
+
+fn halaman_4(ctx: kerangka::Konteks) -> String {
+    if ctx.method == "POST" {
+        let nama: String = trim(kerangka::form(&ctx, "nama"));
+        let harga: i64 = parse_i64(trim(kerangka::form(&ctx, "harga")))
+            .unwrap_or(0);
+        if nama == "" || harga <= 0 {
+            return kerangka::html(400,
+                form_tambah("Nama dan harga positif wajib diisi."));
+        }
+        let b: db::Db = basis_tambah();
+        db::sisip(&b, "produk", ["nama", "harga"],
+            [nama, to_string(harga)]);
+        return kerangka::alih("/");
+    }
+    return kerangka::html(200, form_tambah(""));
+}
+
+
+// --- GET /produk/[id]  (examples/situs/app/produk/[id].dzeck)
+// metode: GET
+// Detail produk /produk/[id] — [id] adalah parameter rute,
+// dibaca dengan kerangka::param(&ctx, "id"). Produk tidak ada
+// (atau id bukan angka) -> 404 HTML.
+
+
+fn basis_detail() -> db::Db {
+    let mut path: String = "produk.db";
+    let dari_env: Option<String> = env_var("DZECK_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    let b: db::Db = db::buka(path);
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;") == "0" {
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
+    }
+    return b;
+}
+
+fn halaman_5(ctx: kerangka::Konteks) -> String {
+    let id: i64 = parse_i64(kerangka::param(&ctx, "id"))
+        .unwrap_or(0 - 1);
+    let b: db::Db = basis_detail();
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga"])
+        .where_eq_angka("id", id)
+        .jalankan();
+    let baris: Vec<String> = split(hasil, "\n");
+    if baris.len() == 0 || trim(baris[0].clone()) == "" {
+        return kerangka::html(404,
+            "<!DOCTYPE html><html lang=\"id\"><body>"
+            + "<h1>404 — produk tidak ditemukan</h1>"
+            + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+            + "</body></html>");
+    }
+    let kolom: Vec<String> = split(trim(baris[0].clone()), "|");
+    let mut data: kerangka::Data = kerangka::data_baru();
+    data.isi("nama", kolom[1].clone());
+    data.isi("harga", kolom[2].clone());
+    data.isi("id", kolom[0].clone());
+    let template: String = "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>{{nama}}</title></head>"
+        + "<body><h1>{{nama}}</h1>"
+        + "<p>Harga: Rp{{harga}} (id {{id}})</p>"
+        + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+        + "</body></html>";
+    return kerangka::html(200, kerangka::render(template, &data));
+}
+
+
+// Nama tangani_request, bukan tangani: fn lokal bernama
+// tangani membuat compiler me-rename metode app.tangani
+// menjadi rute__tangani (E0201, terverifikasi).
+pub fn tangani_request(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.pakai_log();
+    app.get("/", halaman_0);
+    app.get("/api/produk", halaman_1);
+    app.post("/api/produk", halaman_1);
+    app.get("/login", halaman_2);
+    app.post("/login", halaman_2);
+    app.get("/profil", halaman_3);
+    app.get("/tambah", halaman_4);
+    app.post("/tambah", halaman_4);
+    app.get("/produk/[id]", halaman_5);
+    return app.tangani(request);
+}

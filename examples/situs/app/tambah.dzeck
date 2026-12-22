@@ -1,0 +1,60 @@
+// metode: GET POST
+// /tambah — GET menampilkan form HTML, POST membaca form
+// (kerangka::form), menyimpan ke SQLite, lalu alih ke /.
+
+use stdlib::kerangka;
+use stdlib::db;
+
+fn basis_tambah() -> db::Db {
+    let mut path: String = "produk.db";
+    let dari_env: Option<String> = env_var("DZECK_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    let b: db::Db = db::buka(path);
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;") == "0" {
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
+    }
+    return b;
+}
+
+fn form_tambah(pesan: String) -> String {
+    return "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Tambah produk</title></head>"
+        + "<body><h1>Tambah produk</h1>"
+        + "<p>" + kerangka::escape_html(pesan) + "</p>"
+        + "<form method=\"post\" action=\"/tambah\">"
+        + "<label>Nama <input name=\"nama\"></label> "
+        + "<label>Harga <input name=\"harga\" type=\"number\"></label> "
+        + "<button type=\"submit\">Simpan</button></form>"
+        + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+        + "</body></html>";
+}
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    if ctx.method == "POST" {
+        let nama: String = trim(kerangka::form(&ctx, "nama"));
+        let harga: i64 = parse_i64(trim(kerangka::form(&ctx, "harga")))
+            .unwrap_or(0);
+        if nama == "" || harga <= 0 {
+            return kerangka::html(400,
+                form_tambah("Nama dan harga positif wajib diisi."));
+        }
+        let b: db::Db = basis_tambah();
+        db::sisip(&b, "produk", ["nama", "harga"],
+            [nama, to_string(harga)]);
+        return kerangka::alih("/");
+    }
+    return kerangka::html(200, form_tambah(""));
+}

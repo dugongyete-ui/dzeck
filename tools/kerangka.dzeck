@@ -1,0 +1,696 @@
+// tools/kerangka.dzeck — alat CLI kerangka web DZECK (routing
+// berbasis berkas, mirip Next.js), ditulis dalam DZECK sendiri.
+// Alat ini tidak memakai stdlib apa pun, jadi bisa dibangun dari
+// bibit bootstrap lewat rantai DZECK:
+//
+//   DZECKC_DZECK=$PWD/bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=$PWD/bootstrap/asm-dzeck \
+//   LINK_DZECK=$PWD/bootstrap/link-dzeck \
+//     sh scripts/rantai-dzeck.sh tools/kerangka.dzeck ./kerangka
+//
+// Pakai:
+//   kerangka buat   <dir_situs>
+//       Pindai <dir_situs>/app/**/*.dzeck, bangkitkan
+//       <dir_situs>/rute.dzeck (jangan disunting tangan).
+//   kerangka bangun <dir_situs> <binary>
+//       buat + rantai DZECK: <dir_situs>/main.dzeck menjadi SATU
+//       binary. Rantai dari env DZECKC_DZECK / ASM_DZECK /
+//       LINK_DZECK / DZECK_STDLIB, bawaan bootstrap/ + stdlib/
+//       relatif direktori kerja saat ini.
+//   kerangka dev    <dir_situs> <port>
+//       bangun, jalankan server, pantau app/** + main.dzeck;
+//       berubah -> bangun ulang, bunuh server lama, jalankan baru.
+//
+// Konvensi halaman: berkas app/**.dzeck mendefinisikan
+//   pub fn tangani(ctx: kerangka::Konteks) -> String
+// dan boleh punya komentar metode, mis. `// metode: GET POST`
+// (bawaan GET). Pemetaan berkas -> rute:
+//   app/index.dzeck          -> /
+//   app/produk/[id].dzeck    -> /produk/[id]
+//   app/api/produk.dzeck     -> /api/produk
+//   app/api/[...sisa].dzeck  -> /api/[...sisa]  (catch-all)
+// Generator menyalin isi halaman ke rute.dzeck dengan handler
+// diganti nama unik (halaman_0, halaman_1, ...), membuang baris
+// `use stdlib::...;` halaman (rute.dzeck memuat kerangka, json,
+// db, web, http sekali di atas), lalu mendaftarkan rute dengan
+// urutan statis sebelum [param] sebelum [...catch-all].
+// PENTING: nama fungsi helper antarhalaman harus unik, karena
+// semua halaman disalin ke satu berkas rute.dzeck.
+//
+// Batas jujur dev: Ctrl-C di terminal membunuh alat + server anak
+// (satu process group), dan SIGINT/SIGTERM ke alat ditangkap
+// handler sinyal yang ikut membunuh server anak. SIGKILL ke alat
+// tidak bisa ditangkap siapa pun; pid server ditulis ke
+// <dir_situs>/.kerangka-dev.pid supaya bisa dibunuh manual.
+
+extern "C" {
+    fn fflush(aliran: *mut i64) -> i32;
+    fn signal(nomor: i32, penangan: fn(i64) -> i64) -> i64;
+    fn syscall(nomor: i64, a: i64, b: i64) -> i64;
+    fn setenv(nama: String, nilai: String, timpa: i32) -> i32;
+    fn getenv(nama: String) -> *mut i64;
+    fn strdup(s: *mut i64) -> String;
+    fn _exit(kode: i32) -> i64;
+}
+
+// println ke pipa/berkas ter-buffer; dev butuh log langsung tampil.
+fn cetak(pesan: String) {
+    println(pesan);
+    fflush(null);
+}
+
+// Handler SIGINT/SIGTERM: bunuh server anak (pid di environ,
+// karena DZECK belum punya global mut), lalu keluar.
+fn penangan_sinyal(sig: i64) -> i64 {
+    let p: *mut i64 = getenv("KERANGKA_ANAK_PID");
+    if p != null {
+        let pid: i64 = parse_i64(strdup(p)).unwrap_or(0);
+        if pid > 0 {
+            syscall(62, pid, 15); // SYS_kill(pid, SIGTERM)
+        }
+    }
+    _exit(0);
+    return sig;
+}
+
+// --- Util teks ---------------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+// Indeks karakter pertama pola di s mulai dari posisi dari; -1 bila
+// tidak ketemu.
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn ganti_semua(s: String, dari: String, ke: String) -> String {
+    let lebar: i64 = jumlah_karakter(&dari);
+    if lebar == 0 {
+        return s;
+    }
+    let mut hasil: String = "";
+    let mut posisi: i64 = 0;
+    let total: i64 = jumlah_karakter(&s);
+    while posisi < total {
+        let ketemu: i64 = cari(&s, dari.clone(), posisi);
+        if ketemu < 0 {
+            hasil.push_str(potong(&s, posisi, total));
+            posisi = total;
+        } else {
+            hasil.push_str(potong(&s, posisi, ketemu));
+            hasil.push_str(ke.clone());
+            posisi = ketemu + lebar;
+        }
+    }
+    return hasil;
+}
+
+// Kutip satu argumen shell: '...' dengan ' menjadi '\''.
+fn kutip_shell(s: String) -> String {
+    return "'" + ganti_semua(s, "'", "'\\''") + "'";
+}
+
+fn env_atau(nama: String, bawaan: String) -> String {
+    let nilai: Option<String> = env_var(nama);
+    if nilai.is_some() {
+        let isi: String = nilai.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return bawaan;
+}
+
+fn tanpa_garis_akhir(dir: String) -> String {
+    let mut hasil: String = dir;
+    while jumlah_karakter(&hasil) > 1
+            && potong(&hasil, jumlah_karakter(&hasil) - 1,
+                jumlah_karakter(&hasil)) == "/" {
+        hasil = potong(&hasil, 0, jumlah_karakter(&hasil) - 1);
+    }
+    return hasil;
+}
+
+// Banding teks leksikografis per karakter: -1 / 0 / 1.
+fn banding_teks(a: &String, b: &String) -> i64 {
+    let ca: Vec<char> = chars(a.clone());
+    let cb: Vec<char> = chars(b.clone());
+    let mut i: usize = 0;
+    while i < ca.len() && i < cb.len() {
+        if ca[i] < cb[i] {
+            return 0 - 1;
+        }
+        if ca[i] > cb[i] {
+            return 1;
+        }
+        i = i + 1;
+    }
+    if ca.len() < cb.len() {
+        return 0 - 1;
+    }
+    if ca.len() > cb.len() {
+        return 1;
+    }
+    return 0;
+}
+
+// Peringkat segmen rute: statis 0, [param] 1, [...catch-all] 2.
+fn peringkat_segmen(seg: &String) -> i64 {
+    if seg.starts_with("[...") {
+        return 2;
+    }
+    if seg.starts_with("[") {
+        return 1;
+    }
+    return 0;
+}
+
+// Kelas rute: 0 murni statis, 1 punya [param], 2 punya
+// [...catch-all] (peringkat segmen tertinggi di rute itu).
+fn kelas_rute(rute: &String) -> i64 {
+    let segmen: Vec<String> = split(rute.clone(), "/");
+    let mut kelas: i64 = 0;
+    let mut i: usize = 0;
+    while i < segmen.len() {
+        let p: i64 = peringkat_segmen(&segmen[i]);
+        if p > kelas {
+            kelas = p;
+        }
+        i = i + 1;
+    }
+    return kelas;
+}
+
+// Urutan rute: kelas statis sebelum [param] sebelum
+// [...catch-all] (supaya /produk/baru tidak tertangkap
+// /produk/[id]), lalu bandingkan segmen demi segmen.
+fn banding_rute(a: &String, b: &String) -> i64 {
+    let ka: i64 = kelas_rute(a);
+    let kb: i64 = kelas_rute(b);
+    if ka < kb {
+        return 0 - 1;
+    }
+    if ka > kb {
+        return 1;
+    }
+    let sa: Vec<String> = split(a.clone(), "/");
+    let sb: Vec<String> = split(b.clone(), "/");
+    let mut i: usize = 0;
+    while i < sa.len() && i < sb.len() {
+        let pa: i64 = peringkat_segmen(&sa[i]);
+        let pb: i64 = peringkat_segmen(&sb[i]);
+        if pa < pb {
+            return 0 - 1;
+        }
+        if pa > pb {
+            return 1;
+        }
+        let c: i64 = banding_teks(&sa[i], &sb[i]);
+        if c != 0 {
+            return c;
+        }
+        i = i + 1;
+    }
+    if sa.len() < sb.len() {
+        return 0 - 1;
+    }
+    if sa.len() > sb.len() {
+        return 1;
+    }
+    return 0;
+}
+
+// --- buat: pindai app/**, bangkitkan rute.dzeck ------------------------
+
+// "app/produk/[id].dzeck" (relatif app/) -> "/produk/[id]".
+fn rute_dari_relatif(relatif: String) -> String {
+    let tanpa_ekstensi: String = potong(&relatif, 0,
+        jumlah_karakter(&relatif) - 6); // buang ".dzeck"
+    let segmen: Vec<String> = split(tanpa_ekstensi, "/");
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < segmen.len() {
+        let terakhir: bool = i + 1 == segmen.len();
+        if !(terakhir && segmen[i] == "index") {
+            hasil.push_str("/");
+            hasil.push_str(segmen[i].clone());
+        }
+        i = i + 1;
+    }
+    if hasil == "" {
+        return "/";
+    }
+    return hasil;
+}
+
+// Metode dari komentar `// metode: GET POST`; bawaan "GET".
+// Hasil digabung spasi, huruf besar, mis. "GET POST".
+fn metode_dari_isi(isi: &String) -> String {
+    let baris: Vec<String> = split(isi.clone(), "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with("// metode:") {
+            let sisa: String = potong(&t, 10, jumlah_karakter(&t));
+            let potongan: Vec<String> = split(
+                ganti_semua(sisa, ",", " "), " ");
+            let mut hasil: String = "";
+            let mut j: usize = 0;
+            while j < potongan.len() {
+                let m: String = upper(trim(potongan[j].clone()));
+                if m != "" {
+                    if hasil != "" {
+                        hasil.push_str(" ");
+                    }
+                    hasil.push_str(m);
+                }
+                j = j + 1;
+            }
+            if hasil != "" {
+                return hasil;
+            }
+        }
+        i = i + 1;
+    }
+    return "GET";
+}
+
+// Salin isi halaman: buang `use stdlib::...;`, ganti nama handler
+// tangani menjadi nama unik. Mengembalikan "" bila handler tidak ada.
+fn salin_halaman(isi: &String, nama_handler: String) -> String {
+    let baris: Vec<String> = split(isi.clone(), "\n");
+    let mut hasil: String = "";
+    let mut ada_handler: bool = false;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let mentah: String = baris[i].clone();
+        let t: String = trim(mentah.clone());
+        if t.starts_with("use stdlib::") {
+            // Dibuang: rute.dzeck memuat stdlib sekali di atas.
+        } else if t.contains("fn tangani(")
+                || t.contains("fn tangani (") {
+            ada_handler = true;
+            let mut baru: String = ganti_semua(mentah.clone(),
+                "pub fn tangani", "fn " + nama_handler.clone());
+            baru = ganti_semua(baru, "fn tangani",
+                "fn " + nama_handler.clone());
+            hasil.push_str(baru);
+            hasil.push_str("\n");
+        } else {
+            hasil.push_str(mentah);
+            hasil.push_str("\n");
+        }
+        i = i + 1;
+    }
+    if !ada_handler {
+        return "";
+    }
+    return hasil;
+}
+
+fn buat(dir_mentah: String) -> bool {
+    let dir: String = tanpa_garis_akhir(dir_mentah);
+    let awalan: String = dir.clone() + "/app/";
+    let daftar: String = run_command("find " + kutip_shell(dir.clone() + "/app")
+        + " -type f -name '*.dzeck' 2>/dev/null | sort");
+    let baris: Vec<String> = split(daftar, "\n");
+    let mut berkas: Vec<String> = Vec::new();
+    let mut rute: Vec<String> = Vec::new();
+    let mut metode: Vec<String> = Vec::new();
+    let mut isi_halaman: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let path: String = trim(baris[i].clone());
+        if path != "" {
+            if !path.starts_with(awalan.clone()) {
+                cetak("error: berkas di luar app/: " + path);
+                return false;
+            }
+            let relatif: String = potong(&path,
+                jumlah_karakter(&awalan), jumlah_karakter(&path));
+            let isi_opt: Option<String> = read_file(path.clone());
+            if isi_opt.is_none() {
+                cetak("error: gagal membaca " + path);
+                return false;
+            }
+            let isi: String = isi_opt.unwrap_or("");
+            let nama_handler: String = "halaman_" + to_string(berkas.len());
+            let salinan: String = salin_halaman(&isi, nama_handler);
+            if salinan == "" {
+                cetak("error: " + path + " tidak mendefinisikan "
+                    + "pub fn tangani(ctx: kerangka::Konteks) -> String");
+                return false;
+            }
+            berkas.push(path);
+            rute.push(rute_dari_relatif(relatif));
+            metode.push(metode_dari_isi(&isi));
+            isi_halaman.push(salinan);
+        }
+        i = i + 1;
+    }
+    if berkas.len() == 0 {
+        cetak("error: tidak ada halaman .dzeck di " + dir.clone() + "/app");
+        return false;
+    }
+    // Cek rute+metode ganda.
+    let mut a: usize = 0;
+    while a < rute.len() {
+        let mut b: usize = a + 1;
+        while b < rute.len() {
+            if rute[a] == rute[b] {
+                let ma: Vec<String> = split(metode[a].clone(), " ");
+                let mut j: usize = 0;
+                while j < ma.len() {
+                    if (" " + metode[b].clone() + " ")
+                            .contains(" " + ma[j].clone() + " ") {
+                        cetak("error: rute ganda " + ma[j].clone() + " "
+                            + rute[a].clone() + " (" + berkas[a].clone()
+                            + " dan " + berkas[b].clone() + ")");
+                        return false;
+                    }
+                    j = j + 1;
+                }
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    // Urutkan: statis sebelum [param] sebelum [...catch-all].
+    // Nama handler halaman_N mengikuti urutan akhir, jadi salinan
+    // halaman dibangkitkan ulang sesudah urutan tetap: nama lama
+    // halaman_<indeks_awal> diganti di salinannya sendiri saja.
+    let mut urutan: Vec<usize> = Vec::new();
+    let mut k: usize = 0;
+    while k < rute.len() {
+        urutan.push(k);
+        k = k + 1;
+    }
+    let mut x: usize = 0;
+    while x < urutan.len() {
+        let mut y: usize = 0;
+        while y + 1 < urutan.len() - x {
+            let p: usize = urutan[y];
+            let q: usize = urutan[y + 1];
+            if banding_rute(&rute[p], &rute[q]) > 0 {
+                let tukar: usize = urutan[y];
+                urutan[y] = urutan[y + 1];
+                urutan[y + 1] = tukar;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    // Bangkitkan rute.dzeck.
+    let mut keluar: String = "// rute.dzeck — DIBANGKITKAN oleh "
+        + "`kerangka buat`, jangan disunting tangan.\n"
+        + "// Sumber: halaman di app/** (routing berbasis berkas).\n\n"
+        + "use stdlib::kerangka;\n"
+        + "use stdlib::json;\n"
+        + "use stdlib::db;\n"
+        + "use stdlib::web;\n"
+        + "use stdlib::http;\n";
+    let mut n: usize = 0;
+    while n < urutan.len() {
+        let idx: usize = urutan[n];
+        let nama_baru: String = "halaman_" + to_string(n);
+        let nama_lama: String = "halaman_" + to_string(idx);
+        keluar.push_str("\n// --- " + metode[idx].clone() + " "
+            + rute[idx].clone() + "  (" + berkas[idx].clone() + ")\n");
+        keluar.push_str(ganti_semua(isi_halaman[idx].clone(),
+            "fn " + nama_lama + "(", "fn " + nama_baru + "("));
+        n = n + 1;
+    }
+    keluar.push_str("\n// Nama tangani_request, bukan tangani: fn lokal bernama\n"
+        + "// tangani membuat compiler me-rename metode app.tangani\n"
+        + "// menjadi rute__tangani (E0201, terverifikasi).\n"
+        + "pub fn tangani_request(request: String) -> String {\n"
+        + "    let mut app: kerangka::Aplikasi = kerangka::baru();\n"
+        // app.pakai(kerangka::middleware_log) tidak bisa: fungsi
+        // modul sebagai nilai belum didukung compiler (E0208).
+        + "    app.pakai_log();\n");
+    n = 0;
+    while n < urutan.len() {
+        let idx: usize = urutan[n];
+        let nama: String = "halaman_" + to_string(n);
+        let ms: Vec<String> = split(metode[idx].clone(), " ");
+        let mut j: usize = 0;
+        while j < ms.len() {
+            if ms[j] == "GET" {
+                keluar.push_str("    app.get(\"" + rute[idx].clone()
+                    + "\", " + nama.clone() + ");\n");
+            } else if ms[j] == "POST" {
+                keluar.push_str("    app.post(\"" + rute[idx].clone()
+                    + "\", " + nama.clone() + ");\n");
+            } else {
+                keluar.push_str("    app.rute(\"" + ms[j].clone()
+                    + "\", \"" + rute[idx].clone() + "\", "
+                    + nama.clone() + ");\n");
+            }
+            j = j + 1;
+        }
+        n = n + 1;
+    }
+    keluar.push_str("    return app.tangani(request);\n}\n");
+    if !write_file(dir.clone() + "/rute.dzeck", keluar) {
+        cetak("error: gagal menulis " + dir.clone() + "/rute.dzeck");
+        return false;
+    }
+    cetak("OK: " + dir.clone() + "/rute.dzeck dibangkitkan dari "
+        + to_string(berkas.len()) + " halaman:");
+    n = 0;
+    while n < urutan.len() {
+        let idx: usize = urutan[n];
+        cetak("  " + metode[idx].clone() + " " + rute[idx].clone()
+            + "  <- " + berkas[idx].clone());
+        n = n + 1;
+    }
+    return true;
+}
+
+// --- bangun: buat + rantai DZECK -> satu binary -------------------------
+
+fn bangun(dir_mentah: String, binary: String) -> bool {
+    let dir: String = tanpa_garis_akhir(dir_mentah);
+    if !buat(dir.clone()) {
+        return false;
+    }
+    if !file_exists(dir.clone() + "/main.dzeck") {
+        cetak("error: " + dir.clone() + "/main.dzeck tidak ada");
+        return false;
+    }
+    let compiler: String = env_atau("DZECKC_DZECK",
+        "bootstrap/dzeckc-dzeck");
+    let asm: String = env_atau("ASM_DZECK", "bootstrap/asm-dzeck");
+    let link: String = env_atau("LINK_DZECK", "bootstrap/link-dzeck");
+    let stdlib: String = env_atau("DZECK_STDLIB", "stdlib");
+    // Rantai yang sama dengan scripts/rantai-dzeck.sh:
+    // .dzeck -> .s (compiler) -> .o (asm) -> executable (link).
+    let perintah: String = "mkdir -p \"$(dirname "
+        + kutip_shell(binary.clone()) + ")\"; "
+        + "T=$(mktemp -d); "
+        + "DZECK_STDLIB=" + kutip_shell(stdlib) + " "
+        + kutip_shell(compiler) + " "
+        + kutip_shell(dir.clone() + "/main.dzeck") + " \"$T/program.s\""
+        + " && " + kutip_shell(asm) + " \"$T/program.s\" \"$T/program.o\""
+        + " && " + kutip_shell(link) + " \"$T/program.o\" "
+        + kutip_shell(binary.clone())
+        + " && chmod +x " + kutip_shell(binary.clone())
+        + "; K=$?; rm -rf \"$T\"; echo __KERANGKA_EXIT__:$K";
+    let keluaran: String = run_command(perintah + " 2>&1");
+    let baris: Vec<String> = split(keluaran, "\n");
+    let mut kode: i64 = 0 - 1;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with("__KERANGKA_EXIT__:") {
+            kode = parse_i64(potong(&t, 18, jumlah_karakter(&t)))
+                .unwrap_or(0 - 1);
+        } else if t != "" {
+            cetak(t);
+        }
+        i = i + 1;
+    }
+    if kode != 0 || !file_exists(binary.clone()) {
+        cetak("error: bangun gagal (kode " + to_string(kode) + "); "
+            + "periksa env DZECKC_DZECK/ASM_DZECK/LINK_DZECK/"
+            + "DZECK_STDLIB atau jalankan dari akar repo DZECK");
+        return false;
+    }
+    cetak("OK: satu binary '" + binary + "' dihasilkan (rantai DZECK, "
+        + "tanpa cc)");
+    return true;
+}
+
+// --- dev: bangun + jalankan + hot reload --------------------------------
+
+// Tanda tangan berkas yang dipantau: path + mtime presisi + ukuran.
+fn tanda_tangan(dir: &String) -> String {
+    return run_command("{ find " + kutip_shell(dir.clone() + "/app")
+        + " -type f -name '*.dzeck' -printf '%p %T@ %s\\n' 2>/dev/null; "
+        + "stat -c '%n %y %s' " + kutip_shell(dir.clone() + "/main.dzeck")
+        + " 2>/dev/null; } | sort");
+}
+
+fn jalankan_server(binary: &String, port: &String, log: &String,
+        dir: &String) -> i64 {
+    let pid_teks: String = trim(run_command("PORT=" + kutip_shell(port.clone())
+        + " " + kutip_shell(binary.clone()) + " " + kutip_shell(port.clone())
+        + " >" + kutip_shell(log.clone()) + " 2>&1 </dev/null & echo $!"));
+    let pid: i64 = parse_i64(pid_teks.clone()).unwrap_or(0);
+    if pid > 0 {
+        setenv("KERANGKA_ANAK_PID", pid_teks.clone(), 1);
+        write_file(dir.clone() + "/.kerangka-dev.pid", pid_teks + "\n");
+    }
+    return pid;
+}
+
+fn bunuh_server(pid: i64) {
+    if pid > 0 {
+        run_command("kill " + to_string(pid)
+            + " 2>/dev/null; sleep 0.2; kill -9 " + to_string(pid)
+            + " 2>/dev/null; echo ok");
+    }
+}
+
+fn server_hidup(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let hasil: String = trim(run_command("kill -0 " + to_string(pid)
+        + " 2>/dev/null; echo $?"));
+    return hasil == "0";
+}
+
+fn dev(dir_mentah: String, port: String) {
+    let dir: String = tanpa_garis_akhir(dir_mentah);
+    signal(2, penangan_sinyal);  // SIGINT (Ctrl-C)
+    signal(15, penangan_sinyal); // SIGTERM
+    let tmp: String = trim(run_command("mktemp -d"));
+    if tmp == "" {
+        cetak("error: gagal membuat direktori sementara");
+        exit(1);
+    }
+    let log: String = tmp.clone() + "/server.log";
+    let mut nomor: i64 = 0;
+    let mut binary: String = tmp.clone() + "/situs-" + to_string(nomor);
+    // Tanda awal sebelum bangun: edit selama bangun/start tetap
+    // terdeteksi sebagai perubahan pada putaran pertama.
+    let mut tanda: String = tanda_tangan(&dir);
+    cetak("[dev] membangun " + dir.clone() + " ...");
+    if !bangun(dir.clone(), binary.clone()) {
+        cetak("[dev] bangun awal gagal; perbaiki lalu jalankan lagi");
+        exit(1);
+    }
+    let mut pid: i64 = jalankan_server(&binary, &port, &log, &dir);
+    sleep_ms(300);
+    if server_hidup(pid) {
+        cetak("[dev] server jalan di http://127.0.0.1:" + port.clone()
+            + " (pid " + to_string(pid) + "); pantau app/** + "
+            + "main.dzeck, Ctrl-C untuk berhenti");
+    } else {
+        cetak("[dev] server gagal start; log: "
+            + read_file(log.clone()).unwrap_or(""));
+        cetak("[dev] tetap memantau; ubah berkas untuk mencoba lagi");
+    }
+    while true {
+        sleep_ms(500);
+        let tanda_baru: String = tanda_tangan(&dir);
+        if tanda_baru != tanda {
+            tanda = tanda_baru;
+            nomor = nomor + 1;
+            let binary_baru: String = tmp.clone() + "/situs-"
+                + to_string(nomor);
+            cetak("[dev] perubahan terdeteksi; bangun ulang ...");
+            if bangun(dir.clone(), binary_baru.clone()) {
+                bunuh_server(pid);
+                binary = binary_baru;
+                pid = jalankan_server(&binary, &port, &log, &dir);
+                sleep_ms(300);
+                if server_hidup(pid) {
+                    cetak("[dev] hot reload selesai; server baru pid "
+                        + to_string(pid) + " di http://127.0.0.1:"
+                        + port.clone());
+                } else {
+                    cetak("[dev] server baru gagal start; log: "
+                        + read_file(log.clone()).unwrap_or(""));
+                }
+            } else {
+                cetak("[dev] bangun ulang GAGAL; server lama tetap jalan");
+            }
+        }
+    }
+}
+
+fn bantuan() {
+    cetak("pakai:");
+    cetak("  kerangka buat   <dir_situs>");
+    cetak("  kerangka bangun <dir_situs> <binary>");
+    cetak("  kerangka dev    <dir_situs> <port>");
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() < 3 {
+        bantuan();
+        exit(2);
+    }
+    if a[1] == "buat" {
+        if !buat(a[2].clone()) {
+            exit(1);
+        }
+    } else if a[1] == "bangun" && a.len() > 3 {
+        if !bangun(a[2].clone(), a[3].clone()) {
+            exit(1);
+        }
+    } else if a[1] == "dev" && a.len() > 3 {
+        dev(a[2].clone(), a[3].clone());
+    } else {
+        bantuan();
+        exit(2);
+    }
+}

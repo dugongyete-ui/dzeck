@@ -1,0 +1,1144 @@
+// stdlib/kerangka.dzeck — framework web kecil murni DZECK:
+// routing pola segmen, middleware, konteks request, pembantu
+// respons, dan template SSR sederhana.
+//
+//     use stdlib::kerangka;
+//     use stdlib::kerangka::middleware_log;
+//
+//     fn beranda(ctx: kerangka::Konteks) -> String {
+//         return kerangka::html(200, "<h1>Halo DZECK</h1>");
+//     }
+//     fn profil(ctx: kerangka::Konteks) -> String {
+//         let id: String = kerangka::param(&ctx, "id");
+//         return kerangka::teks(200, "profil " + id);
+//     }
+//     fn buat_app() -> kerangka::Aplikasi {
+//         let mut app: kerangka::Aplikasi = kerangka::baru();
+//         app.pakai(middleware_log);
+//         app.get("/", beranda);
+//         app.get("/profil/[id]", profil);
+//         app.get("/arsip/[...sisa]", profil);
+//         return app;
+//     }
+//     fn handler(request: String) -> String {
+//         return buat_app().tangani(request);
+//     }
+//     fn main() { http_serve(8080, handler); }
+//
+// Catatan modul: berkas ini sengaja mandiri dan TIDAK mengimpor
+// stdlib::http. Rename modul compiler membuat tipe dari modul
+// lain yang diimpor di sini berbeda nama dari tipe yang sama di
+// program pemakai, jadi parser request di bawah ditulis sendiri
+// secukupnya (baris request, header, body) alih-alih memakai
+// http::Permintaan. Konteks adalah tipe milik kerangka sendiri.
+//
+// Batas jujur:
+// - Handler dan middleware adalah fn biasa (bukan closure yang
+//   menangkap keadaan); keadaan bersama harus lewat berkas,
+//   database, atau dibangun ulang per request seperti contoh.
+// - String DZECK adalah char* berakhir NUL: body biner yang
+//   mengandung byte NUL terpotong di NUL pertama. Body chunked
+//   tidak didekode (http_serve memberi request apa adanya).
+// - Template hanya variabel, daftar string satu tingkat nama
+//   (boleh bersarang), {{.}} dan {{@indeks}}; tidak ada kondisi,
+//   filter, atau akses field objek.
+// - Fungsi modul sebagai nilai (app.pakai(kerangka::middleware_log))
+//   belum didukung compiler (E0208, terverifikasi); impor namanya
+//   (use stdlib::kerangka::middleware_log; app.pakai(middleware_log);),
+//   bungkus dengan fn lokal, atau pakai app.pakai_log().
+// - Middleware berjalan sesudah rute dicari (parameter rute sudah
+//   terisi) tetapi sebelum handler, termasuk untuk 404/405,
+//   supaya log/auth melihat semua request. Middleware yang
+//   mengembalikan string bukan kosong memotong rantai; string
+//   itu harus respons HTTP lengkap (mis. dari html()/json()).
+
+extern "C" {
+    fn strlen(s: String) -> i64;
+    fn fflush(stream: *mut i64) -> i32;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    // Tipe kembali sengaja fn seperti di http.dzeck; hasilnya
+    // tidak dipakai, hanya efek menyalin byte-nya.
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+}
+
+// --- Util teks internal (berbasis karakter) --------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+// Indeks karakter pertama pola di s mulai dari posisi dari;
+// -1 bila tidak ketemu.
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn berakhiran(s: &String, akhiran: String) -> bool {
+    let total: i64 = jumlah_karakter(s);
+    let lebar: i64 = jumlah_karakter(&akhiran);
+    if lebar > total {
+        return false;
+    }
+    return potong(s, total - lebar, total) == akhiran;
+}
+
+// Buang CR/LF supaya nilai pemakai tidak bisa menyuntikkan
+// header respons tambahan.
+fn bersih_header(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] != '\r' && cs[i] != '\n' {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- URL decode (byte UTF-8, seperti http.dzeck) ---------------------
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    strncpy(&mut buf[0], s, n);
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+fn teks_dari_byte(byte: Vec<i64>) -> String {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < byte.len() {
+        if n % 8 == 0 {
+            buf.push(0);
+        }
+        let mut pengali: i64 = 1;
+        let mut geser: i64 = 0;
+        while geser < n % 8 {
+            pengali = pengali * 256;
+            geser = geser + 1;
+        }
+        let lama: i64 = buf[n / 8];
+        buf.set(n / 8, lama + byte[i] * pengali);
+        i = i + 1;
+        n = n + 1;
+    }
+    if buf.len() == 0 {
+        buf.push(0);
+    }
+    return strndup(&mut buf[0], n);
+}
+
+// Dekode percent-encoding; '+' jadi spasi hanya bila
+// plus_spasi (query/form), di path/cookie '+' tetap '+'.
+fn url_decode(s: String, plus_spasi: bool) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut byte: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '%' && i + 2 < cs.len()
+                && nilai_hex(cs[i + 1]) >= 0
+                && nilai_hex(cs[i + 2]) >= 0 {
+            byte.push(nilai_hex(cs[i + 1]) * 16
+                + nilai_hex(cs[i + 2]));
+            i = i + 3;
+        } else if c == '+' && plus_spasi {
+            byte.push(32);
+            i = i + 1;
+        } else {
+            let bs: Vec<i64> = byte_teks(to_string(c));
+            let mut j: usize = 0;
+            while j < bs.len() {
+                byte.push(bs[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return teks_dari_byte(byte);
+}
+
+// --- Escape HTML & respons -------------------------------------------
+
+// Escape & < > " ' untuk disisipkan aman ke HTML.
+pub fn escape_html(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '&' {
+            hasil.push_str("&amp;");
+        } else if c == '<' {
+            hasil.push_str("&lt;");
+        } else if c == '>' {
+            hasil.push_str("&gt;");
+        } else if c == '"' {
+            hasil.push_str("&quot;");
+        } else if c == '\'' {
+            hasil.push_str("&#39;");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn status_teks(status: i64) -> String {
+    if status == 200 { return "OK"; }
+    if status == 201 { return "Created"; }
+    if status == 204 { return "No Content"; }
+    if status == 301 { return "Moved Permanently"; }
+    if status == 302 { return "Found"; }
+    if status == 304 { return "Not Modified"; }
+    if status == 400 { return "Bad Request"; }
+    if status == 401 { return "Unauthorized"; }
+    if status == 403 { return "Forbidden"; }
+    if status == 404 { return "Not Found"; }
+    if status == 405 { return "Method Not Allowed"; }
+    if status == 409 { return "Conflict"; }
+    if status == 422 { return "Unprocessable Entity"; }
+    if status == 500 { return "Internal Server Error"; }
+    return "Status";
+}
+
+// Rakit respons manual bila perlu header tambahan.
+// Content-Length adalah panjang body dalam byte (String.len()).
+fn respon_manual(status: i64, tipe_konten: String, body: String,
+        header_tambahan: Vec<String>) -> String {
+    let mut hasil: String = "HTTP/1.1 " + to_string(status) + " "
+        + status_teks(status) + "\r\n";
+    hasil.push_str("Content-Type: " + bersih_header(tipe_konten)
+        + "\r\n");
+    hasil.push_str("Content-Length: "
+        + to_string(body.len()) + "\r\n");
+    hasil.push_str("Connection: close\r\n");
+    let mut i: usize = 0;
+    while i < header_tambahan.len() {
+        let baris: String = bersih_header(header_tambahan[i].clone());
+        if cari(&baris, ":", 0) > 0 {
+            hasil.push_str(baris);
+            hasil.push_str("\r\n");
+        }
+        i = i + 1;
+    }
+    hasil.push_str("\r\n");
+    hasil.push_str(body);
+    return hasil;
+}
+
+// Respons HTML lengkap (status + body apa adanya). Dirakit
+// manual, bukan http_response bawaan, karena builtin itu
+// selalu menulis reason phrase "OK" (mis. "500 OK").
+pub fn html(status: i64, body: String) -> String {
+    let kosong: Vec<String> = Vec::new();
+    return respon_manual(status, "text/html; charset=utf-8",
+        body, kosong);
+}
+
+// Respons JSON lengkap; body harus JSON yang sudah dirangkai
+// pemanggil (kerangka tidak meng-escape isinya).
+pub fn json(status: i64, body: String) -> String {
+    let kosong: Vec<String> = Vec::new();
+    return respon_manual(status, "application/json", body,
+        kosong);
+}
+
+// Respons teks polos lengkap.
+pub fn teks(status: i64, body: String) -> String {
+    let kosong: Vec<String> = Vec::new();
+    return respon_manual(status, "text/plain; charset=utf-8",
+        body, kosong);
+}
+
+// Alihkan (302) ke lokasi lain; body kecil berbahasa Indonesia
+// untuk klien yang tidak mengikuti header Location.
+pub fn alih(lokasi: String) -> String {
+    let mut tujuan: String = bersih_header(trim(lokasi));
+    if tujuan.clone() == "" {
+        tujuan = "/";
+    }
+    let body: String = "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Mengalihkan</title>"
+        + "</head><body><p>Mengalihkan ke <a href=\""
+        + escape_html(tujuan.clone()) + "\">"
+        + escape_html(tujuan.clone())
+        + "</a>.</p></body></html>";
+    let header: Vec<String> = ["Location: " + tujuan];
+    return respon_manual(302, "text/html; charset=utf-8", body,
+        header);
+}
+
+// Halaman galat 500 berbahasa Indonesia; pesan di-escape.
+pub fn galat500(pesan: String) -> String {
+    let mut isi: String = trim(pesan);
+    if isi.clone() == "" {
+        isi = "Terjadi kesalahan di server.";
+    }
+    return html(500, "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<title>500 — Kesalahan Server</title></head><body>"
+        + "<h1>500 — Kesalahan Server</h1><p>"
+        + escape_html(isi)
+        + "</p><p>Silakan coba lagi nanti.</p></body></html>");
+}
+
+fn galat404(path: String) -> String {
+    return html(404, "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<title>404 — Halaman Tidak Ditemukan</title></head><body>"
+        + "<h1>404 — Halaman Tidak Ditemukan</h1>"
+        + "<p>Halaman <code>" + escape_html(path)
+        + "</code> tidak ditemukan di server ini.</p>"
+        + "<p><a href=\"/\">Kembali ke beranda</a></p>"
+        + "</body></html>");
+}
+
+fn galat405(method: String, path: String,
+        diizinkan: Vec<String>) -> String {
+    let mut daftar: String = "";
+    let mut i: usize = 0;
+    while i < diizinkan.len() {
+        if i > 0 {
+            daftar.push_str(", ");
+        }
+        daftar.push_str(diizinkan[i].clone());
+        i = i + 1;
+    }
+    let body: String = "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<title>405 — Metode Tidak Diizinkan</title></head><body>"
+        + "<h1>405 — Metode Tidak Diizinkan</h1>"
+        + "<p>Metode <code>" + escape_html(method)
+        + "</code> tidak diizinkan untuk halaman <code>"
+        + escape_html(path) + "</code>.</p>"
+        + "<p>Metode yang diizinkan: <code>"
+        + escape_html(daftar.clone()) + "</code>.</p>"
+        + "</body></html>";
+    let header: Vec<String> = ["Allow: " + daftar];
+    return respon_manual(405, "text/html; charset=utf-8", body,
+        header);
+}
+
+// --- Konteks request ---------------------------------------------------
+
+// Request yang sudah diurai untuk handler/middleware. path sudah
+// url-decode dan dinormalisasi (tanpa trailing slash kecuali
+// root); query masih mentah (ambil per nama lewat query()).
+// nama_header disimpan huruf kecil.
+pub struct Konteks {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub body: String,
+    pub nama_param: Vec<String>,
+    pub nilai_param: Vec<String>,
+    pub nama_header: Vec<String>,
+    pub nilai_header: Vec<String>
+}
+
+fn salin_konteks(ctx: &Konteks) -> Konteks {
+    return Konteks {
+        method: ctx.method.clone(),
+        path: ctx.path.clone(),
+        query: ctx.query.clone(),
+        body: ctx.body.clone(),
+        nama_param: ctx.nama_param.clone(),
+        nilai_param: ctx.nilai_param.clone(),
+        nama_header: ctx.nama_header.clone(),
+        nilai_header: ctx.nilai_header.clone()
+    };
+}
+
+// Nilai parameter rute ([id], [...sisa]); "" bila tidak ada.
+pub fn param(ctx: &Konteks, nama: String) -> String {
+    let mut i: usize = 0;
+    while i < ctx.nama_param.len() {
+        if ctx.nama_param[i] == nama.clone() {
+            return ctx.nilai_param[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn param_dari(teks: String, nama: String) -> String {
+    if teks.clone() == "" {
+        return "";
+    }
+    let pasangan: Vec<String> = split(teks.clone(), "&");
+    let mut i: usize = 0;
+    while i < pasangan.len() {
+        let sama: i64 = cari(&pasangan[i], "=", 0);
+        if sama >= 0 {
+            let kunci: String =
+                url_decode(potong(&pasangan[i], 0, sama), true);
+            if kunci == nama.clone() {
+                return url_decode(potong(&pasangan[i], sama + 1,
+                    jumlah_karakter(&pasangan[i])), true);
+            }
+        } else if url_decode(pasangan[i].clone(), true) == nama.clone() {
+            return "";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Parameter query ?nama=nilai (sudah url-decode, '+' jadi
+// spasi); "" bila tidak ada.
+pub fn query(ctx: &Konteks, nama: String) -> String {
+    return param_dari(ctx.query.clone(), nama);
+}
+
+// Parameter body application/x-www-form-urlencoded (sudah
+// url-decode); "" bila tidak ada. Body diurai apa adanya tanpa
+// memeriksa Content-Type.
+pub fn form(ctx: &Konteks, nama: String) -> String {
+    return param_dari(ctx.body.clone(), nama);
+}
+
+// Nilai header request; nama tidak peka huruf besar/kecil,
+// "" bila tidak ada. Header berulang: yang pertama menang.
+pub fn header(ctx: &Konteks, nama: String) -> String {
+    let dicari: String = lower(trim(nama));
+    let mut i: usize = 0;
+    while i < ctx.nama_header.len() {
+        if lower(ctx.nama_header[i].clone()) == dicari.clone() {
+            return ctx.nilai_header[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Nilai cookie dari header Cookie (percent-decode, '+' tetap
+// '+'); "" bila tidak ada.
+pub fn cookie(ctx: &Konteks, nama: String) -> String {
+    let mentah: String = header(ctx, "cookie");
+    if mentah == "" {
+        return "";
+    }
+    let pasangan: Vec<String> = split(mentah, ";");
+    let mut i: usize = 0;
+    while i < pasangan.len() {
+        let bersih: String = trim(pasangan[i].clone());
+        let sama: i64 = cari(&bersih, "=", 0);
+        if sama >= 0 && trim(potong(&bersih, 0, sama)) == nama.clone() {
+            let mut nilai: String = trim(potong(&bersih, sama + 1,
+                jumlah_karakter(&bersih)));
+            if jumlah_karakter(&nilai) > 1
+                    && nilai.starts_with("\"")
+                    && berakhiran(&nilai, "\"") {
+                nilai = potong(&nilai, 1, jumlah_karakter(&nilai) - 1);
+            }
+            return url_decode(nilai, false);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// --- Parser request (mandiri, lihat catatan modul) -------------------
+
+// "/" tetap "/"; trailing slash dibuang; awalan "/" ditambah
+// bila belum ada; "" jadi "/".
+fn normalisasi_path(path: String) -> String {
+    let mut p: String = trim(path);
+    if p.clone() == "" {
+        return "/";
+    }
+    if !p.starts_with("/") {
+        p = "/" + p;
+    }
+    while jumlah_karakter(&p) > 1 && berakhiran(&p, "/") {
+        p = potong(&p, 0, jumlah_karakter(&p) - 1);
+    }
+    return p;
+}
+
+fn urai_request(request: String) -> Konteks {
+    let mut kepala: String = request.clone();
+    let mut body: String = "";
+    let mut batas: i64 = cari(&request, "\r\n\r\n", 0);
+    let mut lebar_batas: i64 = 4;
+    if batas < 0 {
+        batas = cari(&request, "\n\n", 0);
+        lebar_batas = 2;
+    }
+    if batas >= 0 {
+        kepala = potong(&request, 0, batas);
+        body = potong(&request, batas + lebar_batas,
+            jumlah_karakter(&request));
+    }
+    let baris: Vec<String> = split(kepala, "\n");
+    let mut method: String = "";
+    let mut target: String = "/";
+    let mut nama_header: Vec<String> = Vec::new();
+    let mut nilai_header: Vec<String> = Vec::new();
+    let mut jumlah_header: i64 = 0;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let mentah: String = baris[i].clone();
+        let bersih: String = trim(mentah.clone());
+        if i == 0 {
+            // Token bukan kosong: "GET  /path  HTTP/1.1" tetap sah.
+            let bagian: Vec<String> = split(bersih.clone(), " ");
+            let mut token: Vec<String> = Vec::new();
+            let mut j: usize = 0;
+            while j < bagian.len() {
+                if bagian[j] != "" {
+                    token.push(bagian[j].clone());
+                }
+                j = j + 1;
+            }
+            if token.len() > 0 {
+                method = upper(token[0].clone());
+            }
+            if token.len() > 1 {
+                target = token[1].clone();
+            }
+        } else if bersih != "" {
+            if (mentah.starts_with(" ") || mentah.starts_with("\t"))
+                    && jumlah_header > 0 {
+                // Baris lanjutan header (obs-fold): sambung nilai
+                // header sebelumnya dengan satu spasi.
+                let lama: String =
+                    nilai_header[jumlah_header - 1].clone();
+                nilai_header.set(jumlah_header - 1,
+                    lama + " " + bersih.clone());
+            } else {
+                let titik: i64 = cari(&bersih, ":", 0);
+                if titik > 0 {
+                    nama_header.push(lower(trim(
+                        potong(&bersih, 0, titik))));
+                    nilai_header.push(trim(potong(&bersih, titik + 1,
+                        jumlah_karakter(&bersih))));
+                    jumlah_header = jumlah_header + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // Target bentuk absolut (http://host/path) -> ambil path-nya.
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let skema: i64 = cari(&target, "://", 0);
+        let garis: i64 = cari(&target, "/", skema + 3);
+        if garis >= 0 {
+            target = potong(&target, garis, jumlah_karakter(&target));
+        } else {
+            target = "/";
+        }
+    }
+    let pagar: i64 = cari(&target, "#", 0);
+    if pagar >= 0 {
+        target = potong(&target, 0, pagar);
+    }
+    let mut path: String = target.clone();
+    let mut query_mentah: String = "";
+    let tanya: i64 = cari(&target, "?", 0);
+    if tanya >= 0 {
+        path = potong(&target, 0, tanya);
+        query_mentah = potong(&target, tanya + 1,
+            jumlah_karakter(&target));
+    }
+    let kosong_nama: Vec<String> = Vec::new();
+    let kosong_nilai: Vec<String> = Vec::new();
+    return Konteks {
+        method: method,
+        path: normalisasi_path(url_decode(path, false)),
+        query: query_mentah,
+        body: body,
+        nama_param: kosong_nama,
+        nilai_param: kosong_nilai,
+        nama_header: nama_header,
+        nilai_header: nilai_header
+    };
+}
+
+// --- Routing -----------------------------------------------------------
+
+struct Rute {
+    method: String,
+    pola: String,
+    handler: fn(Konteks) -> String
+}
+
+struct Lapisan {
+    fungsi: fn(Konteks) -> String
+}
+
+struct HasilCocok {
+    cocok: bool,
+    nama: Vec<String>,
+    nilai: Vec<String>
+}
+
+// "/a/b" -> ["a", "b"]; "/" -> [].
+fn segmen_dari(path: String) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    if path.clone() == "/" {
+        return hasil;
+    }
+    let bagian: Vec<String> = split(path.clone(), "/");
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        if i > 0 {
+            hasil.push(bagian[i].clone());
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Nama parameter segmen pola: [id] -> "id", [...sisa] -> "sisa",
+// [...] -> "sisa". "" bila segmen statis/bukan parameter sah.
+fn nama_parameter(segmen: String) -> String {
+    let total: i64 = jumlah_karakter(&segmen);
+    if total < 3 || !segmen.starts_with("[")
+            || !berakhiran(&segmen, "]") {
+        return "";
+    }
+    let mut dalam: String = potong(&segmen, 1, total - 1);
+    if dalam.starts_with("...") {
+        dalam = potong(&dalam, 3, jumlah_karakter(&dalam));
+        if dalam.clone() == "" {
+            return "sisa";
+        }
+    }
+    if dalam.clone() == "" || dalam.contains("[")
+            || dalam.contains("]") || dalam.contains("/") {
+        return "";
+    }
+    return dalam;
+}
+
+fn segmen_catch_all(segmen: String) -> bool {
+    return segmen.starts_with("[...")
+        && berakhiran(&segmen, "]")
+        && nama_parameter(segmen.clone()) != "";
+}
+
+// Cocokkan pola dengan path ternormalisasi. Parameter satu
+// segmen tidak cocok dengan segmen kosong; catch-all hanya sah
+// sebagai segmen terakhir dan butuh minimal satu segmen sisa
+// (seperti [...slug] Next.js), nilainya gabungan sisa path
+// dengan "/".
+fn cocokkan(pola: String, path: String) -> HasilCocok {
+    let seg_pola: Vec<String> = segmen_dari(normalisasi_path(pola));
+    let seg_path: Vec<String> = segmen_dari(path.clone());
+    let mut nama: Vec<String> = Vec::new();
+    let mut nilai: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < seg_pola.len() {
+        let segmen: String = seg_pola[i].clone();
+        if segmen_catch_all(segmen.clone()) {
+            if i + 1 != seg_pola.len() || i >= seg_path.len() {
+                return HasilCocok { cocok: false, nama: nama,
+                    nilai: nilai };
+            }
+            let mut gabungan: String = "";
+            let mut j: usize = i;
+            while j < seg_path.len() {
+                if j > i {
+                    gabungan.push_str("/");
+                }
+                gabungan.push_str(seg_path[j].clone());
+                j = j + 1;
+            }
+            nama.push(nama_parameter(segmen));
+            nilai.push(gabungan);
+            return HasilCocok { cocok: true, nama: nama,
+                nilai: nilai };
+        }
+        if i >= seg_path.len() {
+            return HasilCocok { cocok: false, nama: nama,
+                nilai: nilai };
+        }
+        let nama_param: String = nama_parameter(segmen.clone());
+        if nama_param != "" {
+            if seg_path[i] == "" {
+                return HasilCocok { cocok: false, nama: nama,
+                    nilai: nilai };
+            }
+            nama.push(nama_param);
+            nilai.push(seg_path[i].clone());
+        } else if segmen != seg_path[i] {
+            return HasilCocok { cocok: false, nama: nama,
+                nilai: nilai };
+        }
+        i = i + 1;
+    }
+    if seg_path.len() != seg_pola.len() {
+        return HasilCocok { cocok: false, nama: nama, nilai: nilai };
+    }
+    return HasilCocok { cocok: true, nama: nama, nilai: nilai };
+}
+
+// --- Aplikasi ----------------------------------------------------------
+
+pub struct Aplikasi {
+    rute: Vec<Rute>,
+    middleware: Vec<Lapisan>
+}
+
+// Aplikasi kosong tanpa rute/middleware.
+pub fn baru() -> Aplikasi {
+    let rute: Vec<Rute> = Vec::new();
+    let middleware: Vec<Lapisan> = Vec::new();
+    return Aplikasi { rute: rute, middleware: middleware };
+}
+
+// Middleware log bawaan: cetak "[kerangka] METHOD path" ke
+// stdout lalu lanjut (mengembalikan "").
+pub fn middleware_log(ctx: Konteks) -> String {
+    println("[kerangka] " + ctx.method.clone() + " "
+        + ctx.path.clone());
+    // fflush(null): log langsung keluar walau stdout di-redirect
+    // ke berkas (buffer penuh), tidak menunggu proses berhenti.
+    fflush(null);
+    return "";
+}
+
+impl Aplikasi {
+    // Daftarkan rute untuk method apa pun ("GET", "POST", ...;
+    // tidak peka huruf). Pola: segmen statis, [id] satu segmen,
+    // [...sisa] atau [...] catch-all segmen terakhir. Rute
+    // pertama yang cocok (method + pola) yang menang.
+    pub fn rute(&mut self, method: String, pola: String,
+            handler: fn(Konteks) -> String) {
+        self.rute.push(Rute {
+            method: upper(trim(method)),
+            pola: normalisasi_path(pola),
+            handler: handler
+        });
+    }
+
+    // Daftarkan rute GET.
+    pub fn get(&mut self, pola: String,
+            handler: fn(Konteks) -> String) {
+        self.rute("GET", pola, handler);
+    }
+
+    // Daftarkan rute POST.
+    pub fn post(&mut self, pola: String,
+            handler: fn(Konteks) -> String) {
+        self.rute("POST", pola, handler);
+    }
+
+    // Tambah middleware; berjalan berurutan pendaftaran sebelum
+    // handler. Kembalikan "" untuk lanjut, atau respons HTTP
+    // lengkap untuk memotong (mis. 401 dari json()).
+    pub fn pakai(&mut self, middleware: fn(Konteks) -> String) {
+        self.middleware.push(Lapisan { fungsi: middleware });
+    }
+
+    // Jalan pintas app.pakai(middleware_log).
+    pub fn pakai_log(&mut self) {
+        self.pakai(middleware_log);
+    }
+
+    // Tangani satu request mentah -> respons HTTP lengkap.
+    // Path cocok tetapi method tidak -> 405; tidak ada rute
+    // cocok -> 404; handler mengembalikan "" -> 500.
+    pub fn tangani(&self, request: String) -> String {
+        let mut ctx: Konteks = urai_request(request);
+        let mut terpilih: i64 = 0 - 1;
+        let mut path_cocok: bool = false;
+        let mut diizinkan: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.rute.len() {
+            let hasil: HasilCocok = cocokkan(
+                self.rute[i].pola.clone(), ctx.path.clone());
+            if hasil.cocok {
+                if !path_cocok {
+                    ctx.nama_param = hasil.nama.clone();
+                    ctx.nilai_param = hasil.nilai.clone();
+                }
+                path_cocok = true;
+                if self.rute[i].method == ctx.method {
+                    if terpilih < 0 {
+                        terpilih = n;
+                        ctx.nama_param = hasil.nama.clone();
+                        ctx.nilai_param = hasil.nilai.clone();
+                    }
+                } else {
+                    let mut sudah: bool = false;
+                    let mut j: usize = 0;
+                    while j < diizinkan.len() {
+                        if diizinkan[j] == self.rute[i].method {
+                            sudah = true;
+                        }
+                        j = j + 1;
+                    }
+                    if !sudah {
+                        diizinkan.push(self.rute[i].method.clone());
+                    }
+                }
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        let mut m: usize = 0;
+        while m < self.middleware.len() {
+            let fungsi: fn(Konteks) -> String =
+                self.middleware[m].fungsi;
+            let potong_respons: String =
+                fungsi(salin_konteks(&ctx));
+            if potong_respons != "" {
+                return potong_respons;
+            }
+            m = m + 1;
+        }
+        if terpilih < 0 {
+            if path_cocok {
+                return galat405(ctx.method.clone(),
+                    ctx.path.clone(), diizinkan);
+            }
+            return galat404(ctx.path.clone());
+        }
+        let handler: fn(Konteks) -> String =
+            self.rute[terpilih].handler;
+        let respons: String = handler(salin_konteks(&ctx));
+        if respons == "" {
+            return galat500(
+                "Handler mengembalikan respons kosong.");
+        }
+        return respons;
+    }
+}
+
+// --- Template SSR --------------------------------------------------------
+
+// Data template: nilai tunggal (isi) dan daftar string
+// (daftar). Item daftar disimpan rata berpasangan nama-item.
+pub struct Data {
+    kunci: Vec<String>,
+    nilai: Vec<String>,
+    nama_daftar: Vec<String>,
+    item_daftar: Vec<String>
+}
+
+// Data template kosong.
+pub fn data_baru() -> Data {
+    let kunci: Vec<String> = Vec::new();
+    let nilai: Vec<String> = Vec::new();
+    let nama_daftar: Vec<String> = Vec::new();
+    let item_daftar: Vec<String> = Vec::new();
+    return Data {
+        kunci: kunci,
+        nilai: nilai,
+        nama_daftar: nama_daftar,
+        item_daftar: item_daftar
+    };
+}
+
+impl Data {
+    // Isi/ganti nilai tunggal {{kunci}}.
+    pub fn isi(&mut self, kunci: String, nilai: String) {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.kunci.len() {
+            if self.kunci[i] == kunci.clone() {
+                self.nilai.set(n, nilai);
+                return;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        self.kunci.push(kunci);
+        self.nilai.push(nilai);
+    }
+
+    // Isi/ganti daftar untuk {{#nama}}...{{/nama}}.
+    pub fn daftar(&mut self, nama: String, item: Vec<String>) {
+        let mut nama_baru: Vec<String> = Vec::new();
+        let mut item_baru: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.nama_daftar.len() {
+            if self.nama_daftar[i] != nama.clone() {
+                nama_baru.push(self.nama_daftar[i].clone());
+                item_baru.push(self.item_daftar[i].clone());
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < item.len() {
+            nama_baru.push(nama.clone());
+            item_baru.push(item[j].clone());
+            j = j + 1;
+        }
+        self.nama_daftar = nama_baru;
+        self.item_daftar = item_baru;
+    }
+}
+
+fn nilai_data(data: &Data, kunci: String) -> String {
+    let mut i: usize = 0;
+    while i < data.kunci.len() {
+        if data.kunci[i] == kunci.clone() {
+            return data.nilai[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn daftar_data(data: &Data, nama: String) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < data.nama_daftar.len() {
+        if data.nama_daftar[i] == nama.clone() {
+            hasil.push(data.item_daftar[i].clone());
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+struct Penutup {
+    awal: i64,
+    akhir: i64
+}
+
+// Cari {{/nama}} pasangan untuk perulangan yang isinya mulai
+// di posisi dari, menghormati perulangan bersarang.
+fn cari_penutup(template: &String, dari: i64,
+        nama: String) -> Penutup {
+    let mut kedalaman: i64 = 0;
+    let mut pos: i64 = dari;
+    while true {
+        let buka: i64 = cari(template, "{{", pos);
+        if buka < 0 {
+            return Penutup { awal: 0 - 1, akhir: 0 - 1 };
+        }
+        if potong(template, buka, buka + 3) == "{{{" {
+            let tutup: i64 = cari(template, "}}}", buka + 3);
+            if tutup < 0 {
+                return Penutup { awal: 0 - 1, akhir: 0 - 1 };
+            }
+            pos = tutup + 3;
+        } else {
+            let tutup: i64 = cari(template, "}}", buka + 2);
+            if tutup < 0 {
+                return Penutup { awal: 0 - 1, akhir: 0 - 1 };
+            }
+            let isi_tag: String =
+                trim(potong(template, buka + 2, tutup));
+            if isi_tag.starts_with("#") {
+                kedalaman = kedalaman + 1;
+            } else if isi_tag.starts_with("/") {
+                let nama_tutup: String = trim(potong(&isi_tag, 1,
+                    jumlah_karakter(&isi_tag)));
+                if kedalaman == 0 {
+                    if nama_tutup == nama.clone() {
+                        return Penutup { awal: buka,
+                            akhir: tutup + 2 };
+                    }
+                    return Penutup { awal: 0 - 1, akhir: 0 - 1 };
+                }
+                kedalaman = kedalaman - 1;
+            }
+            pos = tutup + 2;
+        }
+    }
+    return Penutup { awal: 0 - 1, akhir: 0 - 1 };
+}
+
+fn nilai_template(nama: String, data: &Data, item: String,
+        indeks: i64, dalam_daftar: bool) -> String {
+    if dalam_daftar && nama.clone() == "." {
+        return item;
+    }
+    if dalam_daftar && nama.clone() == "@indeks" {
+        return to_string(indeks);
+    }
+    return nilai_data(data, nama);
+}
+
+fn render_bagian(template: String, data: &Data, item: String,
+        indeks: i64, dalam_daftar: bool) -> String {
+    let mut hasil: String = "";
+    let total: i64 = jumlah_karakter(&template);
+    let mut pos: i64 = 0;
+    while pos < total {
+        let buka: i64 = cari(&template, "{{", pos);
+        if buka < 0 {
+            hasil.push_str(potong(&template, pos, total));
+            pos = total;
+        } else {
+            hasil.push_str(potong(&template, pos, buka));
+            if potong(&template, buka, buka + 3) == "{{{" {
+                let tutup: i64 = cari(&template, "}}}", buka + 3);
+                if tutup < 0 {
+                    hasil.push_str(potong(&template, buka, total));
+                    pos = total;
+                } else {
+                    let nama: String = trim(potong(&template,
+                        buka + 3, tutup));
+                    hasil.push_str(nilai_template(nama, data,
+                        item.clone(), indeks, dalam_daftar));
+                    pos = tutup + 3;
+                }
+            } else {
+                let tutup: i64 = cari(&template, "}}", buka + 2);
+                if tutup < 0 {
+                    hasil.push_str(potong(&template, buka, total));
+                    pos = total;
+                } else {
+                    let isi_tag: String = trim(potong(&template,
+                        buka + 2, tutup));
+                    if isi_tag.starts_with("#") {
+                        let nama: String = trim(potong(&isi_tag, 1,
+                            jumlah_karakter(&isi_tag)));
+                        let penutup: Penutup = cari_penutup(
+                            &template, tutup + 2, nama.clone());
+                        if penutup.awal < 0 {
+                            // Perulangan tanpa penutup: sisa
+                            // template dikeluarkan apa adanya.
+                            hasil.push_str(potong(&template, buka,
+                                total));
+                            pos = total;
+                        } else {
+                            let dalam: String = potong(&template,
+                                tutup + 2, penutup.awal);
+                            let daftar_item: Vec<String> =
+                                daftar_data(data, nama);
+                            let mut i: usize = 0;
+                            let mut n: i64 = 0;
+                            while i < daftar_item.len() {
+                                hasil.push_str(render_bagian(
+                                    dalam.clone(), data,
+                                    daftar_item[i].clone(), n,
+                                    true));
+                                i = i + 1;
+                                n = n + 1;
+                            }
+                            pos = penutup.akhir;
+                        }
+                    } else if isi_tag.starts_with("/") {
+                        // Penutup liar tanpa pembuka: dilewati.
+                        pos = tutup + 2;
+                    } else {
+                        hasil.push_str(escape_html(nilai_template(
+                            isi_tag, data, item.clone(), indeks,
+                            dalam_daftar)));
+                        pos = tutup + 2;
+                    }
+                }
+            }
+        }
+    }
+    return hasil;
+}
+
+// Render template SSR:
+//   {{nama}}            nilai ter-escape HTML
+//   {{{nama}}}          nilai mentah (tanpa escape)
+//   {{#daftar}}...{{.}}...{{@indeks}}...{{/daftar}}
+//                       perulangan daftar string; {{.}} item
+//                       ter-escape, {{{.}}} item mentah,
+//                       {{@indeks}} nomor urut mulai 0
+// Kunci/daftar tak dikenal menghasilkan "".
+pub fn render(template: String, data: &Data) -> String {
+    return render_bagian(template, data, "", 0, false);
+}

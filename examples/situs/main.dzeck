@@ -1,0 +1,31 @@
+// Situs contoh kerangka DZECK: routing berbasis berkas di app/**,
+// dibangkitkan ke rute.dzeck oleh `kerangka buat`, lalu main.dzeck
+// ini + rute.dzeck dikompilasi menjadi SATU binary oleh
+// `kerangka bangun` (rantai DZECK, tanpa cc).
+//
+// Jalankan:  ./situs [port]     (bawaan env PORT, lalu 18080)
+// Basis data: env DZECK_DB (bawaan produk.db di direktori kerja).
+//
+// Catatan: main.dzeck sengaja tidak `use stdlib::...` — semua
+// stdlib dimuat sekali oleh rute.dzeck; migrasi + seed produk
+// dilakukan malas (idempoten) oleh halaman yang membuka DB.
+
+mod rute;
+
+fn handler(request: String) -> String {
+    return rute::tangani_request(request);
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18080;
+    let port_env: Option<String> = env_var("PORT");
+    if port_env.is_some() {
+        port = parse_i64(port_env.unwrap_or("")).unwrap_or(18080);
+    }
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(port);
+    }
+    println("Situs DZECK di http://127.0.0.1:" + to_string(port));
+    http_serve(port, handler);
+}

@@ -1,0 +1,70 @@
+// metode: GET
+// Beranda / — SSR daftar produk dari SQLite memakai template
+// kerangka::render: {{judul}} ter-escape, {{#produk}}{{{.}}}
+// {{/produk}} mengulang daftar (item sudah HTML aman: nama
+// produk di-escape manual sebelum disisipkan mentah).
+
+use stdlib::kerangka;
+use stdlib::db;
+
+// Helper harus unik antarhalaman (semua halaman disalin ke satu
+// rute.dzeck), makanya namanya basis_index, bukan basis.
+fn basis_index() -> db::Db {
+    let mut path: String = "produk.db";
+    let dari_env: Option<String> = env_var("DZECK_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            path = isi;
+        }
+    }
+    let b: db::Db = db::buka(path);
+    // Migrasi + seed idempoten: aman dipanggil tiap request.
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;") == "0" {
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Kopi Tubruk", "15000"]);
+        db::sisip(&b, "produk", ["nama", "harga"],
+            ["Teh Manis", "8000"]);
+    }
+    return b;
+}
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis_index();
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut item: Vec<String> = Vec::new();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> = split(baris[i].clone(), "|");
+            if kolom.len() >= 3 {
+                item.push("<a href=\"/produk/" + kolom[0].clone()
+                    + "\">" + kerangka::escape_html(kolom[1].clone())
+                    + "</a> — Rp" + kolom[2].clone());
+            }
+        }
+        i = i + 1;
+    }
+    let mut data: kerangka::Data = kerangka::data_baru();
+    data.isi("judul", "Toko DZECK");
+    data.daftar("produk", item);
+    let template: String = "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>{{judul}}</title></head>"
+        + "<body><h1>{{judul}}</h1>"
+        + "<p>Daftar produk (SSR dari SQLite):</p><ul>"
+        + "{{#produk}}<li>{{{.}}}</li>{{/produk}}"
+        + "</ul><p><a href=\"/tambah\">Tambah produk</a> · "
+        + "<a href=\"/login\">Login</a> · "
+        + "<a href=\"/api/produk\">API JSON</a></p>"
+        + "</body></html>";
+    return kerangka::html(200, kerangka::render(template, &data));
+}
