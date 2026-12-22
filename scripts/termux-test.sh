@@ -229,6 +229,66 @@ else
     cat "$TMP/sim.log" "$TMP/tepi.out" 2>/dev/null
 fi
 
+printf 'Halo, DZECK!\n12\n1\n1\nTermux aarch64\nskor=81\n[10, 2, 3, 4]\n4\n4\n-1\n15\nAni\nBudi\n1\nSiswa { nama: Citra, nilai: 80 }\nCitra\nlulus: Citra\nhijau\n25\n25\n43\nab\n' \
+    >"$TMP/contoh2.diharapkan"
+if timeout 120 python3 scripts/bukti-target-native.py arm \
+        "$TMP/dzeck-interpreter" examples/termux/contoh2.dzeck \
+        >"$TMP/contoh2.out" 2>"$TMP/sim.log" \
+    && cmp -s "$TMP/contoh2.diharapkan" "$TMP/contoh2.out"; then
+    catat "dzeck-jalankan contoh2.dzeck persis (String/Vec/struct/enum/impl/modul inline/match/for-in)" 0
+else
+    catat "dzeck-jalankan contoh2.dzeck" 1
+    cat "$TMP/sim.log" "$TMP/contoh2.out" 2>/dev/null
+fi
+
+cat >"$TMP/tepi2.dzeck" <<'EOF'
+struct Kotak { isi: Vec<String> }
+enum Hasil { Ok(i64, String), Gagal }
+fn main() {
+    let mut k: Kotak = Kotak { isi: ["a", "b"] };
+    k.isi.push("c");
+    k.isi[0] += "z";
+    println(k.isi);
+    println(k.clone().isi.len());
+    let h: Hasil = Hasil::Ok(7, "tujuh");
+    println(h);
+    let teks: String = match h {
+        Hasil::Ok(n, kata) => kata + "=" + to_string(n),
+        Hasil::Gagal => "gagal",
+        _ => "lain",
+    };
+    println(teks);
+    let mut v: Vec<i64> = [5, 6, 7];
+    v.insert(1, 99);
+    println(v.remove(0));
+    println(v);
+    v.set(0, 1);
+    println(v.contains(7));
+    println("abc" < "abd");
+    println(String::new().is_empty());
+}
+EOF
+printf '[az, b, c]\n3\nOk(7, tujuh)\ntujuh=7\n5\n[99, 6, 7]\n1\n1\n1\n' \
+    >"$TMP/tepi2.diharapkan"
+if timeout 120 python3 scripts/bukti-target-native.py arm \
+        "$TMP/dzeck-interpreter" "$TMP/tepi2.dzeck" \
+        >"$TMP/tepi2.out" 2>"$TMP/sim.log" \
+    && cmp -s "$TMP/tepi2.diharapkan" "$TMP/tepi2.out"; then
+    catat "interpreter field Vec/payload ganda/insert/remove/set/banding String persis" 0
+else
+    catat "interpreter uji tepi 2" 1
+    cat "$TMP/sim.log" "$TMP/tepi2.out" 2>/dev/null
+fi
+
+printf 'fn main() { let v: Vec<i64> = [1]; println(v[5]); }\n' >"$TMP/rusak2.dzeck"
+if timeout 60 python3 scripts/bukti-target-native.py arm \
+        "$TMP/dzeck-interpreter" "$TMP/rusak2.dzeck" \
+        >"$TMP/rusak2.out" 2>"$TMP/rusak2.err"; then
+    catat "interpreter menolak indeks Vec di luar batas (exit non-nol)" 1
+else
+    catat "interpreter menolak indeks Vec di luar batas (exit non-nol)" 0
+fi
+
 printf 'fn main() { println(tidak_ada); }\n' >"$TMP/rusak.dzeck"
 if timeout 30 python3 scripts/bukti-target-native.py arm \
         "$TMP/dzeck-interpreter" "$TMP/rusak.dzeck" \
@@ -241,14 +301,14 @@ fi
 # --- 6. Paket .deb aarch64 nyata ------------------------------------
 if sh packaging/termux/build-aarch64-deb.sh "$TMP/dist" \
         >"$TMP/deb.log" 2>&1 \
-    && [ -f "$TMP/dist/dzeck_2.2.0_aarch64.deb" ]; then
-    catat "build-aarch64-deb.sh mereproduksi dzeck_2.2.0_aarch64.deb dari sumber" 0
+    && [ -f "$TMP/dist/dzeck_2.2.1_aarch64.deb" ]; then
+    catat "build-aarch64-deb.sh mereproduksi dzeck_2.2.1_aarch64.deb dari sumber" 0
 else
     catat "build-aarch64-deb.sh" 1
     cat "$TMP/deb.log" 2>/dev/null
 fi
 
-DEB="$TMP/dist/dzeck_2.2.0_aarch64.deb"
+DEB="$TMP/dist/dzeck_2.2.1_aarch64.deb"
 deb_ok=0
 ar t "$DEB" >"$TMP/ar.log" 2>&1 || deb_ok=1
 grep -qx "debian-binary" "$TMP/ar.log" || deb_ok=1
@@ -256,7 +316,7 @@ grep -qx "control.tar.gz" "$TMP/ar.log" || deb_ok=1
 grep -qx "data.tar.gz" "$TMP/ar.log" || deb_ok=1
 [ "$(dpkg-deb -f "$DEB" Architecture 2>/dev/null)" = "aarch64" ] \
     || deb_ok=1
-[ "$(dpkg-deb -f "$DEB" Version 2>/dev/null)" = "2.2.0" ] || deb_ok=1
+[ "$(dpkg-deb -f "$DEB" Version 2>/dev/null)" = "2.2.1" ] || deb_ok=1
 dpkg-deb -f "$DEB" Description 2>/dev/null | grep -q "STRUKTUR" \
     && deb_ok=1
 dpkg-deb -c "$DEB" >"$TMP/isi.log" 2>&1 || deb_ok=1
@@ -267,6 +327,7 @@ for jalur in \
     "data/data/com.termux/files/usr/bin/dzeck-jalankan" \
     "data/data/com.termux/files/usr/bin/dzeck-termux" \
     "data/data/com.termux/files/usr/share/dzeck/examples/termux/contoh.dzeck" \
+    "data/data/com.termux/files/usr/share/dzeck/examples/termux/contoh2.dzeck" \
     "data/data/com.termux/files/usr/share/doc/dzeck/TERMUX.md"; do
     grep -q "$jalur" "$TMP/isi.log" || deb_ok=1
 done
@@ -295,7 +356,7 @@ fi
 
 # --- 7. Dokumentasi persis ------------------------------------------
 dok_ok=0
-grep -q "pkg install ./dzeck_2.2.0_aarch64.deb" docs/TERMUX.md \
+grep -q "pkg install ./dzeck_2.2.1_aarch64.deb" docs/TERMUX.md \
     || dok_ok=1
 grep -q "dzeck-halo" docs/TERMUX.md || dok_ok=1
 grep -q "http://localhost:8080" docs/TERMUX.md || dok_ok=1

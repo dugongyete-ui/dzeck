@@ -1,6 +1,6 @@
 # DZECK di Termux (Android aarch64)
 
-Paket `dzeck_2.2.0_aarch64.deb` berisi binary **ELF AArch64
+Paket `dzeck_2.2.1_aarch64.deb` berisi binary **ELF AArch64
 statis nyata** hasil target DZECK (`tools/target.dzeck`
 mode `arm64-exe`) dari sumber `.dzeck` di
 `examples/termux/`. Binary-nya memakai syscall Linux
@@ -59,10 +59,10 @@ dengan `pkg uninstall dzeck`, dan hapus sumbernya dengan
 > jalurnya.
 
 Alternatif tanpa menambah sumber: unduh
-`dzeck_2.2.0_aarch64.deb`, lalu di Termux:
+`dzeck_2.2.1_aarch64.deb`, lalu di Termux:
 
 ```bash
-pkg install ./dzeck_2.2.0_aarch64.deb
+pkg install ./dzeck_2.2.1_aarch64.deb
 ```
 
 Keduanya memasang ke prefix Termux
@@ -139,13 +139,30 @@ dzeck-jalankan halo2.dzeck
 ```
 
 Subset interpreter: `fn` tingkat atas (maks 4 parameter
-i64, rekursi), `let`/`const`, penugasan `=`/`+=`/`-=`/`*=`,
-`print`/`println` (ekspresi i64 atau literal String),
-`if`/`else-if`/`else`, `while`, `loop`,
-`for nama in a..b`/`a..=b`, `break`, `continue`,
-`return`, aritmetika/perbandingan/`&&`/`||`, komentar.
-Belum: String sebagai nilai, Vec/struct/enum/modul/
-closure/float/metode/indeks array. Sumber maks
+termasuk `self`, rekursi), `let`/`const`, penugasan
+`=`/`+=`/`-=`/`*=` termasuk field struct dan indeks Vec,
+`print`/`println` nilai apa pun di bawah, `if`/`else-if`/
+`else`, `while`, `loop`, `for nama in a..b`/`a..=b`/Vec/
+String, `break`, `continue`, `return`,
+aritmetika/perbandingan/`&&`/`||`, komentar. Nilai yang
+didukung: i64/bool, **String** (variabel/parameter/
+kembalian, gabung `+`, `==` isi, `len`/`contains`/
+`push_str`/`clone`, `to_string`), **Vec** i64/String/
+struct (literal `[..]`, `Vec::new()`, `push`/`pop`/`get`/
+`set`/`remove`/`insert`/`contains`/`len`/`clone`, indeks
+`v[i]`), **struct** sederhana (literal `Nama { field:
+nilai }`, akses/tulis field, `impl` metode `&self`/
+`&mut self` dan fungsi terkait `Nama::baru()`), **enum**
+sederhana (varian tanpa/dengan 1-2 payload,
+`Nama::Varian(nilai)`, `match` ekspresi/pernyataan dengan
+binding, `Some`/`None` + `unwrap_or`), dan **modul inline
+satu berkas** (`mod nama { pub fn/struct/enum/impl }`,
+panggil `nama::fungsi()`, `use nama::fungsi;`). Contoh
+lengkap: `dzeck-jalankan
+$PREFIX/share/dzeck/examples/termux/contoh2.dzeck`.
+Belum: modul berkas terpisah (`mod nama;`), closure,
+float, generik, Map, trait. Heap nilai tanpa GC,
+String/Vec tumbuh maks kapasitas awal +64, sumber maks
 131072 byte.
 
 Bantuan:
@@ -158,7 +175,7 @@ dzeck-termux versi
 Sumber semua program ada di
 `$PREFIX/share/dzeck/examples/termux/` (`halo.dzeck`,
 `website.dzeck`, `ular.dzeck`, `interpreter.dzeck`,
-`contoh.dzeck`), dokumen ini di
+`contoh.dzeck`, `contoh2.dzeck`), dokumen ini di
 `$PREFIX/share/doc/dzeck/TERMUX.md`.
 
 ## Copot
@@ -174,7 +191,7 @@ bibit bootstrap):
 
 ```bash
 sh packaging/termux/build-aarch64-deb.sh
-# -> dist/dzeck_2.2.0_aarch64.deb
+# -> dist/dzeck_2.2.1_aarch64.deb
 sh scripts/termux-test.sh
 ```
 
@@ -188,7 +205,7 @@ tiap binary, lalu mengemas `.deb` prefix Termux.
 Repo apt yang disajikan GitHub Pages ada di
 `docs/apt/termux/` (`dists/stable/Release`,
 `dists/stable/main/binary-aarch64/Packages` + `.gz`,
-`pool/main/d/dzeck/dzeck_2.2.0_aarch64.deb`). Sesudah
+`pool/main/d/dzeck/dzeck_2.2.1_aarch64.deb`). Sesudah
 .deb baru dibangun, perbarui indeksnya dengan:
 
 ```bash

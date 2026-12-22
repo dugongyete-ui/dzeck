@@ -1,0 +1,79 @@
+// Contoh lanjutan dzeck-jalankan: String/Vec/struct/enum/impl/modul/match.
+mod matematika {
+    pub fn kuadrat(x: i64) -> i64 { return x * x; }
+    pub struct Titik { pub x: i64, pub y: i64 }
+    impl Titik {
+        pub fn jarak2(&self) -> i64 {
+            return self.x * self.x + self.y * self.y;
+        }
+    }
+}
+use matematika::kuadrat;
+
+struct Siswa { nama: String, nilai: i64 }
+impl Siswa {
+    fn baru(nama: String, nilai: i64) -> Siswa {
+        return Siswa { nama: nama, nilai: nilai };
+    }
+    fn status(&self) -> Status {
+        if self.nilai >= 75 { return Status::Lulus(self.nama.clone()); }
+        return Status::Remedial(75 - self.nilai);
+    }
+    fn naik(&mut self, tambah: i64) { self.nilai += tambah; }
+}
+enum Status { Lulus(String), Remedial(i64) }
+enum Warna { Merah, Hijau }
+
+fn sapa(nama: String) -> String { return "Halo, " + nama + "!"; }
+
+fn main() {
+    let pesan: String = sapa("DZECK");
+    println(pesan);
+    println(pesan.len());
+    println(pesan.contains("DZECK"));
+    println(pesan == "Halo, DZECK!");
+    let mut kata: String = "Termux";
+    kata.push_str(" aarch64");
+    println(kata);
+    println("skor=" + to_string(kuadrat(9)));
+
+    let mut angka: Vec<i64> = [1, 2, 3];
+    angka.push(4);
+    angka[0] = 10;
+    println(angka);
+    println(angka.len());
+    println(angka.pop().unwrap_or(0));
+    println(angka.get(99).unwrap_or(-1));
+    let mut total: i64 = 0;
+    for n in angka { total += n; }
+    println(total);
+    let mut nama_nama: Vec<String> = Vec::new();
+    nama_nama.push("Ani");
+    nama_nama.push("Budi");
+    for nama in nama_nama { println(nama); }
+    println(nama_nama.contains("Budi"));
+
+    let mut s: Siswa = Siswa::baru("Citra", 70);
+    s.naik(10);
+    println(s);
+    println(s.nama);
+    match s.status() {
+        Status::Lulus(nama) => { println("lulus: " + nama); }
+        Status::Remedial(kurang) => { println(kurang); }
+    }
+    let label: String = match Warna::Hijau {
+        Warna::Merah => "merah",
+        Warna::Hijau => "hijau",
+    };
+    println(label);
+    let t: matematika::Titik = matematika::Titik { x: 3, y: 4 };
+    println(t.jarak2());
+    println(matematika::kuadrat(5));
+    let mungkin: i64 = match Some(42) {
+        Some(n) => n + 1,
+        None => 0,
+    };
+    println(mungkin);
+    for huruf in "ab" { print(huruf); }
+    println("");
+}

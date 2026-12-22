@@ -1,5 +1,5 @@
 Package: dzeck
-Version: 2.2.0
+Version: 2.2.1
 Architecture: aarch64
 Maintainer: dzeck <dugongyete-ui@users.noreply.github.com>
 Homepage: https://dugongyete-ui.github.io/dzeck/
@@ -7,16 +7,17 @@ Description: DZECK subset ARM64 untuk Termux (halo, website, ular, interpreter)
  Binary ELF AArch64 statis hasil target DZECK dari sumber
  .dzeck: dzeck-halo, dzeck-website (server HTTP sederhana
  di localhost), dzeck-ular (game ular TUI), dzeck-jalankan
- (interpreter subset DZECK), dan dzeck-termux (bantuan).
+ (interpreter subset DZECK: String/Vec/struct/enum/
+ impl/modul inline/match), dan dzeck-termux (bantuan).
  Tanpa dependensi libc; pasang tanpa sudo/root dengan
- pkg install ./dzeck_2.2.0_aarch64.deb
+ pkg install ./dzeck_2.2.1_aarch64.deb
  .
  Batas jujur: compiler penuh DZECK untuk ARM64 belum ada;
  paket ini berisi program subset ARM64 yang sudah menjadi
  binary, bukan rantai compiler/assembler/linker ARM64.
-Filename: pool/main/d/dzeck/dzeck_2.2.0_aarch64.deb
-Size: 24012
-MD5sum: e122d4cb4ce719191e0ca4021dbbf9e0
-SHA1: 834a7bb3d27efa001e0ab158ed535985c02e040a
-SHA256: 536e1512793ce7e5e7503e5154d2ad3cac6302f87caa518cb1552888cadff426
+Filename: pool/main/d/dzeck/dzeck_2.2.1_aarch64.deb
+Size: 43524
+MD5sum: 0ea2625f5af532d8d75668a838ed6c39
+SHA1: 906ecad488edd8a2298624b94670dcd5cea4adf9
+SHA256: a77e6f714df3546ae07666e5cf03c0c6a678d01065b21b72fe9a5d53fe8f2d94
 
