@@ -1,0 +1,773 @@
+// stdlib/tui.dzeck — antarmuka terminal layar-penuh (TUI)
+// murni DZECK: layar alternatif, buffer sel dengan render
+// diff, kotak/garis/teks berwarna pada posisi, ukuran
+// terminal lewat ioctl, mode mentah termios, dan pembacaan
+// tombol (panah/WASD/q) tanpa menunggu Enter.
+//
+//     use stdlib::tui;
+//     fn main() {
+//         let mut mentah: tui::ModeMentah =
+//             tui::mode_mentah_mulai();
+//         tui::mulai();
+//         let mut layar: tui::Layar = tui::layar_baru(40, 10);
+//         layar.kotak(0, 0, 40, 10);
+//         layar.taruh_warna(2, 1, "Halo DZECK", "1;32");
+//         layar.tampilkan();
+//         loop {
+//             let tombol: i64 = tui::baca_tombol();
+//             if tombol == tui::tombol_keluar() { break; }
+//         }
+//         tui::selesai();
+//         mentah.pulihkan();
+//     }
+//
+// Koordinat 0-based: (0,0) pojok kiri atas. Satu sel buffer
+// adalah satu karakter Unicode (chars()); karakter lebar
+// ganda (CJK/emoji) dan gabungan (combining) dihitung satu
+// sel, jadi tata letak dengan karakter seperti itu bisa
+// bergeser di terminal sungguhan — batas jujur modul ini.
+//
+// Warna sel adalah kode SGR ANSI mentah ("31", "1;32",
+// "48;5;196", "" = bawaan). Modul ini tidak memeriksa
+// NO_COLOR/TTY: layar alternatif hanya masuk akal di TTY,
+// jadi pemanggil yang memutuskan (stdin_tty()/stdout_tty()).
+// Fungsi urutan_*/urai_*/termios_mentah/ukuran_cadangan
+// murni dan bisa diuji tanpa terminal.
+//
+// Mode mentah dan ukuran memakai tata letak struct termios
+// dan winsize Linux (x86-64/ARM64 sama): termios 60 byte
+// (c_iflag/c_oflag/c_cflag/c_lflag u32 di offset 0/4/8/12,
+// c_line di 16, c_cc[32] di 17..48), winsize 4x u16
+// (baris, kolom, xpixel, ypixel). Di sistem lain hasilnya
+// bisa salah; tcgetattr yang gagal membuat mode mentah
+// tidak aktif (aktif=false) dan pulihkan() tidak berbuat
+// apa-apa.
+
+use stdlib::terminal;
+
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn tcgetattr(fd: i32, termios: *mut i64) -> i32;
+    fn tcsetattr(fd: i32, aksi: i32, termios: *mut i64) -> i32;
+    // ioctl sebenarnya variadic; panggilan tetap 3 argumen
+    // dengan penunjuk adalah bentuk yang dipakai TIOCGWINSZ.
+    fn ioctl(fd: i32, permintaan: i64, arg: *mut i64) -> i32;
+    fn read(fd: i32, buf: *mut i64, n: i64) -> i64;
+    fn fflush(stream: *mut i64) -> i32;
+    // Tanda tangan sama persis dengan stdlib::bytes/http
+    // supaya modul bisa diimpor bersama (E0203 bila beda).
+    fn labs(p: *mut i64) -> i64;
+    fn abs(x: i64) -> i32;
+    fn llabs(x: i64) -> *mut i64;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+}
+
+// --- Urutan escape murni ------------------------------------------
+
+pub fn esc() -> String {
+    return terminal::esc();
+}
+
+// Masuk layar alternatif (isi terminal sebelumnya disimpan
+// terminal dan kembali saat keluar).
+pub fn urutan_layar_alternatif_masuk() -> String {
+    return esc() + "[?1049h";
+}
+
+pub fn urutan_layar_alternatif_keluar() -> String {
+    return esc() + "[?1049l";
+}
+
+pub fn urutan_kursor_sembunyi() -> String {
+    return terminal::kursor_sembunyi();
+}
+
+pub fn urutan_kursor_tampil() -> String {
+    return terminal::kursor_tampil();
+}
+
+// Bersihkan seluruh layar dan pindah ke pojok kiri atas.
+pub fn urutan_bersihkan_layar() -> String {
+    return esc() + "[2J" + esc() + "[H";
+}
+
+// Pindah kursor ke (x, y) 0-based; negatif dijepit ke 0.
+pub fn urutan_pindah(x: i64, y: i64) -> String {
+    let mut cx: i64 = x;
+    let mut cy: i64 = y;
+    if cx < 0 { cx = 0; }
+    if cy < 0 { cy = 0; }
+    return esc() + "[" + to_string(cy + 1) + ";"
+        + to_string(cx + 1) + "H";
+}
+
+// Teks pada posisi dengan kode SGR; kode "" tanpa warna.
+// Bentuk murni: tidak mencetak apa pun.
+pub fn teks_posisi(x: i64, y: i64, teks: String,
+        kode_sgr: String) -> String {
+    if kode_sgr == "" {
+        return urutan_pindah(x, y) + teks;
+    }
+    return urutan_pindah(x, y) + esc() + "[" + kode_sgr
+        + "m" + teks + esc() + "[0m";
+}
+
+// Gabungan pembuka TUI: layar alternatif + sembunyi kursor
+// + layar bersih.
+pub fn urutan_mulai() -> String {
+    return urutan_layar_alternatif_masuk()
+        + urutan_kursor_sembunyi()
+        + urutan_bersihkan_layar();
+}
+
+// Gabungan penutup: reset gaya + kursor tampil + keluar
+// layar alternatif.
+pub fn urutan_selesai() -> String {
+    return esc() + "[0m" + urutan_kursor_tampil()
+        + urutan_layar_alternatif_keluar();
+}
+
+// Cetak urutan_mulai() dan siram (flush) stdout.
+pub fn mulai() {
+    print(urutan_mulai());
+    siram();
+}
+
+// Cetak urutan_selesai() dan siram stdout.
+pub fn selesai() {
+    print(urutan_selesai());
+    siram();
+}
+
+// Siram buffer stdout (fflush(NULL) menyiram semua aliran).
+pub fn siram() {
+    fflush(null);
+}
+
+pub fn stdin_tty() -> bool {
+    return isatty(0) == 1;
+}
+
+pub fn stdout_tty() -> bool {
+    return isatty(1) == 1;
+}
+
+// --- Buffer layar ---------------------------------------------------
+
+// Buffer sel lebar x tinggi. sel/gaya adalah isi kini,
+// sel_lama/gaya_lama isi yang terakhir dirender; render()
+// hanya mengeluarkan sel yang berubah (diff sederhana).
+// pertama=true memaksa render penuh berikutnya.
+pub struct Layar {
+    pub lebar: i64,
+    pub tinggi: i64,
+    pub sel: Vec<String>,
+    pub gaya: Vec<String>,
+    pub sel_lama: Vec<String>,
+    pub gaya_lama: Vec<String>,
+    pub pertama: bool
+}
+
+// Layar kosong (spasi, gaya bawaan). Ukuran dijepit ke
+// 1..1000 per sisi supaya alokasi tidak meledak.
+pub fn layar_baru(lebar: i64, tinggi: i64) -> Layar {
+    let mut w: i64 = lebar;
+    let mut h: i64 = tinggi;
+    if w < 1 { w = 1; }
+    if w > 1000 { w = 1000; }
+    if h < 1 { h = 1; }
+    if h > 1000 { h = 1000; }
+    let mut sel: Vec<String> = Vec::new();
+    let mut gaya: Vec<String> = Vec::new();
+    let mut sel_lama: Vec<String> = Vec::new();
+    let mut gaya_lama: Vec<String> = Vec::new();
+    let mut i: i64 = 0;
+    while i < w * h {
+        sel.push(" ");
+        gaya.push("");
+        sel_lama.push(" ");
+        gaya_lama.push("");
+        i = i + 1;
+    }
+    return Layar {
+        lebar: w,
+        tinggi: h,
+        sel: sel,
+        gaya: gaya,
+        sel_lama: sel_lama,
+        gaya_lama: gaya_lama,
+        pertama: true
+    };
+}
+
+impl Layar {
+    fn indeks(&self, x: i64, y: i64) -> i64 {
+        return y * self.lebar + x;
+    }
+
+    fn di_dalam(&self, x: i64, y: i64) -> bool {
+        return x >= 0 && x < self.lebar
+            && y >= 0 && y < self.tinggi;
+    }
+
+    // Isi sel (x, y), "" bila di luar layar.
+    pub fn sel_di(&self, x: i64, y: i64) -> String {
+        if !self.di_dalam(x, y) {
+            return "";
+        }
+        return self.sel[self.indeks(x, y)].clone();
+    }
+
+    // Kode SGR sel (x, y), "" bila bawaan/di luar layar.
+    pub fn gaya_di(&self, x: i64, y: i64) -> String {
+        if !self.di_dalam(x, y) {
+            return "";
+        }
+        return self.gaya[self.indeks(x, y)].clone();
+    }
+
+    // Satu baris buffer sebagai teks polos (tanpa gaya).
+    pub fn baris(&self, y: i64) -> String {
+        if y < 0 || y >= self.tinggi {
+            return "";
+        }
+        let mut hasil: String = "";
+        let mut x: i64 = 0;
+        while x < self.lebar {
+            hasil.push_str(
+                self.sel[self.indeks(x, y)].clone());
+            x = x + 1;
+        }
+        return hasil;
+    }
+
+    // Seluruh buffer sebagai teks polos, baris dipisah \n
+    // tanpa \n di akhir. Bentuk untuk demo/tes.
+    pub fn teks(&self) -> String {
+        let mut hasil: String = "";
+        let mut y: i64 = 0;
+        while y < self.tinggi {
+            if y > 0 {
+                hasil.push_str("\n");
+            }
+            hasil.push_str(self.baris(y));
+            y = y + 1;
+        }
+        return hasil;
+    }
+
+    // Kosongkan semua sel jadi spasi gaya bawaan.
+    pub fn bersihkan(&mut self) {
+        let mut i: i64 = 0;
+        while i < self.lebar * self.tinggi {
+            self.sel[i] = " ";
+            self.gaya[i] = "";
+            i = i + 1;
+        }
+    }
+
+    // Taruh teks mulai (x, y) ke kanan, gaya bawaan.
+    // Bagian di luar layar dipotong (termasuk x negatif:
+    // karakter yang jatuh di luar dilewati).
+    pub fn taruh(&mut self, x: i64, y: i64, teks: String) {
+        self.taruh_warna(x, y, teks, "");
+    }
+
+    // Seperti taruh() tetapi sel yang ditulis memakai
+    // kode SGR ini ("" = bawaan).
+    pub fn taruh_warna(&mut self, x: i64, y: i64,
+            teks: String, kode_sgr: String) {
+        if y < 0 || y >= self.tinggi {
+            return;
+        }
+        let cs: Vec<char> = chars(teks);
+        let mut i: usize = 0;
+        let mut cx: i64 = x;
+        while i < cs.len() {
+            if cx >= self.lebar {
+                break;
+            }
+            if cx >= 0 {
+                let idx: i64 = self.indeks(cx, y);
+                self.sel[idx] = to_string(cs[i]);
+                self.gaya[idx] = kode_sgr.clone();
+            }
+            cx = cx + 1;
+            i = i + 1;
+        }
+    }
+
+    // Garis mendatar karakter isi dari (x, y) selebar lebar.
+    pub fn garis_h(&mut self, x: i64, y: i64, lebar: i64,
+            isi: String, kode_sgr: String) {
+        let mut i: i64 = 0;
+        while i < lebar {
+            self.taruh_warna(x + i, y, isi.clone(),
+                kode_sgr.clone());
+            i = i + 1;
+        }
+    }
+
+    // Garis tegak karakter isi dari (x, y) setinggi tinggi.
+    pub fn garis_v(&mut self, x: i64, y: i64, tinggi: i64,
+            isi: String, kode_sgr: String) {
+        let mut i: i64 = 0;
+        while i < tinggi {
+            self.taruh_warna(x, y + i, isi.clone(),
+                kode_sgr.clone());
+            i = i + 1;
+        }
+    }
+
+    // Kotak garis Unicode ┌─┐│└─┘ dari (x, y) selebar lebar
+    // setinggi tinggi, gaya bawaan. Degenerat: lebar atau
+    // tinggi 1 menjadi garis/titik sudut saja, <= 0 tidak
+    // menggambar apa-apa.
+    pub fn kotak(&mut self, x: i64, y: i64, lebar: i64,
+            tinggi: i64) {
+        self.kotak_warna(x, y, lebar, tinggi, "");
+    }
+
+    pub fn kotak_warna(&mut self, x: i64, y: i64,
+            lebar: i64, tinggi: i64, kode_sgr: String) {
+        if lebar <= 0 || tinggi <= 0 {
+            return;
+        }
+        if lebar == 1 && tinggi == 1 {
+            self.taruh_warna(x, y, "┼", kode_sgr);
+            return;
+        }
+        if tinggi == 1 {
+            self.garis_h(x, y, lebar, "─", kode_sgr);
+            return;
+        }
+        if lebar == 1 {
+            self.garis_v(x, y, tinggi, "│", kode_sgr);
+            return;
+        }
+        self.taruh_warna(x, y, "┌", kode_sgr.clone());
+        self.garis_h(x + 1, y, lebar - 2, "─",
+            kode_sgr.clone());
+        self.taruh_warna(x + lebar - 1, y, "┐",
+            kode_sgr.clone());
+        self.garis_v(x, y + 1, tinggi - 2, "│",
+            kode_sgr.clone());
+        self.garis_v(x + lebar - 1, y + 1, tinggi - 2, "│",
+            kode_sgr.clone());
+        self.taruh_warna(x, y + tinggi - 1, "└",
+            kode_sgr.clone());
+        self.garis_h(x + 1, y + tinggi - 1, lebar - 2, "─",
+            kode_sgr.clone());
+        self.taruh_warna(x + lebar - 1, y + tinggi - 1, "┘",
+            kode_sgr);
+    }
+
+    // Paksa render() berikutnya mengeluarkan semua sel.
+    pub fn paksa_render_ulang(&mut self) {
+        self.pertama = true;
+    }
+
+    // Ubah ukuran buffer, isi yang tumpang tindih dipertahankan,
+    // render berikutnya penuh.
+    pub fn ubah_ukuran(&mut self, lebar: i64, tinggi: i64) {
+        let mut baru: Layar = layar_baru(lebar, tinggi);
+        let mut y: i64 = 0;
+        while y < self.tinggi && y < baru.tinggi {
+            let mut x: i64 = 0;
+            while x < self.lebar && x < baru.lebar {
+                let idx: i64 = baru.indeks(x, y);
+                baru.sel[idx] = self.sel_di(x, y);
+                baru.gaya[idx] = self.gaya_di(x, y);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        self.lebar = baru.lebar;
+        self.tinggi = baru.tinggi;
+        self.sel = baru.sel.clone();
+        self.gaya = baru.gaya.clone();
+        self.sel_lama = baru.sel_lama.clone();
+        self.gaya_lama = baru.gaya_lama.clone();
+        self.pertama = true;
+    }
+
+    // Urutan escape untuk mengubah tampilan terminal dari
+    // render sebelumnya menjadi buffer kini. Sel berurutan
+    // yang berubah dikeluarkan sebagai satu rentetan tanpa
+    // pindah kursor di tengah; gaya hanya diganti saat
+    // berubah; di akhir gaya direset bila sempat dipakai.
+    // Tidak ada sel berubah -> "" (kecuali render pertama).
+    pub fn render(&mut self) -> String {
+        let mut hasil: String = "";
+        let mut gaya_kini: String = "";
+        let mut gaya_dipakai: bool = false;
+        // Posisi sel berikutnya yang akan ditulis terminal
+        // tanpa pindah kursor; -1 = belum tentu.
+        let mut berikut_x: i64 = 0 - 1;
+        let mut berikut_y: i64 = 0 - 1;
+        let mut y: i64 = 0;
+        while y < self.tinggi {
+            let mut x: i64 = 0;
+            while x < self.lebar {
+                let idx: i64 = self.indeks(x, y);
+                let berubah: bool = self.pertama
+                    || self.sel[idx] != self.sel_lama[idx]
+                    || self.gaya[idx] != self.gaya_lama[idx];
+                if berubah {
+                    if x != berikut_x || y != berikut_y {
+                        hasil.push_str(urutan_pindah(x, y));
+                    }
+                    if self.gaya[idx] != gaya_kini {
+                        if self.gaya[idx] == "" {
+                            hasil.push_str(esc() + "[0m");
+                        } else {
+                            hasil.push_str(esc() + "["
+                                + self.gaya[idx].clone()
+                                + "m");
+                        }
+                        gaya_kini = self.gaya[idx].clone();
+                        gaya_dipakai = true;
+                    }
+                    hasil.push_str(self.sel[idx].clone());
+                    berikut_x = x + 1;
+                    berikut_y = y;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        if gaya_dipakai && gaya_kini != "" {
+            hasil.push_str(esc() + "[0m");
+        }
+        let mut i: i64 = 0;
+        while i < self.lebar * self.tinggi {
+            self.sel_lama[i] = self.sel[i].clone();
+            self.gaya_lama[i] = self.gaya[i].clone();
+            i = i + 1;
+        }
+        self.pertama = false;
+        return hasil;
+    }
+
+    // Cetak render() dan siram stdout.
+    pub fn tampilkan(&mut self) {
+        print(self.render());
+        siram();
+    }
+}
+
+// --- Ukuran terminal --------------------------------------------------
+
+pub struct Ukuran {
+    pub lebar: i64,
+    pub tinggi: i64
+}
+
+// Urai byte winsize Linux: u16 baris, u16 kolom, u16
+// xpixel, u16 ypixel (little-endian). Byte kurang atau
+// kolom/baris 0 menghasilkan Ukuran 0x0 (tidak sah).
+pub fn urai_winsize(byte: &Vec<i64>) -> Ukuran {
+    if byte.len() < 4 {
+        return Ukuran { lebar: 0, tinggi: 0 };
+    }
+    let baris: i64 = byte[0] + byte[1] * 256;
+    let kolom: i64 = byte[2] + byte[3] * 256;
+    if baris <= 0 || kolom <= 0 {
+        return Ukuran { lebar: 0, tinggi: 0 };
+    }
+    return Ukuran { lebar: kolom, tinggi: baris };
+}
+
+// Cadangan murni dari teks COLUMNS/LINES; tidak sah/kosong
+// jatuh ke 80x24.
+pub fn ukuran_cadangan(kolom: String, baris: String)
+        -> Ukuran {
+    let mut lebar: i64 = parse_i64(kolom).unwrap_or(0);
+    let mut tinggi: i64 = parse_i64(baris).unwrap_or(0);
+    if lebar <= 0 {
+        lebar = 80;
+    }
+    if tinggi <= 0 {
+        tinggi = 24;
+    }
+    return Ukuran { lebar: lebar, tinggi: tinggi };
+}
+
+// Ukuran terminal kini: ioctl TIOCGWINSZ (0x5413) pada
+// stdout, lalu stdin, lalu stderr; bila semua gagal
+// (bukan TTY) memakai COLUMNS/LINES, terakhir 80x24.
+pub fn ukuran_terminal() -> Ukuran {
+    let mut fd: i64 = 1;
+    while fd >= 0 {
+        let mut buf: Vec<i64> = [0, 0];
+        // abs(): i64 -> i32 identitas untuk fd kecil.
+        if ioctl(abs(fd), 21523, &mut buf[0]) == 0 {
+            let mut byte: Vec<i64> = Vec::new();
+            let mut i: i64 = 0;
+            while i < 8 {
+                byte.push(byte_di(&buf, i));
+                i = i + 1;
+            }
+            let u: Ukuran = urai_winsize(&byte);
+            if u.lebar > 0 {
+                return u;
+            }
+        }
+        if fd == 1 {
+            fd = 0;
+        } else if fd == 0 {
+            fd = 2;
+        } else {
+            fd = 0 - 1;
+        }
+    }
+    return ukuran_cadangan(
+        env_var("COLUMNS").unwrap_or(""),
+        env_var("LINES").unwrap_or(""));
+}
+
+// --- Bit tanpa operator bitwise ---------------------------------------
+// DZECK belum punya operator bitwise; bit adalah pangkat
+// dua (1, 2, 4, ...). Nilai negatif tidak didukung.
+
+pub fn bit_terpasang(nilai: i64, bit: i64) -> bool {
+    if nilai < 0 || bit <= 0 {
+        return false;
+    }
+    return (nilai / bit) % 2 == 1;
+}
+
+pub fn bit_pasang(nilai: i64, bit: i64) -> i64 {
+    if bit_terpasang(nilai, bit) {
+        return nilai;
+    }
+    return nilai + bit;
+}
+
+pub fn bit_bersihkan(nilai: i64, bit: i64) -> i64 {
+    if bit_terpasang(nilai, bit) {
+        return nilai - bit;
+    }
+    return nilai;
+}
+
+// --- Mode mentah termios ----------------------------------------------
+
+// Byte ke-i buffer i64 (little-endian), 0 bila di luar.
+fn byte_di(buf: &Vec<i64>, i: i64) -> i64 {
+    let mut slot: Vec<i64> = [0];
+    let mut salinan: Vec<i64> = buf.clone();
+    memcpy(&mut slot[0],
+        llabs(labs(&mut salinan[0]) + i), 1);
+    return slot[0] % 256;
+}
+
+fn taruh_byte(buf: &mut Vec<i64>, i: i64, nilai: i64) {
+    let mut slot: Vec<i64> = [nilai % 256];
+    memcpy(llabs(labs(&mut buf[0]) + i), &mut slot[0], 1);
+}
+
+fn baca_u32(buf: &Vec<i64>, offset: i64) -> i64 {
+    return byte_di(buf, offset)
+        + byte_di(buf, offset + 1) * 256
+        + byte_di(buf, offset + 2) * 65536
+        + byte_di(buf, offset + 3) * 16777216;
+}
+
+fn tulis_u32(buf: &mut Vec<i64>, offset: i64, nilai: i64) {
+    taruh_byte(buf, offset, nilai % 256);
+    taruh_byte(buf, offset + 1, (nilai / 256) % 256);
+    taruh_byte(buf, offset + 2, (nilai / 65536) % 256);
+    taruh_byte(buf, offset + 3, (nilai / 16777216) % 256);
+}
+
+// Ubah salinan byte termios (16 i64 = 128 byte, struct
+// Linux 60 byte di awalnya) menjadi mode mentah ala
+// cfmakeraw dengan VMIN=0, VTIME=1: read() kembali sesudah
+// paling lama 0,1 detik walau tidak ada tombol, supaya
+// loop game bisa menggambar ulang. Murni: masukan tidak
+// diubah. Flag yang dibersihkan:
+//   c_iflag: BRKINT ICRNL INPCK ISTRIP IXON
+//   c_oflag: OPOST
+//   c_lflag: ECHO ICANON IEXTEN ISIG
+//   c_cflag: PARENB dibersihkan, CS8 dipasang
+pub fn termios_mentah(asli: &Vec<i64>) -> Vec<i64> {
+    let mut buf: Vec<i64> = asli.clone();
+    while buf.len() < 16 {
+        buf.push(0);
+    }
+    let mut iflag: i64 = baca_u32(&buf, 0);
+    iflag = bit_bersihkan(iflag, 2);        // BRKINT
+    iflag = bit_bersihkan(iflag, 256);      // ICRNL
+    iflag = bit_bersihkan(iflag, 16);       // INPCK
+    iflag = bit_bersihkan(iflag, 32);       // ISTRIP
+    iflag = bit_bersihkan(iflag, 1024);     // IXON
+    tulis_u32(&mut buf, 0, iflag);
+    let mut oflag: i64 = baca_u32(&buf, 4);
+    oflag = bit_bersihkan(oflag, 1);        // OPOST
+    tulis_u32(&mut buf, 4, oflag);
+    let mut cflag: i64 = baca_u32(&buf, 8);
+    cflag = bit_bersihkan(cflag, 256);      // PARENB
+    // CS8 = 0x30: bersihkan CSIZE (0x30) per bit lalu
+    // pasang kedua bitnya (bit_* hanya untuk pangkat dua).
+    cflag = bit_bersihkan(cflag, 16);
+    cflag = bit_bersihkan(cflag, 32);
+    cflag = bit_pasang(cflag, 16);
+    cflag = bit_pasang(cflag, 32);
+    tulis_u32(&mut buf, 8, cflag);
+    let mut lflag: i64 = baca_u32(&buf, 12);
+    lflag = bit_bersihkan(lflag, 8);        // ECHO
+    lflag = bit_bersihkan(lflag, 2);        // ICANON
+    lflag = bit_bersihkan(lflag, 32768);    // IEXTEN
+    lflag = bit_bersihkan(lflag, 1);        // ISIG
+    tulis_u32(&mut buf, 12, lflag);
+    // c_cc mulai offset 17; VTIME=5, VMIN=6.
+    taruh_byte(&mut buf, 17 + 5, 1);
+    taruh_byte(&mut buf, 17 + 6, 0);
+    return buf;
+}
+
+// Keadaan mode mentah stdin. aktif=false berarti stdin
+// bukan terminal (tcgetattr gagal) dan tidak ada yang
+// diubah; pulihkan() lalu tidak berbuat apa-apa.
+pub struct ModeMentah {
+    pub aktif: bool,
+    pub asli: Vec<i64>
+}
+
+// Pasang mode mentah pada stdin (fd 0). Simpan hasilnya
+// dan panggil pulihkan() sebelum program berakhir, juga
+// saat keluar karena galat, supaya terminal pengguna
+// tidak tertinggal mentah.
+pub fn mode_mentah_mulai() -> ModeMentah {
+    let mut asli: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 16 {
+        asli.push(0);
+        i = i + 1;
+    }
+    if tcgetattr(0, &mut asli[0]) != 0 {
+        return ModeMentah { aktif: false, asli: asli };
+    }
+    let mut mentah: Vec<i64> = termios_mentah(&asli);
+    if tcsetattr(0, 0, &mut mentah[0]) != 0 {
+        return ModeMentah { aktif: false, asli: asli };
+    }
+    return ModeMentah { aktif: true, asli: asli };
+}
+
+impl ModeMentah {
+    // Kembalikan termios stdin seperti semula. true bila
+    // berhasil atau memang tidak aktif; idempoten.
+    pub fn pulihkan(&mut self) -> bool {
+        if !self.aktif {
+            return true;
+        }
+        self.aktif = false;
+        return tcsetattr(0, 0, &mut self.asli[0]) == 0;
+    }
+}
+
+// --- Tombol ------------------------------------------------------------
+// Kode tombol hasil urai_tombol()/baca_tombol(). Karakter
+// lain dikembalikan sebagai 1000 + byte pertamanya.
+
+pub fn tombol_tidak_ada() -> i64 { return 0; }
+pub fn tombol_atas() -> i64 { return 1; }
+pub fn tombol_bawah() -> i64 { return 2; }
+pub fn tombol_kiri() -> i64 { return 3; }
+pub fn tombol_kanan() -> i64 { return 4; }
+pub fn tombol_keluar() -> i64 { return 5; }
+pub fn tombol_masuk() -> i64 { return 6; }
+pub fn tombol_spasi() -> i64 { return 7; }
+pub fn tombol_hapus() -> i64 { return 8; }
+pub fn tombol_tab() -> i64 { return 9; }
+
+pub fn nama_tombol(kode: i64) -> String {
+    if kode == tombol_tidak_ada() { return "tidak-ada"; }
+    if kode == tombol_atas() { return "atas"; }
+    if kode == tombol_bawah() { return "bawah"; }
+    if kode == tombol_kiri() { return "kiri"; }
+    if kode == tombol_kanan() { return "kanan"; }
+    if kode == tombol_keluar() { return "keluar"; }
+    if kode == tombol_masuk() { return "masuk"; }
+    if kode == tombol_spasi() { return "spasi"; }
+    if kode == tombol_hapus() { return "hapus"; }
+    if kode == tombol_tab() { return "tab"; }
+    if kode >= 1000 && kode < 1256 {
+        let mut buf: Vec<i64> = [kode - 1000];
+        return strndup(&mut buf[0], 1);
+    }
+    return "tidak-dikenal";
+}
+
+// Urai byte masukan terminal menjadi satu kode tombol.
+// Panah: ESC [ A/B/C/D (termasuk bentuk ESC [ 1;5A dan
+// ESC O A). WASD huruf besar/kecil sama dengan panah.
+// q/Q, Esc sendiri, dan Ctrl-C (byte 3, karena ISIG mati
+// di mode mentah) adalah keluar. Byte kosong -> tidak-ada.
+// Hanya tombol pertama yang diurai; sisa byte dibuang
+// pemanggil (baca_tombol membaca satu read() sekaligus).
+pub fn urai_tombol(byte: &Vec<i64>) -> i64 {
+    if byte.len() == 0 {
+        return tombol_tidak_ada();
+    }
+    let b0: i64 = byte[0];
+    if b0 == 27 {
+        if byte.len() == 1 {
+            return tombol_keluar();
+        }
+        if byte[1] == 91 || byte[1] == 79 {
+            // ESC [ ... atau ESC O ...: huruf akhir A/B/C/D
+            // menentukan arah (parameter di tengah dilewati).
+            let mut i: usize = 2;
+            while i < byte.len() {
+                let b: i64 = byte[i];
+                if b == 65 { return tombol_atas(); }
+                if b == 66 { return tombol_bawah(); }
+                if b == 67 { return tombol_kanan(); }
+                if b == 68 { return tombol_kiri(); }
+                if b >= 64 && b <= 126 {
+                    return tombol_tidak_ada();
+                }
+                i = i + 1;
+            }
+            return tombol_tidak_ada();
+        }
+        return tombol_keluar();
+    }
+    if b0 == 3 || b0 == 113 || b0 == 81 {
+        return tombol_keluar();
+    }
+    if b0 == 119 || b0 == 87 { return tombol_atas(); }
+    if b0 == 115 || b0 == 83 { return tombol_bawah(); }
+    if b0 == 97 || b0 == 65 { return tombol_kiri(); }
+    if b0 == 100 || b0 == 68 { return tombol_kanan(); }
+    if b0 == 10 || b0 == 13 { return tombol_masuk(); }
+    if b0 == 32 { return tombol_spasi(); }
+    if b0 == 127 || b0 == 8 { return tombol_hapus(); }
+    if b0 == 9 { return tombol_tab(); }
+    return 1000 + b0;
+}
+
+// Baca satu tombol dari stdin (satu read() sampai 32 byte).
+// Di mode mentah VMIN=0/VTIME=1 panggilan ini kembali
+// dengan tombol_tidak_ada() sesudah ~0,1 detik tanpa
+// masukan; EOF/galat juga tidak-ada. Di luar mode mentah
+// read() bisa memblokir sampai Enter/EOF.
+pub fn baca_tombol() -> i64 {
+    let mut buf: Vec<i64> = [0, 0, 0, 0];
+    let n: i64 = read(0, &mut buf[0], 32);
+    if n <= 0 {
+        return tombol_tidak_ada();
+    }
+    let mut byte: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < n && i < 32 {
+        byte.push(byte_di(&buf, i));
+        i = i + 1;
+    }
+    return urai_tombol(&byte);
+}

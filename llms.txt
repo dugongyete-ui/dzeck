@@ -65,11 +65,60 @@ run_command(cmd) String; python_eval(kode); js_eval(kode);
 java_eval; dotnet_eval; runtime_available(nama) bool;
 use stdlib::jembatan; jembatan::perl_eval(kode); perl_eval_arg(kode,arg);
 python_eval_arg/js_eval_arg(kode,arg) variabel arg; python_eval_json/
-js_eval_json/perl_eval_json; runtime_eval(bahasa,kode); runtime_daftar();
-tools/frontend.dzeck python|js|c|go|rust|java|php|ruby in out.dzeck (subset).
+js_eval_json/perl_eval_json; ruby_eval/php_eval (+_arg/_json, belum
+terbukti runtime: tidak ada interpreter ruby/php di VM pengembangan);
+runtime_eval(bahasa,kode); runtime_daftar();
+tools/frontend.dzeck python|js|c|go|rust|java|php|ruby|ts|kotlin|swift|dart
+in out.dzeck (subset 12 bahasa; alias typescript=ts).
 thread_spawn(fn,arg) i64; thread_join(h); mutex_lock/unlock; sleep_ms; time_ms;
 assert(kondisi,pesan); panic(pesan);
 http_serve(port, handler) — handler fn(String)->String menerima request mentah;
+use stdlib::server; server::layani(port, handler) / layani_konfig(konfig, handler)
+  / layani_tls(port, sertifikat_pem, kunci_pem, handler) — server produksi
+  concurrent+keep-alive+rate-limit/CORS/gzip/TLS, handler sama fn(String)->String;
+  server::konfig_bawaan(port) -> Konfig (pekerja/batas_rate/cors_origin/gzip/...).
+use stdlib::session; session::buat(db,nama,ttl_detik) token / nama(db,token)
+  / perpanjang / hapus / cookie(token,ttl,aman) — session SQLite persisten
+  + kedaluwarsa, bertahan restart.
+use stdlib::argumen; argumen::skema(prog,ket) + tambah_bendera(nama,pendek,bantuan)
+  / tambah_opsi(nama,pendek,bantuan,bawaan) / tambah_sub(nama,bantuan);
+  skema.urai_atau_keluar() -> Hasil (subperintah/ada(nama)/nilai(nama)/posisional;
+  --help Indonesia exit 0, galat exit 2); bentuk --nama nilai|--nama=nilai|-vnAni|-- .
+use stdlib::terminal; terminal::merah/tebal/hijau/dll(teks) ANSI hanya TTY
+  (NO_COLOR/TERM=dumb mati, CLICOLOR_FORCE paksa); bilah_progres(selesai,total,lebar);
+  bingkai_spinner(langkah); spinner(langkah,pesan); tampilkan_progres/spinner.
+use stdlib::toml; toml::parse(&teks)/parse_berkas(jalur) -> Dokumen{akar,galat}
+  (galat "baris N: ..."); toml::teks/bulat/angka/logika/daftar_teks(dok,"a.b",bawaan);
+  subset: tabel/kunci bertitik/string/bulat 0x/pecahan/bool/array/komentar.
+use stdlib::log; log::buat(nama) env DZECK_LOG_LEVEL/DZECK_LOG_FORMAT=json;
+  pencatat.debug/info/warn/error(pesan) -> bool, ke stderr, timestamp ISO8601 UTC.
+use stdlib::bytes; bytes::baru()/dari_string(&s)/dari_hex(&s)/baca_berkas(jalur)
+  -> Bytes{data,len,cap}/Hasil{data,galat}; b.push(0..255)/ambil/potong/sama/hex/
+  ke_string_utuh()->Option<String>/tulis_ke_berkas(jalur)/salin()/bebas()
+  byte 0x00 utuh (String tidak bisa); jangan clone() Bytes, pakai salin().
+use stdlib::base64; base64::encode(&bytes)/encode_teks(&s)/encode_mime/encode_url
+  decode(&s)/decode_url(&s) -> bytes::Hasil (galat Indonesia berposisi);
+  decode_teks(&s) -> HasilTeks{teks,galat}; valid(&s).
+use stdlib::peta; peta::baru() hash map kunci String/i64/Bytes (FNV-1a);
+  p.sisip_teks(k,v)/ambil_teks(&k)/hapus_teks, sisip_bulat/ambil_bulat,
+  sisip_byte(&bytes,v)/ambil_byte; umum sisip(Kunci::Teks(k),Nilai::Teks(v))/
+  ambil(&kunci)/kunci_semua(); peta::hash_teks(&s)/hash_bulat(n)/hash_byte(&b).
+use stdlib::xml; xml::parse(&s)/parse_berkas(jalur) -> Dokumen{akar,galat}
+  Elemen{nama,atribut_kunci,atribut_nilai,anak,teks}; xml::atribut(&e,nama)/
+  anak_pertama(&e,nama)/anak_semua/teks_gabung(&e)/ke_string(&e).
+use stdlib::yaml; yaml::parse(&s)/parse_berkas(jalur) -> Dokumen{akar,galat}
+  Nilai Kosong/Teks/Bulat/Angka/Bool/Daftar/Peta; yaml::teks/bulat/angka/
+  logika/daftar_teks(dok,"a.b.0",bawaan), ambil/ada/jenis, ke_string(&nilai).
+use stdlib::tui; tui::mulai()/selesai() layar alternatif+kursor; layar_baru(w,h)
+  -> Layar: kotak(x,y,w,h)/garis_h/v/taruh/taruh_warna(x,y,teks,"1;32")/teks()/
+  render() diff/tampilkan()/ubah_ukuran(); ukuran_terminal() ioctl (COLUMNS/LINES
+  cadangan); mode_mentah_mulai()->ModeMentah.pulihkan(); baca_tombol()/urai_tombol
+  (&byte) panah/WASD/q = tombol_atas()/bawah/kiri/kanan/keluar()/masuk/spasi.
+use stdlib::sdl; sdl::tersedia()/versi(); buka(judul,w,h)->Jendela{galat}
+  (dlopen libSDL2, renderer perangkat lunak); kotak/kotak_garis/garis/titik
+  (j,x,y,...,r,g,b); atur_warna/bersihkan/tampilkan(j); kejadian_berikutnya()
+  -> Kejadian{jenis,tombol,x,y} jenis kejadian_keluar()/tombol_turun()/klik_mouse();
+  tombol_q()/escape()/atas()...; tunda(ms); tutup(&mut j). Contoh ular/jendela_sdl.
 http_response(status, content_type, body) String;
 sqlite_exec(db_path, sql) String — baris hasil, kolom dipisah |.
 

@@ -1,0 +1,249 @@
+// stdlib/base64.dzeck — Base64 (RFC 4648) murni DZECK di atas
+// stdlib::bytes, jadi byte 0x00/0xff ikut utuh:
+//
+//     use stdlib::base64;
+//     use stdlib::bytes;
+//     fn main() {
+//         println(base64::encode_teks(&"halo"));  // aGFsbw==
+//         let hasil: bytes::Hasil =
+//             base64::decode(&"aGFsbw==");
+//         println(hasil.data.ke_string());        // halo
+//     }
+//
+// Bentuk baku: abjad A-Za-z0-9+/ dengan padding '='.
+// encode_mime() memotong baris tiap 76 karakter (RFC 2045).
+// encode_url() memakai abjad URL-safe -_ tanpa padding
+// (RFC 4648 bagian 5), decode_url() pasangannya.
+//
+// decode() mengabaikan spasi/tab/CR/LF (teks MIME boleh
+// terpotong baris) tetapi menolak sisanya dengan galat
+// Indonesia berposisi: karakter di luar abjad, padding di
+// tengah, padding lebih dari dua, atau panjang bukan kelipatan
+// empat. decode_url() sama, tetapi padding boleh ada boleh
+// tidak dan abjadnya -_ (karakter +/ ditolak).
+
+use stdlib::bytes;
+
+fn abjad_baku() -> String {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        + "abcdefghijklmnopqrstuvwxyz0123456789+/";
+}
+
+fn abjad_url() -> String {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        + "abcdefghijklmnopqrstuvwxyz0123456789-_";
+}
+
+fn encode_dengan(data: &bytes::Bytes, abjad: String,
+        padding: bool, lebar_baris: i64) -> String {
+    let acs: Vec<char> = chars(abjad);
+    let total: i64 = data.panjang();
+    let mut hasil: String = "";
+    let mut blok: String = "";
+    let mut kolom: i64 = 0;
+    let mut i: i64 = 0;
+    while i < total {
+        let b0: i64 = data.ambil(i);
+        let mut b1: i64 = 0;
+        let mut b2: i64 = 0;
+        let mut ada1: bool = false;
+        let mut ada2: bool = false;
+        if i + 1 < total { b1 = data.ambil(i + 1); ada1 = true; }
+        if i + 2 < total { b2 = data.ambil(i + 2); ada2 = true; }
+        blok.push_str(to_string(acs[b0 / 4]));
+        blok.push_str(to_string(acs[(b0 % 4) * 16 + b1 / 16]));
+        kolom = kolom + 2;
+        if ada1 {
+            blok.push_str(to_string(acs[(b1 % 16) * 4 + b2 / 64]));
+            kolom = kolom + 1;
+        } else if padding {
+            blok.push_str("=");
+            kolom = kolom + 1;
+        }
+        if ada2 {
+            blok.push_str(to_string(acs[b2 % 64]));
+            kolom = kolom + 1;
+        } else if padding {
+            blok.push_str("=");
+            kolom = kolom + 1;
+        }
+        if lebar_baris > 0 && kolom >= lebar_baris
+            && i + 3 < total {
+            blok.push_str("\n");
+            kolom = 0;
+        }
+        if i % 3072 == 3069 {
+            hasil.push_str(blok.clone());
+            blok = "";
+        }
+        i = i + 3;
+    }
+    hasil.push_str(blok);
+    return hasil;
+}
+
+// Encode baku dengan padding. Bytes kosong -> "".
+pub fn encode(data: &bytes::Bytes) -> String {
+    return encode_dengan(data, abjad_baku(), true, 0);
+}
+
+// Encode byte UTF-8 sebuah String.
+pub fn encode_teks(s: &String) -> String {
+    let b: bytes::Bytes = bytes::dari_string(s);
+    let hasil: String = encode(&b);
+    return hasil;
+}
+
+// Encode MIME: baris dipotong tiap 76 karakter, tanpa baris
+// baru di ujung.
+pub fn encode_mime(data: &bytes::Bytes) -> String {
+    return encode_dengan(data, abjad_baku(), true, 76);
+}
+
+// Encode URL-safe (-_) tanpa padding.
+pub fn encode_url(data: &bytes::Bytes) -> String {
+    return encode_dengan(data, abjad_url(), false, 0);
+}
+
+fn nilai_dari(abjad: &String, c: char) -> i64 {
+    let acs: Vec<char> = chars(abjad.clone());
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < acs.len() {
+        if acs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn decode_dengan(s: &String, abjad: String,
+        padding_wajib: bool) -> bytes::Hasil {
+    let cs: Vec<char> = chars(s.clone());
+    let mut nilai: Vec<i64> = Vec::new();
+    let mut padding: i64 = 0;
+    let mut posisi: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        posisi = posisi + 1;
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            // abaikan (MIME terpotong baris)
+        } else if c == '=' {
+            padding = padding + 1;
+            if padding > 2 {
+                return bytes::Hasil {
+                    data: bytes::baru(),
+                    galat: "padding '=' base64 lebih dari dua"
+                        + " pada posisi " + to_string(posisi)
+                };
+            }
+            nilai.push(0);
+        } else {
+            if padding > 0 {
+                return bytes::Hasil {
+                    data: bytes::baru(),
+                    galat: "karakter base64 sesudah padding"
+                        + " '=' pada posisi "
+                        + to_string(posisi)
+                };
+            }
+            let v: i64 = nilai_dari(&abjad, c);
+            if v < 0 {
+                return bytes::Hasil {
+                    data: bytes::baru(),
+                    galat: "karakter bukan base64 '" + to_string(c)
+                        + "' pada posisi " + to_string(posisi)
+                };
+            }
+            nilai.push(v);
+        }
+        i = i + 1;
+    }
+    let mut jumlah: i64 = 0;
+    let mut h: usize = 0;
+    while h < nilai.len() {
+        jumlah = jumlah + 1;
+        h = h + 1;
+    }
+    if padding_wajib {
+        if jumlah % 4 != 0 {
+            return bytes::Hasil {
+                data: bytes::baru(),
+                galat: "panjang base64 " + to_string(jumlah)
+                    + " bukan kelipatan empat"
+            };
+        }
+    } else {
+        // Tanpa padding: sisa 1 karakter tidak pernah sah,
+        // sisa 2/3 dilengkapi padding semu.
+        if jumlah % 4 == 1 {
+            return bytes::Hasil {
+                data: bytes::baru(),
+                galat: "panjang base64 " + to_string(jumlah)
+                    + " tidak sah (sisa satu karakter)"
+            };
+        }
+        while jumlah % 4 != 0 {
+            nilai.push(0);
+            padding = padding + 1;
+            jumlah = jumlah + 1;
+        }
+    }
+    let mut hasil: bytes::Bytes = bytes::baru();
+    let mut j: i64 = 0;
+    while j + 3 < jumlah {
+        let gabung: i64 = nilai[j] * 262144
+            + nilai[j + 1] * 4096 + nilai[j + 2] * 64
+            + nilai[j + 3];
+        hasil.push(gabung / 65536);
+        hasil.push((gabung / 256) % 256);
+        hasil.push(gabung % 256);
+        j = j + 4;
+    }
+    if padding > 0 {
+        hasil.potong_len(hasil.panjang() - padding);
+    }
+    return bytes::Hasil { data: hasil, galat: "" };
+}
+
+// Dekode baku; whitespace diabaikan, padding wajib benar.
+pub fn decode(s: &String) -> bytes::Hasil {
+    return decode_dengan(s, abjad_baku(), true);
+}
+
+// Dekode URL-safe; padding boleh ada boleh tidak.
+pub fn decode_url(s: &String) -> bytes::Hasil {
+    return decode_dengan(s, abjad_url(), false);
+}
+
+// Hasil dekode ke String: galat terisi bila base64 rusak ATAU
+// hasil byte memuat 0x00 (String tidak bisa memuatnya).
+pub struct HasilTeks {
+    pub teks: String,
+    pub galat: String
+}
+
+pub fn decode_teks(s: &String) -> HasilTeks {
+    let hasil: bytes::Hasil = decode(s);
+    if hasil.galat != "" {
+        return HasilTeks { teks: "", galat: hasil.galat.clone() };
+    }
+    let teks: Option<String> = hasil.data.ke_string_utuh();
+    if teks.is_none() {
+        return HasilTeks {
+            teks: "",
+            galat: "hasil dekode base64 memuat byte 0x00, "
+                + "tidak bisa menjadi String; pakai decode()"
+        };
+    }
+    return HasilTeks {
+        teks: teks.unwrap_or(""), galat: ""
+    };
+}
+
+// true bila s base64 baku yang sah (whitespace diabaikan).
+pub fn valid(s: &String) -> bool {
+    let hasil: bytes::Hasil = decode(s);
+    return hasil.galat == "";
+}

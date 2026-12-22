@@ -1,0 +1,152 @@
+// Contoh jendela SDL2 DZECK di atas stdlib::sdl.
+//
+//   ./jendela_sdl           interaktif: panah menggerakkan
+//                           kotak, q/Esc/tombol tutup keluar
+//   ./jendela_sdl --demo    non-interaktif: 30 bingkai
+//                           kotak bergerak, lalu ringkasan
+//                           dan keluar (jalan juga headless
+//                           dengan SDL_VIDEODRIVER=dummy)
+//   ./jendela_sdl --bantuan bantuan ini
+//
+// SDL2 dimuat lewat dlopen saat runtime (lihat
+// stdlib/sdl.dzeck); bila libSDL2 tidak terpasang contoh
+// ini mencetak galatnya dan exit 1, bukan gagal muat.
+
+use stdlib::sdl;
+
+extern "C" {
+    // Tanda tangan sama dengan stdlib::argumen/log.
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn gambar_bingkai(j: &sdl::Jendela, x: i64, y: i64)
+        -> bool {
+    let mut ok: bool = sdl::atur_warna(j, 16, 24, 40);
+    ok = sdl::bersihkan(j) && ok;
+    ok = sdl::kotak(j, x, y, 80, 60, 40, 180, 90) && ok;
+    ok = sdl::kotak_garis(j, x, y, 80, 60,
+        255, 255, 255) && ok;
+    ok = sdl::garis(j, 0, 0, j.lebar - 1, j.tinggi - 1,
+        255, 200, 0) && ok;
+    ok = sdl::titik(j, x + 40, y + 30, 255, 0, 0) && ok;
+    ok = sdl::tampilkan(j) && ok;
+    return ok;
+}
+
+fn demo() {
+    println("sdl.tersedia=" + to_string(sdl::tersedia()));
+    println("sdl.versi=" + sdl::versi());
+    let mut j: sdl::Jendela =
+        sdl::buka("DZECK SDL demo", 320, 240);
+    if j.galat != "" {
+        let pesan: String = "jendela_sdl: " + j.galat + "\n";
+        write(2, pesan.clone(), pesan.len());
+        exit(1);
+    }
+    let mut bingkai: i64 = 0;
+    let mut semua_ok: bool = true;
+    let mut kejadian_lain: i64 = 0;
+    while bingkai < 30 {
+        // Kotak bergerak diagonal dan memantul sederhana
+        // dengan modulo posisi.
+        let x: i64 = (bingkai * 7) % 240;
+        let y: i64 = (bingkai * 5) % 180;
+        if !gambar_bingkai(&j, x, y) {
+            semua_ok = false;
+        }
+        // Kuras antrean kejadian (driver dummy mengirim
+        // kejadian jendela di awal); demo tidak menunggu
+        // masukan pengguna.
+        let mut k: sdl::Kejadian =
+            sdl::kejadian_berikutnya();
+        while k.jenis != sdl::kejadian_tidak_ada() {
+            kejadian_lain = kejadian_lain + 1;
+            k = sdl::kejadian_berikutnya();
+        }
+        sdl::tunda(1);
+        bingkai = bingkai + 1;
+    }
+    println("demo: bingkai=" + to_string(bingkai)
+        + " gambar-ok=" + to_string(semua_ok)
+        + " jendela=" + to_string(j.lebar) + "x"
+        + to_string(j.tinggi));
+    sdl::tutup(&mut j);
+    if !semua_ok {
+        exit(1);
+    }
+}
+
+fn interaktif() {
+    let mut j: sdl::Jendela =
+        sdl::buka("DZECK SDL", 640, 480);
+    if j.galat != "" {
+        let pesan: String = "jendela_sdl: " + j.galat + "\n";
+        write(2, pesan.clone(), pesan.len());
+        exit(1);
+    }
+    let mut x: i64 = 280;
+    let mut y: i64 = 210;
+    let mut keluar: bool = false;
+    while !keluar {
+        let mut k: sdl::Kejadian =
+            sdl::kejadian_berikutnya();
+        while k.jenis != sdl::kejadian_tidak_ada() {
+            if k.jenis == sdl::kejadian_keluar() {
+                keluar = true;
+            }
+            if k.jenis == sdl::kejadian_tombol_turun() {
+                if k.tombol == sdl::tombol_q()
+                    || k.tombol == sdl::tombol_escape() {
+                    keluar = true;
+                } else if k.tombol == sdl::tombol_atas() {
+                    y = y - 10;
+                } else if k.tombol == sdl::tombol_bawah() {
+                    y = y + 10;
+                } else if k.tombol == sdl::tombol_kiri() {
+                    x = x - 10;
+                } else if k.tombol == sdl::tombol_kanan() {
+                    x = x + 10;
+                }
+            }
+            k = sdl::kejadian_berikutnya();
+        }
+        if x < 0 { x = 0; }
+        if y < 0 { y = 0; }
+        if x > j.lebar - 80 { x = j.lebar - 80; }
+        if y > j.tinggi - 60 { y = j.tinggi - 60; }
+        gambar_bingkai(&j, x, y);
+        sdl::tunda(16);
+    }
+    sdl::tutup(&mut j);
+}
+
+fn bantuan() {
+    println("Penggunaan: jendela_sdl [--demo|--bantuan]");
+    println("  (tanpa argumen)  jendela interaktif, "
+        + "panah bergerak, q/Esc keluar");
+    println("  --demo           30 bingkai non-interaktif "
+        + "(headless: SDL_VIDEODRIVER=dummy)");
+    println("  --bantuan        bantuan ini");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() < 2 {
+        interaktif();
+        return;
+    }
+    let mode: String = argumen[1].clone();
+    if mode == "--demo" {
+        demo();
+    } else if mode == "--bantuan" || mode == "--help"
+        || mode == "-h" {
+        bantuan();
+    } else {
+        let pesan: String =
+            "jendela_sdl: argumen tidak dikenal: "
+            + mode + "\n";
+        write(2, pesan.clone(), pesan.len());
+        bantuan();
+        exit(2);
+    }
+}

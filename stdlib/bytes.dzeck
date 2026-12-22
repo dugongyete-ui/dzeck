@@ -1,0 +1,611 @@
+// stdlib/bytes.dzeck — byte mentah tanpa batas NUL murni DZECK.
+//
+// String DZECK adalah char* berakhir NUL: byte 0x00 di dalamnya
+// memotong teks, jadi data biner (berkas, hash, protokol) tidak
+// bisa disimpan di String. Bytes menyimpan penunjuk heap +
+// panjang + kapasitas eksplisit, jadi 0x00 dan 0xff utuh:
+//
+//     use stdlib::bytes;
+//     fn main() {
+//         let mut b: bytes::Bytes = bytes::baru();
+//         b.push(0);
+//         b.push(255);
+//         b.push(65);
+//         println(b.panjang());       // 3
+//         println(b.ambil(1));        // 255
+//         println(b.hex());           // 00ff41
+//         b.tulis_ke_berkas("data.bin");
+//         let hasil: bytes::Hasil =
+//             bytes::baca_berkas("data.bin");
+//         if hasil.galat != "" { println(hasil.galat); }
+//         println(hasil.data.sama(&b));  // true
+//     }
+//
+// Nilai byte selalu i64 di rentang 0..255 (DZECK tidak punya
+// konversi i64 -> u8, jadi API ini memakai i64 dan menolak
+// nilai di luar rentang dengan false, bukan memotong diam-diam).
+//
+// Kepemilikan: Bytes memiliki buffer heap-nya. Ia berpindah
+// (move) seperti struct lain; salinan dalam dibuat dengan
+// salin(), BUKAN clone() (clone struct menyalin penunjuk apa
+// adanya sehingga dua Bytes akan berbagi buffer yang sama).
+// Panggil bebas() bila selesai; bebas() dua kali pada variabel
+// yang sama aman (penunjuk dinolkan), tetapi memakai Bytes
+// sesudah bebas() hanya mengembalikan nilai kosong/-1/false,
+// dan Bytes yang tidak pernah dibebaskan bocor sampai program
+// berakhir — sama seperti handle saluran/kolam.
+//
+// Field data bertipe *mut i64 hanya karena tanda tangan extern
+// libc modul ini disamakan persis dengan modul stdlib lain
+// (http/server/saluran): deklarasi extern nama sama dengan
+// tanda tangan berbeda ditolak E0203 saat modul diimpor
+// bersama. Isinya tetap byte mentah, bukan i64; jangan deref
+// langsung, pakai ambil/taruh.
+//
+// Batas jujur:
+// - ke_string() berhenti efektif di byte 0x00 pertama (String
+//   tidak bisa memuatnya); ke_string_utuh() mengembalikan None
+//   bila ada 0x00 supaya tidak ada data hilang diam-diam.
+// - Tidak ada view/slice pinjaman: potong() menyalin.
+// - Tidak thread-safe untuk Bytes yang sama dipakai serentak.
+
+extern "C" {
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn realloc(p: *mut i64, n: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    // labs/llabs: cast *mut i64 <-> i64 (alamat heap positif,
+    // abs adalah identitas), pola stdlib::server, karena
+    // DZECK tidak punya cast dan aritmetika byte butuh alamat
+    // sebagai i64.
+    fn labs(p: *mut i64) -> i64;
+    // abs: i64 -> i32 untuk argumen memset (tanda tangan
+    // sama dengan stdlib::server; nilai sudah 0..255).
+    fn abs(x: i64) -> i32;
+    fn llabs(x: i64) -> *mut i64;
+    // Tanda tangan sama persis dengan stdlib::http/server.
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn memset(dst: *mut i64, c: i32, n: i64)
+        -> fn(i64, i32, i64, i64) -> i64;
+    fn memchr(s: i64, c: i64, n: i64) -> i64;
+    fn memcmp(a: *mut i64, b: *mut i64, n: i64) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    // strncat(s, "", 0) mengembalikan alamat data String tanpa
+    // mengubah isinya; pola stdlib::server/registry.
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+    fn fopen(path: String, mode: String) -> i64;
+    fn fread(buf: *mut i64, ukuran: i64, jumlah: i64,
+        berkas: i64) -> i64;
+    fn fwrite(buf: *mut i64, ukuran: i64, jumlah: i64,
+        berkas: i64) -> i64;
+    fn fclose(berkas: i64) -> i64;
+    fn ferror(berkas: i64) -> i32;
+}
+
+pub struct Bytes {
+    pub data: *mut i64,
+    pub len: i64,
+    pub cap: i64
+}
+
+// Hasil operasi yang bisa gagal (baca berkas, dari_hex,
+// base64::decode): galat kosong berarti berhasil; bila galat
+// terisi, data kosong dan pesan berbahasa Indonesia.
+pub struct Hasil {
+    pub data: Bytes,
+    pub galat: String
+}
+
+// Bytes kosong tanpa alokasi.
+pub fn baru() -> Bytes {
+    return Bytes { data: null, len: 0, cap: 0 };
+}
+
+// Bytes kosong dengan kapasitas awal sekurang-kurangnya n byte
+// (n <= 0 sama dengan baru()). Gagal alokasi: kapasitas 0 dan
+// push berikutnya akan mencoba lagi lalu false bila tetap gagal.
+pub fn dengan_kapasitas(n: i64) -> Bytes {
+    let mut b: Bytes = baru();
+    b.cadangkan(n);
+    return b;
+}
+
+// Bytes berisi n byte bernilai isi (0..255); di luar rentang
+// atau n < 0 menghasilkan Bytes kosong.
+pub fn ulangi(isi: i64, n: i64) -> Bytes {
+    let mut b: Bytes = baru();
+    if isi < 0 || isi > 255 || n <= 0 {
+        return b;
+    }
+    if !b.cadangkan(n) {
+        return b;
+    }
+    memset(b.data, abs(isi), n);
+    b.len = n;
+    return b;
+}
+
+// Byte UTF-8 dari String (panjang byte, bukan jumlah karakter).
+pub fn dari_string(s: &String) -> Bytes {
+    let mut b: Bytes = baru();
+    b.push_string(s);
+    return b;
+}
+
+// Dari daftar nilai byte; satu nilai saja di luar 0..255 membuat
+// hasilnya kosong (tidak ada pemotongan diam-diam). Pakai
+// dari_daftar_longgar bila memang ingin modulo 256.
+pub fn dari_daftar(daftar: &Vec<i64>) -> Bytes {
+    let mut b: Bytes = baru();
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if !b.push(daftar[i]) {
+            b.bebas();
+            return baru();
+        }
+        i = i + 1;
+    }
+    return b;
+}
+
+// Seperti dari_daftar tetapi nilai di luar 0..255 diambil
+// modulo 256 (termasuk negatif: -1 menjadi 255).
+pub fn dari_daftar_longgar(daftar: &Vec<i64>) -> Bytes {
+    let mut b: Bytes = baru();
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        let mut v: i64 = daftar[i] % 256;
+        if v < 0 { v = v + 256; }
+        b.push(v);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 0;
+    while i < bs.len() {
+        if bs[i] == c { return 10 + n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Urai teks heksadesimal ("00ff41", huruf besar/kecil boleh,
+// spasi/tab/baris baru diabaikan). Jumlah digit ganjil atau
+// karakter bukan hex adalah galat berposisi Indonesia.
+pub fn dari_hex(s: &String) -> Hasil {
+    let mut b: Bytes = baru();
+    let cs: Vec<char> = chars(s.clone());
+    let mut tinggi: i64 = 0 - 1;
+    let mut posisi: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        posisi = posisi + 1;
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            // abaikan
+        } else {
+            let v: i64 = nilai_hex(c);
+            if v < 0 {
+                b.bebas();
+                return Hasil {
+                    data: baru(),
+                    galat: "karakter bukan heksadesimal '"
+                        + to_string(c) + "' pada posisi "
+                        + to_string(posisi)
+                };
+            }
+            if tinggi < 0 {
+                tinggi = v;
+            } else {
+                b.push(tinggi * 16 + v);
+                tinggi = 0 - 1;
+            }
+        }
+        i = i + 1;
+    }
+    if tinggi >= 0 {
+        b.bebas();
+        return Hasil {
+            data: baru(),
+            galat: "jumlah digit heksadesimal ganjil, "
+                + "satu digit terakhir tidak berpasangan"
+        };
+    }
+    return Hasil { data: b, galat: "" };
+}
+
+// Baca seluruh berkas biner (fopen "rb"). Berkas kosong sah dan
+// menghasilkan Bytes kosong tanpa galat; berkas tidak ada /
+// gagal dibaca menghasilkan galat Indonesia. Tidak ada batas
+// ukuran selain memori; isi dibaca per potongan 64 KiB.
+pub fn baca_berkas(jalur: String) -> Hasil {
+    let berkas: i64 = fopen(jalur.clone(), "rb");
+    if berkas == 0 {
+        return Hasil {
+            data: baru(),
+            galat: "tidak bisa membuka berkas '" + jalur
+                + "' untuk dibaca"
+        };
+    }
+    let mut b: Bytes = baru();
+    let mut selesai: bool = false;
+    while !selesai {
+        if !b.cadangkan(b.len + 65536) {
+            fclose(berkas);
+            b.bebas();
+            return Hasil {
+                data: baru(),
+                galat: "kehabisan memori saat membaca berkas '"
+                    + jalur + "'"
+            };
+        }
+        let n: i64 = fread(
+            llabs(labs(b.data) + b.len), 1, 65536, berkas);
+        if n > 0 {
+            b.len = b.len + n;
+        }
+        if n < 65536 {
+            selesai = true;
+        }
+    }
+    let rusak: bool = ferror(berkas) != 0;
+    fclose(berkas);
+    if rusak {
+        b.bebas();
+        return Hasil {
+            data: baru(),
+            galat: "gagal membaca berkas '" + jalur + "'"
+        };
+    }
+    return Hasil { data: b, galat: "" };
+}
+
+impl Bytes {
+    // Jumlah byte saat ini.
+    pub fn panjang(&self) -> i64 {
+        return self.len;
+    }
+
+    pub fn kosongkah(&self) -> bool {
+        return self.len <= 0;
+    }
+
+    // Kapasitas buffer saat ini (>= panjang).
+    pub fn kapasitas(&self) -> i64 {
+        return self.cap;
+    }
+
+    // Pastikan kapasitas sekurang-kurangnya n byte, tumbuh dua
+    // kali lipat. false bila alokasi gagal (isi lama utuh).
+    pub fn cadangkan(&mut self, n: i64) -> bool {
+        if n <= self.cap {
+            return true;
+        }
+        let mut baru_cap: i64 = self.cap;
+        if baru_cap < 16 {
+            baru_cap = 16;
+        }
+        while baru_cap < n {
+            baru_cap = baru_cap * 2;
+        }
+        if self.data == null {
+            let p: *mut i64 = calloc(1, baru_cap);
+            if p == null {
+                return false;
+            }
+            self.data = p;
+        } else {
+            let p: *mut i64 = realloc(self.data, baru_cap);
+            if p == null {
+                return false;
+            }
+            self.data = p;
+        }
+        self.cap = baru_cap;
+        return true;
+    }
+
+    // Byte ke-i (0..255), atau -1 bila i di luar rentang.
+    pub fn ambil(&self, i: i64) -> i64 {
+        if i < 0 || i >= self.len || self.data == null {
+            return 0 - 1;
+        }
+        let mut slot: Vec<i64> = [0];
+        memcpy(&mut slot[0], llabs(labs(self.data) + i), 1);
+        return slot[0] % 256;
+    }
+
+    // Ganti byte ke-i. false bila i atau nilai di luar rentang.
+    pub fn taruh(&mut self, i: i64, nilai: i64) -> bool {
+        if i < 0 || i >= self.len || self.data == null
+            || nilai < 0 || nilai > 255 {
+            return false;
+        }
+        let mut slot: Vec<i64> = [nilai];
+        memcpy(llabs(labs(self.data) + i), &mut slot[0], 1);
+        return true;
+    }
+
+    // Tambah satu byte di ujung. false bila nilai di luar
+    // 0..255 atau alokasi gagal (Bytes tidak berubah).
+    pub fn push(&mut self, nilai: i64) -> bool {
+        if nilai < 0 || nilai > 255 {
+            return false;
+        }
+        if !self.cadangkan(self.len + 1) {
+            return false;
+        }
+        let mut slot: Vec<i64> = [nilai];
+        memcpy(llabs(labs(self.data) + self.len),
+            &mut slot[0], 1);
+        self.len = self.len + 1;
+        return true;
+    }
+
+    // Tambah semua byte dari Bytes lain (memcpy utuh, byte
+    // 0x00 ikut). Menambah dari diri sendiri tidak didukung.
+    pub fn push_bytes(&mut self, lain: &Bytes) -> bool {
+        if lain.len <= 0 {
+            return true;
+        }
+        if !self.cadangkan(self.len + lain.len) {
+            return false;
+        }
+        memcpy(llabs(labs(self.data) + self.len),
+            lain.data, lain.len);
+        self.len = self.len + lain.len;
+        return true;
+    }
+
+    // Tambah byte UTF-8 dari String.
+    pub fn push_string(&mut self, s: &String) -> bool {
+        let n: i64 = strlen(s.clone());
+        if n <= 0 {
+            return true;
+        }
+        if !self.cadangkan(self.len + n) {
+            return false;
+        }
+        memcpy(llabs(labs(self.data) + self.len),
+            llabs(strncat(s.clone(), "", 0)), n);
+        self.len = self.len + n;
+        return true;
+    }
+
+    // Buang byte terakhir; -1 bila kosong.
+    pub fn pop(&mut self) -> i64 {
+        if self.len <= 0 {
+            return 0 - 1;
+        }
+        let v: i64 = self.ambil(self.len - 1);
+        self.len = self.len - 1;
+        return v;
+    }
+
+    // Sisipkan byte di posisi i (0..panjang), menggeser sisanya.
+    pub fn sisip(&mut self, i: i64, nilai: i64) -> bool {
+        if i < 0 || i > self.len || nilai < 0 || nilai > 255 {
+            return false;
+        }
+        if !self.cadangkan(self.len + 1) {
+            return false;
+        }
+        if i < self.len {
+            memmove(llabs(labs(self.data) + i + 1),
+                labs(self.data) + i, self.len - i);
+        }
+        self.len = self.len + 1;
+        return self.taruh(i, nilai);
+    }
+
+    // Hapus byte di posisi i, mengembalikan nilainya (-1 bila
+    // i di luar rentang).
+    pub fn hapus(&mut self, i: i64) -> i64 {
+        if i < 0 || i >= self.len {
+            return 0 - 1;
+        }
+        let v: i64 = self.ambil(i);
+        if i + 1 < self.len {
+            memmove(llabs(labs(self.data) + i),
+                labs(self.data) + i + 1, self.len - i - 1);
+        }
+        self.len = self.len - 1;
+        return v;
+    }
+
+    // Potong panjang menjadi n (n lebih besar dari panjang
+    // diabaikan; kapasitas tidak menyusut).
+    pub fn potong_len(&mut self, n: i64) {
+        if n < 0 {
+            self.len = 0;
+        } else if n < self.len {
+            self.len = n;
+        }
+    }
+
+    pub fn bersihkan(&mut self) {
+        self.len = 0;
+    }
+
+    // Salinan dalam dengan buffer sendiri. Inilah cara
+    // menduplikasi Bytes; clone() bawaan menyalin penunjuk.
+    pub fn salin(&self) -> Bytes {
+        let mut b: Bytes = baru();
+        if self.len > 0 && self.data != null
+            && b.cadangkan(self.len) {
+            memcpy(b.data, self.data, self.len);
+            b.len = self.len;
+        }
+        return b;
+    }
+
+    // Salinan rentang [mulai, akhir); batas dijepit ke rentang
+    // sah, rentang terbalik/kosong menghasilkan Bytes kosong.
+    pub fn potong(&self, mulai: i64, akhir: i64) -> Bytes {
+        let mut dari: i64 = mulai;
+        let mut sampai: i64 = akhir;
+        if dari < 0 { dari = 0; }
+        if sampai > self.len { sampai = self.len; }
+        let mut b: Bytes = baru();
+        if sampai <= dari || self.data == null {
+            return b;
+        }
+        if b.cadangkan(sampai - dari) {
+            memcpy(b.data, llabs(labs(self.data) + dari),
+                sampai - dari);
+            b.len = sampai - dari;
+        }
+        return b;
+    }
+
+    // true bila panjang dan semua byte sama persis.
+    pub fn sama(&self, lain: &Bytes) -> bool {
+        if self.len != lain.len {
+            return false;
+        }
+        if self.len <= 0 {
+            return true;
+        }
+        return memcmp(self.data, lain.data, self.len) == 0;
+    }
+
+    // Indeks kemunculan pertama nilai byte, -1 bila tidak ada
+    // atau nilai di luar 0..255.
+    pub fn cari(&self, nilai: i64) -> i64 {
+        if nilai < 0 || nilai > 255 || self.len <= 0
+            || self.data == null {
+            return 0 - 1;
+        }
+        let ketemu: i64 = memchr(labs(self.data), nilai,
+            self.len);
+        if ketemu == 0 {
+            return 0 - 1;
+        }
+        return ketemu - labs(self.data);
+    }
+
+    pub fn ada_nul(&self) -> bool {
+        return self.cari(0) >= 0;
+    }
+
+    // Isi semua byte yang ada dengan nilai (0..255).
+    pub fn isi(&mut self, nilai: i64) -> bool {
+        if nilai < 0 || nilai > 255 {
+            return false;
+        }
+        if self.len > 0 && self.data != null {
+            memset(self.data, abs(nilai), self.len);
+        }
+        return true;
+    }
+
+    // Daftar nilai byte 0..255.
+    pub fn ke_daftar(&self) -> Vec<i64> {
+        let mut hasil: Vec<i64> = Vec::new();
+        let mut i: i64 = 0;
+        while i < self.len {
+            hasil.push(self.ambil(i));
+            i = i + 1;
+        }
+        return hasil;
+    }
+
+    // String dari byte apa adanya. PERINGATAN: byte 0x00
+    // memotong String hasil (char* berakhir NUL); pakai
+    // ke_string_utuh() bila itu tidak boleh terjadi diam-diam.
+    pub fn ke_string(&self) -> String {
+        if self.len <= 0 || self.data == null {
+            return "";
+        }
+        return strndup(self.data, self.len);
+    }
+
+    // Seperti ke_string tetapi None bila ada byte 0x00, supaya
+    // data tidak hilang diam-diam.
+    pub fn ke_string_utuh(&self) -> Option<String> {
+        if self.ada_nul() {
+            return Option::None;
+        }
+        return Option::Some(self.ke_string());
+    }
+
+    // Heksadesimal huruf kecil, dua digit per byte.
+    pub fn hex(&self) -> String {
+        let digit: String = "0123456789abcdef";
+        let ds: Vec<char> = chars(digit);
+        let mut hasil: String = "";
+        let mut blok: String = "";
+        let mut i: i64 = 0;
+        while i < self.len {
+            let v: i64 = self.ambil(i);
+            blok.push_str(to_string(ds[v / 16]));
+            blok.push_str(to_string(ds[v % 16]));
+            if i % 4096 == 4095 {
+                hasil.push_str(blok.clone());
+                blok = "";
+            }
+            i = i + 1;
+        }
+        hasil.push_str(blok);
+        return hasil;
+    }
+
+    // Tulis seluruh byte ke berkas (fopen "wb", menimpa).
+    // true hanya bila semua byte tertulis dan fclose bersih.
+    pub fn tulis_ke_berkas(&self, jalur: String) -> bool {
+        let berkas: i64 = fopen(jalur, "wb");
+        if berkas == 0 {
+            return false;
+        }
+        let mut tertulis: i64 = 0;
+        if self.len > 0 && self.data != null {
+            tertulis = fwrite(self.data, 1, self.len, berkas);
+        }
+        let tutup: i64 = fclose(berkas);
+        return tertulis == self.len && tutup == 0;
+    }
+
+    // Tambah seluruh byte di ujung berkas (fopen "ab").
+    pub fn tambah_ke_berkas(&self, jalur: String) -> bool {
+        let berkas: i64 = fopen(jalur, "ab");
+        if berkas == 0 {
+            return false;
+        }
+        let mut tertulis: i64 = 0;
+        if self.len > 0 && self.data != null {
+            tertulis = fwrite(self.data, 1, self.len, berkas);
+        }
+        let tutup: i64 = fclose(berkas);
+        return tertulis == self.len && tutup == 0;
+    }
+
+    // Bebaskan buffer. Aman dipanggil dua kali pada variabel
+    // yang sama; sesudahnya Bytes ini kosong dan bisa dipakai
+    // lagi dari awal.
+    pub fn bebas(&mut self) {
+        if self.data != null {
+            free(self.data);
+        }
+        self.data = null;
+        self.len = 0;
+        self.cap = 0;
+    }
+}

@@ -41,12 +41,12 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 | 10 | Concurrency/async, package manager, formatter, LSP, debugger | **SELESAI** (0.10.0) |
 | 11 | Pengujian produksi, stabilisasi, dokumentasi, rilis DZECK 1.0 | **SELESAI** (1.0.0) |
 
-> **Jujur soal status (2.1.0 dirilis 2026-12-22, Tahap 1-5
-> + penyempurnaan batch 1-4):** compiler,
+> **Jujur soal status (2.1.0 dirilis 2026-12-22; Batch A-F
+> menuju 2.2.0 belum dirilis):** compiler,
 > assembler, linker, standard library lapisan atas, dan tools
 > kini ditulis dalam DZECK sendiri dan rantai kompilasinya
 > berjalan **tanpa `cc` dan tanpa Rust**:
-> `selfhost/dzeckc.dzeck` (12.807 baris; enum/match, impl, Map,
+> `selfhost/dzeckc.dzeck` (12.899 baris; enum/match, impl, Map,
 > generik, modul, FFI, closure, async, HTTP, SQLite, cek
 > semantik/type checker, ownership/borrowing, drop otomatis),
 > `tools/asm.dzeck` (assembler x86-64), `tools/link.dzeck`
@@ -62,7 +62,8 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > Rust. Bootstrap Rust (`compiler/`, Cargo) sudah **DIHAPUS**
 > pada 2026-12-22 sesudah paritas terbukti di CI dan fitur
 > sisanya dipindahkan ke tools DZECK (frontend subset
-> Python/JS/C/Go/Rust/Java/PHP/Ruby,
+> Python/JS/C/Go/Rust/Java/PHP/Ruby/TypeScript/Kotlin/
+> Swift/Dart,
 > bindgen, target Wasm/ARM/Windows/macOS subset teruji,
 > debugger `tools/debug.dzeck`). Sejarah jujurnya: proyek ini
 > dimulai dari bootstrap compiler Rust (Fase 1-11, 0.1.0-1.3.0)
@@ -94,6 +95,70 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > dan registry paket online sudah ada dan teruji
 > (backend 12/12, backend2 15/15, kerangka 19/19,
 > registry 15/15, target 20/20, target native 14/14).
+> Backend produksi (belum dirilis): `stdlib/server.dzeck`
+> concurrent + keep-alive + rate limit per IP + CORS + gzip
+> + HTTPS TLS dan `stdlib/session.dzeck` session SQLite
+> persisten + kedaluwarsa, contoh
+> `examples/server_produksi.dzeck`
+> (`scripts/backend-produksi-test.sh` 17/17).
+> CLI/tools (belum dirilis): `stdlib/argumen.dzeck` parser
+> argumen (bendera/opsi `--nama=nilai`/pendek gabungan/
+> subcommand/`--`, `--help` Indonesia exit 0, galat exit 2),
+> `stdlib/terminal.dzeck` warna ANSI sadar TTY
+> (`NO_COLOR`/`TERM=dumb`/`CLICOLOR_FORCE`) + progress bar/
+> spinner, `stdlib/toml.dzeck` parser TOML subset bergalat
+> berbaris, `stdlib/log.dzeck` logging terstruktur
+> teks/JSON ke stderr, contoh `examples/cli.dzeck`
+> (`scripts/cli-test.sh` 35/35). Compiler tidak berubah.
+> Data/biner (belum dirilis): `stdlib/bytes.dzeck` byte
+> mentah tanpa batas NUL + berkas biner, `base64.dzeck`
+> RFC 4648/MIME/URL-safe, `peta.dzeck` hash map kunci
+> String/i64/Bytes (FNV-1a), `xml.dzeck`/`yaml.dzeck`
+> parser subset bergalat berbaris Indonesia, contoh
+> `examples/data_biner.dzeck`
+> (`scripts/data-biner-test.sh` 132/132). Compiler
+> diperbaiki untuk modul bersarang dan bibit bootstrap
+> dibangun ulang genA=genB identik.
+> GUI/game dasar (belum dirilis): `stdlib/tui.dzeck`
+> terminal layar-penuh (layar alternatif, buffer sel +
+> render diff, kotak/teks berwarna, ukuran ioctl, mode
+> mentah termios, tombol panah/WASD/q) dan
+> `stdlib/sdl.dzeck` binding SDL2 dlopen (jendela +
+> renderer perangkat lunak + persegi/garis/titik +
+> kejadian; libSDL2 2.30.0 di mesin ini terbukti headless
+> `SDL_VIDEODRIVER=dummy`, SDL absen = galat jelas),
+> contoh `examples/ular.dzeck` (interaktif/`--demo`
+> deterministik/`--uji` logika) dan
+> `examples/jendela_sdl.dzeck`
+> (`scripts/tui-test.sh` 24/24). Compiler tidak berubah.
+> Support all lanjutan (belum dirilis): frontend subset
+> bertambah TypeScript, Kotlin, Swift, Dart (total 12
+> bahasa; contoh `examples/frontend/fib.ts|fib.kt|fib.swift|
+> fib.dart`), jembatan `ruby_eval`/`php_eval` (+`_arg`/
+> `_json`) di `stdlib/jembatan.dzeck` — kode ada tetapi
+> **belum terbukti runtime** karena tidak ada interpreter
+> ruby/php di VM pengembangan (hasil kosong +
+> `ruby=false`/`php=false` teruji)
+> (`scripts/support-all2-test.sh` 19/19). Compiler tidak
+> berubah; katalog 280 entri tetap visi, bukan 280 bahasa
+> jalan.
+>
+> **Batch F integrasi (belum dirilis):** semua
+> `scripts/*-test.sh` + `scripts/lsp-test.py` berurutan
+> satu putaran, semua exit 0 tanpa regresi: async 4/4, backend-produksi 17/17, backend 12/12,
+> backend2 15/15, bootstrap gen1=gen2 identik, cli 35/35,
+> data-biner 132/132, ekosistem 23/23, keandalan-registry
+> 25/25, kematangan2 15/15, kematangan3 28/28, kerangka
+> 19/19, oauth-github 13/13 (mock lokal), paritas 39/39,
+> proxy-https 5/5, registry 15/15, support-all 24/24,
+> support-all2 19/19, target-native 14/14, target 20/20,
+> tui 24/24, website OK, lsp 50/50
+> (548 pemeriksaan bernama + bukti bootstrap/website).
+> Bibit: hash `bootstrap/SHA256SUMS` cocok, assembly
+> gen1=gen2 identik byte-per-byte; dibanding 2.1.0 hanya
+> `dzeckc-dzeck` berubah (824.920 -> 829.016 byte,
+> `1357a164...` -> `c7857d3c...`, Batch C),
+> `asm-dzeck`/`link-dzeck` identik.
 
 ### Penyempurnaan batch 1-4 (2.1.0, dirilis 2026-12-22)
 
@@ -101,8 +166,9 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
    snapshot SQLite (token env, tanpa token nonaktif),
    server keep-alive multi-koneksi, retry otomatis `pkg`
    lawan 5xx/koneksi gagal (`keandalan-registry-test.sh`
-   25/25). Backup berkala ke registry publik **belum**
-   terpasang; lihat batas di bawah.
+   25/25). Volume persisten registry publik belum
+   terbukti; backup berkala + restore pengamannya, lihat
+   batas di bawah.
 2. **Target native dari kode DZECK** — mode
    `windows-exe`/`macos-exe`/`arm64-exe` menulis PE32+/
    Mach-O/ELF AArch64 langsung tanpa clang/cc, subset
@@ -136,26 +202,38 @@ lsp 50/50 — semua exit 0 sesudah perbaikan `web.dzeck` di
 atas (putaran pertama: backend2 7/15 dan kerangka 5/19,
 akar yang sama).
 
-**Batas tersisa, persis:** bibit bootstrap hanya Linux
-x86-64 glibc; assembler/linker subset Linux x86-64 (satu
-`.o`, non-PIE); builtin inti masih runtime assembly di
-compiler; `i128` tanpa const/kunci Map/rentang/indeks/FFI,
-tanpa cast penyempitan dan `parse_i128`; slice salinan
-bukan view; `&mut dyn`/metode `&mut self`/`Self` pada dyn
-ditolak; NLL konservatif di loop/blok luar/tersimpan;
-frontend hanya subset 8 bahasa (konstruksi luar ditolak);
-jembatan Java/.NET belum terbukti (tidak ada java/dotnet
-di VM), Ruby/PHP/Go runtime belum; target non-Linux subset
-dan belum jalan di OS/CPU asli, ARM64/Termux belum terbukti
-di perangkat; paket Windows/macOS di `dist/` masih
-struktur saja tanpa binary native; registry publik di
-HostKB: persistensi DB saat redeploy/restart belum
-terbukti, backup berkala + volume persisten belum
-terkonfirmasi, handler terserialisasi satu mutex, belum
-verifikasi email/reset token/rate-limit/pencabutan token,
-paket lama tanpa namespace masih bisa terbit tanpa token;
-String berakhir NUL (data biner ber-NUL terpotong);
-artefak `dist/` 2.1.0 dibangun `scripts/rilis.sh 2.1.0`.
+**Batas tersisa, persis (2.2.0 belum dirilis):** bibit
+bootstrap hanya Linux x86-64 glibc; assembler/linker
+subset Linux x86-64 (satu `.o`, non-PIE); builtin inti
+masih runtime assembly di compiler; `i128` tanpa
+const/kunci Map/rentang/indeks/FFI, tanpa cast
+penyempitan dan `parse_i128`; slice salinan bukan view;
+`&mut dyn`/metode `&mut self`/`Self` pada dyn ditolak;
+NLL konservatif di loop/blok luar/tersimpan; frontend
+hanya subset 12 bahasa (konstruksi luar ditolak);
+jembatan Java/.NET dan Ruby/PHP belum terbukti runtime
+(tidak ada interpreter java/dotnet/ruby/php di VM),
+runtime Go belum; XML tanpa DTD/skema/entitas buatan,
+YAML anchor/alias/tag/merge/dokumen kedua ditolak, TOML
+tanpa array-tabel/string multi-baris/tabel inline/
+tanggal/inf-nan; String tetap berakhir NUL (data ber-NUL
+lewat `stdlib::bytes`); server gzip/TLS bergantung
+libz/libssl sistem, panggilan nilai fn 8 argumen masih
+rusak, escape `\u{1b}`/`\x1b` literal String belum jadi
+byte ESC, const antar-modul belum bisa diimpor; TUI
+karakter lebar ganda/gabungan bisa bergeser, SDL dasar
+saja (belum tekstur/font/audio/GPU, butuh libSDL2,
+terbukti headless dummy); target non-Linux subset dan
+belum jalan di OS/CPU asli, ARM64/Termux belum terbukti
+di perangkat; paket Windows/macOS/Termux di `dist/`
+masih struktur saja dan artefak `dist/` masih 2.1.0
+(2.2.0 belum dibangun/dirilis); registry publik di
+HostKB: persistensi volume saat redeploy/restart belum
+terbukti (DB pernah hilang saat redeploy; backup berkala
++ restore pengamannya), handler terserialisasi satu
+mutex, belum verifikasi email/reset token/rate-limit/
+pencabutan token, paket lama tanpa namespace masih bisa
+terbit tanpa token.
 
 ## Online publik
 

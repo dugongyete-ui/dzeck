@@ -1,7 +1,8 @@
 # Master Language Compatibility Catalog DZECK
 
 Dicatat 2026-12-21 dari visi pemilik proyek. Status diperbarui
-batch 4 (support all), 2026-12-22.
+Batch F integrasi (Batch A-E menuju 2.2.0 belum dirilis),
+2026-12-22.
 
 > **Jujur soal angka:** katalog ini berisi 280 entri visi dalam
 > 15 kategori. Itu **bukan** 280 bahasa jalan. Yang terbukti hari
@@ -35,17 +36,21 @@ program DZECK dapat bekerja sama dengan bahasa dan teknologi lain.
    punya jalur yang sama, tetapi **belum diuji satu per satu**;
    statusnya "FFI C (jalur ada, belum diuji per bahasa)".
 2. **Library interoperability** — lewat binding FFI C di atas;
-   belum ada binding library ekosistem lain yang teruji selain
-   libc/libm/libpthread/libdl dan SQLite (`sqlite_exec`).
+   binding teruji: libc/libm/libpthread/libdl, SQLite
+   (`sqlite_exec`), libz (gzip server), libssl (TLS server),
+   dan libSDL2 dasar (`stdlib/sdl.dzeck`, dlopen, terbukti
+   headless dummy; belum tekstur/font/audio/GPU). Binding
+   library ekosistem lain belum teruji.
 3. **Runtime interoperability** — lihat tabel jembatan runtime.
 4. **Source interoperability** — frontend subset per bahasa di
    `tools/frontend.dzeck`; lihat tabel frontend. Ini penerjemah
    subset (fungsi/variabel/if/for/while/cetak/rekursi), bukan
    kompiler penuh bahasa-bahasa itu.
 
-## Frontend sumber: terbukti subset (8 bahasa)
+## Frontend sumber: terbukti subset (12 bahasa)
 
-Bukti: `scripts/support-all-test.sh` (contoh diterjemahkan ke
+Bukti: `scripts/support-all-test.sh` dan
+`scripts/support-all2-test.sh` (contoh diterjemahkan ke
 DZECK, dikompilasi rantai bootstrap, dijalankan, keluaran persis;
 konstruksi di luar subset ditolak pesan Indonesia + nomor baris).
 
@@ -59,21 +64,31 @@ konstruksi di luar subset ditolak pesan Indonesia + nomor baris).
 | Java | `examples/frontend/Fib.java` | satu class, metode static, `main(String[] args)`, System.out.print/println/printf | field, konstruktor, pewarisan, interface, generik, array |
 | PHP | `examples/frontend/fib.php` | `<?php`, function beranotasi, `$variabel`, if/elseif/else, for/while, echo/print/printf, gabung `.` | class, namespace, array, closure, heredoc |
 | Ruby | `examples/frontend/fib.rb` | def/end, if/elsif/else/end, while/end, for in `a..b`/`a...b`, puts/print, next | class/module, blok do/each/times/map, modifier if, interpolasi `#{}` |
+| TypeScript | `examples/frontend/fib.ts` | function beranotasi (`number` bulat/string/boolean/void), let/const/var beranotasi, for klasik, if/else-if/else, while, console.log | interface/type/enum/namespace/class, generik, any, `as`, arrow function, template literal, optional `?` |
+| Kotlin | `examples/frontend/fib.kt` | fun beranotasi, val/var, if/else-if/else, for `a..b`/`a until b`/`a..<b`, while, println/print, package/import dilewati | class/object/interface/when/data, nullable `Int?`, generik, interpolasi `$` |
+| Swift | `examples/frontend/fib.swift` | func (`_ nama: Int -> Int`), let/var, if/else-if/else tanpa kurung, for `a..<b`/`a...b`, while, print, tingkat atas atau func main, import dilewati | class/struct/enum/protocol/extension, guard, optional (`if let`, `Int?`), generik, interpolasi `\(..)`, `++` |
+| Dart | `examples/frontend/fib.dart` | fungsi bertipe int/double/bool/String/void, var/final/const + deklarasi bertipe, for klasik, if/else-if/else, while, print, import dilewati | class/mixin/extension/enum, async/await/Future, num/dynamic, interpolasi `$`, arrow `=>` |
 
 Catatan semantik subset: bilangan bulat dipetakan ke i64/u64,
 string ke String, parameter tanpa anotasi i64 (String bila
 digabung literal string di badan fungsi), `let` Rust tanpa `mut`
 menjadi `let mut` DZECK, pembagian mengikuti i64/f64 DZECK.
-Program di luar subset ditolak, bukan diterjemahkan salah.
+TypeScript `number` dipetakan i64 (variabel berliteral desimal
+menjadi f64). `val` Kotlin, `let` Swift, dan `final`/`const`
+Dart menjadi `let mut` DZECK (immutability tidak ditegakkan
+frontend). Program di luar subset ditolak, bukan diterjemahkan
+salah.
 
 Bahasa katalog lain: **belum** ada frontend-nya (termasuk
-TypeScript, Kotlin, Swift, C++, C#, Lua, Haskell, dan sisanya).
+C++, C#, Lua, Haskell, dan sisanya).
 
 ## Jembatan runtime
 
 Bukti: `examples/jembatan_runtime.dzeck`,
-`examples/jembatan_runtime2.dzeck`, `scripts/support-all-test.sh`.
-Interpreter yang ada di VM pengembangan saat batch 4:
+`examples/jembatan_runtime2.dzeck`, `scripts/support-all-test.sh`,
+`examples/jembatan_runtime3.dzeck`,
+`scripts/support-all2-test.sh`.
+Interpreter yang ada di VM pengembangan saat batch E:
 python3, node, perl, sh/bash, gcc/cc. Tidak ada: java, dotnet,
 ruby, php, go, rustc, lua.
 
@@ -85,7 +100,9 @@ ruby, php, go, rustc, lua.
 | Shell | builtin `run_command` + `jembatan::shell_eval` | terbukti jalan |
 | Java/JVM | builtin `java_eval` (jshell) | kode ada, **belum terbukti** — tidak ada java/jshell di VM |
 | .NET | builtin `dotnet_eval` (dotnet fsi) | kode ada, **belum terbukti** — tidak ada dotnet di VM |
-| Ruby/PHP/Go/lainnya | — | belum (tidak ada interpreter di VM; `runtime_daftar` melaporkan ketersediaan) |
+| Ruby | `stdlib::jembatan::ruby_eval` / `ruby_eval_arg` (`arg`) / `ruby_eval_json` | kode ada, **belum terbukti** — tidak ada ruby di VM; hasil kosong + `ruby=false` teruji |
+| PHP | `stdlib::jembatan::php_eval` / `php_eval_arg` (`$arg`) / `php_eval_json` (kode ekspresi dibungkus `return ...;`) | kode ada, **belum terbukti** — tidak ada php di VM; hasil kosong + `php=false` teruji |
+| Go/lainnya | — | belum (tidak ada interpreter di VM; `runtime_daftar` melaporkan ketersediaan) |
 
 `jembatan::runtime_eval(bahasa, kode)` men-dispatch ke jalur di
 atas; bahasa tak dikenal mengembalikan string kosong.
@@ -98,9 +115,12 @@ atas; bahasa tak dikenal mengembalikan string kosong.
 | CSV | `csv_field`/`csv_count` builtin (baris sederhana) |
 | SQL (SQLite) | `sqlite_exec` builtin; query builder `stdlib/db.dzeck` |
 | HTTP | server `http_serve`, parser/client `stdlib/http.dzeck` (termasuk HTTPS) |
-| TOML | subset kunci=nilai di `tools/pkg.dzeck`/`tools/doc.dzeck` (bukan parser TOML penuh) |
+| TOML | parser subset `stdlib/toml.dzeck` (tabel, kunci bertitik/berkutip, string, bulat 0x/0o/0b, pecahan, bool, array; galat berbaris). Belum: `[[array tabel]]`, string multi-baris, tabel inline, tanggal/waktu, inf/nan. Tes `scripts/cli-test.sh` 35/35 |
+| XML | parser subset `stdlib/xml.dzeck` (elemen/atribut/teks, CDATA, komentar/PI/DOCTYPE dilewati, entitas bernama + referensi karakter, namespace apa adanya, `ke_string`, galat berbaris). Belum DTD/skema/entitas buatan. Tes `scripts/data-biner-test.sh` 132/132 |
+| YAML | parser subset `stdlib/yaml.dzeck` (peta/list/skalar indentasi, daftar berisi peta, flow, block scalar literal/folded, kutip, komentar, akses jalur bertitik, `ke_string`). Anchor/alias/tag/merge key/dokumen kedua ditolak jelas. Tes `scripts/data-biner-test.sh` 132/132 |
+| Base64 | RFC 4648 `stdlib/base64.dzeck` di atas `stdlib/bytes.dzeck` (byte mentah tanpa batas NUL + berkas biner): MIME 76, URL-safe tanpa padding, galat berposisi |
 | HTML/CSS | dihasilkan website/kerangka (penulis, bukan parser umum) |
-| XML, YAML, GraphQL, Protobuf, dan format katalog lain | belum |
+| GraphQL, Protobuf, dan format katalog lain | belum |
 
 ## Status per kategori katalog
 
@@ -110,12 +130,12 @@ atas; bahasa tak dikenal mengembalikan string kosong.
   bila mengekspor C ABI, belum diuji per bahasa; frontend belum.
   Assembly: assembler DZECK sendiri untuk subset keluaran
   backend DZECK (`tools/asm.dzeck`), bukan frontend assembly umum.
-- **2. Backend/enterprise (20):** Java, Go terbukti subset
-  (frontend). C#/.NET: jembatan `dotnet_eval` belum terbukti.
-  Kotlin, Scala, Groovy, F#, Clojure, ABAP, Apex, dan lain-lain:
-  belum.
-- **3. Web/frontend (19):** JavaScript, PHP, Ruby terbukti subset
-  (frontend). TypeScript, Dart, Elm, Haxe, JSX/TSX, dan
+- **2. Backend/enterprise (20):** Java, Go, Kotlin terbukti
+  subset (frontend). C#/.NET: jembatan `dotnet_eval` belum
+  terbukti. Scala, Groovy, F#, Clojure, ABAP, Apex, dan
+  lain-lain: belum.
+- **3. Web/frontend (19):** JavaScript, TypeScript, Dart, PHP,
+  Ruby terbukti subset (frontend). Elm, Haxe, JSX/TSX, dan
   lain-lain: belum. WAT: target Wasm DZECK menghasilkan modul
   biner (bukan frontend WAT).
 - **4. AI/data science (21):** Python terbukti subset + jembatan
@@ -123,15 +143,22 @@ atas; bahasa tak dikenal mengembalikan string kosong.
 - **5. Functional (23):** belum ada frontend/jembatan terbukti
   (Haskell, OCaml, Erlang, Elixir, Lisp, dan lain-lain: belum).
 - **6. Scripting/automation (19):** Perl jembatan runtime
-  terbukti; Bash/sh lewat `run_command` terbukti. Lua, PowerShell,
+  terbukti; Bash/sh lewat `run_command` terbukti; Ruby/PHP
+  frontend subset terbukti, jembatan runtime kode ada belum
+  terbukti (tidak ada interpreter di VM). Lua, PowerShell,
   AWK, Tcl, dan lain-lain: belum.
 - **7. Database/query (16):** SQLite SQL terbukti (`sqlite_exec`).
   SQL umum lain, GraphQL, Cypher, SPARQL, dan lain-lain: belum.
-- **8. Mobile (11):** Java/JavaScript terbukti subset (frontend,
-  bukan aplikasi mobile). Swift, Kotlin, Dart, GDScript, dan
-  lain-lain: belum.
-- **9. Game (16):** belum (C++/C#/Lua/shader: belum; C hanya
-  subset frontend + FFI C).
+- **8. Mobile (11):** Swift, Kotlin, Dart, Java, JavaScript,
+  TypeScript terbukti subset (frontend, bukan aplikasi mobile).
+  GDScript dan lain-lain: belum.
+- **9. Game (16):** dasar terbukti subset — TUI terminal
+  layar-penuh `stdlib/tui.dzeck` + game ular
+  `examples/ular.dzeck`, binding SDL2 dasar
+  `stdlib/sdl.dzeck` + `examples/jendela_sdl.dzeck`
+  (headless dummy; belum tekstur/font/audio/GPU, tes
+  `scripts/tui-test.sh` 24/24). C++/C#/Lua/shader: belum;
+  C hanya subset frontend + FFI C.
 - **10. Blockchain (13):** Rust terbukti subset (frontend, bukan
   smart contract). Solidity, Move, Cairo, dan lain-lain: belum.
 - **11. Embedded/hardware (15):** belum (Verilog, VHDL, Forth,
@@ -144,8 +171,9 @@ atas; bahasa tak dikenal mengembalikan string kosong.
 - **14. Akademik/eksperimental (24):** belum (Smalltalk, Eiffel,
   Idris, Agda, dan lain-lain).
 - **15. Konfigurasi/markup/definisi (20):** JSON terbukti penuh,
-  TOML subset, HTML/CSS dihasilkan (penulis). XML, YAML, HCL,
-  Nix, Protobuf, LaTeX, dan lain-lain: belum.
+  TOML/XML/YAML subset terbukti (lihat tabel format),
+  HTML/CSS dihasilkan (penulis). HCL, Nix, Protobuf, LaTeX,
+  dan lain-lain: belum.
 
 ## Katalog awal (visi, 280 entri)
 

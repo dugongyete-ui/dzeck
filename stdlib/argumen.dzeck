@@ -1,0 +1,552 @@
+// stdlib/argumen.dzeck — parser argumen CLI murni DZECK.
+//
+//     use stdlib::argumen;
+//
+//     fn main() {
+//         let mut skema: argumen::Skema =
+//             argumen::skema("sapa", "Menyapa seseorang.");
+//         skema.tambah_bendera("verbose", "v",
+//             "Tampilkan log rinci");
+//         skema.tambah_opsi("nama", "n", "Nama yang disapa",
+//             "Dunia");
+//         skema.tambah_sub("sapa", "Sapa sekarang");
+//         let hasil: argumen::Hasil = skema.urai_atau_keluar();
+//         println(hasil.subperintah);
+//         println(hasil.nilai("nama"));
+//         println(hasil.ada("verbose"));
+//     }
+//
+// Bentuk yang diterima:
+//   --verbose            bendera bool
+//   --nama Ani           opsi bernilai (spasi)
+//   --nama=Ani           opsi bernilai (sama-dengan)
+//   -v                   bendera pendek; gabungan -vn Ani bisa
+//   -n Ani / -nAni / -n=Ani
+//   sapa                 subperintah (posisi pertama)
+//   halo                 argumen posisional sesudah subperintah
+//   -- --bukan-opsi      sesudah "--" semua posisional
+//   -h / --help          bantuan otomatis berbahasa Indonesia
+//
+// Opsi tak dikenal, nilai yang kurang, bendera yang diberi
+// nilai, dan subperintah tak dikenal menghasilkan Hasil.galat
+// berbahasa Indonesia; urai_atau_keluar() mencetaknya ke
+// stderr lalu exit(2), dan mencetak bantuan lalu exit(0)
+// untuk -h/--help. Nilai opsi yang diulang: yang terakhir
+// menang. Nilai yang diawali "-" ditolak sebagai kurang
+// nilai (kecuali bilangan negatif seperti -3); pakai bentuk
+// --nama=-sesuatu bila nilainya memang diawali "-".
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+pub struct Opsi {
+    pub nama: String,
+    pub pendek: String,
+    pub butuh_nilai: bool,
+    pub bantuan: String,
+    pub bawaan: String
+}
+
+pub struct Subperintah {
+    pub nama: String,
+    pub bantuan: String
+}
+
+pub struct Skema {
+    pub program: String,
+    pub keterangan: String,
+    pub opsi: Vec<Opsi>,
+    pub sub: Vec<Subperintah>
+}
+
+pub struct Hasil {
+    pub subperintah: String,
+    pub nama_nilai: Vec<String>,
+    pub nilai_opsi: Vec<String>,
+    pub bendera: Vec<String>,
+    pub posisional: Vec<String>,
+    pub bantuan: bool,
+    pub galat: String
+}
+
+pub fn skema(program: String, keterangan: String) -> Skema {
+    let opsi: Vec<Opsi> = Vec::new();
+    let sub: Vec<Subperintah> = Vec::new();
+    return Skema {
+        program: program, keterangan: keterangan,
+        opsi: opsi, sub: sub
+    };
+}
+
+// --- Util teks internal ------------------------------------------------
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn panjang(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn karakter_ke(s: &String, ke: i64) -> char {
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n == ke {
+            return cs[i];
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return '\0';
+}
+
+// Indeks kemunculan pertama dicari di s, -1 bila tidak ada.
+fn posisi(s: &String, dicari: char) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == dicari {
+            return n;
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn pad_kanan(s: String, lebar: i64) -> String {
+    let mut hasil: String = s.clone();
+    while panjang(&hasil) < lebar {
+        hasil.push_str(" ");
+    }
+    return hasil;
+}
+
+// Token seperti "-3" atau "-3.5" adalah bilangan, bukan opsi.
+fn bilangan_negatif(s: &String) -> bool {
+    if panjang(s) < 2 || karakter_ke(s, 0) != '-' {
+        return false;
+    }
+    let c: char = karakter_ke(s, 1);
+    return c >= '0' && c <= '9';
+}
+
+fn tulis_stderr(s: String) {
+    let teks: String = s.clone();
+    write(2, teks.clone(), teks.len());
+}
+
+// --- Skema --------------------------------------------------------------
+
+impl Skema {
+    pub fn tambah_bendera(&mut self, nama: String,
+            pendek: String, bantuan: String) {
+        self.opsi.push(Opsi {
+            nama: nama, pendek: pendek, butuh_nilai: false,
+            bantuan: bantuan, bawaan: ""
+        });
+    }
+
+    pub fn tambah_opsi(&mut self, nama: String, pendek: String,
+            bantuan: String, bawaan: String) {
+        self.opsi.push(Opsi {
+            nama: nama, pendek: pendek, butuh_nilai: true,
+            bantuan: bantuan, bawaan: bawaan
+        });
+    }
+
+    pub fn tambah_sub(&mut self, nama: String, bantuan: String) {
+        self.sub.push(Subperintah { nama: nama, bantuan: bantuan });
+    }
+
+    fn cari_panjang(&self, nama: String) -> i64 {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.opsi.len() {
+            if self.opsi[i].nama == nama {
+                return n;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn cari_pendek(&self, pendek: String) -> i64 {
+        if pendek == "" {
+            return 0 - 1;
+        }
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.opsi.len() {
+            if self.opsi[i].pendek == pendek {
+                return n;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn ada_sub(&self, nama: String) -> bool {
+        let mut i: usize = 0;
+        while i < self.sub.len() {
+            if self.sub[i].nama == nama {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // Teks bantuan --help berbahasa Indonesia.
+    pub fn bantuan(&self) -> String {
+        let mut hasil: String = "Penggunaan: " + self.program.clone()
+            + " [OPSI]";
+        if self.sub.len() > 0 {
+            hasil.push_str(" <SUBPERINTAH>");
+        }
+        hasil.push_str(" [ARGUMEN...]\n");
+        if self.keterangan != "" {
+            hasil.push_str("\n");
+            hasil.push_str(self.keterangan.clone());
+            hasil.push_str("\n");
+        }
+        if self.sub.len() > 0 {
+            let mut lebar: i64 = 0;
+            let mut i: usize = 0;
+            while i < self.sub.len() {
+                let w: i64 = panjang(&self.sub[i].nama);
+                if w > lebar { lebar = w; }
+                i = i + 1;
+            }
+            hasil.push_str("\nSubperintah:\n");
+            i = 0;
+            while i < self.sub.len() {
+                hasil.push_str("  ");
+                hasil.push_str(pad_kanan(
+                    self.sub[i].nama.clone(), lebar + 2));
+                hasil.push_str(self.sub[i].bantuan.clone());
+                hasil.push_str("\n");
+                i = i + 1;
+            }
+        }
+        // Kolom kiri opsi: "  -n, --nama <NILAI>".
+        let mut kiri: Vec<String> = Vec::new();
+        let mut lebar: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.opsi.len() {
+            let mut baris: String = "  ";
+            if self.opsi[i].pendek != "" {
+                baris.push_str("-");
+                baris.push_str(self.opsi[i].pendek.clone());
+                baris.push_str(", ");
+            } else {
+                baris.push_str("    ");
+            }
+            baris.push_str("--");
+            baris.push_str(self.opsi[i].nama.clone());
+            if self.opsi[i].butuh_nilai {
+                baris.push_str(" <NILAI>");
+            }
+            let w: i64 = panjang(&baris);
+            if w > lebar { lebar = w; }
+            kiri.push(baris);
+            i = i + 1;
+        }
+        let baris_help: String = "  -h, --help";
+        if panjang(&baris_help) > lebar {
+            lebar = panjang(&baris_help);
+        }
+        hasil.push_str("\nOpsi:\n");
+        i = 0;
+        while i < self.opsi.len() {
+            hasil.push_str(pad_kanan(kiri[i].clone(), lebar + 2));
+            hasil.push_str(self.opsi[i].bantuan.clone());
+            if self.opsi[i].butuh_nilai
+                && self.opsi[i].bawaan != "" {
+                hasil.push_str(" (bawaan: ");
+                hasil.push_str(self.opsi[i].bawaan.clone());
+                hasil.push_str(")");
+            }
+            hasil.push_str("\n");
+            i = i + 1;
+        }
+        hasil.push_str(pad_kanan(baris_help, lebar + 2));
+        hasil.push_str("Tampilkan bantuan ini\n");
+        return hasil;
+    }
+
+    // Urai daftar argumen TANPA nama program (args()[1..]).
+    // Tidak pernah exit; periksa hasil.galat / hasil.bantuan.
+    pub fn urai(&self, daftar: Vec<String>) -> Hasil {
+        let mut hasil: Hasil = Hasil {
+            subperintah: "",
+            nama_nilai: Vec::new(), nilai_opsi: Vec::new(),
+            bendera: Vec::new(), posisional: Vec::new(),
+            bantuan: false, galat: ""
+        };
+        // Nilai bawaan lebih dulu; yang diberikan menimpa.
+        let mut i: usize = 0;
+        while i < self.opsi.len() {
+            if self.opsi[i].butuh_nilai {
+                hasil.nama_nilai.push(self.opsi[i].nama.clone());
+                hasil.nilai_opsi.push(self.opsi[i].bawaan.clone());
+            }
+            i = i + 1;
+        }
+        let mut hanya_posisional: bool = false;
+        let mut idx: i64 = 0;
+        let total: i64 = panjang_daftar(&daftar);
+        while idx < total {
+            let token: String = daftar[idx].clone();
+            if hanya_posisional {
+                terima_posisional(&self, &mut hasil, token);
+                if hasil.galat != "" { return hasil; }
+                idx = idx + 1;
+            } else if token == "--" {
+                hanya_posisional = true;
+                idx = idx + 1;
+            } else if token == "--help" || token == "-h" {
+                hasil.bantuan = true;
+                return hasil;
+            } else if token.starts_with("--") && panjang(&token) > 2 {
+                let isi: String =
+                    potong(&token, 2, panjang(&token));
+                let sama: i64 = posisi(&isi, '=');
+                let mut nama: String = isi.clone();
+                let mut nilai_inline: String = "";
+                let mut ada_inline: bool = false;
+                if sama >= 0 {
+                    nama = potong(&isi, 0, sama);
+                    nilai_inline =
+                        potong(&isi, sama + 1, panjang(&isi));
+                    ada_inline = true;
+                }
+                let ke: i64 = self.cari_panjang(nama.clone());
+                if ke < 0 {
+                    hasil.galat = "opsi tidak dikenal: --" + nama;
+                    return hasil;
+                }
+                if self.opsi[ke].butuh_nilai {
+                    if ada_inline {
+                        simpan_nilai(&mut hasil, nama, nilai_inline);
+                        idx = idx + 1;
+                    } else if idx + 1 >= total
+                        || (daftar[idx + 1].starts_with("-")
+                            && panjang(&daftar[idx + 1]) > 1
+                            && !bilangan_negatif(
+                                &daftar[idx + 1])) {
+                        hasil.galat =
+                            "opsi --" + nama + " kurang nilai";
+                        return hasil;
+                    } else {
+                        simpan_nilai(&mut hasil, nama,
+                            daftar[idx + 1].clone());
+                        idx = idx + 2;
+                    }
+                } else {
+                    if ada_inline {
+                        hasil.galat = "opsi --" + nama
+                            + " adalah bendera, tidak menerima nilai";
+                        return hasil;
+                    }
+                    simpan_bendera(&mut hasil, nama);
+                    idx = idx + 1;
+                }
+            } else if token.starts_with("-") && panjang(&token) > 1
+                && !bilangan_negatif(&token) {
+                // Pendek: -v, gabungan -abc, -n nilai, -nnilai,
+                // -n=nilai. Bendera boleh digabung; opsi bernilai
+                // mengakhiri gabungan.
+                let isi: String =
+                    potong(&token, 1, panjang(&token));
+                let mut j: i64 = 0;
+                let mut maju: i64 = 1;
+                while j < panjang(&isi) {
+                    let huruf: String = potong(&isi, j, j + 1);
+                    if huruf == "h"
+                        && self.cari_pendek("h".clone()) < 0 {
+                        hasil.bantuan = true;
+                        return hasil;
+                    }
+                    let ke: i64 = self.cari_pendek(huruf.clone());
+                    if ke < 0 {
+                        hasil.galat =
+                            "opsi tidak dikenal: -" + huruf;
+                        return hasil;
+                    }
+                    let nama: String = self.opsi[ke].nama.clone();
+                    if self.opsi[ke].butuh_nilai {
+                        let sisa: String =
+                            potong(&isi, j + 1, panjang(&isi));
+                        if sisa.starts_with("=") {
+                            simpan_nilai(&mut hasil, nama,
+                                potong(&sisa, 1, panjang(&sisa)));
+                        } else if sisa != "" {
+                            simpan_nilai(&mut hasil, nama, sisa);
+                        } else if idx + 1 >= total
+                            || (daftar[idx + 1].starts_with("-")
+                                && panjang(
+                                    &daftar[idx + 1]) > 1
+                                && !bilangan_negatif(
+                                    &daftar[idx + 1])) {
+                            hasil.galat = "opsi -" + huruf
+                                + " (--" + nama + ") kurang nilai";
+                            return hasil;
+                        } else {
+                            simpan_nilai(&mut hasil, nama,
+                                daftar[idx + 1].clone());
+                            maju = 2;
+                        }
+                        j = panjang(&isi);
+                    } else {
+                        simpan_bendera(&mut hasil, nama);
+                        j = j + 1;
+                    }
+                }
+                idx = idx + maju;
+            } else {
+                terima_posisional(&self, &mut hasil, token);
+                if hasil.galat != "" { return hasil; }
+                idx = idx + 1;
+            }
+        }
+        return hasil;
+    }
+
+    // Urai args() proses ini. --help: cetak bantuan, exit(0).
+    // Galat: cetak ke stderr + petunjuk, exit(2).
+    pub fn urai_atau_keluar(&self) -> Hasil {
+        let semua: Vec<String> = args();
+        let mut daftar: Vec<String> = Vec::new();
+        let mut i: i64 = 1;
+        while i < panjang_daftar(&semua) {
+            daftar.push(semua[i].clone());
+            i = i + 1;
+        }
+        let hasil: Hasil = self.urai(daftar);
+        if hasil.bantuan {
+            print(self.bantuan());
+            exit(0);
+        }
+        if hasil.galat != "" {
+            tulis_stderr("kesalahan: " + hasil.galat.clone() + "\n");
+            tulis_stderr("Jalankan '" + self.program.clone()
+                + " --help' untuk bantuan.\n");
+            exit(2);
+        }
+        return hasil;
+    }
+}
+
+fn panjang_daftar(v: &Vec<String>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn simpan_nilai(hasil: &mut Hasil, nama: String, nilai: String) {
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < hasil.nama_nilai.len() {
+        if hasil.nama_nilai[i] == nama {
+            hasil.nilai_opsi.set(n, nilai.clone());
+            return;
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    hasil.nama_nilai.push(nama);
+    hasil.nilai_opsi.push(nilai);
+}
+
+fn simpan_bendera(hasil: &mut Hasil, nama: String) {
+    let mut i: usize = 0;
+    while i < hasil.bendera.len() {
+        if hasil.bendera[i] == nama {
+            return;
+        }
+        i = i + 1;
+    }
+    hasil.bendera.push(nama);
+}
+
+// Posisi pertama menjadi subperintah bila skema punya
+// subperintah; nama yang tidak terdaftar adalah galat.
+fn terima_posisional(skema: &Skema, hasil: &mut Hasil,
+        token: String) {
+    if skema.sub.len() > 0 && hasil.subperintah == ""
+        && hasil.posisional.len() == 0 {
+        if skema.ada_sub(token.clone()) {
+            hasil.subperintah = token;
+        } else {
+            hasil.galat = "subperintah tidak dikenal: " + token;
+        }
+        return;
+    }
+    hasil.posisional.push(token);
+}
+
+// --- Hasil ---------------------------------------------------------------
+
+impl Hasil {
+    // true bila bendera --nama diberikan.
+    pub fn ada(&self, nama: String) -> bool {
+        let mut i: usize = 0;
+        while i < self.bendera.len() {
+            if self.bendera[i] == nama {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // Nilai opsi --nama; bawaan skema bila tidak diberikan,
+    // "" bila opsi tidak terdaftar.
+    pub fn nilai(&self, nama: String) -> String {
+        let mut i: usize = 0;
+        while i < self.nama_nilai.len() {
+            if self.nama_nilai[i] == nama {
+                return self.nilai_opsi[i].clone();
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    pub fn nilai_bulat(&self, nama: String, bawaan: i64) -> i64 {
+        return parse_i64(self.nilai(nama)).unwrap_or(bawaan);
+    }
+
+    pub fn jumlah_posisional(&self) -> i64 {
+        return panjang_daftar(&self.posisional);
+    }
+}

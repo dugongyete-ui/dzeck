@@ -1,0 +1,28 @@
+// Jembatan runtime Ruby/PHP (batch E): stdlib::jembatan.
+// Di VM pengembangan tidak ada interpreter ruby/php di PATH,
+// jadi hasilnya kosong dan itu dilaporkan apa adanya (belum
+// terbukti runtime). Bila interpreter ada, hasil eval nyata
+// yang dicetak.
+use stdlib::jembatan;
+
+fn main() {
+    println("ruby: " + jembatan::ruby_eval("6 * 7".clone()));
+    println("ruby kosong: "
+        + to_string(jembatan::ruby_eval("6 * 7".clone()) == ""));
+    println("ruby arg: " + jembatan::ruby_eval_arg(
+        "arg.upcase".clone(), "halo dzeck".clone()));
+    println("ruby json: " + jembatan::ruby_eval_json(
+        "[1, 2, 3]".clone()));
+    println("php: " + jembatan::php_eval("6 * 7".clone()));
+    println("php kosong: "
+        + to_string(jembatan::php_eval("6 * 7".clone()) == ""));
+    println("php arg: " + jembatan::php_eval_arg(
+        "strtoupper($arg)".clone(), "halo dzeck".clone()));
+    println("php json: " + jembatan::php_eval_json(
+        "[1, 2, 3]".clone()));
+    println("runtime_eval ruby: " + jembatan::runtime_eval(
+        "ruby".clone(), "3 * 3".clone()));
+    println("runtime_eval php: " + jembatan::runtime_eval(
+        "php".clone(), "3 * 3".clone()));
+    println(jembatan::runtime_daftar());
+}

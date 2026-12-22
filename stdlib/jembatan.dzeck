@@ -17,6 +17,13 @@
 //   sebagai variabel `arg` di kode yang dievaluasi.
 // - python_eval_json / js_eval_json: hasil terstruktur sebagai
 //   teks JSON (parse lanjut dengan stdlib::json / json_get).
+// - ruby_eval / ruby_eval_arg / ruby_eval_json dan
+//   php_eval / php_eval_arg / php_eval_json: jalur yang sama
+//   untuk interpreter ruby/php di PATH. BELUM TERBUKTI di VM
+//   pengembangan (tidak ada ruby/php di PATH saat batch E);
+//   tanpa interpreter hasilnya "" dan runtime_daftar
+//   melaporkan ruby=false/php=false. Kode PHP dievaluasi
+//   sebagai ekspresi (dibungkus `return ...;`).
 // - shell_eval: perintah shell lewat run_command.
 // - runtime_eval(bahasa, kode): dispatch per nama bahasa.
 // - runtime_daftar: ketersediaan runtime yang dikenal.
@@ -116,15 +123,77 @@ pub fn js_eval_json(kode: String) -> String {
             .clone() + kutip_shell(&kode) + " 2>/dev/null"));
 }
 
+// Ruby: belum terbukti di VM pengembangan (ruby tidak ada di
+// PATH); "" bila interpreter tidak ada.
+pub fn ruby_eval(kode: String) -> String {
+    if !runtime_available("ruby".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "ruby -e 'print eval(ARGV[0])' ".clone()
+        + kutip_shell(&kode) + " 2>/dev/null"));
+}
+
+pub fn ruby_eval_arg(kode: String, arg: String) -> String {
+    if !runtime_available("ruby".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "ruby -e 'arg = ARGV[0]; print eval(ARGV[1])' ".clone()
+        + kutip_shell(&arg) + " " + kutip_shell(&kode)
+        + " 2>/dev/null"));
+}
+
+pub fn ruby_eval_json(kode: String) -> String {
+    if !runtime_available("ruby".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "ruby -rjson -e 'print JSON.generate(eval(ARGV[0]))' "
+            .clone() + kutip_shell(&kode) + " 2>/dev/null"));
+}
+
+// PHP: belum terbukti di VM pengembangan (php tidak ada di
+// PATH); "" bila interpreter tidak ada. Kode adalah ekspresi,
+// dibungkus eval("return " . kode . ";") di sisi PHP.
+pub fn php_eval(kode: String) -> String {
+    if !runtime_available("php".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "php -r 'echo eval(\"return \" . $argv[1] . \";\");' "
+            .clone() + kutip_shell(&kode) + " 2>/dev/null"));
+}
+
+pub fn php_eval_arg(kode: String, arg: String) -> String {
+    if !runtime_available("php".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "php -r '$arg = $argv[1]; echo eval(\"return \" . $argv[2] . \";\");' "
+            .clone() + kutip_shell(&arg) + " " + kutip_shell(&kode)
+        + " 2>/dev/null"));
+}
+
+pub fn php_eval_json(kode: String) -> String {
+    if !runtime_available("php".clone()) {
+        return "";
+    }
+    return trim(run_command(
+        "php -r 'echo json_encode(eval(\"return \" . $argv[1] . \";\"));' "
+            .clone() + kutip_shell(&kode) + " 2>/dev/null"));
+}
+
 pub fn shell_eval(kode: String) -> String {
     return trim(run_command(kode));
 }
 
-// Dispatch per nama: python, js/javascript/node, perl,
-// sh/shell/bash, java, dotnet/csharp. Bahasa lain -> "".
+// Dispatch per nama: python, js/javascript/node, perl, ruby,
+// php, sh/shell/bash, java, dotnet/csharp. Bahasa lain -> "".
 // java/dotnet memakai builtin java_eval/dotnet_eval yang butuh
 // jshell/dotnet di PATH; tanpa itu hasilnya "" (belum terbukti
-// di VM pengembangan yang tidak punya keduanya).
+// di VM pengembangan yang tidak punya keduanya). Ruby/PHP juga
+// belum terbukti di VM pengembangan (interpreter tidak ada).
 pub fn runtime_eval(bahasa: String, kode: String) -> String {
     if bahasa == "python" {
         return trim(python_eval(kode));
@@ -134,6 +203,12 @@ pub fn runtime_eval(bahasa: String, kode: String) -> String {
     }
     if bahasa == "perl" {
         return perl_eval(kode);
+    }
+    if bahasa == "ruby" {
+        return ruby_eval(kode);
+    }
+    if bahasa == "php" {
+        return php_eval(kode);
     }
     if bahasa == "sh" || bahasa == "shell" || bahasa == "bash" {
         return shell_eval(kode);

@@ -37,7 +37,7 @@ sudah memakai DZECK.
 Total tetap 11 fase. Koreksi jujur: pada Fase 6 kemurnian inti
 **belum** tercapai penuh — compiler DZECK saat itu baru subset
 inti. Itu sudah dikerjakan pada Tahap 2: compiler DZECK
-(`selfhost/dzeckc.dzeck`, kini 12.807 baris) setara bahasa inti
+(`selfhost/dzeckc.dzeck`, kini 12.899 baris) setara bahasa inti
 dengan bootstrap Rust (enum/match/impl/generik/Map/modul/FFI/
 closure/async/HTTP/SQLite, cek semantik/type checker,
 ownership/borrowing, drop otomatis), ditambah assembler
@@ -96,19 +96,18 @@ Linux x86-64.
    debugger dipindahkan ke `tools/debug.dzeck`; proyek kini
    100% kode DZECK + bibit binary bootstrap/.
 
-## Penyempurnaan batch 1-5 (sesudah 2.0.0, menuju 2.1.0)
+## Penyempurnaan batch 1-5 (sesudah 2.0.0, 2.1.0 dirilis)
 
-Versi naik minor ke **2.1.0 (belum dirilis)** pantas karena
-batch 1-4 menambah fitur, bukan hanya perbaikan; artefak
-`dist/` masih 2.0.0 sampai `scripts/rilis.sh 2.1.0`
-dijalankan dan diunggah.
+Versi naik minor ke **2.1.0 (dirilis 2026-12-22)** pantas
+karena batch 1-4 menambah fitur, bukan hanya perbaikan;
+artefak `dist/` 2.1.0 dibangun `scripts/rilis.sh 2.1.0`.
 
 1. **Batch 1 keandalan registry** — SELESAI teruji lokal:
    admin backup/restore snapshot SQLite bertoken env,
    keep-alive multi-koneksi, retry `pkg`
-   (keandalan-registry 25/25). Belum: backup berkala ke
-   registry publik terpasang, volume persisten HostKB
-   terkonfirmasi.
+   (keandalan-registry 25/25). Belum: volume persisten
+   HostKB terkonfirmasi (backup berkala + restore jadi
+   pengaman).
 2. **Batch 2 target native** — SELESAI subset teruji:
    windows-exe/macos-exe/arm64-exe dari kode DZECK tanpa
    clang/cc, struct/array lokal di semua target
@@ -134,10 +133,52 @@ dijalankan dan diunggah.
    `wmemcpy`; putaran pertama backend2 7/15, kerangka
    5/19, akar sama; sesudah perbaikan 15/15 dan 19/19,
    dan putaran penuh ulang semua exit 0). Dokumentasi
-   README/ROADMAP/CHANGELOG/index.html diselaraskan ke
-   2.1.0 belum dirilis.
+   README/ROADMAP/CHANGELOG/index.html diselaraskan;
+   2.1.0 kemudian dirilis 2026-12-22.
 
-### Batas tersisa persis (2.1.0 belum dirilis)
+## Batch A-F (sesudah 2.1.0, menuju 2.2.0 belum dirilis)
+
+Versi naik minor ke **2.2.0 (belum dirilis)** karena Batch
+A-E menambah fitur; artefak `dist/` masih 2.1.0 sampai
+batch ini diunggah, CI hijau, dan `scripts/rilis.sh 2.2.0`
+dijalankan.
+
+1. **Batch A backend produksi** — SELESAI teruji lokal:
+   `stdlib/server.dzeck` concurrent + keep-alive/
+   pipelining + rate limit per IP + CORS + gzip libz +
+   TLS libssl, `stdlib/session.dzeck` session SQLite
+   persisten + kedaluwarsa (backend-produksi 17/17).
+   Compiler tidak berubah.
+2. **Batch B CLI/tools** — SELESAI teruji lokal:
+   `stdlib/argumen.dzeck`, `terminal.dzeck`,
+   `toml.dzeck`, `log.dzeck`, contoh `examples/cli.dzeck`
+   (cli 35/35). Compiler tidak berubah.
+3. **Batch C data/biner** — SELESAI teruji lokal:
+   `stdlib/bytes.dzeck` (tanpa batas NUL), `base64.dzeck`,
+   `peta.dzeck`, `xml.dzeck`, `yaml.dzeck`
+   (data-biner 132/132). Compiler berubah (modul
+   bersarang tidak dimangle ulang); bibit `dzeckc-dzeck`
+   dibangun ulang genA=genB identik, asm/link identik
+   dengan 2.1.0.
+4. **Batch D GUI/game dasar** — SELESAI teruji lokal:
+   `stdlib/tui.dzeck` layar-penuh + `stdlib/sdl.dzeck`
+   SDL2 dlopen, contoh ular/jendela_sdl (tui 24/24).
+   Compiler tidak berubah.
+5. **Batch E support all lanjutan** — SELESAI subset
+   teruji: frontend TypeScript/Kotlin/Swift/Dart (total
+   12 bahasa), jembatan Ruby/PHP kode ada belum terbukti
+   runtime (support-all2 19/19). Compiler tidak berubah.
+6. **Batch F integrasi** — semua `scripts/*-test.sh` +
+   `scripts/lsp-test.py` berurutan satu putaran, semua
+   exit 0 pada putaran pertama tanpa regresi (548
+   pemeriksaan bernama + bukti bootstrap gen1=gen2
+   identik 3.928.490 byte + website); hash bibit cocok
+   `SHA256SUMS`, hanya `dzeckc-dzeck` berubah dari 2.1.0.
+   Dokumentasi README/CHANGELOG/katalog/ROADMAP/
+   index.html/llms.txt diselaraskan ke 2.2.0 belum
+   dirilis.
+
+### Batas tersisa persis (2.2.0 belum dirilis)
 
 - Bibit bootstrap hanya Linux x86-64 glibc; assembler
   subset keluaran backend DZECK; linker satu `.o`,
@@ -146,23 +187,34 @@ dijalankan dan diunggah.
   runtime assembly di compiler.
 - Bahasa: batas i128/dyn/NLL/slice di batch 3 di atas;
   borrow checker belum NLL penuh.
-- Universal: frontend subset 8 bahasa saja; FFI C jalur
+- Universal: frontend subset 12 bahasa saja; FFI C jalur
   ada untuk bahasa ber-C-ABI lain tetapi belum diuji per
-  bahasa; binding library ekosistem lain belum teruji
-  selain libc/libm/libpthread/libdl/SQLite; format
-  XML/YAML/GraphQL/Protobuf belum.
+  bahasa; binding teruji libc/libm/libpthread/libdl/
+  SQLite/libz/libssl/SDL2-dasar, library lain belum;
+  jembatan Java/.NET/Ruby/PHP belum terbukti runtime;
+  format XML/YAML/TOML subset terbukti, GraphQL/Protobuf
+  belum.
 - Target/paket: non-Linux subset, belum OS/CPU asli;
   Windows/macOS `dist/` struktur saja tanpa binary;
-  Termux aarch64 struktur saja tanpa binary.
-- Registry publik HostKB: persistensi redeploy/restart
-  belum terbukti; backup berkala + volume persisten
-  belum; handler serial satu mutex; belum verifikasi
-  email/reset token/rate-limit/pencabutan token; paket
-  lama tanpa namespace tanpa token; nama modul = nama
-  paket saja; berkas paket teks datar, body <= 8 MiB.
-- String berakhir NUL: data biner ber-NUL terpotong.
-- Langkah berikut berurutan: unggah batch 1-5 + bibit
-  bootstrap baru dan buktikan CI hijau; bangun rilis
-  2.1.0 (`scripts/rilis.sh 2.1.0`); pasang backup berkala
-  registry publik / volume persisten; uji target di
-  Windows/macOS/ARM/Termux asli bila perangkat tersedia.
+  Termux aarch64 struktur saja tanpa binary; artefak
+  `dist/` masih 2.1.0 (2.2.0 belum dibangun).
+- Registry publik HostKB: persistensi volume saat
+  redeploy/restart belum terbukti (DB pernah hilang saat
+  redeploy; backup berkala + restore pengamannya);
+  handler serial satu mutex; belum verifikasi email/
+  reset token/rate-limit/pencabutan token; paket lama
+  tanpa namespace tanpa token; nama modul = nama paket
+  saja; berkas paket teks datar, body <= 8 MiB.
+- String tetap berakhir NUL; data ber-NUL lewat
+  `stdlib::bytes`. Server gzip/TLS bergantung libz/
+  libssl sistem; panggilan nilai fn 8 argumen masih
+  rusak; escape `\u{1b}`/`\x1b` literal String belum jadi
+  byte ESC; const antar-modul belum bisa diimpor. TUI
+  karakter lebar ganda/gabungan bisa bergeser; SDL dasar
+  saja, terbukti headless dummy.
+- Langkah berikut berurutan: unggah Batch A-F + bibit
+  `dzeckc-dzeck` baru dan buktikan CI hijau; bangun
+  rilis 2.2.0 (`scripts/rilis.sh 2.2.0`); buktikan volume
+  persisten registry publik (backup berkala tetap jalan);
+  uji target di Windows/macOS/ARM/Termux asli bila
+  perangkat tersedia.

@@ -253,6 +253,15 @@ if nama == "" {
 }
 ```
 
+Untuk produksi, pakai session persisten SQLite
+(`stdlib::session`, bertahan restart + kedaluwarsa) dan
+server concurrent/keep-alive/rate-limit/CORS/gzip/TLS
+(`stdlib::server`) — handler-nya sama, tinggal ganti
+`http_serve(port, handler)` di `main.dzeck` dengan
+`server::layani(port, handler)` atau `layani_tls(...)`.
+Contoh utuh: `examples/server_produksi.dzeck`, tesnya
+`sh scripts/backend-produksi-test.sh`.
+
 ## Perintah: buat / bangun / dev
 
 Alat CLI-nya ditulis dalam DZECK (`tools/kerangka.dzeck`) dan
@@ -311,8 +320,8 @@ Tidak ada `node_modules`, tidak ada runtime bahasa lain; yang
 dibutuhkan hanya libc dan libsqlite3 di sistem tujuan (dipakai
 `stdlib::db`). Database SQLite dibuat + di-seed otomatis saat
 request pertama. Di belakang reverse proxy (nginx/Caddy) tinggal
-arahkan ke port-nya; HTTPS diterminasi di proxy (server DZECK
-sendiri HTTP polos).
+arahkan ke port-nya dan HTTPS diterminasi di proxy, atau layani
+HTTPS langsung dengan `server::layani_tls` (libssl sistem).
 
 ## Batas jujur
 
@@ -325,9 +334,10 @@ sendiri HTTP polos).
   generator menamai pintu masuk `rute::tangani_request`, bukan
   `rute::tangani` (fn lokal bernama `tangani` membuat compiler
   me-rename metode `app.tangani` menjadi `rute__tangani`, E0201).
-- **Session di memori proses** (`stdlib::web`): hilang saat server
-  restart, tidak dibagi antarproses, tanpa kedaluwarsa/rotasi.
-  Bukan session store produksi.
+- **Session bawaan situs di memori proses** (`stdlib::web`):
+  hilang saat server restart, tanpa kedaluwarsa/rotasi.
+  Pengganti produksinya `stdlib::session` (SQLite persisten +
+  kedaluwarsa); halaman situs contoh belum dimigrasikan.
 - **String DZECK berakhir NUL**: body biner ber-NUL terpotong;
   body chunked tidak didekode. Cocok untuk HTML/JSON/form teks.
 - **Template sederhana**: variabel, daftar string satu tingkat
@@ -339,6 +349,8 @@ sendiri HTTP polos).
   alat tidak bisa ditangkap siapa pun — pid server ditulis ke
   `<dir_situs>/.kerangka-dev.pid` untuk dibunuh manual. Bangun
   ulang yang gagal tidak mematikan server lama.
-- **Satu proses, HTTP polos, Linux x86-64**; belum ada TLS,
-  HTTP/2, atau berkas statis otomatis dari folder `public/`
+- **Situs contoh satu proses HTTP polos** (`http_serve`);
+  server produksi `stdlib::server` sudah concurrent +
+  keep-alive + TLS/rate-limit/CORS/gzip, tetapi belum ada
+  HTTP/2 atau berkas statis otomatis dari folder `public/`
   (pakai `web::sajikan_statis` manual bila perlu).

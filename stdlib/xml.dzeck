@@ -1,0 +1,721 @@
+// stdlib/xml.dzeck — parser XML subset murni DZECK.
+//
+//     use stdlib::xml;
+//     fn main() {
+//         let teks: String = "<katalog><buku id=\"1\">"
+//             + "<judul>DZECK</judul></buku></katalog>";
+//         let dok: xml::Dokumen = xml::parse(&teks);
+//         if dok.galat != "" { println(dok.galat); }
+//         println(dok.akar.nama);               // katalog
+//         let buku: xml::Elemen =
+//             xml::anak_pertama(&dok.akar, "buku")
+//                 .unwrap_or(xml::elemen_kosong());
+//         println(xml::atribut(&buku, "id"));   // 1
+//         println(xml::teks_gabung(&buku));     // DZECK
+//     }
+//
+// Yang didukung: deklarasi <?xml ...?>, processing instruction
+// <?...?>, komentar <!-- ... -->, <!DOCTYPE ...> (termasuk
+// subset internal [...] yang dilewati), elemen buka/tutup dan
+// self-closing <x/>, atribut berkutip ganda/tunggal, teks
+// campur, CDATA <![CDATA[...]]>, entitas &amp; &lt; &gt;
+// &quot; &apos; serta referensi karakter &#123; dan &#x1F600;.
+// Nama boleh memuat namespace (titik dua diperlakukan apa
+// adanya, tidak diurai). Galat berbentuk "baris N: pesan"
+// berbahasa Indonesia; Dokumen.galat kosong berarti sah.
+//
+// Batas jujur (subset, bukan XML 1.0 penuh):
+// - Tidak ada validasi DTD/skema, tidak ada ekspansi entitas
+//   buatan sendiri dari DOCTYPE (entitas tak dikenal = galat),
+//   tidak ada normalisasi atribut selain entitas, dan urutan
+//   teks terhadap elemen anak tidak dipertahankan: field teks
+//   adalah gabungan semua teks langsung elemen itu.
+// - Kedalaman bersarang maksimum 256 elemen.
+// - ke_string() menulis ulang tanpa deklarasi XML dan tanpa
+//   komentar/PI/DOCTYPE asal.
+
+extern "C" {
+    fn strndup(s: *mut i64, n: i64) -> String;
+}
+
+pub struct Elemen {
+    pub nama: String,
+    pub atribut_kunci: Vec<String>,
+    pub atribut_nilai: Vec<String>,
+    pub anak: Vec<Elemen>,
+    pub teks: String
+}
+
+pub struct Dokumen {
+    pub akar: Elemen,
+    pub galat: String
+}
+
+struct Parser {
+    cs: Vec<char>,
+    pos: usize,
+    baris: i64,
+    galat: String,
+    dalam: i64
+}
+
+pub fn elemen_kosong() -> Elemen {
+    let kunci: Vec<String> = Vec::new();
+    let nilai: Vec<String> = Vec::new();
+    let anak: Vec<Elemen> = Vec::new();
+    return Elemen {
+        nama: "", atribut_kunci: kunci,
+        atribut_nilai: nilai, anak: anak, teks: ""
+    };
+}
+
+// --- Util -----------------------------------------------------------------
+
+fn gagal(p: &mut Parser, pesan: String) {
+    if p.galat == "" {
+        p.galat = "baris " + to_string(p.baris) + ": " + pesan;
+    }
+}
+
+fn intip(p: &Parser) -> char {
+    if p.pos < p.cs.len() {
+        return p.cs[p.pos];
+    }
+    return '\0';
+}
+
+fn intip_ke(p: &Parser, geser: usize) -> char {
+    if p.pos + geser < p.cs.len() {
+        return p.cs[p.pos + geser];
+    }
+    return '\0';
+}
+
+fn maju(p: &mut Parser) -> char {
+    let c: char = intip(p);
+    if p.pos < p.cs.len() {
+        p.pos = p.pos + 1;
+        if c == '\n' {
+            p.baris = p.baris + 1;
+        }
+    }
+    return c;
+}
+
+fn mulai_dengan(p: &Parser, pola: String) -> bool {
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    while i < ps.len() {
+        if intip_ke(p, i) != ps[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn makan(p: &mut Parser, pola: String) -> bool {
+    if !mulai_dengan(p, pola.clone()) {
+        return false;
+    }
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    while i < ps.len() {
+        maju(p);
+        i = i + 1;
+    }
+    return true;
+}
+
+fn spasi(c: char) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+fn lewati_spasi(p: &mut Parser) {
+    while spasi(intip(p)) {
+        maju(p);
+    }
+}
+
+fn bukan_ascii(c: char) -> bool {
+    let s: String = to_string(c);
+    return s.len() > 1;
+}
+
+fn huruf_nama_awal(c: char) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || c == '_' || c == ':' || bukan_ascii(c);
+}
+
+fn huruf_nama(c: char) -> bool {
+    return huruf_nama_awal(c) || (c >= '0' && c <= '9')
+        || c == '-' || c == '.';
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 0;
+    while i < bs.len() {
+        if bs[i] == c { return 10 + n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// String satu karakter dari titik kode unicode (encode UTF-8
+// manual lewat strndup, pola sama dengan stdlib::json/toml).
+fn karakter_dari_kode(kode: i64) -> String {
+    let mut b0: i64 = 63;
+    let mut b1: i64 = 0;
+    let mut b2: i64 = 0;
+    let mut b3: i64 = 0;
+    let mut n: i64 = 1;
+    if kode >= 0 && kode < 128 {
+        b0 = kode;
+    } else if kode >= 128 && kode < 2048 {
+        b0 = 192 + kode / 64;
+        b1 = 128 + kode % 64;
+        n = 2;
+    } else if kode >= 2048 && kode < 65536 {
+        b0 = 224 + kode / 4096;
+        b1 = 128 + (kode / 64) % 64;
+        b2 = 128 + kode % 64;
+        n = 3;
+    } else if kode >= 65536 && kode < 1114112 {
+        b0 = 240 + kode / 262144;
+        b1 = 128 + (kode / 4096) % 64;
+        b2 = 128 + (kode / 64) % 64;
+        b3 = 128 + kode % 64;
+        n = 4;
+    }
+    let mut buf: Vec<i64> = [b0 + b1 * 256 + b2 * 65536
+        + b3 * 16777216];
+    return strndup(&mut buf[0], n);
+}
+
+// Urai entitas sesudah '&' yang sudah dimakan; hasil teksnya
+// ditambahkan pemanggil. Galat bila entitas tidak dikenal
+// atau tidak diakhiri ';'.
+fn parse_entitas(p: &mut Parser) -> String {
+    if intip(p) == '#' {
+        maju(p);
+        let mut basis: i64 = 10;
+        if intip(p) == 'x' || intip(p) == 'X' {
+            basis = 16;
+            maju(p);
+        }
+        let mut kode: i64 = 0;
+        let mut digit: i64 = 0;
+        while intip(p) != ';' && intip(p) != '\0' {
+            let c: char = intip(p);
+            let mut v: i64 = 0 - 1;
+            if basis == 16 {
+                v = nilai_hex(c);
+            } else if c >= '0' && c <= '9' {
+                v = nilai_hex(c);
+            }
+            if v < 0 || v >= basis {
+                gagal(p, "referensi karakter tidak sah '"
+                    + to_string(c) + "'");
+                return "";
+            }
+            kode = kode * basis + v;
+            digit = digit + 1;
+            if kode >= 1114112 {
+                gagal(p, "titik kode karakter terlalu besar");
+                return "";
+            }
+            maju(p);
+        }
+        if intip(p) != ';' || digit == 0 {
+            gagal(p, "referensi karakter tidak diakhiri ';'");
+            return "";
+        }
+        maju(p);
+        if kode == 0 {
+            gagal(p, "referensi karakter NUL tidak diperbolehkan");
+            return "";
+        }
+        return karakter_dari_kode(kode);
+    }
+    let mut nama: String = "";
+    while huruf_nama(intip(p)) && intip(p) != ':' {
+        nama.push_str(to_string(maju(p)));
+    }
+    if intip(p) != ';' {
+        gagal(p, "entitas '&" + nama + "' tidak diakhiri ';'");
+        return "";
+    }
+    maju(p);
+    if nama == "amp" { return "&"; }
+    if nama == "lt" { return "<"; }
+    if nama == "gt" { return ">"; }
+    if nama == "quot" { return "\""; }
+    if nama == "apos" { return "'"; }
+    gagal(p, "entitas tidak dikenal '&" + nama + ";'");
+    return "";
+}
+
+// --- Bagian dokumen ---------------------------------------------------------
+
+fn lewati_komentar(p: &mut Parser) {
+    // Posisi di "<!--".
+    makan(p, "<!--");
+    while p.pos < p.cs.len() {
+        if mulai_dengan(p, "-->") {
+            makan(p, "-->");
+            return;
+        }
+        maju(p);
+    }
+    gagal(p, "komentar tidak ditutup '-->'");
+}
+
+fn lewati_pi(p: &mut Parser) {
+    // Posisi di "<?".
+    makan(p, "<?");
+    while p.pos < p.cs.len() {
+        if mulai_dengan(p, "?>") {
+            makan(p, "?>");
+            return;
+        }
+        maju(p);
+    }
+    gagal(p, "processing instruction tidak ditutup '?>'");
+}
+
+fn lewati_doctype(p: &mut Parser) {
+    // Posisi di "<!DOCTYPE"; subset internal [...] dilewati
+    // utuh, kutip di dalamnya dihormati.
+    makan(p, "<!DOCTYPE");
+    let mut kurung: i64 = 0;
+    while p.pos < p.cs.len() {
+        let c: char = intip(p);
+        if c == '"' || c == '\'' {
+            let kutip: char = maju(p);
+            while intip(p) != kutip && p.pos < p.cs.len() {
+                maju(p);
+            }
+            if p.pos < p.cs.len() {
+                maju(p);
+            }
+        } else if c == '[' {
+            kurung = kurung + 1;
+            maju(p);
+        } else if c == ']' {
+            kurung = kurung - 1;
+            maju(p);
+        } else if c == '>' && kurung <= 0 {
+            maju(p);
+            return;
+        } else {
+            maju(p);
+        }
+    }
+    gagal(p, "DOCTYPE tidak ditutup '>'");
+}
+
+// Lewati spasi, komentar, PI, dan DOCTYPE di luar elemen akar.
+fn lewati_misc(p: &mut Parser, boleh_doctype: bool) {
+    let mut lanjut: bool = true;
+    while lanjut && p.galat == "" {
+        lewati_spasi(p);
+        if mulai_dengan(p, "<!--") {
+            lewati_komentar(p);
+        } else if mulai_dengan(p, "<?") {
+            lewati_pi(p);
+        } else if boleh_doctype
+            && mulai_dengan(p, "<!DOCTYPE") {
+            lewati_doctype(p);
+        } else {
+            lanjut = false;
+        }
+    }
+}
+
+fn parse_nama(p: &mut Parser) -> String {
+    if !huruf_nama_awal(intip(p)) {
+        gagal(p, "diharapkan nama elemen/atribut, ditemukan '"
+            + to_string(intip(p)) + "'");
+        return "";
+    }
+    let mut nama: String = "";
+    while huruf_nama(intip(p)) {
+        nama.push_str(to_string(maju(p)));
+    }
+    return nama;
+}
+
+fn parse_nilai_atribut(p: &mut Parser) -> String {
+    let kutip: char = intip(p);
+    if kutip != '"' && kutip != '\'' {
+        gagal(p, "nilai atribut harus berkutip");
+        return "";
+    }
+    maju(p);
+    let mut hasil: String = "";
+    while p.pos < p.cs.len() && intip(p) != kutip {
+        let c: char = intip(p);
+        if c == '<' {
+            gagal(p, "'<' tidak diperbolehkan di nilai atribut");
+            return "";
+        }
+        if c == '&' {
+            maju(p);
+            hasil.push_str(parse_entitas(p));
+            if p.galat != "" {
+                return "";
+            }
+        } else {
+            hasil.push_str(to_string(maju(p)));
+        }
+    }
+    if intip(p) != kutip {
+        gagal(p, "nilai atribut tidak ditutup kutip");
+        return "";
+    }
+    maju(p);
+    return hasil;
+}
+
+fn parse_teks(p: &mut Parser) -> String {
+    let mut hasil: String = "";
+    while p.pos < p.cs.len() && intip(p) != '<' {
+        let c: char = intip(p);
+        if c == '&' {
+            maju(p);
+            hasil.push_str(parse_entitas(p));
+            if p.galat != "" {
+                return hasil;
+            }
+        } else {
+            hasil.push_str(to_string(maju(p)));
+        }
+    }
+    return hasil;
+}
+
+fn parse_cdata(p: &mut Parser) -> String {
+    // Posisi di "<![CDATA[".
+    makan(p, "<![CDATA[");
+    let mut hasil: String = "";
+    while p.pos < p.cs.len() {
+        if mulai_dengan(p, "]]>") {
+            makan(p, "]]>");
+            return hasil;
+        }
+        hasil.push_str(to_string(maju(p)));
+    }
+    gagal(p, "CDATA tidak ditutup ']]>'");
+    return hasil;
+}
+
+fn parse_elemen(p: &mut Parser) -> Elemen {
+    let mut elemen: Elemen = elemen_kosong();
+    if p.dalam >= 256 {
+        gagal(p, "elemen bersarang lebih dari 256 tingkat");
+        return elemen;
+    }
+    // Posisi di '<' pembuka.
+    maju(p);
+    elemen.nama = parse_nama(p);
+    if p.galat != "" {
+        return elemen;
+    }
+    // Atribut sampai '>' atau '/>'.
+    let mut selesai_buka: bool = false;
+    while !selesai_buka && p.galat == "" {
+        let sebelum: usize = p.pos;
+        lewati_spasi(p);
+        if mulai_dengan(p, "/>") {
+            makan(p, "/>");
+            return elemen;
+        }
+        if intip(p) == '>' {
+            maju(p);
+            selesai_buka = true;
+        } else if p.pos >= p.cs.len() {
+            gagal(p, "tag pembuka <" + elemen.nama
+                + "> tidak ditutup");
+            return elemen;
+        } else {
+            if p.pos == sebelum {
+                gagal(p, "diharapkan spasi sebelum atribut "
+                    + "elemen <" + elemen.nama + ">");
+                return elemen;
+            }
+            let kunci: String = parse_nama(p);
+            if p.galat != "" {
+                return elemen;
+            }
+            lewati_spasi(p);
+            if intip(p) != '=' {
+                gagal(p, "atribut '" + kunci
+                    + "' tidak diikuti '='");
+                return elemen;
+            }
+            maju(p);
+            lewati_spasi(p);
+            let nilai: String = parse_nilai_atribut(p);
+            if p.galat != "" {
+                return elemen;
+            }
+            let mut i: usize = 0;
+            while i < elemen.atribut_kunci.len() {
+                if elemen.atribut_kunci[i] == kunci {
+                    gagal(p, "atribut '" + kunci
+                        + "' ganda pada elemen <"
+                        + elemen.nama + ">");
+                    return elemen;
+                }
+                i = i + 1;
+            }
+            elemen.atribut_kunci.push(kunci);
+            elemen.atribut_nilai.push(nilai);
+        }
+    }
+    // Isi sampai tag penutup yang cocok.
+    p.dalam = p.dalam + 1;
+    let mut ditutup: bool = false;
+    while !ditutup && p.galat == "" {
+        if p.pos >= p.cs.len() {
+            gagal(p, "elemen <" + elemen.nama + "> tidak ditutup");
+            break;
+        }
+        if mulai_dengan(p, "</") {
+            makan(p, "</");
+            let nama_tutup: String = parse_nama(p);
+            lewati_spasi(p);
+            if intip(p) != '>' {
+                gagal(p, "tag penutup </" + nama_tutup
+                    + "> tidak diakhiri '>'");
+                break;
+            }
+            maju(p);
+            if nama_tutup != elemen.nama {
+                gagal(p, "tag penutup </" + nama_tutup
+                    + "> tidak cocok dengan <" + elemen.nama
+                    + ">");
+                break;
+            }
+            ditutup = true;
+        } else if mulai_dengan(p, "<!--") {
+            lewati_komentar(p);
+        } else if mulai_dengan(p, "<![CDATA[") {
+            elemen.teks.push_str(parse_cdata(p));
+        } else if mulai_dengan(p, "<?") {
+            lewati_pi(p);
+        } else if mulai_dengan(p, "<!") {
+            gagal(p, "markup '<!' tidak dikenal di dalam elemen");
+            break;
+        } else if intip(p) == '<' {
+            let anak: Elemen = parse_elemen(p);
+            if p.galat == "" {
+                elemen.anak.push(anak);
+            }
+        } else {
+            elemen.teks.push_str(parse_teks(p));
+        }
+    }
+    p.dalam = p.dalam - 1;
+    return elemen;
+}
+
+// Urai dokumen XML. Galat pertama yang ditemukan dilaporkan
+// sebagai "baris N: pesan"; akar kosong bila galat.
+pub fn parse(s: &String) -> Dokumen {
+    let mut p: Parser = Parser {
+        cs: chars(s.clone()), pos: 0, baris: 1,
+        galat: "", dalam: 0
+    };
+    lewati_misc(&mut p, true);
+    if p.galat != "" {
+        return Dokumen { akar: elemen_kosong(), galat: p.galat.clone() };
+    }
+    if intip(&p) != '<' || mulai_dengan(&p, "</") {
+        gagal(&mut p,
+            "diharapkan elemen akar, ditemukan teks di luar elemen");
+        return Dokumen { akar: elemen_kosong(), galat: p.galat.clone() };
+    }
+    let akar: Elemen = parse_elemen(&mut p);
+    if p.galat != "" {
+        return Dokumen { akar: elemen_kosong(), galat: p.galat.clone() };
+    }
+    lewati_misc(&mut p, false);
+    if p.galat == "" && p.pos < p.cs.len() {
+        gagal(&mut p, "isi sesudah elemen akar <" + akar.nama
+            + "> (hanya satu elemen akar yang diperbolehkan)");
+    }
+    if p.galat != "" {
+        return Dokumen { akar: elemen_kosong(), galat: p.galat.clone() };
+    }
+    return Dokumen { akar: akar, galat: "" };
+}
+
+pub fn parse_berkas(jalur: String) -> Dokumen {
+    let isi: Option<String> = read_file(jalur.clone());
+    if isi.is_none() {
+        return Dokumen {
+            akar: elemen_kosong(),
+            galat: "tidak bisa membaca berkas '" + jalur + "'"
+        };
+    }
+    let teks: String = isi.unwrap_or("");
+    return parse(&teks);
+}
+
+pub fn valid(dok: &Dokumen) -> bool {
+    return dok.galat == "";
+}
+
+// --- Akses ------------------------------------------------------------------
+
+// Nilai atribut; "" bila tidak ada (pakai ada_atribut untuk
+// membedakan atribut kosong dari tidak ada).
+pub fn atribut(e: &Elemen, nama: String) -> String {
+    let mut i: usize = 0;
+    while i < e.atribut_kunci.len() {
+        if e.atribut_kunci[i] == nama {
+            return e.atribut_nilai[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+pub fn ada_atribut(e: &Elemen, nama: String) -> bool {
+    let mut i: usize = 0;
+    while i < e.atribut_kunci.len() {
+        if e.atribut_kunci[i] == nama {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn jumlah_anak(e: &Elemen) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < e.anak.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Anak langsung pertama bernama nama (salinan).
+pub fn anak_pertama(e: &Elemen, nama: String) -> Option<Elemen> {
+    let mut i: usize = 0;
+    while i < e.anak.len() {
+        if e.anak[i].nama == nama {
+            return Option::Some(e.anak[i].clone());
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+// Semua anak langsung bernama nama (salinan).
+pub fn anak_semua(e: &Elemen, nama: String) -> Vec<Elemen> {
+    let mut hasil: Vec<Elemen> = Vec::new();
+    let mut i: usize = 0;
+    while i < e.anak.len() {
+        if e.anak[i].nama == nama {
+            hasil.push(e.anak[i].clone());
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Teks elemen ini digabung teks semua keturunannya (teks
+// langsung dulu, lalu anak berurutan; urutan campur asli
+// tidak dipertahankan, lihat batas di kepala berkas).
+pub fn teks_gabung(e: &Elemen) -> String {
+    let mut hasil: String = e.teks.clone();
+    let mut i: usize = 0;
+    while i < e.anak.len() {
+        hasil.push_str(teks_gabung(&e.anak[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Penulisan ulang ----------------------------------------------------------
+
+fn escape_teks(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '&' {
+            hasil.push_str("&amp;");
+        } else if c == '<' {
+            hasil.push_str("&lt;");
+        } else if c == '>' {
+            hasil.push_str("&gt;");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn escape_atribut(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '&' {
+            hasil.push_str("&amp;");
+        } else if c == '<' {
+            hasil.push_str("&lt;");
+        } else if c == '"' {
+            hasil.push_str("&quot;");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Tulis elemen sebagai XML ringkas satu baris (tanpa deklarasi).
+pub fn ke_string(e: &Elemen) -> String {
+    let mut hasil: String = "<" + e.nama.clone();
+    let mut i: usize = 0;
+    while i < e.atribut_kunci.len() {
+        hasil.push_str(" " + e.atribut_kunci[i].clone() + "=\""
+            + escape_atribut(&e.atribut_nilai[i]) + "\"");
+        i = i + 1;
+    }
+    if e.anak.len() == 0 && e.teks == "" {
+        hasil.push_str("/>");
+        return hasil;
+    }
+    hasil.push_str(">");
+    hasil.push_str(escape_teks(&e.teks));
+    i = 0;
+    while i < e.anak.len() {
+        hasil.push_str(ke_string(&e.anak[i]));
+        i = i + 1;
+    }
+    hasil.push_str("</" + e.nama.clone() + ">");
+    return hasil;
+}

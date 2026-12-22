@@ -1,0 +1,1566 @@
+// stdlib/yaml.dzeck — parser YAML subset murni DZECK.
+//
+//     use stdlib::yaml;
+//     fn main() {
+//         let teks: String = "judul: DZECK\nserver:\n"
+//             + "  port: 8080\n  debug: true\n"
+//             + "tags:\n  - cli\n  - data\n";
+//         let dok: yaml::Dokumen = yaml::parse(&teks);
+//         if dok.galat != "" { println(dok.galat); }
+//         println(yaml::teks(&dok, "judul", ""));
+//         println(yaml::bulat(&dok, "server.port", 80));
+//         println(yaml::logika(&dok, "server.debug", false));
+//         println(join(yaml::daftar_teks(&dok, "tags"), ","));
+//     }
+//
+// Yang didukung: peta indentasi (kunci: nilai, bersarang),
+// daftar "- item" termasuk daftar berisi peta, daftar sejajar
+// indentasi kunci induknya, skalar polos/berkutip ganda
+// (escape \" \\ \n \t \r \xXX \uXXXX \UXXXXXXXX) dan tunggal
+// ('' untuk satu kutip), bulat desimal/0x/0o dengan garis
+// bawah, pecahan, bool true/false, null/~/kosong, komentar #,
+// penanda dokumen --- dan ..., flow [a, b] dan {k: v}
+// bersarang, block scalar literal | dan folded > (termasuk
+// |- dan |+). Galat "baris N: pesan" berbahasa Indonesia;
+// kunci ganda dan tab untuk indentasi ditolak. Angka pecahan
+// disimpan sebagai teks literal (Nilai::Angka) seperti
+// stdlib::json/toml agar presisi tidak hilang.
+//
+// Batas jujur (subset, bukan YAML 1.2 penuh):
+// - Anchor/alias (&a, *a), tag (!!str), merge key (<<), dan
+//   dokumen kedua sesudah --- ditolak dengan galat jelas.
+// - Skalar polos multi-baris tidak dilipat; baris lanjutan
+//   yang lebih dalam adalah galat indentasi.
+// - Timestamp dan bilangan seksagesimal dibaca sebagai teks.
+// - ke_string() menulis ulang bentuk blok indentasi dua
+//   spasi; komentar dan gaya kutip asal tidak dipertahankan.
+
+extern "C" {
+    fn strndup(s: *mut i64, n: i64) -> String;
+}
+
+pub struct PetaData {
+    pub kunci: Vec<String>,
+    pub nilai: Vec<Nilai>
+}
+
+pub enum Nilai {
+    Kosong,
+    Teks(String),
+    Bulat(i64),
+    Angka(String),
+    Bool(bool),
+    Daftar(Vec<Nilai>),
+    Peta(PetaData)
+}
+
+pub struct Dokumen {
+    pub akar: Nilai,
+    pub galat: String
+}
+
+struct Baris {
+    mentah: String,
+    indent: i64,
+    isi: String,
+    nomor: i64,
+    kosong: bool
+}
+
+struct Parser {
+    baris: Vec<Baris>,
+    pos: usize,
+    galat: String
+}
+
+// --- Util teks --------------------------------------------------------------
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn panjang_teks(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn karakter_ke(s: &String, ke: i64) -> char {
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n == ke {
+            return cs[i];
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return '\0';
+}
+
+fn pangkas(s: &String) -> String {
+    return trim(s.clone());
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 0;
+    while i < bs.len() {
+        if bs[i] == c { return 10 + n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn karakter_dari_kode(kode: i64) -> String {
+    let mut b0: i64 = 63;
+    let mut b1: i64 = 0;
+    let mut b2: i64 = 0;
+    let mut b3: i64 = 0;
+    let mut n: i64 = 1;
+    if kode >= 0 && kode < 128 {
+        b0 = kode;
+    } else if kode >= 128 && kode < 2048 {
+        b0 = 192 + kode / 64;
+        b1 = 128 + kode % 64;
+        n = 2;
+    } else if kode >= 2048 && kode < 65536 {
+        b0 = 224 + kode / 4096;
+        b1 = 128 + (kode / 64) % 64;
+        b2 = 128 + kode % 64;
+        n = 3;
+    } else if kode >= 65536 && kode < 1114112 {
+        b0 = 240 + kode / 262144;
+        b1 = 128 + (kode / 4096) % 64;
+        b2 = 128 + (kode / 64) % 64;
+        b3 = 128 + kode % 64;
+        n = 4;
+    }
+    let mut buf: Vec<i64> = [b0 + b1 * 256 + b2 * 65536
+        + b3 * 16777216];
+    return strndup(&mut buf[0], n);
+}
+
+fn gagal(p: &mut Parser, nomor: i64, pesan: String) {
+    if p.galat == "" {
+        p.galat = "baris " + to_string(nomor) + ": " + pesan;
+    }
+}
+
+// Buang komentar " #..." di luar kutip; # di awal isi juga
+// komentar. Di dalam flow, # sesudah spasi juga komentar.
+fn buang_komentar(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut dalam_ganda: bool = false;
+    let mut dalam_tunggal: bool = false;
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if dalam_ganda {
+            hasil.push_str(to_string(c));
+            if c == '\\' && i + 1 < cs.len() {
+                hasil.push_str(to_string(cs[i + 1]));
+                i = i + 1;
+                n = n + 1;
+            } else if c == '"' {
+                dalam_ganda = false;
+            }
+        } else if dalam_tunggal {
+            hasil.push_str(to_string(c));
+            if c == '\'' {
+                if i + 1 < cs.len() && cs[i + 1] == '\'' {
+                    hasil.push_str("'");
+                    i = i + 1;
+                    n = n + 1;
+                } else {
+                    dalam_tunggal = false;
+                }
+            }
+        } else if c == '"' {
+            dalam_ganda = true;
+            hasil.push_str(to_string(c));
+        } else if c == '\'' {
+            dalam_tunggal = true;
+            hasil.push_str(to_string(c));
+        } else if c == '#'
+            && (n == 0 || karakter_ke(&hasil, n - 1) == ' '
+                || karakter_ke(&hasil, n - 1) == '\t') {
+            return pangkas(&hasil);
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return pangkas(&hasil);
+}
+
+// --- Skalar -----------------------------------------------------------------
+
+// Urai string berkutip ganda di awal teks; mengembalikan
+// [isi, sisa] lewat dua fungsi terpisah di bawah ini tidak
+// bisa, jadi hasil dikembalikan sebagai Nilai::Teks dan sisa
+// ditulis ke parser aliran. Untuk konteks baris, kutip harus
+// menutup tepat di ujung (sisa hanya spasi).
+fn urai_kutip_ganda(p: &mut Parser, s: &String,
+        nomor: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 1;
+    let mut ditutup: bool = false;
+    while i < cs.len() && !ditutup {
+        let c: char = cs[i];
+        if c == '"' {
+            ditutup = true;
+            i = i + 1;
+        } else if c == '\\' {
+            i = i + 1;
+            if i >= cs.len() {
+                gagal(p, nomor, "escape tidak selesai di string");
+                return "";
+            }
+            let e: char = cs[i];
+            i = i + 1;
+            if e == 'n' { hasil.push_str("\n"); }
+            else if e == 't' { hasil.push_str("\t"); }
+            else if e == 'r' { hasil.push_str("\r"); }
+            else if e == '0' {
+                hasil.push_str(karakter_dari_kode(0));
+            }
+            else if e == 'b' {
+                hasil.push_str(karakter_dari_kode(8));
+            }
+            else if e == 'f' {
+                hasil.push_str(karakter_dari_kode(12));
+            }
+            else if e == '"' { hasil.push_str("\""); }
+            else if e == '\\' { hasil.push_str("\\"); }
+            else if e == '/' { hasil.push_str("/"); }
+            else if e == 'x' || e == 'u' || e == 'U' {
+                let mut jumlah: i64 = 2;
+                if e == 'u' { jumlah = 4; }
+                if e == 'U' { jumlah = 8; }
+                let mut kode: i64 = 0;
+                let mut q: i64 = 0;
+                while q < jumlah {
+                    if i >= cs.len()
+                        || nilai_hex(cs[i]) < 0 {
+                        gagal(p, nomor,
+                            "escape heksadesimal tidak sah");
+                        return "";
+                    }
+                    kode = kode * 16 + nilai_hex(cs[i]);
+                    i = i + 1;
+                    q = q + 1;
+                }
+                if kode >= 1114112 {
+                    gagal(p, nomor,
+                        "titik kode karakter terlalu besar");
+                    return "";
+                }
+                hasil.push_str(karakter_dari_kode(kode));
+            } else {
+                gagal(p, nomor, "escape tidak dikenal '\\"
+                    + to_string(e) + "'");
+                return "";
+            }
+        } else {
+            hasil.push_str(to_string(c));
+            i = i + 1;
+        }
+    }
+    if !ditutup {
+        gagal(p, nomor, "string berkutip ganda tidak ditutup");
+        return "";
+    }
+    // Sisa sesudah kutip penutup harus kosong.
+    let mut sisa: String = "";
+    while i < cs.len() {
+        sisa.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    if pangkas(&sisa) != "" {
+        gagal(p, nomor, "isi tidak terduga sesudah string: '"
+            + pangkas(&sisa) + "'");
+        return "";
+    }
+    return hasil;
+}
+
+fn urai_kutip_tunggal(p: &mut Parser, s: &String,
+        nomor: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 1;
+    let mut ditutup: bool = false;
+    while i < cs.len() && !ditutup {
+        let c: char = cs[i];
+        if c == '\'' {
+            if i + 1 < cs.len() && cs[i + 1] == '\'' {
+                hasil.push_str("'");
+                i = i + 2;
+            } else {
+                ditutup = true;
+                i = i + 1;
+            }
+        } else {
+            hasil.push_str(to_string(c));
+            i = i + 1;
+        }
+    }
+    if !ditutup {
+        gagal(p, nomor, "string berkutip tunggal tidak ditutup");
+        return "";
+    }
+    let mut sisa: String = "";
+    while i < cs.len() {
+        sisa.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    if pangkas(&sisa) != "" {
+        gagal(p, nomor, "isi tidak terduga sesudah string: '"
+            + pangkas(&sisa) + "'");
+        return "";
+    }
+    return hasil;
+}
+
+fn digit_semua(s: &String, basis: i64) -> bool {
+    let cs: Vec<char> = chars(s.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut ada_digit: bool = false;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '_' {
+            // pemisah, boleh di tengah
+        } else {
+            let v: i64 = nilai_hex(c);
+            if v < 0 || v >= basis {
+                return false;
+            }
+            ada_digit = true;
+        }
+        i = i + 1;
+    }
+    return ada_digit;
+}
+
+fn nilai_digit(s: &String, basis: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] != '_' {
+            hasil = hasil * basis + nilai_hex(cs[i]);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Skalar polos -> nilai bertipe (null/bool/bulat/angka/teks).
+fn skalar_polos(p: &mut Parser, s: &String,
+        nomor: i64) -> Nilai {
+    let t: String = pangkas(s);
+    if t == "" || t == "~" || t == "null" || t == "Null"
+        || t == "NULL" {
+        return Nilai::Kosong;
+    }
+    if t == "true" || t == "True" || t == "TRUE" {
+        return Nilai::Bool(true);
+    }
+    if t == "false" || t == "False" || t == "FALSE" {
+        return Nilai::Bool(false);
+    }
+    let awal: char = karakter_ke(&t, 0);
+    if awal == '&' || awal == '*' || awal == '!' || awal == '%'
+        || awal == '@' || awal == '`' {
+        gagal(p, nomor, "anchor/alias/tag YAML ('"
+            + to_string(awal) + "') tidak didukung subset ini");
+        return Nilai::Kosong;
+    }
+    if t == ".inf" || t == ".Inf" || t == ".INF"
+        || t == "-.inf" || t == "-.Inf" || t == "-.INF"
+        || t == ".nan" || t == ".NaN" || t == ".NAN" {
+        return Nilai::Angka(t);
+    }
+    // Bilangan: tanda opsional lalu 0x/0o/desimal/pecahan.
+    let mut badan: String = t.clone();
+    let mut negatif: bool = false;
+    if awal == '-' || awal == '+' {
+        negatif = awal == '-';
+        badan = potong(&t, 1, panjang_teks(&t));
+    }
+    if badan.starts_with("0x") || badan.starts_with("0X") {
+        let digit: String = potong(&badan, 2,
+            panjang_teks(&badan));
+        if digit_semua(&digit, 16) {
+            let v: i64 = nilai_digit(&digit, 16);
+            if negatif { return Nilai::Bulat(0 - v); }
+            return Nilai::Bulat(v);
+        }
+        return Nilai::Teks(t);
+    }
+    if badan.starts_with("0o") || badan.starts_with("0O") {
+        let digit: String = potong(&badan, 2,
+            panjang_teks(&badan));
+        if digit_semua(&digit, 8) {
+            let v: i64 = nilai_digit(&digit, 8);
+            if negatif { return Nilai::Bulat(0 - v); }
+            return Nilai::Bulat(v);
+        }
+        return Nilai::Teks(t);
+    }
+    if digit_semua(&badan, 10) {
+        let v: i64 = nilai_digit(&badan, 10);
+        if negatif { return Nilai::Bulat(0 - v); }
+        return Nilai::Bulat(v);
+    }
+    // Pecahan: digit dengan satu titik dan/atau eksponen.
+    let cs: Vec<char> = chars(badan.clone());
+    let mut titik: i64 = 0;
+    let mut eksponen: i64 = 0;
+    let mut digit: i64 = 0;
+    let mut sah: bool = cs.len() > 0;
+    let mut i: usize = 0;
+    while i < cs.len() && sah {
+        let c: char = cs[i];
+        if c >= '0' && c <= '9' {
+            digit = digit + 1;
+        } else if c == '.' && eksponen == 0 {
+            titik = titik + 1;
+            if titik > 1 { sah = false; }
+        } else if (c == 'e' || c == 'E') && digit > 0 {
+            eksponen = eksponen + 1;
+            if eksponen > 1 { sah = false; }
+            if i + 1 < cs.len()
+                && (cs[i + 1] == '-' || cs[i + 1] == '+') {
+                i = i + 1;
+            }
+        } else if c == '_' {
+            // pemisah
+        } else {
+            sah = false;
+        }
+        i = i + 1;
+    }
+    if sah && digit > 0 && (titik == 1 || eksponen == 1) {
+        return Nilai::Angka(t);
+    }
+    return Nilai::Teks(t);
+}
+
+// --- Flow [..] {..} -----------------------------------------------------------
+
+struct Aliran {
+    cs: Vec<char>,
+    pos: usize,
+    nomor: i64
+}
+
+fn aliran_intip(a: &Aliran) -> char {
+    if a.pos < a.cs.len() {
+        return a.cs[a.pos];
+    }
+    return '\0';
+}
+
+fn aliran_spasi(a: &mut Aliran) {
+    while aliran_intip(a) == ' ' || aliran_intip(a) == '\t' {
+        a.pos = a.pos + 1;
+    }
+}
+
+// Teks mentah satu skalar flow sampai , ] } atau : (untuk
+// kunci), menghormati kutip. Posisi berhenti di pemisah.
+fn aliran_skalar_mentah(a: &mut Aliran) -> String {
+    let mut hasil: String = "";
+    let mut dalam_ganda: bool = false;
+    let mut dalam_tunggal: bool = false;
+    while a.pos < a.cs.len() {
+        let c: char = a.cs[a.pos];
+        if dalam_ganda {
+            hasil.push_str(to_string(c));
+            a.pos = a.pos + 1;
+            if c == '\\' && a.pos < a.cs.len() {
+                hasil.push_str(to_string(a.cs[a.pos]));
+                a.pos = a.pos + 1;
+            } else if c == '"' {
+                dalam_ganda = false;
+            }
+        } else if dalam_tunggal {
+            hasil.push_str(to_string(c));
+            a.pos = a.pos + 1;
+            if c == '\'' {
+                if a.pos < a.cs.len() && a.cs[a.pos] == '\'' {
+                    hasil.push_str("'");
+                    a.pos = a.pos + 1;
+                } else {
+                    dalam_tunggal = false;
+                }
+            }
+        } else if c == '"' {
+            dalam_ganda = true;
+            hasil.push_str(to_string(c));
+            a.pos = a.pos + 1;
+        } else if c == '\'' {
+            dalam_tunggal = true;
+            hasil.push_str(to_string(c));
+            a.pos = a.pos + 1;
+        } else if c == ',' || c == ']' || c == '}' {
+            return hasil;
+        } else if c == ':'
+            && (a.pos + 1 >= a.cs.len()
+                || a.cs[a.pos + 1] == ' '
+                || a.cs[a.pos + 1] == ','
+                || a.cs[a.pos + 1] == '}'
+                || a.cs[a.pos + 1] == ']') {
+            return hasil;
+        } else {
+            hasil.push_str(to_string(c));
+            a.pos = a.pos + 1;
+        }
+    }
+    return hasil;
+}
+
+fn nilai_dari_mentah(p: &mut Parser, mentah: &String,
+        nomor: i64) -> Nilai {
+    let t: String = pangkas(mentah);
+    if t.starts_with("\"") {
+        return Nilai::Teks(urai_kutip_ganda(p, &t, nomor));
+    }
+    if t.starts_with("'") {
+        return Nilai::Teks(urai_kutip_tunggal(p, &t, nomor));
+    }
+    return skalar_polos(p, &t, nomor);
+}
+
+fn parse_flow(p: &mut Parser, a: &mut Aliran) -> Nilai {
+    aliran_spasi(a);
+    let c: char = aliran_intip(a);
+    if c == '[' {
+        a.pos = a.pos + 1;
+        let mut daftar: Vec<Nilai> = Vec::new();
+        aliran_spasi(a);
+        if aliran_intip(a) == ']' {
+            a.pos = a.pos + 1;
+            return Nilai::Daftar(daftar);
+        }
+        let mut lanjut: bool = true;
+        while lanjut && p.galat == "" {
+            daftar.push(parse_flow(p, a));
+            aliran_spasi(a);
+            if aliran_intip(a) == ',' {
+                a.pos = a.pos + 1;
+                aliran_spasi(a);
+                if aliran_intip(a) == ']' {
+                    a.pos = a.pos + 1;
+                    lanjut = false;
+                }
+            } else if aliran_intip(a) == ']' {
+                a.pos = a.pos + 1;
+                lanjut = false;
+            } else {
+                gagal(p, a.nomor,
+                    "diharapkan ',' atau ']' di daftar flow");
+                lanjut = false;
+            }
+        }
+        return Nilai::Daftar(daftar);
+    }
+    if c == '{' {
+        a.pos = a.pos + 1;
+        let mut kunci: Vec<String> = Vec::new();
+        let mut nilai: Vec<Nilai> = Vec::new();
+        aliran_spasi(a);
+        if aliran_intip(a) == '}' {
+            a.pos = a.pos + 1;
+            return Nilai::Peta(PetaData {
+                kunci: kunci, nilai: nilai
+            });
+        }
+        let mut lanjut: bool = true;
+        while lanjut && p.galat == "" {
+            aliran_spasi(a);
+            let mentah_kunci: String = aliran_skalar_mentah(a);
+            let k: String = match nilai_dari_mentah(
+                p, &mentah_kunci, a.nomor) {
+                Nilai::Teks(s) => s.clone(),
+                Nilai::Bulat(b) => to_string(b),
+                lain => pangkas(&mentah_kunci),
+            };
+            aliran_spasi(a);
+            let mut v: Nilai = Nilai::Kosong;
+            if aliran_intip(a) == ':' {
+                a.pos = a.pos + 1;
+                v = parse_flow(p, a);
+            }
+            let mut i: usize = 0;
+            while i < kunci.len() {
+                if kunci[i] == k {
+                    gagal(p, a.nomor,
+                        "kunci '" + k.clone() + "' ganda");
+                }
+                i = i + 1;
+            }
+            kunci.push(k);
+            nilai.push(v);
+            aliran_spasi(a);
+            if aliran_intip(a) == ',' {
+                a.pos = a.pos + 1;
+                aliran_spasi(a);
+                if aliran_intip(a) == '}' {
+                    a.pos = a.pos + 1;
+                    lanjut = false;
+                }
+            } else if aliran_intip(a) == '}' {
+                a.pos = a.pos + 1;
+                lanjut = false;
+            } else {
+                gagal(p, a.nomor,
+                    "diharapkan ',' atau '}' di peta flow");
+                lanjut = false;
+            }
+        }
+        return Nilai::Peta(PetaData {
+            kunci: kunci, nilai: nilai
+        });
+    }
+    let mentah: String = aliran_skalar_mentah(a);
+    return nilai_dari_mentah(p, &mentah, a.nomor);
+}
+
+// Nilai sebaris sesudah "kunci:" atau "- ": flow, kutip, atau
+// skalar polos. Block scalar ditangani pemanggil.
+fn parse_nilai_sebaris(p: &mut Parser, teks: &String,
+        nomor: i64) -> Nilai {
+    let t: String = pangkas(teks);
+    if t.starts_with("[") || t.starts_with("{") {
+        let mut a: Aliran = Aliran {
+            cs: chars(t.clone()), pos: 0, nomor: nomor
+        };
+        let hasil: Nilai = parse_flow(p, &mut a);
+        aliran_spasi(&mut a);
+        if p.galat == "" && a.pos < a.cs.len() {
+            gagal(p, nomor, "isi tidak terduga sesudah flow");
+        }
+        return hasil;
+    }
+    return nilai_dari_mentah(p, &t, nomor);
+}
+
+// --- Struktur baris -----------------------------------------------------------
+
+// Posisi baris struktural berikutnya (lewati kosong/komentar),
+// atau -1. Tidak mengubah p.pos.
+fn intip_baris(p: &Parser) -> i64 {
+    let mut i: usize = p.pos;
+    while i < p.baris.len() {
+        if !p.baris[i].kosong {
+            let mut n: i64 = 0;
+            let mut q: usize = 0;
+            while q < i {
+                n = n + 1;
+                q = q + 1;
+            }
+            return n;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn lompat_ke(p: &mut Parser, indeks: i64) {
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while n < indeks && i < p.baris.len() {
+        i = i + 1;
+        n = n + 1;
+    }
+    p.pos = i;
+}
+
+// Pisah "kunci: sisa" pada titik dua tingkat atas pertama
+// (di luar kutip/flow). Mengembalikan posisi titik dua atau
+// -1 bila baris ini bukan entri peta. Titik dua harus diikuti
+// spasi atau akhir baris supaya "http://x" bukan kunci.
+fn posisi_titik_dua(isi: &String) -> i64 {
+    let cs: Vec<char> = chars(isi.clone());
+    let mut dalam_ganda: bool = false;
+    let mut dalam_tunggal: bool = false;
+    let mut dalam_flow: i64 = 0;
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if dalam_ganda {
+            if c == '\\' {
+                i = i + 1;
+                n = n + 1;
+            } else if c == '"' {
+                dalam_ganda = false;
+            }
+        } else if dalam_tunggal {
+            if c == '\'' {
+                dalam_tunggal = false;
+            }
+        } else if c == '"' {
+            dalam_ganda = true;
+        } else if c == '\'' {
+            dalam_tunggal = true;
+        } else if c == '[' || c == '{' {
+            dalam_flow = dalam_flow + 1;
+        } else if c == ']' || c == '}' {
+            dalam_flow = dalam_flow - 1;
+        } else if c == ':' && dalam_flow == 0 {
+            if i + 1 >= cs.len() || cs[i + 1] == ' '
+                || cs[i + 1] == '\t' {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn adalah_item_daftar(isi: &String) -> bool {
+    return isi.clone() == "-" || isi.starts_with("- ");
+}
+
+// Block scalar | atau > : baris-baris berikutnya yang lebih
+// dalam dari indent induk (baris kosong ikut). Kepala seperti
+// "|-", "|+", ">-", boleh diikuti komentar yang sudah dibuang.
+fn parse_block_scalar(p: &mut Parser, kepala: &String,
+        indent_induk: i64, nomor: i64) -> Nilai {
+    let lipat: bool = kepala.starts_with(">");
+    let mut chomp: i64 = 0;
+    // 0 clip (satu \n akhir), 1 strip, 2 keep.
+    if kepala.contains("-") {
+        chomp = 1;
+    } else if kepala.contains("+") {
+        chomp = 2;
+    }
+    let mut geser_kepala: i64 = 1;
+    if chomp > 0 {
+        geser_kepala = 2;
+    }
+    let ekor_kepala: String = potong(kepala,
+        geser_kepala, panjang_teks(kepala));
+    let sisa_kepala: String = pangkas(&ekor_kepala);
+    if sisa_kepala != "" {
+        // Indikator indentasi eksplisit (|2) tidak didukung.
+        gagal(p, nomor, "kepala block scalar tidak dikenal '"
+            + kepala.clone() + "'");
+        return Nilai::Kosong;
+    }
+    // Kumpulkan baris mentah sampai indent <= induk (kosong
+    // selalu ikut, dipangkas di ujung sesuai chomp).
+    let mut mentah: Vec<String> = Vec::new();
+    let mut indent_isi: i64 = 0 - 1;
+    let mut i: usize = p.pos;
+    let mut berhenti: bool = false;
+    while i < p.baris.len() && !berhenti {
+        let b: Baris = p.baris[i].clone();
+        if b.kosong {
+            mentah.push("");
+            i = i + 1;
+        } else if b.indent > indent_induk {
+            if indent_isi < 0 {
+                indent_isi = b.indent;
+            }
+            if b.indent < indent_isi {
+                gagal(p, b.nomor,
+                    "indentasi block scalar tidak konsisten");
+                return Nilai::Kosong;
+            }
+            mentah.push(potong(&b.mentah, indent_isi,
+                panjang_teks(&b.mentah)));
+            i = i + 1;
+        } else {
+            berhenti = true;
+        }
+    }
+    p.pos = i;
+    // Baris kosong di ujung: hitung untuk chomp keep, lalu buang.
+    let mut kosong_ujung: i64 = 0;
+    let mut total: i64 = 0;
+    let mut q: usize = 0;
+    while q < mentah.len() {
+        total = total + 1;
+        q = q + 1;
+    }
+    while total > 0 && mentah[total - 1] == "" {
+        kosong_ujung = kosong_ujung + 1;
+        total = total - 1;
+    }
+    let mut hasil: String = "";
+    let mut j: i64 = 0;
+    while j < total {
+        if j > 0 {
+            if lipat && mentah[j] != "" && mentah[j - 1] != "" {
+                hasil.push_str(" ");
+            } else {
+                hasil.push_str("\n");
+            }
+        }
+        hasil.push_str(mentah[j].clone());
+        j = j + 1;
+    }
+    if total > 0 {
+        if chomp == 0 {
+            hasil.push_str("\n");
+        } else if chomp == 2 {
+            let mut k: i64 = 0;
+            while k < kosong_ujung + 1 {
+                hasil.push_str("\n");
+                k = k + 1;
+            }
+        }
+    }
+    return Nilai::Teks(hasil);
+}
+
+fn parse_peta(p: &mut Parser, indent: i64) -> Nilai {
+    let mut kunci: Vec<String> = Vec::new();
+    let mut nilai: Vec<Nilai> = Vec::new();
+    let mut lanjut: bool = true;
+    while lanjut && p.galat == "" {
+        let idx: i64 = intip_baris(p);
+        if idx < 0 {
+            lanjut = false;
+        } else {
+            let b: Baris = p.baris[idx].clone();
+            if b.indent < indent {
+                lanjut = false;
+            } else if b.indent > indent {
+                gagal(p, b.nomor, "indentasi tidak terduga "
+                    + "(lebih dalam dari kunci sebelumnya)");
+                lanjut = false;
+            } else if adalah_item_daftar(&b.isi) {
+                lanjut = false;
+            } else if b.isi == "---"
+                || b.isi.starts_with("--- ") {
+                gagal(p, b.nomor,
+                    "dokumen YAML kedua tidak didukung "
+                    + "subset ini");
+                lanjut = false;
+            } else {
+                let titik: i64 = posisi_titik_dua(&b.isi);
+                if titik < 0 {
+                    gagal(p, b.nomor,
+                        "diharapkan 'kunci: nilai', ditemukan '"
+                        + b.isi.clone() + "'");
+                    lanjut = false;
+                } else {
+                    lompat_ke(p, idx + 1);
+                    let potongan_kunci: String =
+                        potong(&b.isi, 0, titik);
+                    let mentah_kunci: String =
+                        pangkas(&potongan_kunci);
+                    let k: String = match nilai_dari_mentah(
+                        p, &mentah_kunci, b.nomor) {
+                        Nilai::Teks(s) => s.clone(),
+                        Nilai::Bulat(n) => to_string(n),
+                        Nilai::Bool(x) => {
+                            if x { "true" } else { "false" }
+                        },
+                        lain => mentah_kunci.clone(),
+                    };
+                    if k == "<<" {
+                        gagal(p, b.nomor,
+                            "merge key '<<' tidak didukung "
+                            + "subset ini");
+                    }
+                    let potongan_sisa: String = potong(&b.isi,
+                        titik + 1, panjang_teks(&b.isi));
+                    let sisa: String = pangkas(&potongan_sisa);
+                    let mut v: Nilai = Nilai::Kosong;
+                    if sisa.starts_with("|")
+                        || sisa.starts_with(">") {
+                        v = parse_block_scalar(p, &sisa,
+                            indent, b.nomor);
+                    } else if sisa != "" {
+                        v = parse_nilai_sebaris(p, &sisa,
+                            b.nomor);
+                        // Baris lanjutan lebih dalam sesudah
+                        // nilai sebaris tidak sah.
+                        let berikut: i64 = intip_baris(p);
+                        if berikut >= 0
+                            && p.baris[berikut].indent > indent {
+                            gagal(p, p.baris[berikut].nomor,
+                                "indentasi tidak terduga "
+                                + "sesudah nilai sebaris");
+                        }
+                    } else {
+                        let berikut: i64 = intip_baris(p);
+                        if berikut >= 0 {
+                            let bb: Baris =
+                                p.baris[berikut].clone();
+                            if bb.indent > indent {
+                                v = parse_blok(p, bb.indent);
+                            } else if bb.indent == indent
+                                && adalah_item_daftar(&bb.isi) {
+                                v = parse_blok(p, indent);
+                            }
+                        }
+                    }
+                    let mut i: usize = 0;
+                    while i < kunci.len() {
+                        if kunci[i] == k {
+                            gagal(p, b.nomor, "kunci '" + k.clone()
+                                + "' ganda");
+                        }
+                        i = i + 1;
+                    }
+                    kunci.push(k);
+                    nilai.push(v);
+                }
+            }
+        }
+    }
+    return Nilai::Peta(PetaData { kunci: kunci, nilai: nilai });
+}
+
+fn parse_daftar(p: &mut Parser, indent: i64) -> Nilai {
+    let mut daftar: Vec<Nilai> = Vec::new();
+    let mut lanjut: bool = true;
+    while lanjut && p.galat == "" {
+        let idx: i64 = intip_baris(p);
+        if idx < 0 {
+            lanjut = false;
+        } else {
+            let b: Baris = p.baris[idx].clone();
+            if b.indent != indent
+                || !adalah_item_daftar(&b.isi) {
+                if b.indent > indent {
+                    gagal(p, b.nomor,
+                        "indentasi tidak terduga di daftar");
+                }
+                lanjut = false;
+            } else {
+                lompat_ke(p, idx + 1);
+                let mut sisa: String = "";
+                let mut kolom: i64 = indent + 2;
+                if b.isi != "-" {
+                    // "-   isi": kolom isi sebenarnya.
+                    let mut geser: i64 = 1;
+                    while karakter_ke(&b.isi, geser) == ' ' {
+                        geser = geser + 1;
+                    }
+                    kolom = indent + geser;
+                    sisa = potong(&b.isi, geser,
+                        panjang_teks(&b.isi));
+                }
+                let mut v: Nilai = Nilai::Kosong;
+                if sisa.starts_with("|")
+                    || sisa.starts_with(">") {
+                    v = parse_block_scalar(p, &sisa,
+                        indent, b.nomor);
+                } else if sisa == "" {
+                    let berikut: i64 = intip_baris(p);
+                    if berikut >= 0
+                        && p.baris[berikut].indent > indent {
+                        v = parse_blok(p,
+                            p.baris[berikut].indent);
+                    }
+                } else if adalah_item_daftar(&sisa)
+                    || posisi_titik_dua(&sisa) >= 0 {
+                    // Item peta/daftar bersarang: tulis ulang
+                    // baris ini sebagai baris struktural pada
+                    // kolom isinya, lalu urai sebagai blok.
+                    let mut baru: Vec<Baris> = Vec::new();
+                    let mut q: usize = 0;
+                    let mut n: i64 = 0;
+                    while q < p.baris.len() {
+                        if n == idx {
+                            baru.push(Baris {
+                                mentah: b.mentah.clone(),
+                                indent: kolom,
+                                isi: sisa.clone(),
+                                nomor: b.nomor,
+                                kosong: false
+                            });
+                        } else {
+                            baru.push(p.baris[q].clone());
+                        }
+                        q = q + 1;
+                        n = n + 1;
+                    }
+                    p.baris = baru;
+                    lompat_ke(p, idx);
+                    v = parse_blok(p, kolom);
+                } else {
+                    v = parse_nilai_sebaris(p, &sisa, b.nomor);
+                    let berikut: i64 = intip_baris(p);
+                    if berikut >= 0
+                        && p.baris[berikut].indent > indent {
+                        gagal(p, p.baris[berikut].nomor,
+                            "indentasi tidak terduga sesudah "
+                            + "item daftar sebaris");
+                    }
+                }
+                daftar.push(v);
+            }
+        }
+    }
+    return Nilai::Daftar(daftar);
+}
+
+fn parse_blok(p: &mut Parser, indent_min: i64) -> Nilai {
+    let idx: i64 = intip_baris(p);
+    if idx < 0 {
+        return Nilai::Kosong;
+    }
+    let b: Baris = p.baris[idx].clone();
+    if b.indent < indent_min {
+        return Nilai::Kosong;
+    }
+    if adalah_item_daftar(&b.isi) {
+        return parse_daftar(p, b.indent);
+    }
+    if posisi_titik_dua(&b.isi) >= 0 {
+        return parse_peta(p, b.indent);
+    }
+    // Skalar tunggal di akar/blok.
+    lompat_ke(p, idx + 1);
+    if b.isi.starts_with("|") || b.isi.starts_with(">") {
+        return parse_block_scalar(p, &b.isi,
+            b.indent - 1, b.nomor);
+    }
+    return parse_nilai_sebaris(p, &b.isi, b.nomor);
+}
+
+// Urai dokumen YAML subset. Galat pertama dilaporkan sebagai
+// "baris N: pesan"; akar Kosong bila galat atau dokumen kosong.
+pub fn parse(s: &String) -> Dokumen {
+    let mentah_baris: Vec<String> = split(s.clone(), "\n");
+    let mut baris: Vec<Baris> = Vec::new();
+    let mut galat: String = "";
+    let mut nomor: i64 = 0;
+    let mut i: usize = 0;
+    let mut selesai_dokumen: bool = false;
+    while i < mentah_baris.len() {
+        nomor = nomor + 1;
+        let mut mentah: String = mentah_baris[i].clone();
+        if panjang_teks(&mentah) > 0
+            && karakter_ke(&mentah,
+                panjang_teks(&mentah) - 1) == '\r' {
+            mentah = potong(&mentah, 0,
+                panjang_teks(&mentah) - 1);
+        }
+        let cs: Vec<char> = chars(mentah.clone());
+        let mut indent: i64 = 0;
+        let mut q: usize = 0;
+        let mut tab_indent: bool = false;
+        while q < cs.len()
+            && (cs[q] == ' ' || cs[q] == '\t') {
+            if cs[q] == '\t' {
+                tab_indent = true;
+            }
+            indent = indent + 1;
+            q = q + 1;
+        }
+        let isi_mentah: String = potong(&mentah, indent,
+            panjang_teks(&mentah));
+        let isi: String = buang_komentar(&isi_mentah);
+        if tab_indent && isi != "" && galat == "" {
+            galat = "baris " + to_string(nomor)
+                + ": tab tidak diperbolehkan untuk indentasi";
+        }
+        if selesai_dokumen && isi != "" && galat == "" {
+            galat = "baris " + to_string(nomor)
+                + ": isi sesudah penanda akhir dokumen '...'";
+        }
+        if isi == "..." && indent == 0 {
+            selesai_dokumen = true;
+            baris.push(Baris {
+                mentah: mentah, indent: 0, isi: "",
+                nomor: nomor, kosong: true
+            });
+        } else {
+            baris.push(Baris {
+                mentah: mentah, indent: indent,
+                isi: isi.clone(), nomor: nomor,
+                kosong: isi == ""
+            });
+        }
+        i = i + 1;
+    }
+    if galat != "" {
+        return Dokumen { akar: Nilai::Kosong, galat: galat };
+    }
+    let mut p: Parser = Parser {
+        baris: baris, pos: 0, galat: ""
+    };
+    // Penanda awal dokumen --- (boleh diikuti nilai sebaris).
+    let awal: i64 = intip_baris(&p);
+    if awal >= 0 {
+        let b: Baris = p.baris[awal].clone();
+        if b.isi == "---" || b.isi.starts_with("--- ") {
+            if b.isi == "---" {
+                lompat_ke(&mut p, awal + 1);
+            } else {
+                let potongan_sisa: String = potong(&b.isi, 4,
+                    panjang_teks(&b.isi));
+                let sisa: String = pangkas(&potongan_sisa);
+                let mut baru: Vec<Baris> = Vec::new();
+                let mut q: usize = 0;
+                let mut n: i64 = 0;
+                while q < p.baris.len() {
+                    if n == awal {
+                        baru.push(Baris {
+                            mentah: b.mentah.clone(),
+                            indent: b.indent, isi: sisa.clone(),
+                            nomor: b.nomor, kosong: false
+                        });
+                    } else {
+                        baru.push(p.baris[q].clone());
+                    }
+                    q = q + 1;
+                    n = n + 1;
+                }
+                p.baris = baru;
+                lompat_ke(&mut p, awal);
+            }
+        }
+    }
+    let akar: Nilai = parse_blok(&mut p, 0);
+    if p.galat == "" {
+        let sisa: i64 = intip_baris(&p);
+        if sisa >= 0 {
+            let b: Baris = p.baris[sisa].clone();
+            if b.isi == "---" || b.isi.starts_with("--- ") {
+                gagal(&mut p, b.nomor,
+                    "dokumen YAML kedua tidak didukung "
+                    + "subset ini");
+            } else {
+                gagal(&mut p, b.nomor,
+                    "isi tidak terduga sesudah dokumen: '"
+                    + b.isi.clone() + "'");
+            }
+        }
+    }
+    if p.galat != "" {
+        return Dokumen {
+            akar: Nilai::Kosong, galat: p.galat.clone()
+        };
+    }
+    return Dokumen { akar: akar, galat: "" };
+}
+
+pub fn parse_berkas(jalur: String) -> Dokumen {
+    let isi: Option<String> = read_file(jalur.clone());
+    if isi.is_none() {
+        return Dokumen {
+            akar: Nilai::Kosong,
+            galat: "tidak bisa membaca berkas '" + jalur + "'"
+        };
+    }
+    let teks: String = isi.unwrap_or("");
+    return parse(&teks);
+}
+
+pub fn valid(dok: &Dokumen) -> bool {
+    return dok.galat == "";
+}
+
+// --- Akses (cermin stdlib::toml) ----------------------------------------------
+
+pub fn jenis(n: &Nilai) -> String {
+    return match n {
+        Nilai::Kosong => "kosong",
+        Nilai::Teks(s) => "teks",
+        Nilai::Bulat(b) => "bulat",
+        Nilai::Angka(a) => "angka",
+        Nilai::Bool(b) => "bool",
+        Nilai::Daftar(v) => "daftar",
+        Nilai::Peta(t) => "peta",
+    };
+}
+
+pub fn sebagai_teks(n: Nilai) -> String {
+    return match n {
+        Nilai::Teks(s) => s.clone(),
+        Nilai::Bulat(b) => to_string(b),
+        Nilai::Angka(a) => a.clone(),
+        Nilai::Bool(b) => {
+            if b { "true" } else { "false" }
+        },
+        lain => "",
+    };
+}
+
+pub fn sebagai_bulat(n: Nilai) -> i64 {
+    return match n {
+        Nilai::Bulat(b) => b,
+        Nilai::Angka(a) => parse_i64(a.clone()).unwrap_or(0),
+        Nilai::Teks(s) => parse_i64(s.clone()).unwrap_or(0),
+        lain => 0,
+    };
+}
+
+pub fn sebagai_angka(n: Nilai) -> f64 {
+    return match n {
+        Nilai::Bulat(b) => parse_f64(to_string(b)).unwrap_or(0.0),
+        Nilai::Angka(a) => parse_f64(a.clone()).unwrap_or(0.0),
+        Nilai::Teks(s) => parse_f64(s.clone()).unwrap_or(0.0),
+        lain => 0.0,
+    };
+}
+
+pub fn sebagai_bool(n: Nilai) -> bool {
+    return match n {
+        Nilai::Bool(b) => b,
+        lain => false,
+    };
+}
+
+pub fn panjang(n: &Nilai) -> i64 {
+    let mut total: i64 = 0;
+    match n {
+        Nilai::Daftar(v) => {
+            let mut i: usize = 0;
+            while i < v.len() {
+                total = total + 1;
+                i = i + 1;
+            }
+        },
+        Nilai::Peta(t) => {
+            let mut i: usize = 0;
+            while i < t.kunci.len() {
+                total = total + 1;
+                i = i + 1;
+            }
+        },
+        lain => {},
+    }
+    return total;
+}
+
+pub fn indeks(n: &Nilai, ke: i64) -> Nilai {
+    return match n {
+        Nilai::Daftar(v) => {
+            let mut hasil: Nilai = Nilai::Kosong;
+            let mut i: usize = 0;
+            let mut q: i64 = 0;
+            while i < v.len() {
+                if q == ke { hasil = v[i].clone(); }
+                i = i + 1;
+                q = q + 1;
+            }
+            hasil
+        },
+        lain => Nilai::Kosong,
+    };
+}
+
+pub fn kunci(n: &Nilai) -> Vec<String> {
+    return match n {
+        Nilai::Peta(t) => t.kunci.clone(),
+        lain => {
+            let kosong: Vec<String> = Vec::new();
+            kosong
+        },
+    };
+}
+
+fn ambil_dari(n: &Nilai, jalur: &Vec<String>,
+        dari: i64) -> Nilai {
+    let mut jumlah: i64 = 0;
+    let mut h: usize = 0;
+    while h < jalur.len() {
+        jumlah = jumlah + 1;
+        h = h + 1;
+    }
+    if dari >= jumlah {
+        return n.clone();
+    }
+    let segmen: String = jalur[dari].clone();
+    return match n {
+        Nilai::Peta(t) => {
+            let mut hasil: Nilai = Nilai::Kosong;
+            let mut i: usize = 0;
+            while i < t.kunci.len() {
+                if t.kunci[i] == segmen {
+                    hasil = ambil_dari(&t.nilai[i], jalur,
+                        dari + 1);
+                }
+                i = i + 1;
+            }
+            hasil
+        },
+        Nilai::Daftar(v) => {
+            let ke: i64 = parse_i64(segmen.clone())
+                .unwrap_or(0 - 1);
+            let mut hasil: Nilai = Nilai::Kosong;
+            let mut i: usize = 0;
+            let mut q: i64 = 0;
+            while i < v.len() {
+                if q == ke {
+                    hasil = ambil_dari(&v[i], jalur, dari + 1);
+                }
+                i = i + 1;
+                q = q + 1;
+            }
+            hasil
+        },
+        lain => Nilai::Kosong,
+    };
+}
+
+// Ambil nilai jalur bertitik "server.port" atau "tags.0";
+// Nilai::Kosong bila tidak ada. Jalur "" adalah akar.
+pub fn ambil(dok: &Dokumen, jalur: String) -> Nilai {
+    if jalur == "" {
+        return dok.akar.clone();
+    }
+    let bagian: Vec<String> = split(jalur, ".");
+    return ambil_dari(&dok.akar, &bagian, 0);
+}
+
+pub fn ada(dok: &Dokumen, jalur: String) -> bool {
+    let n: Nilai = ambil(dok, jalur);
+    return jenis(&n) != "kosong";
+}
+
+pub fn teks(dok: &Dokumen, jalur: String,
+        bawaan: String) -> String {
+    let n: Nilai = ambil(dok, jalur);
+    if jenis(&n) == "kosong" {
+        return bawaan;
+    }
+    return sebagai_teks(n);
+}
+
+pub fn bulat(dok: &Dokumen, jalur: String,
+        bawaan: i64) -> i64 {
+    let n: Nilai = ambil(dok, jalur);
+    if jenis(&n) == "kosong" {
+        return bawaan;
+    }
+    return sebagai_bulat(n);
+}
+
+pub fn angka(dok: &Dokumen, jalur: String,
+        bawaan: f64) -> f64 {
+    let n: Nilai = ambil(dok, jalur);
+    if jenis(&n) == "kosong" {
+        return bawaan;
+    }
+    return sebagai_angka(n);
+}
+
+pub fn logika(dok: &Dokumen, jalur: String,
+        bawaan: bool) -> bool {
+    let n: Nilai = ambil(dok, jalur);
+    if jenis(&n) != "bool" {
+        return bawaan;
+    }
+    return sebagai_bool(n);
+}
+
+pub fn daftar_teks(dok: &Dokumen, jalur: String) -> Vec<String> {
+    let n: Nilai = ambil(dok, jalur);
+    let mut hasil: Vec<String> = Vec::new();
+    match n {
+        Nilai::Daftar(v) => {
+            let mut i: usize = 0;
+            while i < v.len() {
+                hasil.push(sebagai_teks(v[i].clone()));
+                i = i + 1;
+            }
+        },
+        lain => {},
+    }
+    return hasil;
+}
+
+// --- Penulisan ulang ----------------------------------------------------------
+
+fn perlu_kutip(s: &String) -> bool {
+    if s.clone() == "" {
+        return true;
+    }
+    let cs: Vec<char> = chars(s.clone());
+    let awal: char = cs[0];
+    if awal == '-' || awal == '?' || awal == ':' || awal == ','
+        || awal == '[' || awal == ']' || awal == '{'
+        || awal == '}' || awal == '#' || awal == '&'
+        || awal == '*' || awal == '!' || awal == '|'
+        || awal == '>' || awal == '\'' || awal == '"'
+        || awal == '%' || awal == '@' || awal == '`'
+        || awal == ' ' {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '\n' || c == '\t' || c == '\r' {
+            return true;
+        }
+        if c == ':' && i + 1 < cs.len() && cs[i + 1] == ' ' {
+            return true;
+        }
+        if c == '#' && i > 0 && cs[i - 1] == ' ' {
+            return true;
+        }
+        i = i + 1;
+    }
+    // Teks yang akan terbaca sebagai tipe lain harus dikutip.
+    let mut p: Parser = Parser {
+        baris: Vec::new(), pos: 0, galat: ""
+    };
+    let t: String = s.clone();
+    let nilai: Nilai = skalar_polos(&mut p, &t, 0);
+    return jenis(&nilai) != "teks" || p.galat != "";
+}
+
+fn kutip_teks(s: &String) -> String {
+    if !perlu_kutip(s) {
+        return s.clone();
+    }
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "\"";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '"' {
+            hasil.push_str("\\\"");
+        } else if c == '\\' {
+            hasil.push_str("\\\\");
+        } else if c == '\n' {
+            hasil.push_str("\\n");
+        } else if c == '\t' {
+            hasil.push_str("\\t");
+        } else if c == '\r' {
+            hasil.push_str("\\r");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("\"");
+    return hasil;
+}
+
+fn tulis_nilai(n: &Nilai, indent: i64) -> String {
+    let mut pad: String = "";
+    let mut q: i64 = 0;
+    while q < indent {
+        pad.push_str(" ");
+        q = q + 1;
+    }
+    return match n {
+        Nilai::Kosong => "null\n",
+        Nilai::Teks(s) => {
+            let salinan: String = s.clone();
+            kutip_teks(&salinan) + "\n"
+        },
+        Nilai::Bulat(b) => to_string(b) + "\n",
+        Nilai::Angka(a) => a.clone() + "\n",
+        Nilai::Bool(b) => {
+            if b { "true\n" } else { "false\n" }
+        },
+        Nilai::Daftar(v) => {
+            if v.len() == 0 {
+                "[]\n"
+            } else {
+                let mut hasil: String = "";
+                let mut i: usize = 0;
+                while i < v.len() {
+                    let isi: String = tulis_nilai(&v[i],
+                        indent + 2);
+                    if jenis(&v[i]) == "peta"
+                        || jenis(&v[i]) == "daftar" {
+                        // "- kunci: nilai" / "- - item":
+                        // baris pertama isi ditempel sesudah
+                        // "- ", sisanya sudah berindentasi.
+                        let mut pad_isi: String = "";
+                        let mut r: i64 = 0;
+                        while r < indent + 2 {
+                            pad_isi.push_str(" ");
+                            r = r + 1;
+                        }
+                        hasil.push_str(pad.clone() + "- "
+                            + potong(&isi, indent + 2,
+                                panjang_teks(&isi)));
+                    } else {
+                        hasil.push_str(pad.clone() + "- "
+                            + isi);
+                    }
+                    i = i + 1;
+                }
+                hasil
+            }
+        },
+        Nilai::Peta(t) => {
+            if t.kunci.len() == 0 {
+                "{}\n"
+            } else {
+                let mut hasil: String = "";
+                let mut i: usize = 0;
+                while i < t.kunci.len() {
+                    let v: Nilai = t.nilai[i].clone();
+                    if jenis(&v) == "peta"
+                        && panjang(&v) > 0 {
+                        hasil.push_str(pad.clone()
+                            + kutip_teks(&t.kunci[i]) + ":\n"
+                            + tulis_nilai(&v, indent + 2));
+                    } else if jenis(&v) == "daftar"
+                        && panjang(&v) > 0 {
+                        hasil.push_str(pad.clone()
+                            + kutip_teks(&t.kunci[i]) + ":\n"
+                            + tulis_nilai(&v, indent + 2));
+                    } else {
+                        hasil.push_str(pad.clone()
+                            + kutip_teks(&t.kunci[i]) + ": "
+                            + tulis_nilai(&v, indent + 2));
+                    }
+                    i = i + 1;
+                }
+                hasil
+            }
+        },
+    };
+}
+
+// Tulis nilai sebagai YAML blok indentasi dua spasi.
+pub fn ke_string(n: &Nilai) -> String {
+    return tulis_nilai(n, 0);
+}

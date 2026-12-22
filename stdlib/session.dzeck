@@ -1,0 +1,441 @@
+// stdlib/session.dzeck — session login persisten di SQLite
+// dengan kedaluwarsa, pengganti session memori environ di
+// stdlib/web.dzeck (sesi_buat/sesi_nama) untuk produksi:
+// login bertahan sesudah proses server restart dan bisa
+// dibagi antar proses yang membuka berkas basis data sama.
+//
+//     use stdlib::session;
+//     // POST /login (nama dari form):
+//     let token: String = session::buat("sesi.db", nama, 3600);
+//     // respons: web::respon_cookie(200, "application/json",
+//     //     "{\"status\":\"ok\"}", session::cookie(token, 3600, false))
+//     // GET /profil:
+//     let nama: String = session::nama("sesi.db",
+//         http::cookie(&req, "sesi"));
+//     if nama == "" { /* 401 belum masuk / kedaluwarsa */ }
+//
+// Token 256-bit dari getrandom(2) Linux, disimpan sebagai
+// teks hex 64 digit di tabel sesi(token, nama_hex, dibuat_ms,
+// kedaluwarsa_ms). Nama pemilik disimpan ter-hex dari byte
+// UTF-8-nya supaya nama yang mengandung "|" atau baris baru
+// tidak merusak format hasil sqlite_exec (kolom dipisah "|",
+// baris dipisah "\n"). Kedaluwarsa bersifat mutlak dari saat
+// buat/perpanjang; baris kedaluwarsa ditolak dan dihapus saat
+// pertama kali ditemui nama()/perpanjang(), atau massal lewat
+// bersihkan_kedaluwarsa().
+//
+// Semua operasi diserialisasi dengan flock(2) pada berkas
+// "<db>.lock" (satu fd per operasi, jadi berlaku antar-thread
+// dan antar-proses). Itu perlu karena builtin sqlite_exec
+// membuka koneksi baru per panggilan tanpa busy-timeout dan
+// buffer hasil globalnya tidak aman dipakai serentak; operasi
+// session yang bersamaan dengan pemanggilan sqlite_exec/db::
+// langsung dari handler lain tetap bisa balapan di buffer
+// global itu — serialisasi akses SQLite lain di handler
+// (mis. mutex_lock) bila servermu concurrent. Bila berkas
+// lock tidak bisa dibuat (direktori hanya-baca), operasi
+// diteruskan tanpa lock sebisa mungkin.
+//
+// Batas jujur: sqlite_exec tidak melaporkan error SQL, jadi
+// buat()/perpanjang() memverifikasi hasil dengan SELECT
+// sesudah tulis dan mengembalikan ""/false bila tidak
+// terbukti tersimpan. Tidak ada rotasi token otomatis,
+// tidak ada batas session per pengguna, dan token di basis
+// data disimpan apa adanya (bukan hash) — lindungi berkas
+// basis datanya seperti berkas rahasia lain.
+
+extern "C" {
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    // Tipe kembali sengaja fn seperti di http.dzeck; hasilnya
+    // tidak dipakai, hanya efek menyalin byte-nya.
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn memchr(s: i64, c: i64, n: i64) -> i64;
+    // wmemcpy mengembalikan argumen pertamanya; n = 0 tidak
+    // menyalin byte. Cara mengubah *mut i64 -> i64 (pola sama
+    // dengan stdlib/web.dzeck).
+    fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64) -> i64;
+    fn open(path: String, flags: i32, mode: i32) -> i32;
+    fn flock(fd: i32, operasi: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+// --- Util teks/byte internal -------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn hex2(n: i64) -> String {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut hasil: String = to_string(cs[n / 16]);
+    hasil.push_str(to_string(cs[n % 16]));
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Byte UTF-8 dari teks (pola stdlib/http.dzeck).
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    strncpy(&mut buf[0], s, n);
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+fn teks_dari_byte(byte: Vec<i64>) -> String {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < byte.len() {
+        if n % 8 == 0 {
+            buf.push(0);
+        }
+        let mut pengali: i64 = 1;
+        let mut geser: i64 = 0;
+        while geser < n % 8 {
+            pengali = pengali * 256;
+            geser = geser + 1;
+        }
+        let lama: i64 = buf[n / 8];
+        buf.set(n / 8, lama + byte[i] * pengali);
+        i = i + 1;
+        n = n + 1;
+    }
+    if buf.len() == 0 {
+        buf.push(0);
+    }
+    return strndup(&mut buf[0], n);
+}
+
+fn hex_dari_teks(s: String) -> String {
+    let byte: Vec<i64> = byte_teks(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < byte.len() {
+        hasil.push_str(hex2(byte[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// "" bila hex tidak sah (panjang ganjil / digit bukan hex).
+fn teks_dari_hex(hex: String) -> String {
+    let cs: Vec<char> = chars(hex.clone());
+    if cs.len() % 2 != 0 {
+        return "";
+    }
+    let mut byte: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let tinggi: i64 = nilai_hex(cs[i]);
+        let rendah: i64 = nilai_hex(cs[i + 1]);
+        if tinggi < 0 || rendah < 0 {
+            return "";
+        }
+        byte.push(tinggi * 16 + rendah);
+        i = i + 2;
+    }
+    return teks_dari_byte(byte);
+}
+
+// Token sah hanya hex huruf kecil 64 digit (bentuk yang
+// dihasilkan buat()); token lain ditolak sebelum menyentuh
+// SQL, jadi tidak ada jalur injeksi lewat token.
+fn token_sah(token: &String) -> bool {
+    let cs: Vec<char> = chars(token.clone());
+    if cs.len() != 64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if nilai_hex(cs[i]) < 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Byte ke-offset dari buffer mentah (pola stdlib/web.dzeck:
+// tanpa operator bitwise, dicari lewat memchr satu byte).
+fn byte_pada(alamat: i64, offset: i64) -> i64 {
+    let mut c: i64 = 0;
+    while c < 256 {
+        if memchr(alamat + offset, c, 1) == alamat + offset {
+            return c;
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
+fn token_baru() -> String {
+    let mut buf: Vec<i64> = [0, 0, 0, 0];
+    if getrandom(&mut buf[0], 32, 0) != 32 {
+        return "";
+    }
+    let alamat: i64 = wmemcpy(&mut buf[0], null, 0);
+    let mut token: String = "";
+    let mut offset: i64 = 0;
+    while offset < 32 {
+        token.push_str(hex2(byte_pada(alamat, offset)));
+        offset = offset + 1;
+    }
+    return token;
+}
+
+// --- Kunci + SQL --------------------------------------------------------
+
+// Ambil flock eksklusif "<db>.lock"; fd >= 0 wajib ditutup
+// dengan kunci_lepas, -1 berarti jalan tanpa lock.
+fn kunci_ambil(db_path: String) -> i32 {
+    // O_RDWR (2) | O_CREAT (64), mode 0600 (384).
+    let fd: i32 = open(db_path + ".lock", 66, 384);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    // LOCK_EX (2); memblokir sampai pemegang lain lepas.
+    flock(fd, 2);
+    return fd;
+}
+
+fn kunci_lepas(fd: i32) {
+    if fd >= 0 {
+        // LOCK_UN (8), lalu tutup fd-nya.
+        flock(fd, 8);
+        close(fd);
+    }
+}
+
+fn sql_skema() -> String {
+    return "PRAGMA busy_timeout=5000; "
+        + "CREATE TABLE IF NOT EXISTS sesi ("
+        + "token TEXT PRIMARY KEY, nama_hex TEXT NOT NULL, "
+        + "dibuat_ms INTEGER NOT NULL, "
+        + "kedaluwarsa_ms INTEGER NOT NULL); "
+        + "CREATE INDEX IF NOT EXISTS sesi_kedaluwarsa "
+        + "ON sesi (kedaluwarsa_ms); ";
+}
+
+// Baris hasil berpenanda "SESI|..." dari keluaran sqlite_exec
+// (baris PRAGMA dan lain-lain diabaikan); "" bila tidak ada.
+fn baris_sesi(hasil: String) -> String {
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if bersih.starts_with("SESI|") {
+            return potong(&bersih, 5, jumlah_karakter(&bersih));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// --- API -----------------------------------------------------------------
+
+// Buat session persisten untuk nama dengan umur ttl_detik
+// detik; kembalikan tokennya. "" bila nama kosong, ttl <= 0,
+// getrandom gagal, atau penyimpanan tidak terbukti (mis.
+// direktori basis data tidak ada). Session lama nama yang
+// sama tidak dihapus (login di perangkat lain tetap sah).
+pub fn buat(db_path: String, nama: String,
+        ttl_detik: i64) -> String {
+    if db_path.clone() == "" || nama.clone() == ""
+            || ttl_detik <= 0 {
+        return "";
+    }
+    let nama_hex: String = hex_dari_teks(nama);
+    let sekarang: i64 = time_ms();
+    let kedaluwarsa: i64 = sekarang + ttl_detik * 1000;
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let mut hasil: String = "";
+    let mut percobaan: i64 = 0;
+    while percobaan < 3 && hasil.clone() == "" {
+        let token: String = token_baru();
+        if token.clone() == "" {
+            percobaan = 3;
+        } else {
+            let keluaran: String = sqlite_exec(db_path.clone(),
+                sql_skema()
+                + "INSERT INTO sesi (token, nama_hex, dibuat_ms, "
+                + "kedaluwarsa_ms) VALUES ('" + token.clone()
+                + "', '" + nama_hex.clone() + "', "
+                + to_string(sekarang) + ", "
+                + to_string(kedaluwarsa) + "); "
+                + "SELECT 'SESI', nama_hex FROM sesi WHERE token = '"
+                + token.clone() + "';");
+            if baris_sesi(keluaran) == nama_hex.clone() {
+                hasil = token;
+            }
+            percobaan = percobaan + 1;
+        }
+    }
+    kunci_lepas(kunci);
+    return hasil;
+}
+
+// Nama pemilik token; "" bila token tidak dikenal, tidak sah,
+// atau sudah kedaluwarsa (baris kedaluwarsa sekalian dihapus).
+pub fn nama(db_path: String, token: String) -> String {
+    if db_path.clone() == "" || !token_sah(&token) {
+        return "";
+    }
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let keluaran: String = sqlite_exec(db_path.clone(),
+        sql_skema()
+        + "DELETE FROM sesi WHERE token = '" + token.clone()
+        + "' AND kedaluwarsa_ms <= " + to_string(time_ms()) + "; "
+        + "SELECT 'SESI', nama_hex FROM sesi WHERE token = '"
+        + token.clone() + "';");
+    kunci_lepas(kunci);
+    let nama_hex: String = baris_sesi(keluaran);
+    if nama_hex == "" {
+        return "";
+    }
+    return teks_dari_hex(nama_hex);
+}
+
+// Perpanjang umur session yang masih sah menjadi ttl_detik
+// detik dari sekarang; true bila sessionnya ada dan belum
+// kedaluwarsa (yang kedaluwarsa dihapus, tidak dihidupkan).
+pub fn perpanjang(db_path: String, token: String,
+        ttl_detik: i64) -> bool {
+    if db_path.clone() == "" || !token_sah(&token)
+            || ttl_detik <= 0 {
+        return false;
+    }
+    let sekarang: i64 = time_ms();
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let keluaran: String = sqlite_exec(db_path.clone(),
+        sql_skema()
+        + "DELETE FROM sesi WHERE token = '" + token.clone()
+        + "' AND kedaluwarsa_ms <= " + to_string(sekarang) + "; "
+        + "UPDATE sesi SET kedaluwarsa_ms = "
+        + to_string(sekarang + ttl_detik * 1000)
+        + " WHERE token = '" + token.clone() + "'; "
+        + "SELECT 'SESI', COUNT(*) FROM sesi WHERE token = '"
+        + token.clone() + "';");
+    kunci_lepas(kunci);
+    return baris_sesi(keluaran) == "1";
+}
+
+// Hapus session (logout); true bila sebelumnya ada.
+pub fn hapus(db_path: String, token: String) -> bool {
+    if db_path.clone() == "" || !token_sah(&token) {
+        return false;
+    }
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let keluaran: String = sqlite_exec(db_path.clone(),
+        sql_skema()
+        + "SELECT 'SESI', COUNT(*) FROM sesi WHERE token = '"
+        + token.clone() + "'; "
+        + "DELETE FROM sesi WHERE token = '" + token.clone()
+        + "';");
+    kunci_lepas(kunci);
+    return baris_sesi(keluaran) == "1";
+}
+
+// Hapus semua session kedaluwarsa; kembalikan jumlahnya.
+pub fn bersihkan_kedaluwarsa(db_path: String) -> i64 {
+    if db_path.clone() == "" {
+        return 0;
+    }
+    let syarat: String = "kedaluwarsa_ms <= "
+        + to_string(time_ms());
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let keluaran: String = sqlite_exec(db_path.clone(),
+        sql_skema()
+        + "SELECT 'SESI', COUNT(*) FROM sesi WHERE "
+        + syarat.clone()
+        + "; DELETE FROM sesi WHERE " + syarat + ";");
+    kunci_lepas(kunci);
+    return parse_i64(baris_sesi(keluaran)).unwrap_or(0);
+}
+
+// Nilai Set-Cookie untuk token: HttpOnly + Path=/ +
+// SameSite=Lax + Max-Age ttl_detik (dilewati bila ttl <= 0);
+// aman=true menambah Secure (wajib di belakang HTTPS).
+pub fn cookie(token: String, ttl_detik: i64,
+        aman: bool) -> String {
+    let mut hasil: String = "sesi=" + token
+        + "; HttpOnly; Path=/; SameSite=Lax";
+    if ttl_detik > 0 {
+        hasil.push_str("; Max-Age=" + to_string(ttl_detik));
+    }
+    if aman {
+        hasil.push_str("; Secure");
+    }
+    return hasil;
+}
+
+// Nilai Set-Cookie untuk menghapus cookie sesi di browser
+// (pasangan hapus() saat logout).
+pub fn cookie_hapus() -> String {
+    return "sesi=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0";
+}

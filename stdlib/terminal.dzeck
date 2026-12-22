@@ -1,0 +1,243 @@
+// stdlib/terminal.dzeck — warna ANSI, gaya teks, progress bar,
+// dan spinner murni DZECK.
+//
+//     use stdlib::terminal;
+//     fn main() {
+//         println(terminal::merah("gagal"));
+//         println(terminal::tebal("penting"));
+//         println(terminal::bilah_progres(3, 5, 10));
+//         // [██████░░░░] 60% (3/5)
+//         println(terminal::bingkai_spinner(1));
+//     }
+//
+// Warna hanya dikeluarkan bila stdout adalah TTY. Lingkungan:
+//   NO_COLOR terisi (nilai apa pun, termasuk kosong)
+//       -> warna mati (standar no-color.org)
+//   TERM=dumb -> warna mati
+//   CLICOLOR_FORCE terisi dan bukan "0"
+//       -> warna dipaksa hidup walau bukan TTY
+//       (NO_COLOR tetap menang atas paksaan)
+// Fungsi *_dengan(teks, aktif) dan bungkus(kode, teks, aktif)
+// adalah bentuk murninya untuk pengujian/keputusan sendiri.
+//
+// Catatan: escape "\u{1b}" di literal String DZECK saat ini
+// tidak menghasilkan byte ESC (menjadi teks "1b}"), jadi byte
+// ESC dibuat lewat strndup FFI di bawah.
+
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+    fn strndup(s: *mut i64, n: i64) -> String;
+}
+
+// Byte ESC (0x1B) sebagai String satu karakter.
+pub fn esc() -> String {
+    let mut buf: Vec<i64> = [27];
+    return strndup(&mut buf[0], 1);
+}
+
+// Keputusan warna murni: paksaan CLICOLOR_FORCE kalah oleh
+// NO_COLOR dan TERM=dumb; tanpa paksaan perlu TTY.
+pub fn tentukan_warna(tty: bool, no_color: bool,
+        term: String, paksa: bool) -> bool {
+    if no_color {
+        return false;
+    }
+    if term == "dumb" {
+        return false;
+    }
+    if paksa {
+        return true;
+    }
+    return tty;
+}
+
+// true bila stdout TTY dan lingkungan mengizinkan warna.
+pub fn warna_aktif() -> bool {
+    let paksa_env: String =
+        env_var("CLICOLOR_FORCE").unwrap_or("");
+    let paksa: bool = paksa_env != "" && paksa_env != "0";
+    return tentukan_warna(isatty(1) == 1,
+        env_var("NO_COLOR").is_some(),
+        env_var("TERM").unwrap_or(""), paksa);
+}
+
+// Bungkus teks dengan kode SGR ANSI bila aktif:
+// bungkus("31", "x", true) -> ESC[31mx ESC[0m.
+pub fn bungkus(kode: String, teks: String, aktif: bool) -> String {
+    if !aktif {
+        return teks;
+    }
+    return esc() + "[" + kode + "m" + teks + esc() + "[0m";
+}
+
+pub fn hitam_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("30", teks, aktif);
+}
+pub fn merah_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("31", teks, aktif);
+}
+pub fn hijau_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("32", teks, aktif);
+}
+pub fn kuning_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("33", teks, aktif);
+}
+pub fn biru_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("34", teks, aktif);
+}
+pub fn magenta_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("35", teks, aktif);
+}
+pub fn sian_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("36", teks, aktif);
+}
+pub fn putih_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("37", teks, aktif);
+}
+pub fn latar_merah_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("41", teks, aktif);
+}
+pub fn latar_hijau_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("42", teks, aktif);
+}
+pub fn tebal_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("1", teks, aktif);
+}
+pub fn redup_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("2", teks, aktif);
+}
+pub fn miring_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("3", teks, aktif);
+}
+pub fn garis_bawah_dengan(teks: String, aktif: bool) -> String {
+    return bungkus("4", teks, aktif);
+}
+
+// Bentuk otomatis: mengikuti warna_aktif() saat dipanggil.
+pub fn hitam(teks: String) -> String {
+    return hitam_dengan(teks, warna_aktif());
+}
+pub fn merah(teks: String) -> String {
+    return merah_dengan(teks, warna_aktif());
+}
+pub fn hijau(teks: String) -> String {
+    return hijau_dengan(teks, warna_aktif());
+}
+pub fn kuning(teks: String) -> String {
+    return kuning_dengan(teks, warna_aktif());
+}
+pub fn biru(teks: String) -> String {
+    return biru_dengan(teks, warna_aktif());
+}
+pub fn magenta(teks: String) -> String {
+    return magenta_dengan(teks, warna_aktif());
+}
+pub fn sian(teks: String) -> String {
+    return sian_dengan(teks, warna_aktif());
+}
+pub fn putih(teks: String) -> String {
+    return putih_dengan(teks, warna_aktif());
+}
+pub fn latar_merah(teks: String) -> String {
+    return latar_merah_dengan(teks, warna_aktif());
+}
+pub fn latar_hijau(teks: String) -> String {
+    return latar_hijau_dengan(teks, warna_aktif());
+}
+pub fn tebal(teks: String) -> String {
+    return tebal_dengan(teks, warna_aktif());
+}
+pub fn redup(teks: String) -> String {
+    return redup_dengan(teks, warna_aktif());
+}
+pub fn miring(teks: String) -> String {
+    return miring_dengan(teks, warna_aktif());
+}
+pub fn garis_bawah(teks: String) -> String {
+    return garis_bawah_dengan(teks, warna_aktif());
+}
+
+// --- Progress bar --------------------------------------------------------
+
+// "[██████░░░░] 60% (3/5)" selebar lebar sel. selesai
+// dijepit ke 0..total; total <= 0 dianggap 0%.
+pub fn bilah_progres(selesai: i64, total: i64,
+        lebar: i64) -> String {
+    let mut persen: i64 = 0;
+    let mut kini: i64 = selesai;
+    if kini < 0 { kini = 0; }
+    if total > 0 {
+        if kini > total { kini = total; }
+        persen = kini * 100 / total;
+    } else {
+        kini = 0;
+    }
+    let mut lebar_aman: i64 = lebar;
+    if lebar_aman < 1 { lebar_aman = 1; }
+    let terisi: i64 = persen * lebar_aman / 100;
+    let mut hasil: String = "[";
+    let mut i: i64 = 0;
+    while i < lebar_aman {
+        if i < terisi {
+            hasil.push_str("█");
+        } else {
+            hasil.push_str("░");
+        }
+        i = i + 1;
+    }
+    hasil.push_str("] ");
+    hasil.push_str(to_string(persen));
+    hasil.push_str("% (");
+    hasil.push_str(to_string(kini));
+    hasil.push_str("/");
+    hasil.push_str(to_string(total));
+    hasil.push_str(")");
+    return hasil;
+}
+
+// Cetak progress bar menimpa baris yang sama (\r di depan);
+// baris baru hanya saat selesai mencapai total.
+pub fn tampilkan_progres(selesai: i64, total: i64, lebar: i64) {
+    print("\r" + bilah_progres(selesai, total, lebar));
+    if total > 0 && selesai >= total {
+        println("");
+    }
+}
+
+// --- Spinner --------------------------------------------------------------
+
+// Bingkai spinner ke-langkah: | / - \ berputar; langkah
+// negatif juga aman.
+pub fn bingkai_spinner(langkah: i64) -> String {
+    let bingkai: Vec<String> = ["|", "/", "-", "\\"];
+    let mut ke: i64 = langkah % 4;
+    if ke < 0 { ke = ke + 4; }
+    return bingkai[ke].clone();
+}
+
+pub fn spinner(langkah: i64, pesan: String) -> String {
+    return bingkai_spinner(langkah) + " " + pesan;
+}
+
+// Cetak spinner menimpa baris yang sama (\r di depan,
+// sisa baris lama dibersihkan ESC[K bila warna aktif/TTY).
+pub fn tampilkan_spinner(langkah: i64, pesan: String) {
+    if warna_aktif() {
+        print("\r" + esc() + "[K" + spinner(langkah, pesan));
+    } else {
+        print("\r" + spinner(langkah, pesan));
+    }
+}
+
+// Urutan kontrol membersihkan baris kini: \r ESC[K.
+pub fn bersihkan_baris() -> String {
+    return "\r" + esc() + "[K";
+}
+
+pub fn kursor_sembunyi() -> String {
+    return esc() + "[?25l";
+}
+
+pub fn kursor_tampil() -> String {
+    return esc() + "[?25h";
+}

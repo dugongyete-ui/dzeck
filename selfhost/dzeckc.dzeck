@@ -2068,15 +2068,88 @@ fn stdlib_path(modul: &String, dir: &String) -> String {
     return "";
 }
 
+// true bila nama sudah termangle milik modul bersarang dalam
+// daftar (dipisah koma, mis. "bytes,base64"): item modul yang
+// diimpor modul lain (stdlib::base64 mengimpor stdlib::bytes)
+// sudah bernama bytes__Bytes dan tidak boleh dimangle ulang
+// menjadi base64__bytes__Bytes, kalau tidak tipe yang sama
+// terbelah dua dan tidak bisa dioper antar-modul.
+fn nama_milik_bersarang(nama: &String, daftar: &String) -> bool {
+    let cs: Vec<char> = chars(daftar.clone());
+    let mut segmen: String = "";
+    let mut i: usize = 0;
+    while i <= cs.len() {
+        if i == cs.len() || cs[i] == ',' {
+            if segmen != ""
+                && nama.starts_with(segmen.clone() + "__") {
+                return true;
+            }
+            segmen = "";
+        } else {
+            segmen.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Kunci identitas item termangle untuk dedupe: modul yang sama
+// bisa tiba lewat dua jalur (diimpor langsung dan lewat modul
+// lain); salinan keduanya identik dan yang kedua dibuang,
+// sama seperti deklarasi extern di bawah. Impl dibedakan dari
+// nama metode-metodenya supaya dua blok impl sah untuk tipe
+// yang sama tidak ikut terbuang.
+fn kunci_item(item: &Node) -> String {
+    let mut kunci: String = to_string(item.kind) + ":"
+        + item.name.clone() + ":" + item.extra.clone();
+    if item.kind == k_impl() {
+        let mut i: usize = 0;
+        while i < item.kids.len() {
+            kunci.push_str(",");
+            kunci.push_str(item.kids[i].name.clone());
+            i = i + 1;
+        }
+    }
+    return kunci;
+}
+
+fn item_termangle_sudah_ada(hasil: &Node, item: &Node) -> bool {
+    let k: i32 = item.kind;
+    if k != k_struct() && k != k_enum() && k != k_fn()
+        && k != k_const() && k != k_trait() && k != k_impl() {
+        return false;
+    }
+    if !item.name.contains("__") {
+        return false;
+    }
+    let kunci: String = kunci_item(item);
+    let mut i: usize = 0;
+    while i < hasil.kids.len() {
+        if hasil.kids[i].kind == k
+            && kunci_item(&hasil.kids[i]) == kunci {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 // Muat satu berkas modul, ganti nama item yang didefinisikan menjadi
-// <modul>__<nama>, lalu masukkan ke program hasil.
-fn muat_modul(hasil: &mut Node, modul: String, berkas: String) {
+// <modul>__<nama>, lalu masukkan ke program hasil. Mengembalikan
+// daftar modul (dipisah koma) yang termuat di dalam berkas itu
+// termasuk modul ini sendiri, supaya pemanggil tahu awalan nama
+// mana saja yang sudah termangle.
+fn muat_modul(hasil: &mut Node, modul: String,
+        berkas: String) -> String {
     let mut sub: Node = load_program(berkas);
+    let bersarang: String = sub.extra.clone();
     let mut defined: Vec<String> = Vec::new();
     let mut j: usize = 0;
     while j < sub.kids.len() {
         let k: i32 = sub.kids[j].kind;
-        if k == k_struct() || k == k_enum() || k == k_fn() {
+        if (k == k_struct() || k == k_enum() || k == k_fn())
+            && !nama_milik_bersarang(&sub.kids[j].name,
+                &bersarang) {
             defined.push(sub.kids[j].name.clone());
         }
         j = j + 1;
@@ -2121,11 +2194,16 @@ fn muat_modul(hasil: &mut Node, modul: String, berkas: String) {
                 blok.kids = tersisa;
                 hasil.kids.push(blok);
             }
-        } else {
+        } else if !item_termangle_sudah_ada(hasil,
+                &sub.kids[j]) {
             hasil.kids.push(clone_node(&sub.kids[j]));
         }
         j = j + 1;
     }
+    if bersarang == "" {
+        return modul;
+    }
+    return bersarang + "," + modul;
 }
 
 // Terapkan path modul (teks::balik -> teks__balik) dan alias use
@@ -2235,12 +2313,20 @@ fn load_program(path: String) -> Node {
     let mut alias_dari: Vec<String> = Vec::new();
     let mut alias_ke: Vec<String> = Vec::new();
     let mut std_termuat: Vec<String> = Vec::new();
+    // Modul yang termuat di berkas ini (langsung + transitif);
+    // disimpan di hasil.extra untuk muat_modul pemanggil.
+    let mut daftar_bersarang: String = "";
     let mut i: usize = 0;
     while i < prog.kids.len() {
         let item: Node = clone_node(&prog.kids[i]);
         if item.kind == k_mod() {
-            muat_modul(&mut hasil, item.name.clone(),
+            let termuat: String = muat_modul(&mut hasil,
+                item.name.clone(),
                 dir.clone() + "/" + item.name.clone() + ".dzeck");
+            if daftar_bersarang != "" {
+                daftar_bersarang.push_str(",");
+            }
+            daftar_bersarang.push_str(termuat);
         } else if item.kind == k_use()
                 && path_segmen(&item.name, 0) == "stdlib" {
             // use stdlib::teks;        -> teks::balik(...)
@@ -2256,7 +2342,12 @@ fn load_program(path: String) -> Node {
                 std_termuat.push(modul.clone());
                 mods.push(modul.clone());
                 let berkas: String = stdlib_path(&modul, &dir);
-                muat_modul(&mut hasil, modul.clone(), berkas);
+                let termuat: String = muat_modul(&mut hasil,
+                    modul.clone(), berkas);
+                if daftar_bersarang != "" {
+                    daftar_bersarang.push_str(",");
+                }
+                daftar_bersarang.push_str(termuat);
             }
             let item_std: String = path_segmen(&item.name, 2);
             if item_std != "" {
@@ -2281,6 +2372,7 @@ fn load_program(path: String) -> Node {
         }
         i = i + 1;
     }
+    hasil.extra = daftar_bersarang;
     expand_trait_defaults(&mut hasil);
     return hasil;
 }

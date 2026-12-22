@@ -38,11 +38,13 @@ sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
   macOS/ARM asli: bukti mock KERNEL32/libSystem di Linux +
   simulasi instruksi ARM, `scripts/target-native-test.sh`
   14/14. Contoh: `examples/target_native.dzeck`.
-- `frontend.dzeck` — `python|js|c|go|rust|java|php|ruby <in>
-  <out.dzeck>` subset delapan bahasa (fungsi/rekursi, variabel,
-  if/else, for rentang, while, cetak); di luar subset ditolak
-  pesan Indonesia. Contoh `examples/frontend/`, tes
-  `scripts/support-all-test.sh`.
+- `frontend.dzeck` —
+  `python|js|c|go|rust|java|php|ruby|ts|kotlin|swift|dart <in>
+  <out.dzeck>` subset dua belas bahasa (fungsi/rekursi,
+  variabel, if/else, for rentang, while, cetak; alias
+  `typescript` = `ts`); di luar subset ditolak pesan Indonesia
+  + nomor baris. Contoh `examples/frontend/`, tes
+  `scripts/support-all-test.sh` + `scripts/support-all2-test.sh`.
 - `bindgen.dzeck` — `<header.h> <out.dzeck>` dan
   `--emit-header <in.dzeck> <out.h>`.
 - `pkg.dzeck` v2 (ala mooncakes.io): `login`, `publish`,

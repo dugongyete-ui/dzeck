@@ -1,0 +1,644 @@
+// stdlib/peta.dzeck — hash map kunci umum murni DZECK.
+//
+// Kunci boleh String, i64, atau bytes::Bytes (byte mentah,
+// termasuk 0x00) dalam satu peta yang sama; nilai i64 atau
+// String. Hash FNV-1a 64-bit, ember (bucket) pangkat dua,
+// linear probing, tombstone untuk hapus, tumbuh dua kali
+// lipat saat beban (isi + tombstone) mencapai 70%.
+//
+//     use stdlib::peta;
+//     fn main() {
+//         let mut p: peta::Peta = peta::baru();
+//         p.sisip_teks("apel", 3);
+//         p.sisip_bulat(42, 7);
+//         println(p.ambil_teks(&"apel").unwrap_or(0)); // 3
+//         println(p.jumlah());                          // 2
+//         p.hapus_teks(&"apel");
+//         println(p.ada_teks(&"apel"));                 // false
+//     }
+//
+// (Contoh di atas memakai variabel untuk kunci String karena
+// &"literal" tidak bisa dipinjam; lihat examples/data_biner.)
+//
+// Bentuk umum: sisip(peta::Kunci::Teks(k),
+// peta::Nilai::Teks(v)), ambil(&kunci) -> Option<Nilai>,
+// hapus(&kunci), ada(&kunci), kunci_semua() -> Vec<Kunci>.
+// Kunci Byte disalin dalam saat sisip_byte/kunci_byte, jadi
+// Bytes asal bebas diubah/dibebaskan sesudahnya.
+//
+// Batas jujur:
+// - Urutan kunci_semua()/kunci_* adalah urutan ember, tidak
+//   dijamin dan berubah sesudah tumbuh; bukan urutan sisip.
+// - Peta memiliki salinan kunci Byte-nya; bersihkan()
+//   membebaskannya. Peta yang dibuang tanpa bersihkan()
+//   membocorkan buffer kunci Byte sampai program berakhir.
+// - Tidak thread-safe. Hash FNV bukan hash kriptografi dan
+//   tidak tahan serangan hash-flooding.
+
+use stdlib::bytes;
+
+pub enum Kunci {
+    Teks(String),
+    Bulat(i64),
+    Byte(bytes::Bytes)
+}
+
+pub enum Nilai {
+    Bulat(i64),
+    Teks(String)
+}
+
+pub struct Entri {
+    pub kunci: Kunci,
+    pub nilai: Nilai,
+    // 0 kosong, 1 terisi, 2 terhapus (tombstone).
+    pub keadaan: i64
+}
+
+pub struct Peta {
+    pub ember: Vec<Entri>,
+    pub jumlah_isi: i64,
+    pub jumlah_terhapus: i64
+}
+
+// --- Hash FNV-1a 64-bit -------------------------------------------
+// DZECK tidak punya operator bitwise, jadi XOR satu byte
+// dikerjakan per bit pada byte terendah saja (FNV-1a memang
+// hanya meng-XOR byte itu), dan perkalian prima FNV meluap
+// i64 secara two's complement persis seperti u64.
+
+fn xor_byte(a: i64, b: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut bit: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 8 {
+        if x % 2 != y % 2 {
+            hasil = hasil + bit;
+        }
+        x = x / 2;
+        y = y / 2;
+        bit = bit * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn fnv_langkah(h: i64, byte: i64) -> i64 {
+    let sisa: i64 = h % 256;
+    let mut rendah: i64 = sisa;
+    if rendah < 0 {
+        rendah = rendah + 256;
+    }
+    // Kurangi byte rendah tak bertanda (bukan sisa bertanda)
+    // supaya byte terendah menjadi nol tanpa mengutak-atik
+    // byte di atasnya, termasuk untuk h negatif.
+    let campur: i64 = h - rendah + xor_byte(rendah, byte);
+    return campur * 1099511628211;
+}
+
+fn fnv_awal() -> i64 {
+    // Offset basis FNV 14695981039346656037 sebagai i64.
+    return 0 - 3750763034362895579;
+}
+
+// Hash FNV-1a byte mentah. hash_byte dari Bytes kosong adalah
+// offset basis -3750763034362895579.
+pub fn hash_byte(b: &bytes::Bytes) -> i64 {
+    let mut h: i64 = fnv_awal();
+    let mut i: i64 = 0;
+    while i < b.panjang() {
+        h = fnv_langkah(h, b.ambil(i));
+        i = i + 1;
+    }
+    return h;
+}
+
+// Hash FNV-1a byte UTF-8 teks.
+pub fn hash_teks(s: &String) -> i64 {
+    let mut b: bytes::Bytes = bytes::dari_string(s);
+    let h: i64 = hash_byte(&b);
+    b.bebas();
+    return h;
+}
+
+// Hash FNV-1a delapan byte little-endian two's complement n.
+pub fn hash_bulat(n: i64) -> i64 {
+    let mut h: i64 = fnv_awal();
+    let mut x: i64 = n;
+    let mut i: i64 = 0;
+    while i < 8 {
+        // Pembagian lantai supaya byte negatif benar:
+        // -1 -> delapan byte 255.
+        let mut q: i64 = x / 256;
+        if x % 256 != 0 && x < 0 {
+            q = q - 1;
+        }
+        h = fnv_langkah(h, x - q * 256);
+        x = q;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn hash_kunci(k: &Kunci) -> i64 {
+    return match k {
+        Kunci::Teks(s) => {
+            let salinan: String = s.clone();
+            hash_teks(&salinan)
+        },
+        Kunci::Bulat(n) => hash_bulat(n),
+        Kunci::Byte(b) => {
+            let mut h: i64 = fnv_awal();
+            let mut i: i64 = 0;
+            while i < b.panjang() {
+                h = fnv_langkah(h, b.ambil(i));
+                i = i + 1;
+            }
+            h
+        },
+    };
+}
+
+fn kunci_sama(a: &Kunci, b: &Kunci) -> bool {
+    return match a {
+        Kunci::Teks(x) => match b {
+            Kunci::Teks(y) => x.clone() == y.clone(),
+            lain => false,
+        },
+        Kunci::Bulat(x) => match b {
+            Kunci::Bulat(y) => x == y,
+            lain => false,
+        },
+        Kunci::Byte(x) => match b {
+            Kunci::Byte(y) => {
+                let mut sama: bool = x.panjang() == y.panjang();
+                let mut i: i64 = 0;
+                while sama && i < x.panjang() {
+                    if x.ambil(i) != y.ambil(i) {
+                        sama = false;
+                    }
+                    i = i + 1;
+                }
+                sama
+            },
+            lain => false,
+        },
+    };
+}
+
+fn salin_kunci(k: &Kunci) -> Kunci {
+    return match k {
+        Kunci::Teks(s) => Kunci::Teks(s.clone()),
+        Kunci::Bulat(n) => Kunci::Bulat(n),
+        Kunci::Byte(b) => {
+            let mut salinan: bytes::Bytes = bytes::baru();
+            let mut i: i64 = 0;
+            while i < b.panjang() {
+                salinan.push(b.ambil(i));
+                i = i + 1;
+            }
+            Kunci::Byte(salinan)
+        },
+    };
+}
+
+fn salin_nilai(n: &Nilai) -> Nilai {
+    return match n {
+        Nilai::Bulat(b) => Nilai::Bulat(b),
+        Nilai::Teks(s) => Nilai::Teks(s.clone()),
+    };
+}
+
+// Bebaskan buffer kunci Byte sementara (hasil salin untuk
+// pencarian); kunci lain tidak punya buffer.
+fn bebaskan_kunci(k: Kunci) {
+    match k {
+        Kunci::Byte(b) => {
+            let mut bb: bytes::Bytes = b.clone();
+            bb.bebas();
+        },
+        lain => {},
+    }
+}
+
+// Akses nilai tanpa match (pola match DZECK belum menerima
+// path modul seperti peta::Nilai::Teks(s); impor itemnya
+// dengan use stdlib::peta::Nilai; bila ingin match langsung).
+pub fn nilai_sebagai_teks(n: &Nilai) -> String {
+    return match n {
+        Nilai::Teks(s) => s.clone(),
+        Nilai::Bulat(b) => to_string(b),
+    };
+}
+
+pub fn nilai_sebagai_bulat(n: &Nilai) -> Option<i64> {
+    return match n {
+        Nilai::Bulat(b) => Option::Some(b),
+        lain => Option::None,
+    };
+}
+
+pub fn jenis_nilai(n: &Nilai) -> String {
+    return match n {
+        Nilai::Bulat(b) => "bulat",
+        Nilai::Teks(s) => "teks",
+    };
+}
+
+pub fn jenis_kunci(k: &Kunci) -> String {
+    return match k {
+        Kunci::Teks(s) => "teks",
+        Kunci::Bulat(n) => "bulat",
+        Kunci::Byte(b) => "byte",
+    };
+}
+
+// --- Konstruksi ----------------------------------------------------
+
+fn entri_kosong() -> Entri {
+    return Entri {
+        kunci: Kunci::Bulat(0),
+        nilai: Nilai::Bulat(0),
+        keadaan: 0
+    };
+}
+
+fn ember_kosong(kapasitas: i64) -> Vec<Entri> {
+    let mut ember: Vec<Entri> = Vec::new();
+    let mut i: i64 = 0;
+    while i < kapasitas {
+        ember.push(entri_kosong());
+        i = i + 1;
+    }
+    return ember;
+}
+
+// Peta kosong, 16 ember.
+pub fn baru() -> Peta {
+    return Peta {
+        ember: ember_kosong(16),
+        jumlah_isi: 0,
+        jumlah_terhapus: 0
+    };
+}
+
+// Peta kosong dengan sekurang-kurangnya n ember (dibulatkan ke
+// pangkat dua, minimum 4).
+pub fn dengan_kapasitas(n: i64) -> Peta {
+    let mut kapasitas: i64 = 4;
+    while kapasitas < n {
+        kapasitas = kapasitas * 2;
+    }
+    return Peta {
+        ember: ember_kosong(kapasitas),
+        jumlah_isi: 0,
+        jumlah_terhapus: 0
+    };
+}
+
+impl Peta {
+    pub fn jumlah(&self) -> i64 {
+        return self.jumlah_isi;
+    }
+
+    pub fn kosongkah(&self) -> bool {
+        return self.jumlah_isi <= 0;
+    }
+
+    // Jumlah ember saat ini (pangkat dua, tumbuh otomatis).
+    pub fn kapasitas_ember(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.ember.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn indeks_awal(&self, k: &Kunci) -> i64 {
+        let kapasitas: i64 = self.kapasitas_ember();
+        let h: i64 = hash_kunci(k);
+        // Lipat bit tinggi ke rendah: ember pangkat dua hanya
+        // memakai bit rendah hash, FNV menyebar lebih baik di
+        // bit tinggi untuk kunci mirip.
+        let campur: i64 = h + h / 4294967296;
+        let mut idx: i64 = campur % kapasitas;
+        if idx < 0 {
+            idx = idx + kapasitas;
+        }
+        return idx;
+    }
+
+    // Indeks entri kunci, atau -1. Berhenti di ember kosong;
+    // tombstone dilewati (rantai probing tetap utuh).
+    fn cari(&self, k: &Kunci) -> i64 {
+        let kapasitas: i64 = self.kapasitas_ember();
+        let mut idx: i64 = self.indeks_awal(k);
+        let mut langkah: i64 = 0;
+        while langkah < kapasitas {
+            let keadaan: i64 = self.ember[idx].keadaan;
+            if keadaan == 0 {
+                return 0 - 1;
+            }
+            if keadaan == 1
+                && kunci_sama(&self.ember[idx].kunci, k) {
+                return idx;
+            }
+            idx = idx + 1;
+            if idx >= kapasitas {
+                idx = 0;
+            }
+            langkah = langkah + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn tumbuh(&mut self) {
+        let lama: Vec<Entri> = self.ember.clone();
+        let kapasitas_baru: i64 = self.kapasitas_ember() * 2;
+        self.ember = ember_kosong(kapasitas_baru);
+        self.jumlah_terhapus = 0;
+        let mut i: usize = 0;
+        while i < lama.len() {
+            if lama[i].keadaan == 1 {
+                // Entri disalin apa adanya (kunci Byte berbagi
+                // buffer dengan salinan lama yang ditinggalkan
+                // tanpa dibebaskan; kepemilikan pindah ke sini).
+                let entri: Entri = lama[i].clone();
+                let mut idx: i64 = self.indeks_awal(&entri.kunci);
+                while self.ember[idx].keadaan == 1 {
+                    idx = idx + 1;
+                    if idx >= kapasitas_baru {
+                        idx = 0;
+                    }
+                }
+                self.ember.set(idx, entri);
+            }
+            i = i + 1;
+        }
+    }
+
+    // Sisip atau ganti nilai kunci. true bila kunci baru,
+    // false bila nilai lama diganti. Kunci berpindah ke peta.
+    pub fn sisip(&mut self, kunci: Kunci, nilai: Nilai) -> bool {
+        let ada: i64 = self.cari(&kunci);
+        if ada >= 0 {
+            let mut entri: Entri = self.ember[ada].clone();
+            entri.nilai = nilai;
+            self.ember.set(ada, entri);
+            return false;
+        }
+        let beban: i64 = self.jumlah_isi + self.jumlah_terhapus
+            + 1;
+        if beban * 10 >= self.kapasitas_ember() * 7 {
+            self.tumbuh();
+        }
+        let kapasitas: i64 = self.kapasitas_ember();
+        let mut idx: i64 = self.indeks_awal(&kunci);
+        let mut tombstone: i64 = 0 - 1;
+        let mut langkah: i64 = 0;
+        while langkah < kapasitas {
+            let keadaan: i64 = self.ember[idx].keadaan;
+            if keadaan == 0 {
+                let mut tujuan: i64 = idx;
+                if tombstone >= 0 {
+                    tujuan = tombstone;
+                    self.jumlah_terhapus =
+                        self.jumlah_terhapus - 1;
+                }
+                self.ember.set(tujuan, Entri {
+                    kunci: kunci, nilai: nilai, keadaan: 1
+                });
+                self.jumlah_isi = self.jumlah_isi + 1;
+                return true;
+            }
+            if keadaan == 2 && tombstone < 0 {
+                tombstone = idx;
+            }
+            idx = idx + 1;
+            if idx >= kapasitas {
+                idx = 0;
+            }
+            langkah = langkah + 1;
+        }
+        // Ember penuh total (tidak terjadi selama ambang tumbuh
+        // 70% dipatuhi); tumbuh lalu coba lagi sekali.
+        self.tumbuh();
+        return self.sisip(kunci, nilai);
+    }
+
+    // Nilai kunci (salinan), None bila tidak ada.
+    pub fn ambil(&self, kunci: &Kunci) -> Option<Nilai> {
+        let idx: i64 = self.cari(kunci);
+        if idx < 0 {
+            return Option::None;
+        }
+        return Option::Some(salin_nilai(&self.ember[idx].nilai));
+    }
+
+    pub fn ada(&self, kunci: &Kunci) -> bool {
+        return self.cari(kunci) >= 0;
+    }
+
+    // Hapus kunci; true bila memang ada. Ember menjadi
+    // tombstone supaya rantai probing kunci lain tidak putus;
+    // buffer kunci Byte dibebaskan.
+    pub fn hapus(&mut self, kunci: &Kunci) -> bool {
+        let idx: i64 = self.cari(kunci);
+        if idx < 0 {
+            return false;
+        }
+        let mut entri: Entri = self.ember[idx].clone();
+        match entri.kunci {
+            Kunci::Byte(b) => {
+                let mut bb: bytes::Bytes = b.clone();
+                bb.bebas();
+            },
+            lain => {},
+        }
+        entri.kunci = Kunci::Bulat(0);
+        entri.nilai = Nilai::Bulat(0);
+        entri.keadaan = 2;
+        self.ember.set(idx, entri);
+        self.jumlah_isi = self.jumlah_isi - 1;
+        self.jumlah_terhapus = self.jumlah_terhapus + 1;
+        return true;
+    }
+
+    // Kosongkan peta (kapasitas ember dipertahankan) dan
+    // bebaskan buffer semua kunci Byte.
+    pub fn bersihkan(&mut self) {
+        let mut i: usize = 0;
+        while i < self.ember.len() {
+            if self.ember[i].keadaan == 1 {
+                let mut entri: Entri = self.ember[i].clone();
+                match entri.kunci {
+                    Kunci::Byte(b) => {
+                        let mut bb: bytes::Bytes = b.clone();
+                        bb.bebas();
+                    },
+                    lain => {},
+                }
+            }
+            i = i + 1;
+        }
+        let kapasitas: i64 = self.kapasitas_ember();
+        self.ember = ember_kosong(kapasitas);
+        self.jumlah_isi = 0;
+        self.jumlah_terhapus = 0;
+    }
+
+    // Semua kunci (salinan dalam untuk kunci Byte), urutan
+    // ember — tidak dijamin, berubah sesudah tumbuh.
+    pub fn kunci_semua(&self) -> Vec<Kunci> {
+        let mut hasil: Vec<Kunci> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ember.len() {
+            if self.ember[i].keadaan == 1 {
+                hasil.push(salin_kunci(&self.ember[i].kunci));
+            }
+            i = i + 1;
+        }
+        return hasil;
+    }
+
+    pub fn kunci_teks(&self) -> Vec<String> {
+        let mut hasil: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ember.len() {
+            if self.ember[i].keadaan == 1 {
+                match self.ember[i].kunci {
+                    Kunci::Teks(s) => hasil.push(s.clone()),
+                    lain => {},
+                }
+            }
+            i = i + 1;
+        }
+        return hasil;
+    }
+
+    pub fn kunci_bulat(&self) -> Vec<i64> {
+        let mut hasil: Vec<i64> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ember.len() {
+            if self.ember[i].keadaan == 1 {
+                match self.ember[i].kunci {
+                    Kunci::Bulat(n) => hasil.push(n),
+                    lain => {},
+                }
+            }
+            i = i + 1;
+        }
+        return hasil;
+    }
+
+    // Kunci Byte sebagai salinan dalam; pemanggil membebaskan
+    // tiap Bytes bila selesai (atau membiarkannya bocor).
+    pub fn kunci_byte(&self) -> Vec<bytes::Bytes> {
+        let mut hasil: Vec<bytes::Bytes> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ember.len() {
+            if self.ember[i].keadaan == 1 {
+                match self.ember[i].kunci {
+                    Kunci::Byte(b) => {
+                        let mut salinan: bytes::Bytes =
+                            bytes::baru();
+                        let mut q: i64 = 0;
+                        while q < b.panjang() {
+                            salinan.push(b.ambil(q));
+                            q = q + 1;
+                        }
+                        hasil.push(salinan);
+                    },
+                    lain => {},
+                }
+            }
+            i = i + 1;
+        }
+        return hasil;
+    }
+
+    // --- Bentuk ringkas nilai i64 -----------------------------------
+
+    pub fn sisip_teks(&mut self, kunci: String,
+            nilai: i64) -> bool {
+        return self.sisip(Kunci::Teks(kunci), Nilai::Bulat(nilai));
+    }
+
+    // None bila kunci tidak ada atau nilainya bukan i64.
+    pub fn ambil_teks(&self, kunci: &String) -> Option<i64> {
+        let k: Kunci = Kunci::Teks(kunci.clone());
+        return match self.ambil(&k) {
+            Option::Some(Nilai::Bulat(n)) => Option::Some(n),
+            lain => Option::None,
+        };
+    }
+
+    pub fn ada_teks(&self, kunci: &String) -> bool {
+        let k: Kunci = Kunci::Teks(kunci.clone());
+        return self.ada(&k);
+    }
+
+    pub fn hapus_teks(&mut self, kunci: &String) -> bool {
+        let k: Kunci = Kunci::Teks(kunci.clone());
+        return self.hapus(&k);
+    }
+
+    pub fn sisip_bulat(&mut self, kunci: i64,
+            nilai: i64) -> bool {
+        return self.sisip(Kunci::Bulat(kunci), Nilai::Bulat(nilai));
+    }
+
+    pub fn ambil_bulat(&self, kunci: i64) -> Option<i64> {
+        let k: Kunci = Kunci::Bulat(kunci);
+        return match self.ambil(&k) {
+            Option::Some(Nilai::Bulat(n)) => Option::Some(n),
+            lain => Option::None,
+        };
+    }
+
+    pub fn ada_bulat(&self, kunci: i64) -> bool {
+        let k: Kunci = Kunci::Bulat(kunci);
+        return self.ada(&k);
+    }
+
+    pub fn hapus_bulat(&mut self, kunci: i64) -> bool {
+        let k: Kunci = Kunci::Bulat(kunci);
+        return self.hapus(&k);
+    }
+
+    // Kunci Byte disalin dalam; Bytes asal tetap milik pemanggil.
+    pub fn sisip_byte(&mut self, kunci: &bytes::Bytes,
+            nilai: i64) -> bool {
+        return self.sisip(Kunci::Byte(kunci.salin()),
+            Nilai::Bulat(nilai));
+    }
+
+    pub fn ambil_byte(&self,
+            kunci: &bytes::Bytes) -> Option<i64> {
+        let k: Kunci = Kunci::Byte(kunci.salin());
+        let hasil: Option<i64> = match self.ambil(&k) {
+            Option::Some(Nilai::Bulat(n)) => Option::Some(n),
+            lain => Option::None,
+        };
+        bebaskan_kunci(k);
+        return hasil;
+    }
+
+    pub fn ada_byte(&self, kunci: &bytes::Bytes) -> bool {
+        let k: Kunci = Kunci::Byte(kunci.salin());
+        let hasil: bool = self.ada(&k);
+        bebaskan_kunci(k);
+        return hasil;
+    }
+
+    pub fn hapus_byte(&mut self, kunci: &bytes::Bytes) -> bool {
+        let k: Kunci = Kunci::Byte(kunci.salin());
+        let hasil: bool = self.hapus(&k);
+        bebaskan_kunci(k);
+        return hasil;
+    }
+}

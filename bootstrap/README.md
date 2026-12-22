@@ -4,7 +4,7 @@ Direktori ini berisi tiga binary Linux x86-64:
 
 | Berkas | Sumber DZECK | Peran |
 |--------|--------------|-------|
-| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (12.807 baris) | compiler DZECK |
+| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (12.899 baris) | compiler DZECK |
 | `asm-dzeck` | `tools/asm.dzeck` (2.574 baris) | assembler x86-64 DZECK |
 | `link-dzeck` | `tools/link.dzeck` (1.239 baris) | linker ELF DZECK |
 
@@ -24,12 +24,18 @@ sh scripts/rantai-dzeck.sh examples/hello.dzeck hello
 ./hello
 ```
 
-Bibit diperbarui pada kematangan batch 3 (i128/u128, rentang
+Bibit diperbarui pada Batch C data/biner (perbaikan modul
+bersarang: item modul yang diimpor modul lain, mis.
+stdlib::base64 mengimpor stdlib::bytes, tidak lagi dimangle
+ulang menjadi base64__bytes__Bytes dan salinan gandanya
+dibuang, sehingga tipe yang sama bisa dioper antar-modul):
+compiler lama mengompilasi sumber baru (genA), genA
+mengompilasi sumber yang sama (genB), genA dan genB identik
+byte-per-byte, dan rantai dari genB membangun ulang
+asm/link identik dengan bibit sebelumnya. Sebelumnya bibit
+diperbarui pada kematangan batch 3 (i128/u128, rentang
 terbuka/slice, aritmetika pointer, trait default + &dyn, NLL,
-lifetime bernama): compiler lama mengompilasi sumber baru
-(genA), genA mengompilasi sumber yang sama (genB), assembly
-genA dan genB identik byte-per-byte, dan rantai dari genB
-membangun ulang ketiga binary identik dengan bibit ini.
+lifetime bernama) dengan cara yang sama.
 
 CI (`.github/workflows/ci.yml`) memakai bibit ini, bukan Rust:
 memverifikasi hash, menjalankan `scripts/paritas-test.sh`
@@ -63,7 +69,7 @@ sha256sum -c SHA256SUMS
 
 Hash yang diharapkan juga tercatat di `SHA256SUMS`:
 
-- `dzeckc-dzeck` — `1357a164b719473759469c665bb01847b4a6affe9b2d5f522815b035f8f2b845`
+- `dzeckc-dzeck` — `c7857d3cd78c2f8f56af9bf77d9d2e2632527797257f14d4a3875cca5a5ccf65`
 - `asm-dzeck` — `f19bac2ba0421011a99e29659184aa1f5c07898beeed37ab65856d49385b5990`
 - `link-dzeck` — `a25ad840e27fcfc29fdbca42ee733815ecf8d7d5de624da62227ca1438fa56a4`
 

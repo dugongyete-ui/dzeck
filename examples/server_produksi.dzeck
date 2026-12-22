@@ -1,0 +1,171 @@
+// Server produksi DZECK: kerangka (routing) di atas
+// stdlib::server (concurrent + keep-alive + rate limit +
+// CORS + gzip + HTTPS) dengan session persisten SQLite
+// stdlib::session. Pengganti pola lama http_serve yang satu
+// koneksi bergantian dan session memori yang hilang restart.
+//
+// Jalankan:  ./server_produksi [port]     (bawaan 18080)
+// Env:
+//   DZECK_SESI_DB        berkas SQLite session (sesi.db)
+//   DZECK_SESI_TTL       umur session detik (3600)
+//   DZECK_RATE           batas request/menit per IP (600, 0 mati)
+//   DZECK_CORS           origin CORS ("*" bawaan contoh ini)
+//   DZECK_TLS_SERTIFIKAT berkas PEM sertifikat (kosong = HTTP)
+//   DZECK_TLS_KUNCI      berkas PEM kunci privat
+//
+//   GET  /            halaman HTML
+//   GET  /api/halo    {"pesan":"Halo dari DZECK"}
+//   GET  /sapa/[nama] teks "Halo, <nama>!"
+//   GET  /lambat?ms=N tidur N ms (bukti handler concurrent)
+//   GET  /besar       teks ~5 KB (bukti gzip)
+//   POST /login       form nama=... -> Set-Cookie sesi persisten
+//   GET  /profil      {"nama":...} bila cookie sah, 401 bila tidak
+//   POST /keluar      hapus session + cookie
+
+use stdlib::kerangka;
+use stdlib::server;
+use stdlib::session;
+use stdlib::web;
+
+fn env_atau(nama: String, bawaan: String) -> String {
+    let nilai: Option<String> = env_var(nama);
+    if nilai.is_some() {
+        let isi: String = nilai.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return bawaan;
+}
+
+fn db_sesi() -> String {
+    return env_atau("DZECK_SESI_DB", "sesi.db");
+}
+
+fn ttl_sesi() -> i64 {
+    return parse_i64(env_atau("DZECK_SESI_TTL", "3600"))
+        .unwrap_or(3600);
+}
+
+fn beranda(ctx: kerangka::Konteks) -> String {
+    return kerangka::html(200,
+        "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<title>Server Produksi DZECK</title></head><body>"
+        + "<h1>Halo dari server produksi DZECK</h1>"
+        + "<p>Concurrent, keep-alive, rate limit, CORS, gzip, "
+        + "HTTPS, dan session persisten SQLite.</p>"
+        + "<form method=\"post\" action=\"/login\">"
+        + "<label>Nama <input name=\"nama\"></label>"
+        + "<button type=\"submit\">Masuk</button></form>"
+        + "</body></html>");
+}
+
+fn halo(ctx: kerangka::Konteks) -> String {
+    return kerangka::json(200,
+        "{\"pesan\":\"Halo dari DZECK\"}");
+}
+
+fn sapa(ctx: kerangka::Konteks) -> String {
+    return kerangka::teks(200,
+        "Halo, " + kerangka::param(&ctx, "nama") + "!");
+}
+
+fn lambat(ctx: kerangka::Konteks) -> String {
+    let mut ms: i64 =
+        parse_i64(kerangka::query(&ctx, "ms")).unwrap_or(0);
+    if ms < 0 { ms = 0; }
+    if ms > 5000 { ms = 5000; }
+    sleep_ms(ms);
+    return kerangka::teks(200,
+        "lambat selesai sesudah " + to_string(ms) + " ms\n");
+}
+
+fn besar(ctx: kerangka::Konteks) -> String {
+    let mut isi: String = "";
+    let mut i: i64 = 0;
+    while i < 60 {
+        isi.push_str("DZECK melayani halaman ini dengan gzip "
+            + "supaya hemat bandwidth untuk semua pengunjung. ");
+        i = i + 1;
+    }
+    return kerangka::teks(200, isi);
+}
+
+fn login(ctx: kerangka::Konteks) -> String {
+    let nama: String = kerangka::form(&ctx, "nama");
+    if nama.clone() == "" {
+        return kerangka::json(400,
+            "{\"error\":\"nama wajib diisi\"}");
+    }
+    let token: String = session::buat(db_sesi(), nama.clone(),
+        ttl_sesi());
+    if token.clone() == "" {
+        return kerangka::json(500,
+            "{\"error\":\"gagal membuat sesi\"}");
+    }
+    let aman: bool =
+        env_atau("DZECK_TLS_SERTIFIKAT", "") != "";
+    return web::respon_cookie(200, "application/json",
+        "{\"status\":\"ok\"}",
+        session::cookie(token, ttl_sesi(), aman));
+}
+
+fn profil(ctx: kerangka::Konteks) -> String {
+    let nama: String = session::nama(db_sesi(),
+        kerangka::cookie(&ctx, "sesi"));
+    if nama.clone() == "" {
+        return kerangka::json(401,
+            "{\"error\":\"belum masuk atau sesi kedaluwarsa\"}");
+    }
+    return kerangka::json(200,
+        "{\"nama\":\"" + json_escape(nama) + "\"}");
+}
+
+fn keluar(ctx: kerangka::Konteks) -> String {
+    session::hapus(db_sesi(), kerangka::cookie(&ctx, "sesi"));
+    return web::respon_cookie(200, "application/json",
+        "{\"status\":\"keluar\"}", session::cookie_hapus());
+}
+
+fn handler(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.get("/", beranda);
+    app.get("/api/halo", halo);
+    app.get("/sapa/[nama]", sapa);
+    app.get("/lambat", lambat);
+    app.get("/besar", besar);
+    app.post("/login", login);
+    app.get("/profil", profil);
+    app.post("/keluar", keluar);
+    return app.tangani(request);
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18080;
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(18080);
+    }
+    let mut konfig: server::Konfig = server::konfig_bawaan(port);
+    konfig.batas_rate =
+        parse_i64(env_atau("DZECK_RATE", "600")).unwrap_or(600);
+    konfig.cors_origin = env_atau("DZECK_CORS", "*");
+    let sertifikat: String =
+        env_atau("DZECK_TLS_SERTIFIKAT", "");
+    let kunci: String = env_atau("DZECK_TLS_KUNCI", "");
+    if sertifikat.clone() != "" {
+        println("Server produksi DZECK di https://127.0.0.1:"
+            + to_string(port));
+        if !server::layani_tls_konfig(konfig, sertifikat,
+                kunci, handler) {
+            exit(1);
+        }
+    } else {
+        println("Server produksi DZECK di http://127.0.0.1:"
+            + to_string(port));
+        if !server::layani_konfig(konfig, handler) {
+            exit(1);
+        }
+    }
+}

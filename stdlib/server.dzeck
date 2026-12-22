@@ -1,0 +1,1535 @@
+// stdlib/server.dzeck — server HTTP/HTTPS produksi murni
+// DZECK: concurrent (kolam pekerja + antrean koneksi),
+// keep-alive, rate limit per IP, CORS, gzip, dan TLS server
+// lewat dlopen libssl. Pengganti http_serve builtin yang
+// melayani satu koneksi bergantian lalu Connection: close.
+//
+// Handler sama persis dengan http_serve, jadi handler
+// kerangka/http yang sudah ada langsung bisa dipakai:
+//
+//     use stdlib::kerangka;
+//     use stdlib::server;
+//     fn beranda(ctx: kerangka::Konteks) -> String {
+//         return kerangka::html(200, "<h1>Halo DZECK</h1>");
+//     }
+//     fn handler(request: String) -> String {
+//         let mut app: kerangka::Aplikasi = kerangka::baru();
+//         app.get("/", beranda);
+//         return app.tangani(request);
+//     }
+//     fn main() {
+//         let mut konfig: server::Konfig =
+//             server::konfig_bawaan(8080);
+//         konfig.cors_origin = "*";
+//         if !server::layani_konfig(konfig, handler) {
+//             exit(1); // pesan error sudah dicetak (Indonesia)
+//         }
+//     }
+//
+// HTTPS (sertifikat + kunci privat PEM; mis. self-signed:
+// openssl req -x509 -newkey rsa:2048 -nodes -keyout kunci.pem
+// -out sertifikat.pem -days 365 -subj "/CN=localhost"):
+//     server::layani_tls(8443, "sertifikat.pem", "kunci.pem",
+//         handler);
+//
+// Perilaku:
+// - Kolam `pekerja` thread (bawaan 32) mengambil koneksi dari
+//   antrean terbatas 128; handler berjalan BENAR-BENAR
+//   serentak antar-koneksi. Handler wajib aman dipanggil
+//   serentak: jangan memakai state bersama tanpa mutex
+//   sendiri. Perhatian: builtin sqlite_exec memakai buffer
+//   hasil global yang tidak aman serentak — serialisasi akses
+//   db::/sqlite_exec di handler (mutex_lock), atau pakai
+//   stdlib::session yang sudah mengunci dirinya dengan flock.
+// - Keep-alive HTTP/1.1 (HTTP/1.0 hanya bila diminta), maks
+//   `maks_request` request per koneksi (bawaan 100), idle
+//   `idle_detik` (bawaan 10) lalu koneksi ditutup; request
+//   pipelined didukung. Body Content-Length dan chunked,
+//   Expect: 100-continue dijawab, header <= 1 MiB, request
+//   total <= 64 MiB (lebih dari itu 413, request rusak 400).
+// - Rate limit jendela tetap per IP klien: `batas_rate`
+//   request per `jendela_rate_ms` (bawaan 600 per 60 detik;
+//   0 mematikan). Kelebihan dijawab 429 JSON Indonesia +
+//   Retry-After. Preflight CORS tidak dihitung. IP diambil
+//   dari socket, BUKAN X-Forwarded-For (mudah dipalsukan):
+//   di belakang reverse proxy semua klien terlihat satu IP,
+//   jadi longgarkan/matikan batasnya di sana.
+// - CORS aktif bila cors_origin tidak kosong. "*" mengizinkan
+//   origin apa pun; origin spesifik hanya cocok persis dan
+//   dijawab dengan Vary: Origin. Preflight OPTIONS dijawab
+//   langsung 204 (Allow-Methods GET/POST/PUT/PATCH/DELETE/
+//   OPTIONS, Allow-Headers mengikuti permintaan klien,
+//   Max-Age 86400) tanpa memanggil handler.
+// - gzip aktif bawaan: respons >= 256 byte dikompresi bila
+//   klien mengirim Accept-Encoding: gzip (tanpa q=0) dan
+//   respons belum ber-Content-Encoding/chunked, lewat libz
+//   sistem (libz.so.1) yang dimuat dlopen; bila libz tidak
+//   ada, respons dikirim apa adanya tanpa encoding.
+// - Kepala respons handler dinormalisasi: Connection dan
+//   Content-Length lama dibuang lalu ditulis ulang yang
+//   benar (handler lama yang menulis Connection: close tetap
+//   dapat keep-alive), header lain (termasuk Set-Cookie
+//   berulang) dipertahankan. Handler yang mengembalikan ""
+//   atau bukan respons HTTP dijawab 500 JSON Indonesia.
+//   Body respons HEAD tidak dikirim (Content-Length tetap).
+//
+// Batas jujur:
+// - layani_* memblokir selamanya bila berhasil start; hanya
+//   kembali false saat gagal setup (port/sertifikat/libssl).
+//   Tidak ada shutdown anggun dari dalam proses.
+// - Koneksi keep-alive yang idle menempati satu pekerja
+//   sampai idle_detik habis; antrean penuh membuat accept
+//   menunggu (backlog listen 128 menampung sisanya).
+// - String DZECK char* berakhir NUL: body request biner
+//   ber-NUL terpotong di handler, sama seperti http_serve.
+//   Body respons gzip ditangani sebagai byte mentah di luar
+//   String, jadi hasil kompresi ber-NUL tetap utuh.
+// - TLS memakai OpenSSL sistem (libssl.so.3) via dlopen;
+//   tanpa pustaka itu layani_tls_* mengembalikan false.
+//   Tidak ada SNI multi-sertifikat, OCSP, atau HTTP/2.
+// - Ukuran pthread_mutex_t/cond_t adalah ukuran glibc
+//   x86-64, sama seperti stdlib::saluran.
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn bind(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn listen(fd: i32, antre: i32) -> i32;
+    fn accept(fd: i32, addr: *mut i64, len: *mut i64) -> i32;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn write(fd: i32, buf: *mut i64, len: i64) -> i64;
+    fn close(fd: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, nama: i32, nilai: *mut i64,
+        len: i32) -> i32;
+    fn signal(nomor: i32, penangan: i64) -> i64;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn strdup(s: *mut i64) -> String;
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    fn pthread_mutex_init(m: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_mutex_lock(m: *mut i64) -> i32;
+    fn pthread_mutex_unlock(m: *mut i64) -> i32;
+    fn pthread_cond_init(c: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_cond_wait(c: *mut i64, m: *mut i64) -> i32;
+    fn pthread_cond_signal(c: *mut i64) -> i32;
+    fn fflush(stream: *mut i64) -> i32;
+    // Cast tanpa operator cast di DZECK (pola stdlib/http dan
+    // kolam): fungsi libc ini mengembalikan argumen pertamanya
+    // dan dengan panjang 0 tidak menyalin byte apa pun.
+    fn labs(p: *mut i64) -> i64;
+    // abs(fd) identitas untuk fd positif; cara mengubah
+    // i64 tersimpan di blok koneksi kembali jadi i32.
+    fn abs(x: i64) -> i32;
+    fn llabs(x: i64) -> *mut i64;
+    fn strncat(dst: String, src: String, n: i64) -> i64;
+    fn wcsncpy(dst: fn(String) -> String, src: String,
+        n: i64) -> i64;
+    fn wcpncpy(dst: i64, src: String,
+        n: i64) -> fn(String) -> String;
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn mempcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, *mut i64, i64, i64) -> i64;
+    // strcat(dst, "") hanya menulis ulang NUL yang sudah ada;
+    // cast untuk fungsi 5 argumen (compress2).
+    fn strcat(dst: *mut i64, src: String)
+        -> fn(i64, *mut i64, i64, i64, i64) -> i64;
+    fn memset(dst: *mut i64, c: i32, n: i64)
+        -> fn(i64, i32, i64, i64) -> i64;
+}
+
+// Konfigurasi server; buat dengan konfig_bawaan(port) lalu
+// ubah field yang perlu. Nilai di luar rentang dijepit saat
+// layani_* dipanggil (pekerja 1..256, idle 1..3600 detik,
+// maks_request >= 1, jendela_rate_ms >= 1000 bila rate aktif).
+pub struct Konfig {
+    pub port: i64,
+    pub pekerja: i64,
+    pub batas_rate: i64,
+    pub jendela_rate_ms: i64,
+    pub cors_origin: String,
+    pub gzip: bool,
+    pub idle_detik: i64,
+    pub maks_request: i64
+}
+
+// Konfigurasi bawaan produksi: 32 pekerja, rate 600
+// request/menit per IP, CORS mati, gzip aktif, idle
+// keep-alive 10 detik, maks 100 request per koneksi.
+pub fn konfig_bawaan(port: i64) -> Konfig {
+    return Konfig {
+        port: port,
+        pekerja: 32,
+        batas_rate: 600,
+        jendela_rate_ms: 60000,
+        cors_origin: "",
+        gzip: true,
+        idle_detik: 10,
+        maks_request: 100
+    };
+}
+
+// --- Util teks internal ------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn byte_karakter(c: char) -> i64 {
+    if c < '\u{80}' { return 1; }
+    if c < '\u{800}' { return 2; }
+    if c < '\u{10000}' { return 3; }
+    return 4;
+}
+
+fn jumlah_byte(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        total = total + byte_karakter(cs[i]);
+        i = i + 1;
+    }
+    return total;
+}
+
+// Jumlah karakter yang mencakup offset_byte byte pertama s.
+fn posisi_karakter_dari_byte(s: &String,
+        offset_byte: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut terkumpul: i64 = 0;
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() && terkumpul < offset_byte {
+        terkumpul = terkumpul + byte_karakter(cs[i]);
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn bersih_header(s: String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] != '\r' && cs[i] != '\n' {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// --- Blok konfigurasi bersama antar-thread -----------------------------
+// Tata letak byte (slot i64), alamat blok diteruskan ke tiap
+// pekerja lewat thread_spawn:
+//   0    pthread_mutex_t antrean (40)
+//   40   cond antrean tidak kosong (48)
+//   88   cond antrean tidak penuh (48)
+//   136  kepala ring, 144 ekor ring, 152 isi antrean,
+//   160  kapasitas antrean (128)
+//   168  bit handler fn(String) -> String
+//   176  port, 184 pekerja, 192 batas_rate, 200 jendela_ms
+//   208  alamat teks cors_origin (0 = CORS mati)
+//   216  gzip aktif (0/1), 224 idle_detik, 232 maks_request
+//   240  SSL_CTX* (0 = HTTP polos)
+//   248  pasangan env closure [kode, 0] fungsi OpenSSL:
+//        SSL_new 248, SSL_set_fd 264, SSL_accept 280,
+//        SSL_read 296, SSL_write 312, SSL_shutdown 328,
+//        SSL_free 344. Env wajib tinggal di blok ini, bukan
+//        variabel lokal: nilai fn menunjuk env-nya, env lokal
+//        yang dibebaskan membuat panggilan use-after-free.
+//   360  pthread_mutex_t rate limit (40)
+//   400  tabel rate: 512 entri x 24 byte (ip, awal_ms, jumlah)
+//   12688 ring antrean: 128 slot alamat blok koneksi
+// Blok koneksi: [fd, ip_u32] dua slot, dialokasikan accept
+// dan dibebaskan pekerja yang melayaninya.
+
+fn blok_baca(blok: i64, offset: i64) -> i64 {
+    let slot: *mut i64 = llabs(blok + offset);
+    return *slot;
+}
+
+fn blok_tulis(blok: i64, offset: i64, nilai: i64) {
+    let slot: *mut i64 = llabs(blok + offset);
+    *slot = nilai;
+}
+
+fn antrean_kirim(blok: i64, koneksi: i64) {
+    pthread_mutex_lock(llabs(blok));
+    while blok_baca(blok, 152) >= blok_baca(blok, 160) {
+        pthread_cond_wait(llabs(blok + 88), llabs(blok));
+    }
+    let ekor: i64 = blok_baca(blok, 144);
+    blok_tulis(blok, 12688 + ekor * 8, koneksi);
+    blok_tulis(blok, 144, (ekor + 1) % blok_baca(blok, 160));
+    blok_tulis(blok, 152, blok_baca(blok, 152) + 1);
+    pthread_cond_signal(llabs(blok + 40));
+    pthread_mutex_unlock(llabs(blok));
+}
+
+fn antrean_terima(blok: i64) -> i64 {
+    pthread_mutex_lock(llabs(blok));
+    while blok_baca(blok, 152) == 0 {
+        pthread_cond_wait(llabs(blok + 40), llabs(blok));
+    }
+    let kepala: i64 = blok_baca(blok, 136);
+    let koneksi: i64 = blok_baca(blok, 12688 + kepala * 8);
+    blok_tulis(blok, 136, (kepala + 1) % blok_baca(blok, 160));
+    blok_tulis(blok, 152, blok_baca(blok, 152) - 1);
+    pthread_cond_signal(llabs(blok + 88));
+    pthread_mutex_unlock(llabs(blok));
+    return koneksi;
+}
+
+// --- Rate limit per IP (jendela tetap) ---------------------------------
+
+// 0 bila request boleh jalan; selain itu detik Retry-After.
+fn rate_periksa(blok: i64, ip: i64) -> i64 {
+    let batas: i64 = blok_baca(blok, 192);
+    if batas <= 0 {
+        return 0;
+    }
+    let jendela: i64 = blok_baca(blok, 200);
+    let sekarang: i64 = time_ms();
+    pthread_mutex_lock(llabs(blok + 360));
+    let mut slot_kosong: i64 = 0 - 1;
+    let mut slot_kedaluwarsa: i64 = 0 - 1;
+    let mut hasil: i64 = 0;
+    let mut i: i64 = 0;
+    let mut selesai: bool = false;
+    while i < 512 && !selesai {
+        let dasar: i64 = 400 + i * 24;
+        let ip_entri: i64 = blok_baca(blok, dasar);
+        if ip_entri == ip && ip != 0 {
+            let awal: i64 = blok_baca(blok, dasar + 8);
+            if sekarang - awal >= jendela {
+                blok_tulis(blok, dasar + 8, sekarang);
+                blok_tulis(blok, dasar + 16, 1);
+            } else {
+                let jumlah: i64 = blok_baca(blok, dasar + 16) + 1;
+                blok_tulis(blok, dasar + 16, jumlah);
+                if jumlah > batas {
+                    let sisa_ms: i64 = awal + jendela - sekarang;
+                    hasil = (sisa_ms + 999) / 1000;
+                    if hasil < 1 {
+                        hasil = 1;
+                    }
+                }
+            }
+            selesai = true;
+        } else if ip_entri == 0 && slot_kosong < 0 {
+            slot_kosong = dasar;
+        } else if slot_kedaluwarsa < 0
+                && sekarang - blok_baca(blok, dasar + 8)
+                    >= jendela {
+            slot_kedaluwarsa = dasar;
+        }
+        i = i + 1;
+    }
+    if !selesai {
+        // IP baru: pakai slot kosong, atau daur ulang entri
+        // yang jendelanya sudah lewat. Tabel penuh oleh IP
+        // aktif semua: request ditolak 429 (Retry-After 1)
+        // daripada membiarkan tanpa batas.
+        let mut dasar: i64 = slot_kosong;
+        if dasar < 0 {
+            dasar = slot_kedaluwarsa;
+        }
+        if dasar < 0 {
+            hasil = 1;
+        } else {
+            blok_tulis(blok, dasar, ip);
+            blok_tulis(blok, dasar + 8, sekarang);
+            blok_tulis(blok, dasar + 16, 1);
+            if batas < 1 {
+                hasil = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(llabs(blok + 360));
+    return hasil;
+}
+
+// --- Transport: socket polos atau TLS ----------------------------------
+// ssl = 0 berarti HTTP polos; selain itu penunjuk SSL*
+// OpenSSL. Fungsi OpenSSL direkonstruksi dari alamat kode di
+// blok konfigurasi lewat env closure [kode, 0] (pola yang
+// sama dengan client HTTPS stdlib/http.dzeck).
+
+fn ssl_fungsi(blok: i64, offset: i64)
+        -> fn(i64, i64, i64, i64) -> i64 {
+    return memcpy(llabs(blok + offset), null, 0);
+}
+
+fn ssl_fungsi_ptr(blok: i64, offset: i64)
+        -> fn(i64, *mut i64, i64, i64) -> i64 {
+    return mempcpy(llabs(blok + offset), null, 0);
+}
+
+// Baca sampai kap byte ke buf; <= 0 berarti tutup/timeout/gagal.
+fn transport_baca(blok: i64, fd: i32, ssl: i64,
+        buf: *mut i64, kap: i64) -> i64 {
+    if ssl != 0 {
+        let ssl_read: fn(i64, *mut i64, i64, i64) -> i64 =
+            ssl_fungsi_ptr(blok, 296);
+        return ssl_read(ssl, buf, kap, 0);
+    }
+    return recv(fd, buf, kap, 0);
+}
+
+// Kirim tepat len byte dari alamat; false bila gagal di tengah.
+fn transport_kirim(blok: i64, fd: i32, ssl: i64,
+        alamat: i64, len: i64) -> bool {
+    let mut terkirim: i64 = 0;
+    while terkirim < len {
+        let mut n: i64 = 0;
+        if ssl != 0 {
+            let ssl_write: fn(i64, *mut i64, i64, i64) -> i64 =
+                ssl_fungsi_ptr(blok, 312);
+            n = ssl_write(ssl, llabs(alamat + terkirim),
+                len - terkirim, 0);
+        } else {
+            n = write(fd, llabs(alamat + terkirim),
+                len - terkirim);
+        }
+        if n <= 0 || n > len - terkirim {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+fn transport_kirim_teks(blok: i64, fd: i32, ssl: i64,
+        teks: String) -> bool {
+    let mut salinan: String = "";
+    salinan.push_str(teks);
+    let total: i64 = strlen(salinan.clone());
+    if total == 0 {
+        return true;
+    }
+    // strncat(s, "", 0) mengembalikan alamat data String.
+    let alamat: i64 = strncat(salinan, "", 0);
+    return transport_kirim(blok, fd, ssl, alamat, total);
+}
+
+// --- gzip lewat libz (dlopen) ------------------------------------------
+
+struct HasilGzip {
+    alamat: i64,
+    panjang: i64
+}
+
+// Kompresi body jadi format gzip level 6. Jalurnya
+// compress2 libz (format zlib: 2 byte header + deflate +
+// 4 byte Adler-32) lalu dibungkus ulang manual jadi gzip
+// (header 10 byte + deflate yang sama + CRC32 + ISIZE),
+// karena deflateInit2_ yang langsung menghasilkan gzip
+// berargumen 8 dan panggilan nilai fn 8 argumen terbukti
+// mengembalikan Z_VERSION_ERROR di compiler saat ini.
+// panjang 0 berarti gagal/libz absen; pemanggil mengirim
+// body apa adanya. Buffer hasil milik pemanggil (bebaskan
+// dengan free(llabs(alamat))).
+fn gzip_kompres(body: String) -> HasilGzip {
+    let gagal: HasilGzip = HasilGzip { alamat: 0, panjang: 0 };
+    let panjang_body: i64 = strlen(body.clone());
+    if panjang_body <= 0 {
+        return gagal;
+    }
+    // RTLD_NOW (2) | RTLD_GLOBAL (256).
+    let pustaka: *mut i64 = dlopen("libz.so.1", 258);
+    if pustaka == null {
+        return gagal;
+    }
+    let mut env_compress: Vec<i64> = [
+        dlsym(pustaka, "compress2"), 0];
+    let mut env_crc: Vec<i64> = [dlsym(pustaka, "crc32"), 0];
+    if env_compress[0] == 0 || env_crc[0] == 0 {
+        return gagal;
+    }
+    let compress2: fn(i64, *mut i64, i64, i64, i64) -> i64 =
+        strcat(&mut env_compress[0], "");
+    let crc32: fn(i64, *mut i64, i64, i64) -> i64 =
+        mempcpy(&mut env_crc[0], null, 0);
+    let kap_zlib: i64 = panjang_body + panjang_body / 10 + 64;
+    let zlib_buf: *mut i64 = calloc(kap_zlib, 1);
+    if zlib_buf == null {
+        return gagal;
+    }
+    let mut salinan: String = "";
+    salinan.push_str(body);
+    let alamat_body: i64 = strncat(salinan, "", 0);
+    let mut panjang_zlib: Vec<i64> = [kap_zlib];
+    let hasil: i64 = compress2(labs(zlib_buf),
+        &mut panjang_zlib[0], alamat_body, panjang_body, 6);
+    if hasil != 0 || panjang_zlib[0] <= 6 {
+        free(zlib_buf);
+        return gagal;
+    }
+    // Deflate mentah = zlib tanpa header 2 byte dan Adler-32
+    // 4 byte di ekor; bungkus gzip menambah 10 + 8 byte.
+    let panjang_deflate: i64 = panjang_zlib[0] - 6;
+    let panjang_gzip: i64 = panjang_deflate + 18;
+    let keluar: *mut i64 = calloc(panjang_gzip, 1);
+    if keluar == null {
+        free(zlib_buf);
+        return gagal;
+    }
+    let alamat_keluar: i64 = labs(keluar);
+    memcpy(llabs(alamat_keluar + 10),
+        llabs(labs(zlib_buf) + 2), panjang_deflate);
+    free(zlib_buf);
+    // Header gzip: 1f 8b 08 00, mtime 0, XFL 0, OS 3 (Unix).
+    let header: Vec<i64> = [31, 139, 8, 0, 0, 0, 0, 0, 0, 3];
+    let mut n: i64 = 0;
+    while n < 10 {
+        memset(llabs(alamat_keluar + n), abs(header[n]), 1);
+        n = n + 1;
+    }
+    // Ekor: CRC32 body lalu ISIZE (panjang body mod 2^32),
+    // keduanya little-endian 4 byte.
+    let crc: i64 = crc32(0, llabs(alamat_body), panjang_body, 0);
+    let isize: i64 = panjang_body % 4294967296;
+    let mut geser: i64 = 0;
+    while geser < 4 {
+        let mut pembagi: i64 = 1;
+        let mut k: i64 = 0;
+        while k < geser {
+            pembagi = pembagi * 256;
+            k = k + 1;
+        }
+        memset(llabs(alamat_keluar + 10 + panjang_deflate
+            + geser), abs((crc / pembagi) % 256), 1);
+        memset(llabs(alamat_keluar + 14 + panjang_deflate
+            + geser), abs((isize / pembagi) % 256), 1);
+        geser = geser + 1;
+    }
+    return HasilGzip {
+        alamat: alamat_keluar, panjang: panjang_gzip
+    };
+}
+
+// Klien menerima gzip? Token "gzip" di Accept-Encoding tanpa
+// q=0 (mis. "gzip, deflate" atau "br, gzip;q=0.5" ya;
+// "gzip;q=0" tidak; "*" tidak dihitung sebagai gzip).
+fn klien_terima_gzip(accept_encoding: String) -> bool {
+    let token: Vec<String> =
+        split(lower(accept_encoding), ",");
+    let mut i: usize = 0;
+    while i < token.len() {
+        let bagian: Vec<String> = split(trim(token[i].clone()), ";");
+        if trim(bagian[0].clone()) == "gzip" {
+            let mut ditolak: bool = false;
+            let mut j: usize = 1;
+            while j < bagian.len() {
+                let parameter: String = trim(bagian[j].clone());
+                if parameter == "q=0" || parameter == "q=0.0"
+                        || parameter == "q=0.00"
+                        || parameter == "q=0.000" {
+                    ditolak = true;
+                }
+                j = j + 1;
+            }
+            return !ditolak;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// --- CORS ----------------------------------------------------------------
+
+// Origin yang boleh dijawab untuk request ini; "" berarti
+// tidak ada header CORS (CORS mati, tanpa Origin, atau origin
+// spesifik tidak cocok).
+fn cors_origin_izinkan(blok: i64, origin: String) -> String {
+    let alamat: i64 = blok_baca(blok, 208);
+    if alamat == 0 || origin.clone() == "" {
+        return "";
+    }
+    let konfigurasi: String = strdup(llabs(alamat));
+    if konfigurasi.clone() == "*" {
+        return "*";
+    }
+    if konfigurasi == origin {
+        return origin;
+    }
+    return "";
+}
+
+// --- Perakitan + pengiriman respons -------------------------------------
+
+fn status_teks(status: i64) -> String {
+    if status == 200 { return "OK"; }
+    if status == 201 { return "Created"; }
+    if status == 204 { return "No Content"; }
+    if status == 301 { return "Moved Permanently"; }
+    if status == 302 { return "Found"; }
+    if status == 304 { return "Not Modified"; }
+    if status == 400 { return "Bad Request"; }
+    if status == 401 { return "Unauthorized"; }
+    if status == 403 { return "Forbidden"; }
+    if status == 404 { return "Not Found"; }
+    if status == 405 { return "Method Not Allowed"; }
+    if status == 413 { return "Payload Too Large"; }
+    if status == 429 { return "Too Many Requests"; }
+    if status == 500 { return "Internal Server Error"; }
+    return "Status";
+}
+
+// Respons JSON galat buatan server (pesan bahasa Indonesia).
+fn respons_galat(status: i64, pesan: String,
+        header_tambahan: Vec<String>) -> String {
+    let body: String = "{\"error\":\"" + pesan + "\"}";
+    let mut hasil: String = "HTTP/1.1 " + to_string(status) + " "
+        + status_teks(status) + "\r\n"
+        + "Content-Type: application/json\r\n";
+    let mut i: usize = 0;
+    while i < header_tambahan.len() {
+        hasil.push_str(header_tambahan[i].clone());
+        hasil.push_str("\r\n");
+        i = i + 1;
+    }
+    hasil.push_str("\r\n");
+    hasil.push_str(body);
+    return hasil;
+}
+
+struct InfoRequest {
+    method: String,
+    versi: String,
+    origin: String,
+    accept_encoding: String,
+    mau_keep_alive: bool
+}
+
+// Normalisasi kepala respons handler, tambah CORS/gzip/
+// Connection/Content-Length yang benar, lalu kirim.
+// Mengembalikan true bila seluruh respons terkirim.
+fn kirim_respons(blok: i64, fd: i32, ssl: i64,
+        info: &InfoRequest, respons_mentah: String,
+        keep_alive: bool, sisa_maks: i64) -> bool {
+    let mut mentah: String = respons_mentah;
+    let mut batas: i64 = cari(&mentah, "\r\n\r\n", 0);
+    let mut lebar_batas: i64 = 4;
+    if batas < 0 {
+        batas = cari(&mentah, "\n\n", 0);
+        lebar_batas = 2;
+    }
+    if batas < 0 || !mentah.starts_with("HTTP/") {
+        let kosong: Vec<String> = Vec::new();
+        mentah = respons_galat(500,
+            "handler mengembalikan respons yang tidak sah",
+            kosong);
+        batas = cari(&mentah, "\r\n\r\n", 0);
+        lebar_batas = 4;
+    }
+    let kepala: String = potong(&mentah, 0, batas);
+    let mut badan: String = potong(&mentah, batas + lebar_batas,
+        jumlah_karakter(&mentah));
+    let baris: Vec<String> = split(kepala, "\n");
+    let baris_status: String = trim(baris[0].clone());
+    let token_status: Vec<String> = split(baris_status.clone(), " ");
+    let mut status: i64 = 200;
+    if token_status.len() > 1 {
+        status = parse_i64(token_status[1].clone()).unwrap_or(200);
+    }
+    // Saring header lama: Connection/Keep-Alive/Content-Length
+    // selalu ditulis ulang; sisanya dipertahankan urutannya.
+    let mut header_lain: Vec<String> = Vec::new();
+    let mut chunked: bool = false;
+    let mut sudah_encoded: bool = false;
+    let mut i: usize = 1;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if bersih.clone() != "" {
+            let titik: i64 = cari(&bersih, ":", 0);
+            if titik > 0 {
+                let nama: String =
+                    lower(trim(potong(&bersih, 0, titik)));
+                let nilai: String = lower(trim(potong(&bersih,
+                    titik + 1, jumlah_karakter(&bersih))));
+                if nama.clone() == "transfer-encoding"
+                        && nilai.contains("chunked") {
+                    chunked = true;
+                }
+                if nama.clone() == "content-encoding" {
+                    sudah_encoded = true;
+                }
+                if nama.clone() != "connection"
+                        && nama.clone() != "keep-alive"
+                        && nama.clone() != "content-length" {
+                    header_lain.push(bersih.clone());
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // 204/304 tidak boleh membawa body.
+    if status == 204 || status == 304 {
+        badan = "";
+    }
+    let panjang_badan: i64 = strlen(badan.clone());
+    let mut gzip: HasilGzip = HasilGzip { alamat: 0, panjang: 0 };
+    if blok_baca(blok, 216) != 0 && !chunked && !sudah_encoded
+            && info.method.clone() != "HEAD"
+            && panjang_badan >= 256
+            && klien_terima_gzip(info.accept_encoding.clone()) {
+        gzip = gzip_kompres(badan.clone());
+    }
+    let mut kepala_baru: String = baris_status + "\r\n";
+    i = 0;
+    while i < header_lain.len() {
+        kepala_baru.push_str(header_lain[i].clone());
+        kepala_baru.push_str("\r\n");
+        i = i + 1;
+    }
+    let origin_izinkan: String =
+        cors_origin_izinkan(blok, info.origin.clone());
+    if origin_izinkan.clone() != "" {
+        kepala_baru.push_str("Access-Control-Allow-Origin: "
+            + bersih_header(origin_izinkan.clone()) + "\r\n");
+        if origin_izinkan.clone() != "*" {
+            kepala_baru.push_str("Vary: Origin\r\n");
+        }
+    }
+    if gzip.panjang > 0 {
+        kepala_baru.push_str("Content-Encoding: gzip\r\n");
+        kepala_baru.push_str("Vary: Accept-Encoding\r\n");
+        kepala_baru.push_str("Content-Length: "
+            + to_string(gzip.panjang) + "\r\n");
+    } else if !chunked {
+        kepala_baru.push_str("Content-Length: "
+            + to_string(panjang_badan) + "\r\n");
+    }
+    if keep_alive {
+        kepala_baru.push_str("Connection: keep-alive\r\n");
+        kepala_baru.push_str("Keep-Alive: timeout="
+            + to_string(blok_baca(blok, 224)) + ", max="
+            + to_string(sisa_maks) + "\r\n");
+    } else {
+        kepala_baru.push_str("Connection: close\r\n");
+    }
+    kepala_baru.push_str("\r\n");
+    let mut ok: bool =
+        transport_kirim_teks(blok, fd, ssl, kepala_baru);
+    if ok && info.method.clone() != "HEAD" {
+        if gzip.panjang > 0 {
+            ok = transport_kirim(blok, fd, ssl, gzip.alamat,
+                gzip.panjang);
+        } else if panjang_badan > 0 {
+            ok = transport_kirim_teks(blok, fd, ssl, badan);
+        }
+    }
+    if gzip.alamat != 0 {
+        free(llabs(gzip.alamat));
+    }
+    return ok;
+}
+
+// --- Penguraian request --------------------------------------------------
+
+extern "C" {
+    fn memchr(s: i64, c: i64, n: i64) -> i64;
+}
+
+struct KepalaRequest {
+    method: String,
+    versi: String,
+    origin: String,
+    accept_encoding: String,
+    acrm: String,
+    acrh: String,
+    content_length: i64,
+    chunked: bool,
+    expect100: bool,
+    mau_keep_alive: bool,
+    sah: bool
+}
+
+fn urai_kepala(kepala: String) -> KepalaRequest {
+    let baris: Vec<String> = split(kepala, "\n");
+    let mut method: String = "";
+    let mut versi: String = "";
+    let mut origin: String = "";
+    let mut accept_encoding: String = "";
+    let mut acrm: String = "";
+    let mut acrh: String = "";
+    let mut koneksi: String = "";
+    let mut content_length: i64 = 0;
+    let mut ada_cl: bool = false;
+    let mut chunked: bool = false;
+    let mut expect100: bool = false;
+    let mut sah: bool = true;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if i == 0 {
+            let bagian: Vec<String> = split(bersih.clone(), " ");
+            let mut token: Vec<String> = Vec::new();
+            let mut j: usize = 0;
+            while j < bagian.len() {
+                if bagian[j] != "" {
+                    token.push(bagian[j].clone());
+                }
+                j = j + 1;
+            }
+            if token.len() >= 2 {
+                method = upper(token[0].clone());
+            } else {
+                sah = false;
+            }
+            if token.len() >= 3 {
+                versi = upper(token[2].clone());
+            }
+        } else if bersih.clone() != "" {
+            let titik: i64 = cari(&bersih, ":", 0);
+            if titik > 0 {
+                let nama: String =
+                    lower(trim(potong(&bersih, 0, titik)));
+                let nilai: String = trim(potong(&bersih,
+                    titik + 1, jumlah_karakter(&bersih)));
+                if nama.clone() == "origin" {
+                    origin = nilai.clone();
+                } else if nama.clone() == "accept-encoding" {
+                    accept_encoding = nilai.clone();
+                } else if nama.clone()
+                        == "access-control-request-method" {
+                    acrm = nilai.clone();
+                } else if nama.clone()
+                        == "access-control-request-headers" {
+                    acrh = nilai.clone();
+                } else if nama.clone() == "connection" {
+                    koneksi = lower(nilai.clone());
+                } else if nama.clone() == "content-length" {
+                    ada_cl = true;
+                    content_length =
+                        parse_i64(nilai.clone()).unwrap_or(0 - 1);
+                } else if nama.clone() == "transfer-encoding"
+                        && lower(nilai.clone()).contains("chunked") {
+                    chunked = true;
+                } else if nama.clone() == "expect"
+                        && lower(nilai.clone())
+                            .contains("100-continue") {
+                    expect100 = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if ada_cl && content_length < 0 {
+        sah = false;
+    }
+    let mut mau_keep_alive: bool = true;
+    if koneksi.contains("close") {
+        mau_keep_alive = false;
+    }
+    if versi.clone() == "HTTP/1.0"
+            && !koneksi.contains("keep-alive") {
+        mau_keep_alive = false;
+    }
+    return KepalaRequest {
+        method: method,
+        versi: versi,
+        origin: origin,
+        accept_encoding: accept_encoding,
+        acrm: acrm,
+        acrh: acrh,
+        content_length: content_length,
+        chunked: chunked,
+        expect100: expect100,
+        mau_keep_alive: mau_keep_alive,
+        sah: sah
+    };
+}
+
+// Indeks karakter sesudah terminator header; -1 bila belum
+// lengkap.
+fn akhir_header(buf: &String) -> i64 {
+    let pos: i64 = cari(buf, "\r\n\r\n", 0);
+    if pos >= 0 {
+        return pos + 4;
+    }
+    let pos_lf: i64 = cari(buf, "\n\n", 0);
+    if pos_lf >= 0 {
+        return pos_lf + 2;
+    }
+    return 0 - 1;
+}
+
+// Panjang karakter body chunked utuh di awal s (chunk 0 +
+// trailer); -1 belum lengkap, -2 rusak/terlalu besar.
+fn ukur_chunked(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let total: i64 = jumlah_karakter(s);
+    let mut pos: i64 = 0;
+    loop {
+        let mut akhir_baris: i64 = 0 - 1;
+        let mut i: i64 = pos;
+        while i < total {
+            if cs[i] == '\n' {
+                akhir_baris = i;
+                break;
+            }
+            i = i + 1;
+        }
+        if akhir_baris < 0 {
+            return 0 - 1;
+        }
+        let bagian: Vec<String> = split(
+            trim(potong(s, pos, akhir_baris)), ";");
+        let digit: Vec<char> = chars(trim(bagian[0].clone()));
+        if digit.len() == 0 {
+            return 0 - 2;
+        }
+        let mut ukuran: i64 = 0;
+        let mut d: usize = 0;
+        while d < digit.len() {
+            let nilai: i64 = nilai_hex(digit[d]);
+            if nilai < 0 {
+                return 0 - 2;
+            }
+            ukuran = ukuran * 16 + nilai;
+            if ukuran > 67108864 {
+                return 0 - 2;
+            }
+            d = d + 1;
+        }
+        pos = akhir_baris + 1;
+        if ukuran == 0 {
+            loop {
+                let mut akhir_trailer: i64 = 0 - 1;
+                let mut j: i64 = pos;
+                while j < total {
+                    if cs[j] == '\n' {
+                        akhir_trailer = j;
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if akhir_trailer < 0 {
+                    return 0 - 1;
+                }
+                let baris_trailer: String = trim(potong(s, pos,
+                    akhir_trailer));
+                pos = akhir_trailer + 1;
+                if baris_trailer == "" {
+                    return pos;
+                }
+            }
+        }
+        let mut terbaca: i64 = 0;
+        while terbaca < ukuran {
+            if pos >= total {
+                return 0 - 1;
+            }
+            terbaca = terbaca + byte_karakter(cs[pos]);
+            pos = pos + 1;
+            if terbaca > ukuran {
+                return 0 - 2;
+            }
+        }
+        if pos >= total {
+            return 0 - 1;
+        }
+        if cs[pos] == '\r' {
+            pos = pos + 1;
+            if pos >= total {
+                return 0 - 1;
+            }
+        }
+        if cs[pos] != '\n' {
+            return 0 - 2;
+        }
+        pos = pos + 1;
+    }
+    return 0 - 2;
+}
+
+// Dekode body chunked yang sudah terbukti utuh ukur_chunked.
+fn dechunk(body: &String) -> String {
+    let cs: Vec<char> = chars(body.clone());
+    let total: i64 = jumlah_karakter(body);
+    let mut hasil: String = "";
+    let mut pos: i64 = 0;
+    while pos < total {
+        let akhir_baris: i64 = cari(body, "\n", pos);
+        if akhir_baris < 0 {
+            return hasil;
+        }
+        let bagian: Vec<String> = split(
+            trim(potong(body, pos, akhir_baris)), ";");
+        let digit: Vec<char> = chars(trim(bagian[0].clone()));
+        let mut ukuran: i64 = 0;
+        let mut d: usize = 0;
+        while d < digit.len() {
+            ukuran = ukuran * 16 + nilai_hex(digit[d]);
+            d = d + 1;
+        }
+        pos = akhir_baris + 1;
+        if ukuran == 0 {
+            return hasil;
+        }
+        let mut terbaca: i64 = 0;
+        while terbaca < ukuran && pos < total {
+            hasil.push_str(to_string(cs[pos]));
+            terbaca = terbaca + byte_karakter(cs[pos]);
+            pos = pos + 1;
+        }
+        if pos < total && cs[pos] == '\r' {
+            pos = pos + 1;
+        }
+        if pos < total && cs[pos] == '\n' {
+            pos = pos + 1;
+        }
+    }
+    return hasil;
+}
+
+// --- Layani satu koneksi -------------------------------------------------
+
+fn layani_koneksi(blok: i64, fd: i32, ip: i64) {
+    // Idle keep-alive sesuai konfigurasi; kirim macet 30 detik.
+    let mut batas_terima: Vec<i64> = [blok_baca(blok, 224), 0];
+    setsockopt(fd, 1, 20, &mut batas_terima[0], 16);
+    let mut batas_kirim: Vec<i64> = [30, 0];
+    setsockopt(fd, 1, 21, &mut batas_kirim[0], 16);
+    // TCP_NODELAY: respons kecil tidak menunggu Nagle.
+    let mut satu: Vec<i64> = [1];
+    setsockopt(fd, 6, 1, &mut satu[0], 4);
+
+    let mut ssl: i64 = 0;
+    if blok_baca(blok, 240) != 0 {
+        let ssl_new: fn(i64, i64, i64, i64) -> i64 =
+            ssl_fungsi(blok, 248);
+        ssl = ssl_new(blok_baca(blok, 240), 0, 0, 0);
+        if ssl == 0 {
+            close(fd);
+            return;
+        }
+        let ssl_set_fd: fn(i64, i64, i64, i64) -> i64 =
+            ssl_fungsi(blok, 264);
+        ssl_set_fd(ssl, fd, 0, 0);
+        let ssl_accept: fn(i64, i64, i64, i64) -> i64 =
+            ssl_fungsi(blok, 280);
+        if ssl_accept(ssl, 0, 0, 0) != 1 {
+            // Handshake gagal (mis. HTTP polos ke port TLS):
+            // tutup diam, klien melihat koneksi putus.
+            let ssl_free: fn(i64, i64, i64, i64) -> i64 =
+                ssl_fungsi(blok, 344);
+            ssl_free(ssl, 0, 0, 0);
+            return;
+        }
+    }
+
+    let mut buf: Vec<i64> = Vec::new();
+    let mut isi_buf: i64 = 0;
+    while isi_buf < 8192 {
+        buf.push(0);
+        isi_buf = isi_buf + 1;
+    }
+    let handler: fn(String) -> String =
+        wcpncpy(blok_baca(blok, 168), "", 0);
+    let mut sisa: String = "";
+    let mut jumlah_request: i64 = 0;
+    let mut selesai: bool = false;
+    while !selesai {
+        // --- Baca satu request utuh dari sisa + transport ---
+        let mut kepala_akhir: i64 = 0 - 1;
+        let mut kepala_byte: i64 = 0;
+        let mut kepala: KepalaRequest = urai_kepala("");
+        let mut punya_kepala: bool = false;
+        let mut request_teks: String = "";
+        let mut status_error: i64 = 0;
+        let mut pesan_error: String = "";
+        let mut tutup_diam: bool = false;
+        let mut utuh: bool = false;
+        let mut interim_terkirim: bool = false;
+        while !utuh && !tutup_diam && status_error == 0 {
+            if kepala_akhir < 0 {
+                kepala_akhir = akhir_header(&sisa);
+                if kepala_akhir >= 0 {
+                    let teks_kepala: String =
+                        potong(&sisa, 0, kepala_akhir);
+                    kepala_byte = jumlah_byte(&teks_kepala);
+                    kepala = urai_kepala(teks_kepala);
+                    punya_kepala = true;
+                    if !kepala.sah {
+                        status_error = 400;
+                        pesan_error =
+                            "request HTTP tidak sah";
+                    } else if kepala.content_length > 67108864 {
+                        status_error = 413;
+                        pesan_error =
+                            "request melebihi batas 64 MiB";
+                    }
+                } else if jumlah_byte(&sisa) > 1048576 {
+                    status_error = 413;
+                    pesan_error =
+                        "header request melebihi batas 1 MiB";
+                }
+            }
+            if punya_kepala && status_error == 0 {
+                if kepala.chunked {
+                    let badan_mentah: String = potong(&sisa,
+                        kepala_akhir, jumlah_karakter(&sisa));
+                    let terpakai: i64 = ukur_chunked(&badan_mentah);
+                    if terpakai >= 0 {
+                        let chunk_utuh: String = potong(
+                            &badan_mentah, 0, terpakai);
+                        request_teks = potong(&sisa, 0,
+                            kepala_akhir) + dechunk(&chunk_utuh);
+                        sisa = potong(&sisa,
+                            kepala_akhir + terpakai,
+                            jumlah_karakter(&sisa));
+                        utuh = true;
+                    } else if terpakai == 0 - 2 {
+                        status_error = 400;
+                        pesan_error = "request HTTP tidak sah "
+                            + "(body chunked rusak)";
+                    } else if jumlah_byte(&sisa) > 67108864 {
+                        status_error = 413;
+                        pesan_error =
+                            "request melebihi batas 64 MiB";
+                    }
+                } else if jumlah_byte(&sisa)
+                        >= kepala_byte + kepala.content_length {
+                    let akhir_karakter: i64 =
+                        posisi_karakter_dari_byte(&sisa,
+                            kepala_byte + kepala.content_length);
+                    request_teks = potong(&sisa, 0, akhir_karakter);
+                    sisa = potong(&sisa, akhir_karakter,
+                        jumlah_karakter(&sisa));
+                    utuh = true;
+                }
+            }
+            if !utuh && status_error == 0 {
+                if punya_kepala && kepala.expect100
+                        && !interim_terkirim {
+                    transport_kirim_teks(blok, fd, ssl,
+                        "HTTP/1.1 100 Continue\r\n\r\n");
+                    interim_terkirim = true;
+                }
+                let n: i64 = transport_baca(blok, fd, ssl,
+                    &mut buf[0], 65536);
+                if n <= 0 || n > 65536 {
+                    tutup_diam = true;
+                } else {
+                    sisa.push_str(strndup(&mut buf[0], n));
+                }
+            }
+        }
+        if tutup_diam {
+            selesai = true;
+        } else {
+            jumlah_request = jumlah_request + 1;
+            let info: InfoRequest = InfoRequest {
+                method: kepala.method.clone(),
+                versi: kepala.versi.clone(),
+                origin: kepala.origin.clone(),
+                accept_encoding: kepala.accept_encoding.clone(),
+                mau_keep_alive: kepala.mau_keep_alive
+            };
+            let tetap: bool = kepala.mau_keep_alive
+                && status_error == 0
+                && jumlah_request < blok_baca(blok, 232);
+            let sisa_maks: i64 =
+                blok_baca(blok, 232) - jumlah_request;
+            let mut respons: String = "";
+            if status_error != 0 {
+                let kosong: Vec<String> = Vec::new();
+                respons = respons_galat(status_error,
+                    pesan_error, kosong);
+            } else if kepala.method.clone() == "OPTIONS"
+                    && kepala.origin.clone() != ""
+                    && kepala.acrm.clone() != ""
+                    && blok_baca(blok, 208) != 0 {
+                // Preflight CORS: jawab langsung, handler dan
+                // rate limit tidak disentuh.
+                let mut izin_header: String =
+                    bersih_header(trim(kepala.acrh.clone()));
+                if izin_header.clone() == "" {
+                    izin_header =
+                        "Content-Type, Authorization";
+                }
+                respons = "HTTP/1.1 204 No Content\r\n"
+                    + "Access-Control-Allow-Methods: GET, POST, "
+                    + "PUT, PATCH, DELETE, OPTIONS\r\n"
+                    + "Access-Control-Allow-Headers: "
+                    + izin_header + "\r\n"
+                    + "Access-Control-Max-Age: 86400\r\n\r\n";
+            } else {
+                let retry: i64 = rate_periksa(blok, ip);
+                if retry > 0 {
+                    let header: Vec<String> = [
+                        "Retry-After: " + to_string(retry)
+                    ];
+                    respons = respons_galat(429,
+                        "terlalu banyak permintaan, "
+                        + "coba lagi nanti", header);
+                } else {
+                    respons = handler(request_teks);
+                    if respons.clone() == "" {
+                        let kosong: Vec<String> = Vec::new();
+                        respons = respons_galat(500,
+                            "handler mengembalikan "
+                            + "respons kosong", kosong);
+                    }
+                }
+            }
+            if !kirim_respons(blok, fd, ssl, &info, respons,
+                    tetap, sisa_maks) || !tetap {
+                selesai = true;
+            }
+        }
+    }
+    if ssl != 0 {
+        let ssl_shutdown: fn(i64, i64, i64, i64) -> i64 =
+            ssl_fungsi(blok, 328);
+        ssl_shutdown(ssl, 0, 0, 0);
+        // SSL_free ikut menutup fd (BIO_CLOSE dari SSL_set_fd).
+        let ssl_free: fn(i64, i64, i64, i64) -> i64 =
+            ssl_fungsi(blok, 344);
+        ssl_free(ssl, 0, 0, 0);
+    } else {
+        close(fd);
+    }
+}
+
+fn pekerja_koneksi(blok: i64) -> i64 {
+    loop {
+        let koneksi: i64 = antrean_terima(blok);
+        let fd: i64 = blok_baca(koneksi, 0);
+        let ip: i64 = blok_baca(koneksi, 8);
+        layani_koneksi(blok, abs(fd), ip);
+        free(llabs(koneksi));
+    }
+    return 0;
+}
+
+// Byte ke-offset dari buffer mentah (tanpa operator bitwise).
+fn byte_pada(alamat: i64, offset: i64) -> i64 {
+    let mut c: i64 = 0;
+    while c < 256 {
+        if memchr(alamat + offset, c, 1) == alamat + offset {
+            return c;
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
+// --- TLS server lewat dlopen libssl --------------------------------------
+
+fn galat_server(pesan: String) {
+    println("error: " + pesan);
+    fflush(null);
+}
+
+// Muat libssl, buat SSL_CTX, pasang sertifikat + kunci PEM.
+// Mengisi slot TLS blok konfigurasi; false + pesan Indonesia
+// bila pustaka/simbol/berkas tidak bisa dipakai.
+fn siapkan_tls(blok: i64, sertifikat: String,
+        kunci: String) -> bool {
+    // RTLD_NOW (2) | RTLD_GLOBAL (256).
+    let pustaka: *mut i64 = dlopen("libssl.so.3", 258);
+    if pustaka == null {
+        galat_server("pustaka libssl.so.3 tidak ditemukan; "
+            + "server HTTPS tidak bisa start");
+        return false;
+    }
+    let mut env_metode: Vec<i64> = [
+        dlsym(pustaka, "TLS_server_method"), 0];
+    let mut env_ctx_baru: Vec<i64> = [
+        dlsym(pustaka, "SSL_CTX_new"), 0];
+    let mut env_sertifikat: Vec<i64> = [dlsym(pustaka,
+        "SSL_CTX_use_certificate_chain_file"), 0];
+    let mut env_kunci: Vec<i64> = [dlsym(pustaka,
+        "SSL_CTX_use_PrivateKey_file"), 0];
+    let mut env_cek_kunci: Vec<i64> = [dlsym(pustaka,
+        "SSL_CTX_check_private_key"), 0];
+    let alamat_new: i64 = dlsym(pustaka, "SSL_new");
+    let alamat_set_fd: i64 = dlsym(pustaka, "SSL_set_fd");
+    let alamat_accept: i64 = dlsym(pustaka, "SSL_accept");
+    let alamat_read: i64 = dlsym(pustaka, "SSL_read");
+    let alamat_write: i64 = dlsym(pustaka, "SSL_write");
+    let alamat_shutdown: i64 = dlsym(pustaka, "SSL_shutdown");
+    let alamat_free: i64 = dlsym(pustaka, "SSL_free");
+    if env_metode[0] == 0 || env_ctx_baru[0] == 0
+            || env_sertifikat[0] == 0 || env_kunci[0] == 0
+            || env_cek_kunci[0] == 0 || alamat_new == 0
+            || alamat_set_fd == 0 || alamat_accept == 0
+            || alamat_read == 0 || alamat_write == 0
+            || alamat_shutdown == 0 || alamat_free == 0 {
+        galat_server("simbol OpenSSL tidak lengkap di "
+            + "libssl.so.3; server HTTPS tidak bisa start");
+        return false;
+    }
+    let tls_metode: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_metode[0], null, 0);
+    let ctx_baru: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_ctx_baru[0], null, 0);
+    // SSL_FILETYPE_PEM = 1.
+    let pakai_sertifikat: fn(i64, String, i64, i64) -> i64 =
+        memmove(&mut env_sertifikat[0], 0, 0);
+    let pakai_kunci: fn(i64, String, i64, i64) -> i64 =
+        memmove(&mut env_kunci[0], 0, 0);
+    let cek_kunci: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_cek_kunci[0], null, 0);
+    let ctx: i64 = ctx_baru(tls_metode(0, 0, 0, 0), 0, 0, 0);
+    if ctx == 0 {
+        galat_server("gagal membuat konteks TLS OpenSSL");
+        return false;
+    }
+    if pakai_sertifikat(ctx, sertifikat.clone(), 1, 0) != 1 {
+        galat_server("gagal membaca sertifikat TLS '"
+            + sertifikat + "' (berkas PEM tidak ada/rusak)");
+        return false;
+    }
+    if pakai_kunci(ctx, kunci.clone(), 1, 0) != 1 {
+        galat_server("gagal membaca kunci privat TLS '"
+            + kunci + "' (berkas PEM tidak ada/rusak)");
+        return false;
+    }
+    if cek_kunci(ctx, 0, 0, 0) != 1 {
+        galat_server("kunci privat TLS tidak cocok dengan "
+            + "sertifikatnya");
+        return false;
+    }
+    blok_tulis(blok, 240, ctx);
+    blok_tulis(blok, 248, alamat_new);
+    blok_tulis(blok, 264, alamat_set_fd);
+    blok_tulis(blok, 280, alamat_accept);
+    blok_tulis(blok, 296, alamat_read);
+    blok_tulis(blok, 312, alamat_write);
+    blok_tulis(blok, 328, alamat_shutdown);
+    blok_tulis(blok, 344, alamat_free);
+    return true;
+}
+
+// --- Titik masuk -----------------------------------------------------------
+
+fn layani_dalam(konfig: Konfig, handler: fn(String) -> String,
+        sertifikat: String, kunci: String, tls: bool) -> bool {
+    if konfig.port < 1 || konfig.port > 65535 {
+        galat_server("port server tidak sah: "
+            + to_string(konfig.port) + " (harus 1..65535)");
+        return false;
+    }
+    let mut pekerja: i64 = konfig.pekerja;
+    if pekerja < 1 { pekerja = 1; }
+    if pekerja > 256 { pekerja = 256; }
+    let mut idle: i64 = konfig.idle_detik;
+    if idle < 1 { idle = 10; }
+    if idle > 3600 { idle = 3600; }
+    let mut maks_request: i64 = konfig.maks_request;
+    if maks_request < 1 { maks_request = 100; }
+    let mut jendela: i64 = konfig.jendela_rate_ms;
+    if jendela < 1000 { jendela = 60000; }
+    let cors_teks: String =
+        bersih_header(trim(konfig.cors_origin.clone()));
+
+    // SIGPIPE diabaikan: klien yang putus di tengah kirim
+    // membuat write gagal, bukan membunuh proses.
+    signal(13, 1);
+    let blok_ptr: *mut i64 = calloc(2048, 8);
+    if blok_ptr == null {
+        galat_server("gagal mengalokasikan konfigurasi server");
+        return false;
+    }
+    let blok: i64 = labs(blok_ptr);
+    if pthread_mutex_init(blok_ptr, null) != 0
+            || pthread_cond_init(llabs(blok + 40), null) != 0
+            || pthread_cond_init(llabs(blok + 88), null) != 0
+            || pthread_mutex_init(llabs(blok + 360), null) != 0 {
+        galat_server("gagal menginisialisasi mutex server");
+        return false;
+    }
+    blok_tulis(blok, 160, 128);
+    blok_tulis(blok, 168, wcsncpy(handler, "", 0));
+    blok_tulis(blok, 176, konfig.port);
+    blok_tulis(blok, 184, pekerja);
+    blok_tulis(blok, 192, konfig.batas_rate);
+    blok_tulis(blok, 200, jendela);
+    if cors_teks.clone() != "" {
+        // Kepemilikan teks berpindah ke blok (hidup selama
+        // server jalan); alamatnya yang disimpan.
+        blok_tulis(blok, 208, strncat(cors_teks, "", 0));
+    }
+    if konfig.gzip {
+        blok_tulis(blok, 216, 1);
+    }
+    blok_tulis(blok, 224, idle);
+    blok_tulis(blok, 232, maks_request);
+    if tls && !siapkan_tls(blok, sertifikat, kunci) {
+        return false;
+    }
+
+    let fd_dengar: i32 = socket(2, 1, 0);
+    if fd_dengar < 0 {
+        galat_server("gagal membuat socket server");
+        return false;
+    }
+    let mut satu: Vec<i64> = [1];
+    setsockopt(fd_dengar, 1, 2, &mut satu[0], 4);
+    let port_be: i64 = (konfig.port % 256) * 256
+        + konfig.port / 256;
+    let mut alamat: Vec<i64> = [2 + port_be * 65536, 0];
+    if bind(fd_dengar, &mut alamat[0], 16) != 0 {
+        galat_server("gagal bind port " + to_string(konfig.port)
+            + " (sudah dipakai proses lain?)");
+        close(fd_dengar);
+        return false;
+    }
+    if listen(fd_dengar, 128) != 0 {
+        galat_server("gagal listen port "
+            + to_string(konfig.port));
+        close(fd_dengar);
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < pekerja {
+        thread_spawn(pekerja_koneksi, blok);
+        i = i + 1;
+    }
+    // Accept loop: antrean penuh memblokir di antrean_kirim
+    // (backpressure), backlog listen menampung sisanya.
+    loop {
+        let mut alamat_klien: Vec<i64> = [0, 0];
+        let mut panjang_alamat: Vec<i64> = [16];
+        let fd: i32 = accept(fd_dengar, &mut alamat_klien[0],
+            &mut panjang_alamat[0]);
+        if fd < 0 {
+            sleep_ms(10);
+        } else {
+            let dasar: i64 = labs(&mut alamat_klien[0]);
+            let mut ip: i64 = byte_pada(dasar, 4)
+                + byte_pada(dasar, 5) * 256
+                + byte_pada(dasar, 6) * 65536
+                + byte_pada(dasar, 7) * 16777216;
+            if ip == 0 {
+                ip = 4294967295;
+            }
+            let koneksi_ptr: *mut i64 = calloc(2, 8);
+            if koneksi_ptr == null {
+                close(fd);
+            } else {
+                let koneksi: i64 = labs(koneksi_ptr);
+                blok_tulis(koneksi, 0, fd);
+                blok_tulis(koneksi, 8, ip);
+                antrean_kirim(blok, koneksi);
+            }
+        }
+    }
+    return true;
+}
+
+// Layani HTTP di port dengan konfigurasi bawaan
+// (konfig_bawaan). Memblokir selamanya bila berhasil;
+// false + pesan error Indonesia bila gagal start.
+pub fn layani(port: i64, handler: fn(String) -> String) -> bool {
+    return layani_dalam(konfig_bawaan(port), handler, "", "",
+        false);
+}
+
+// Layani HTTP dengan konfigurasi sendiri (rate limit, CORS,
+// gzip, pekerja, keep-alive). Memblokir selamanya bila
+// berhasil; false + pesan error Indonesia bila gagal start.
+pub fn layani_konfig(konfig: Konfig,
+        handler: fn(String) -> String) -> bool {
+    return layani_dalam(konfig, handler, "", "", false);
+}
+
+// Layani HTTPS di port dengan sertifikat + kunci privat PEM
+// dan konfigurasi bawaan. Memblokir selamanya bila berhasil;
+// false + pesan error Indonesia bila libssl/sertifikat/kunci
+// atau port bermasalah.
+pub fn layani_tls(port: i64, sertifikat: String, kunci: String,
+        handler: fn(String) -> String) -> bool {
+    return layani_dalam(konfig_bawaan(port), handler,
+        sertifikat, kunci, true);
+}
+
+// Layani HTTPS dengan konfigurasi sendiri. Memblokir
+// selamanya bila berhasil; false + pesan error Indonesia
+// bila gagal start.
+pub fn layani_tls_konfig(konfig: Konfig, sertifikat: String,
+        kunci: String, handler: fn(String) -> String) -> bool {
+    return layani_dalam(konfig, handler, sertifikat, kunci,
+        true);
+}

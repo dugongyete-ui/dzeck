@@ -4,6 +4,303 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [2.2.0] — belum dirilis
+
+Naik minor dari 2.1.0 karena Batch A-E menambah fitur
+(backend produksi, CLI/tools, data/biner, GUI/game dasar,
+support all lanjutan). Belum dirilis: artefak `dist/` masih
+2.1.0 dan batch ini belum diunggah/dibuktikan CI saat
+catatan ini ditulis.
+
+### Diverifikasi (Batch F integrasi)
+
+- Semua `scripts/*-test.sh` (22 skrip) +
+  `scripts/lsp-test.py` dijalankan berurutan dalam satu
+  putaran: async 4/4, backend-produksi 17/17, backend 12/12,
+backend2 15/15, bootstrap gen1=gen2 identik, cli 35/35,
+data-biner 132/132, ekosistem 23/23, keandalan-registry
+25/25, kematangan2 15/15, kematangan3 28/28, kerangka
+19/19, oauth-github 13/13 (mock lokal), paritas 39/39,
+proxy-https 5/5, registry 15/15, support-all 24/24,
+support-all2 19/19, target-native 14/14, target 20/20,
+tui 24/24, website OK, lsp 50/50 — semua exit 0 pada putaran
+  pertama, tanpa regresi dan tanpa perbaikan kode di
+  Batch F (548 pemeriksaan bernama lulus, ditambah bukti
+  bootstrap dan website). Kemantangan2/3 dan lsp cepat
+  karena tes periksa-saja; ringkasan tiap skrip tercatat
+  di log putaran integrasi.
+- Bibit bootstrap diverifikasi: `sha256sum -c SHA256SUMS`
+  di `bootstrap/` cocok ketiganya; assembly gen1=gen2
+  identik byte-per-byte (3.928.490 byte, dibuktikan
+  `bootstrap-test.sh` dan `paritas-test.sh` 39/39).
+  Dibanding 2.1.0 hanya `dzeckc-dzeck` yang berubah
+  (824.920 -> 829.016 byte, hash
+  `1357a164...` -> `c7857d3c...`, perbaikan modul
+  bersarang Batch C); `asm-dzeck` (`f19bac2b...`) dan
+  `link-dzeck` (`a25ad840...`) identik dengan 2.1.0.
+- Dokumentasi diselaraskan: README (Batch B dan E yang
+  belum tercatat, status 2.2.0 belum dirilis), katalog
+  kompatibilitas (XML/YAML/TOML/Base64 kini terbukti
+  subset, bukan "belum"), ROADMAP, `docs/index.html`,
+  dan `docs/llms.txt` disamakan dengan `llms.txt` akar.
+
+### Batas yang diketahui (2.2.0 belum dirilis)
+
+- Bibit bootstrap hanya Linux x86-64 glibc; assembler/
+  linker subset Linux x86-64; builtin inti stdlib masih
+  runtime assembly di compiler.
+- i128: tanpa const/kunci Map/rentang/indeks/FFI, cast
+  penyempitan, `parse_i128`; slice salinan bukan view;
+  `&mut dyn`/metode `&mut self`/`Self` pada dyn ditolak;
+  NLL konservatif, belum penuh.
+- Frontend subset 12 bahasa saja; jembatan Java/.NET dan
+  Ruby/PHP belum terbukti runtime (tidak ada interpreter
+  java/dotnet/ruby/php di VM), runtime Go belum;
+  katalog 280 entri adalah visi.
+- Format subset: XML tanpa DTD/skema/entitas buatan;
+  YAML anchor/alias/tag/merge key/dokumen kedua ditolak;
+  TOML tanpa `[[array tabel]]`, string multi-baris, tabel
+  inline, tanggal/waktu, inf/nan. String tetap berakhir
+  NUL — data ber-NUL lewat `stdlib::bytes`
+  (`ke_string_utuh` None bila ada 0x00; Bytes disalin
+  `salin()`, bukan `clone()`).
+- Server produksi: gzip/TLS lewat dlopen libz/libssl
+  (bergantung library sistem itu ada); panggilan nilai
+  fn 8 argumen masih rusak di compiler (gzip memakai
+  `compress2` 5 argumen + bungkus manual); escape
+  `\u{1b}`/`\x1b` di literal String belum menghasilkan
+  byte ESC; const antar-modul belum bisa diimpor.
+- TUI: satu sel = satu karakter Unicode (karakter lebar
+  ganda/gabungan bisa bergeser), tata letak
+  termios/winsize Linux. SDL: binding dasar saja (belum
+  tekstur/font/audio/GPU), butuh libSDL2 sistem, terbukti
+  headless `SDL_VIDEODRIVER=dummy`, belum jendela nyata
+  di layar.
+- Target Windows/macOS/ARM subset, belum dijalankan di
+  OS/CPU asli; Termux belum terbukti di perangkat;
+  paket Windows/macOS/Termux `dist/` struktur saja dan
+  artefak `dist/` masih 2.1.0 (2.2.0 belum dibangun).
+- Registry publik HostKB: persistensi volume saat
+  redeploy/restart belum terbukti (DB pernah hilang saat
+  redeploy; backup berkala + restore adalah pengaman,
+  bukan bukti persistensi), handler serial satu mutex,
+  belum verifikasi email/reset token/rate-limit/
+  pencabutan token.
+
+### Ditambah (Batch E support all lanjutan)
+
+- `tools/frontend.dzeck` — frontend subset bertambah
+  TypeScript, Kotlin, Swift, Dart (total 12 bahasa):
+  fungsi/rekursi, variabel beranotasi atau tidak, if/else-if/
+  else, for rentang/klasik, while, break/continue, cetak satu
+  argumen. TypeScript seperti JS + anotasi (`number` bulat =
+  i64, variabel desimal = f64); Kotlin `fun`/`val`/`var`/
+  `for (i in a..b|a until b|a..<b)`/`println`; Swift
+  `func nama(_ a: Int) -> Int`/`let`/`var`/`for i in a..<b|a...b`/
+  `print`/tingkat atas; Dart fungsi bertipe/`void main`/
+  `var`/`final`/`const`/deklarasi bertipe/`print`. Contoh
+  `examples/frontend/fib.ts`, `fib.kt`, `fib.swift`, `fib.dart`
+  diterjemahkan -> dikompilasi rantai DZECK -> jalan
+  (610/45/3). Di luar subset (interface/data class/struct/
+  class, nullable, generik, interpolasi string, async)
+  ditolak pesan Indonesia + nomor baris. Alias `typescript`.
+- `stdlib/jembatan.dzeck` — `ruby_eval`/`ruby_eval_arg`/
+  `ruby_eval_json` dan `php_eval`/`php_eval_arg`/
+  `php_eval_json`, dispatch `runtime_eval` untuk ruby/php.
+  **Belum terbukti runtime**: tidak ada interpreter ruby/php
+  di VM pengembangan; tanpa interpreter hasilnya kosong dan
+  `runtime_daftar` melaporkan `ruby=false`/`php=false`
+  (teruji `examples/jembatan_runtime3.dzeck`). Tes menjadi
+  bukti eval nyata otomatis bila interpreter tersedia.
+- `docs/KATALOG_KOMPATIBILITAS.md` — status per bahasa
+  diperbarui jujur: 12 frontend terbukti subset, jembatan
+  Ruby/PHP kode ada belum terbukti, sisanya belum (bukan
+  280 bahasa jalan).
+- Tes `scripts/support-all2-test.sh` 19/19. Compiler tidak
+  berubah; bibit bootstrap sama.
+
+### Ditambah (Batch D GUI/game dasar)
+
+- `stdlib/tui.dzeck` — antarmuka terminal layar-penuh:
+  layar alternatif + sembunyi/tampil kursor, buffer sel
+  `Layar` dengan render diff (hanya sel berubah yang
+  dikeluarkan, rentetan berurutan tanpa pindah kursor),
+  kotak Unicode `┌─┐│└─┘` (termasuk degenerat 1xN),
+  garis, teks berwarna SGR pada posisi dengan pemotongan
+  tepi, ukuran terminal ioctl `TIOCGWINSZ` (cadangan
+  `COLUMNS`/`LINES`, terakhir 80x24), mode mentah termios
+  FFI (`cfmakeraw`, `VMIN=0`/`VTIME=1`, pulih idempoten),
+  dan `baca_tombol`/`urai_tombol` panah CSI/SS3/
+  berparameter + WASD + q/Esc/Ctrl-C. Bentuk murni
+  `urutan_*`/`urai_*`/`termios_mentah` teruji tanpa TTY;
+  interaktif teruji lewat pty (ukuran, WASD mentah,
+  termios pulih). Batas: satu sel = satu karakter
+  Unicode, karakter lebar ganda/gabungan bisa bergeser;
+  tata letak termios/winsize Linux.
+- `stdlib/sdl.dzeck` — binding SDL2 dasar lewat
+  dlopen+dlsym (`libSDL2-2.0.so.0`/`libSDL2.so`, tidak
+  ditautkan langsung supaya program tetap jalan tanpa
+  SDL): `tersedia`/`versi`, `buka` jendela + renderer
+  perangkat lunak, `kotak`/`kotak_garis`/`garis`/`titik`
+  berwarna, `bersihkan`/`tampilkan`, `kejadian_berikutnya`
+  (keluar/tombol/mouse), `tunda`, `tutup` idempoten;
+  parser murni `kemas_rect`/`urai_versi`/`urai_kejadian`.
+  Di mesin pengembangan libSDL2 2.30.0 ada (tanpa
+  pkg-config/dev symlink) dan terbukti headless
+  `SDL_VIDEODRIVER=dummy`: jendela 320x240 + 30 bingkai
+  gambar. SDL absen -> galat Indonesia, exit jelas.
+  Belum tekstur/font/audio/GPU.
+- Contoh `examples/ular.dzeck` — game ular terminal:
+  logika murni terpisah (gerak, makan +10/panjang +1,
+  belok berbalik ditolak, tabrak dinding/diri, kejar
+  ekor sah, makanan LCG tidak di badan, papan penuh),
+  mode interaktif TUI, `--demo` non-interaktif
+  deterministik, `--uji` probe logika.
+- Contoh `examples/jendela_sdl.dzeck` — jendela SDL
+  interaktif (panah bergerak, q/Esc keluar) dan `--demo`
+  30 bingkai non-interaktif/headless.
+- Tes `scripts/tui-test.sh` 24/24. Compiler tidak
+  berubah; bibit bootstrap sama.
+
+### Ditambah (Batch C data/biner)
+
+- `stdlib/bytes.dzeck` — byte mentah tanpa batas NUL:
+  struct `Bytes { data, len, cap }` di atas buffer heap FFI
+  (calloc/realloc/memcpy/memchr/memcmp, fopen rb/wb/ab),
+  dari/ke String (UTF-8, `ke_string_utuh` None bila ada
+  0x00), `push/ambil/taruh/sisip/hapus/pop/potong/sama/
+  cari/hex/dari_hex`, baca/tulis berkas biner; byte
+  0x00/0xff utuh roundtrip berkas termasuk 200.000 byte.
+  Nilai byte i64 0..255, di luar rentang ditolak false.
+- `stdlib/base64.dzeck` — Base64 RFC 4648 di atas bytes:
+  encode/decode byte+teks, MIME baris 76, URL-safe tanpa
+  padding, whitespace diabaikan saat decode, galat
+  Indonesia berposisi (karakter/panjang/padding),
+  `decode_teks` menolak hasil ber-0x00. Vektor RFC 4648
+  dan coreutils cocok.
+- `stdlib/peta.dzeck` — hash map kunci umum String/i64/
+  Bytes dalam satu peta, nilai i64/String, hash FNV-1a
+  64-bit (vektor kosong/'a'/'foobar' cocok), linear
+  probing + tombstone + tumbuh 2x pada beban 70%,
+  insert/get/hapus/iterasi kunci; stres 1.000 kunci,
+  hapus separuh, rantai probing utuh.
+- `stdlib/xml.dzeck` — parser XML subset: elemen/atribut/
+  teks, CDATA, komentar/PI/DOCTYPE dilewati, entitas
+  bernama + referensi karakter, namespace apa adanya,
+  akses anak/atribut/teks gabungan, `ke_string`, galat
+  `baris N:` Indonesia. Belum DTD/skema/entitas buatan.
+- `stdlib/yaml.dzeck` — parser YAML subset: peta/list/
+  skalar indentasi, daftar berisi peta, flow, block scalar
+  literal/folded, kutip ganda/tunggal, komentar, penanda
+  dokumen, akses jalur bertitik, `ke_string`, galat
+  berbaris Indonesia; anchor/alias/tag/merge key/dokumen
+  kedua ditolak jelas.
+- Contoh `examples/data_biner.dzeck` memakai kelimanya dan
+  tes `scripts/data-biner-test.sh` 132/132.
+- Compiler berubah (perbaikan modul bersarang): item modul
+  yang diimpor modul lain (mis. `stdlib::base64` mengimpor
+  `stdlib::bytes`) tidak lagi dimangle ulang menjadi
+  `base64__bytes__Bytes` dan salinan gandanya dibuang,
+  sehingga `bytes::Bytes` satu tipe yang bisa dioper
+  antar-modul dalam urutan impor apa pun. Bibit
+  `bootstrap/dzeckc-dzeck` dibangun ulang: compiler lama
+  mengompilasi sumber baru (genA), genA mengompilasi sumber
+  yang sama (genB), genA=genB identik byte-per-byte,
+  asm/link hasil compiler baru identik bibit lama; binary
+  compiler berubah 824.920 -> 829.016 byte, hash baru di
+  `bootstrap/SHA256SUMS`.
+
+### Ditambah (Batch B CLI/tools)
+
+- `stdlib/argumen.dzeck` — parser argumen CLI murni
+  DZECK: skema bendera bool, opsi `--nama nilai` dan
+  `--nama=nilai`, pendek `-v` termasuk gabungan
+  `-vnAni`/`-n=Ani`, subcommand posisi pertama,
+  posisional, `--` penghenti opsi, bilangan negatif
+  posisional, nilai bawaan (ulang terakhir menang),
+  `--help`/`-h` otomatis berbahasa Indonesia (exit 0),
+  galat opsi tak dikenal/kurang nilai/bendera diberi
+  nilai/subcommand tak dikenal ke stderr exit 2 lewat
+  `urai_atau_keluar()`; `urai(daftar)` bentuk murninya.
+- `stdlib/terminal.dzeck` — warna ANSI (merah/hijau/
+  kuning/biru/magenta/sian/hitam/putih, latar, tebal/
+  redup/miring/garis bawah) hanya bila stdout TTY
+  (isatty FFI), `NO_COLOR` dan `TERM=dumb` mematikan,
+  `CLICOLOR_FORCE` memaksa (NO_COLOR menang); progress
+  bar `[██████░░░░] 60% (3/5)` + tampil menimpa baris,
+  spinner `|/-\` + pesan.
+- `stdlib/toml.dzeck` — parser TOML subset: komentar,
+  tabel `[a.b]`, kunci bertitik/berkutip, string dasar
+  ber-escape + literal, bulat desimal/`1_000`/`0x`/
+  `0o`/`0b`, pecahan, bool, array bersarang multi-baris;
+  kunci/tabel ganda ditolak; galat `baris N: pesan`
+  Indonesia. Belum didukung (galat jelas, bukan salah
+  diam-diam): `[[array tabel]]`, string multi-baris,
+  tabel inline, tanggal/waktu, inf/nan. Akses jalur
+  bertitik `teks/bulat/angka/logika/daftar_teks`.
+- `stdlib/log.dzeck` — logging terstruktur ke stderr:
+  level debug/info/warn/error (+mati), timestamp
+  ISO 8601 UTC dari `time_ms()`, format teks dan JSON
+  (escape penuh), filter `DZECK_LOG_LEVEL` dan format
+  `DZECK_LOG_FORMAT` dari lingkungan, pencatat eksplisit
+  `dengan(...)`, bentuk murni `format_waktu`/
+  `format_baris`.
+- Contoh `examples/cli.dzeck` memakai keempatnya
+  (subcommand sapa/info, `--konfig` berkas TOML,
+  `--format json`, `--tanpa-warna`) dan tes
+  `scripts/cli-test.sh` 35/35: probe unit keluaran
+  persis tiap bentuk argumen + 7 galatnya, keputusan
+  warna TTY/pipe/NO_COLOR/dumb/paksa + byte ANSI
+  persis + TTY asli lewat pty, nilai TOML semua tipe +
+  12 galat berbaris persis, timestamp/format/filter
+  log persis, CLI exit 0/1/2, konfig berkas/rusak/
+  hilang, log env JSON ter-parse. Compiler tidak
+  berubah; bibit bootstrap tidak dibangun ulang.
+- Catatan temuan: escape `\u{1b}`/`\x1b` di literal
+  String DZECK saat ini tidak menghasilkan byte ESC
+  (menjadi teks `1b}`/`x1b`), jadi `terminal::esc()`
+  membuat byte ESC lewat strndup FFI; const antar-modul
+  belum bisa diimpor, level log diakses lewat fungsi
+  `level_debug()` dst.
+
+### Ditambah (Batch A backend produksi)
+
+- `stdlib/server.dzeck` — server HTTP/HTTPS produksi murni
+  DZECK pengganti `http_serve` satu-koneksi: kolam pekerja
+  + antrean koneksi (handler benar-benar concurrent),
+  keep-alive + pipelining (maks 100 request/koneksi, idle
+  10 detik), body Content-Length/chunked +
+  Expect 100-continue, rate limit jendela tetap per IP
+  (429 JSON Indonesia + Retry-After), CORS (preflight
+  OPTIONS 204 + Access-Control-Allow-Origin), gzip respons
+  >= 256 byte via libz dlopen, dan TLS server via libssl
+  dlopen (`layani_tls*`, sertifikat/kunci PEM). Handler
+  sama `fn(String) -> String` sehingga handler
+  kerangka/http lama langsung jalan; kepala respons
+  dinormalisasi (Connection/Content-Length ditulis ulang).
+- `stdlib/session.dzeck` — session login persisten SQLite
+  + kedaluwarsa mutlak (token 256-bit getrandom, nama
+  ter-hex UTF-8, operasi diserialisasi flock
+  antar-thread/proses, `buat/nama/perpanjang/hapus/
+  bersihkan_kedaluwarsa/cookie`); login bertahan restart,
+  session kedaluwarsa ditolak dan dihapus. Session memori
+  `web::sesi_*` tetap ada untuk kompatibilitas.
+- Contoh `examples/server_produksi.dzeck` (kerangka di atas
+  server + session) dan tes
+  `scripts/backend-produksi-test.sh` 17/17: keep-alive
+  2 request 1 koneksi, 20 request paralel x 300 ms selesai
+  ~0,4 detik, CORS preflight, gzip 5160 -> 126 byte dengan
+  isi terdekode persis, login bertahan restart lalu
+  kedaluwarsa 401, rate limit 5 lolos ke-6 429, HTTPS
+  curl -k + client DZECK ke sertifikat self-signed openssl.
+  Compiler tidak berubah; bibit bootstrap tidak dibangun
+  ulang. Regresi: backend 12/12, backend2 15/15, kerangka
+  19/19, registry 15/15, ekosistem 23/23.
+- Catatan temuan: panggilan nilai fn 8 argumen
+  (deflateInit2_) mengembalikan Z_VERSION_ERROR di compiler
+  saat ini, jadi gzip memakai compress2 (5 argumen) +
+  bungkus format gzip manual.
+
 ## [2.1.0] — 2026-12-22
 
 Naik minor dari 2.0.0 karena batch 1-4 menambah fitur

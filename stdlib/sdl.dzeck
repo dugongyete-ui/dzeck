@@ -1,0 +1,643 @@
+// stdlib/sdl.dzeck — binding SDL2 dasar (jendela, renderer
+// perangkat lunak, persegi/garis/titik berwarna, kejadian
+// papan ketik/mouse/tutup) lewat dlopen+dlsym murni DZECK.
+//
+//     use stdlib::sdl;
+//     fn main() {
+//         let mut j: sdl::Jendela =
+//             sdl::buka("DZECK", 640, 480);
+//         if j.galat != "" { println(j.galat); return; }
+//         sdl::bersihkan(&j);
+//         sdl::kotak(&j, 100, 100, 200, 120, 40, 180, 90);
+//         sdl::tampilkan(&j);
+//         loop {
+//             let k: sdl::Kejadian =
+//                 sdl::kejadian_berikutnya();
+//             if k.jenis == sdl::kejadian_keluar() { break; }
+//             if k.jenis == sdl::kejadian_tombol_turun()
+//                 && k.tombol == sdl::tombol_q() { break; }
+//             sdl::tunda(16);
+//         }
+//         sdl::tutup(&mut j);
+//     }
+//
+// SDL2 TIDAK ditautkan langsung: linker DZECK menautkan
+// BIND_NOW dengan DT_NEEDED tetap, jadi simbol SDL tidak
+// bisa di-extern (program gagal muat sebelum main bila
+// SDL absen). Pustaka dimuat saat runtime dari
+// "libSDL2-2.0.so.0" lalu "libSDL2.so"; bila keduanya
+// tidak ada, tersedia() false, buka() mengembalikan galat
+// Indonesia, dan fungsi lain mengembalikan false/
+// tidak-ada — program tetap jalan tanpa SDL.
+//
+// Renderer yang diminta adalah SDL_RENDERER_SOFTWARE:
+// cukup untuk gambar 2D dasar dan jalan juga di driver
+// video "dummy" (SDL_VIDEODRIVER=dummy, tanpa layar),
+// yang dipakai tes headless. Belum ada tekstur, font,
+// audio, atau akselerasi GPU — itu lapisan berikutnya.
+//
+// Handle jendela/renderer disimpan sebagai i64 (alamat);
+// jangan diubah tangan. tutup() idempoten dan memanggil
+// SDL_Quit, jadi satu proses praktis satu jendela SDL.
+
+extern "C" {
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn dlclose(handle: *mut i64) -> i32;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    // Cast alamat env closure [ptr_fungsi, 0] jadi nilai fn
+    // bertipe (pola stdlib::http): fungsi libc ini
+    // mengembalikan argumen pertamanya dan dengan panjang
+    // 0 tidak menyalin byte apa pun. Tanda tangan memcpy/
+    // mempcpy sama persis dengan stdlib::http/bytes supaya
+    // bisa diimpor bersama; stpncpy/imaxabs hanya di sini.
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn mempcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, *mut i64, i64, i64) -> i64;
+    // stpncpy/wcscpncpy dengan n=0 tidak menyalin apa pun
+    // dan mengembalikan dst. (stpcpy/strcpy TIDAK boleh:
+    // keduanya menulis byte NUL penutup menimpa byte
+    // pertama pointer fungsi di env.)
+    fn stpncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(String, i64, i64, i64, i64, i64) -> i64;
+    // imaxabs(alamat) identitas untuk alamat positif:
+    // mengubah alamat env (i64) jadi nilai fn 5 argumen.
+    fn imaxabs(x: i64) -> fn(i64, i64, i64, i64, i64) -> i64;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+}
+
+// RTLD_NOW (2) | RTLD_GLOBAL (256), sama seperti http.
+fn muat() -> *mut i64 {
+    let p: *mut i64 = dlopen("libSDL2-2.0.so.0", 258);
+    if p != null {
+        return p;
+    }
+    return dlopen("libSDL2.so", 258);
+}
+
+// true bila libSDL2 bisa dimuat di mesin ini.
+pub fn tersedia() -> bool {
+    let p: *mut i64 = muat();
+    if p == null {
+        return false;
+    }
+    dlclose(p);
+    return true;
+}
+
+fn byte_di(buf: &Vec<i64>, i: i64) -> i64 {
+    let mut slot: Vec<i64> = [0];
+    let mut salinan: Vec<i64> = buf.clone();
+    memcpy(&mut slot[0],
+        llabs(labs(&mut salinan[0]) + i), 1);
+    return slot[0] % 256;
+}
+
+// String C di alamat p menjadi String DZECK (ASCII,
+// berhenti di NUL atau 512 byte). p=0 -> "".
+fn teks_dari_ptr(p: i64) -> String {
+    if p == 0 {
+        return "";
+    }
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < 512 {
+        let mut slot: Vec<i64> = [0];
+        memcpy(&mut slot[0], llabs(p + i), 1);
+        let b: i64 = slot[0] % 256;
+        if b == 0 {
+            break;
+        }
+        let mut satu: Vec<i64> = [b];
+        hasil.push_str(strndup(&mut satu[0], 1));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Pesan galat SDL terakhir (SDL_GetError), "" bila SDL
+// tidak ada atau tidak ada galat.
+pub fn galat_terakhir() -> String {
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return "";
+    }
+    let mut env: Vec<i64> =
+        [dlsym(pustaka, "SDL_GetError"), 0];
+    if env[0] == 0 {
+        return "";
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    return teks_dari_ptr(f(0, 0, 0, 0));
+}
+
+// Urai byte SDL_version {major, minor, patch} menjadi
+// "2.30.0". Murni.
+pub fn urai_versi(byte: &Vec<i64>) -> String {
+    if byte.len() < 3 {
+        return "";
+    }
+    return to_string(byte[0]) + "." + to_string(byte[1])
+        + "." + to_string(byte[2]);
+}
+
+// Versi SDL2 terpasang ("2.30.0"), "" bila SDL absen.
+pub fn versi() -> String {
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return "";
+    }
+    let mut env: Vec<i64> =
+        [dlsym(pustaka, "SDL_GetVersion"), 0];
+    if env[0] == 0 {
+        return "";
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    let mut buf: Vec<i64> = [0];
+    // SDL_GetVersion(SDL_version*) satu argumen penunjuk.
+    f(labs(&mut buf[0]), 0, 0, 0);
+    let mut byte: Vec<i64> = Vec::new();
+    byte.push(byte_di(&buf, 0));
+    byte.push(byte_di(&buf, 1));
+    byte.push(byte_di(&buf, 2));
+    return urai_versi(&byte);
+}
+
+// --- Jendela ------------------------------------------------------------
+
+pub struct Jendela {
+    pub handle: i64,
+    pub renderer: i64,
+    pub lebar: i64,
+    pub tinggi: i64,
+    pub galat: String
+}
+
+fn jendela_gagal(pesan: String) -> Jendela {
+    return Jendela {
+        handle: 0,
+        renderer: 0,
+        lebar: 0,
+        tinggi: 0,
+        galat: pesan
+    };
+}
+
+// Buka jendela + renderer perangkat lunak. Ukuran dijepit
+// ke 1..8192. Gagal (SDL absen, SDL_Init/CreateWindow/
+// CreateRenderer gagal) -> galat terisi pesan Indonesia
+// (dengan SDL_GetError bila ada) dan handle 0.
+pub fn buka(judul: String, lebar: i64, tinggi: i64)
+        -> Jendela {
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return jendela_gagal(
+            "libSDL2 tidak ditemukan "
+            + "(libSDL2-2.0.so.0/libSDL2.so); "
+            + "pasang SDL2 untuk jendela GUI");
+    }
+    let mut w: i64 = lebar;
+    let mut h: i64 = tinggi;
+    if w < 1 { w = 1; }
+    if w > 8192 { w = 8192; }
+    if h < 1 { h = 1; }
+    if h > 8192 { h = 8192; }
+
+    let mut env_init: Vec<i64> =
+        [dlsym(pustaka, "SDL_Init"), 0];
+    let mut env_buat: Vec<i64> =
+        [dlsym(pustaka, "SDL_CreateWindow"), 0];
+    let mut env_renderer: Vec<i64> =
+        [dlsym(pustaka, "SDL_CreateRenderer"), 0];
+    let mut env_hancur_jendela: Vec<i64> =
+        [dlsym(pustaka, "SDL_DestroyWindow"), 0];
+    let mut env_keluar: Vec<i64> =
+        [dlsym(pustaka, "SDL_Quit"), 0];
+    if env_init[0] == 0 || env_buat[0] == 0
+        || env_renderer[0] == 0 {
+        return jendela_gagal(
+            "simbol SDL2 tidak lengkap di libSDL2");
+    }
+    let sdl_init: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_init[0], null, 0);
+    let buat_jendela: fn(String, i64, i64, i64, i64, i64)
+        -> i64 = stpncpy(&mut env_buat[0], "", 0);
+    let buat_renderer: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_renderer[0], null, 0);
+    let hancur_jendela: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_hancur_jendela[0], null, 0);
+    let sdl_keluar: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_keluar[0], null, 0);
+
+    // SDL_INIT_VIDEO = 0x00000020.
+    if sdl_init(32, 0, 0, 0) != 0 {
+        return jendela_gagal("SDL_Init gagal: "
+            + galat_terakhir());
+    }
+    // Posisi SDL_WINDOWPOS_CENTERED = 0x2FFF0000,
+    // bendera SDL_WINDOW_SHOWN = 4.
+    let handle: i64 = buat_jendela(judul, 805240832,
+        805240832, w, h, 4);
+    if handle == 0 {
+        let pesan: String = "SDL_CreateWindow gagal: "
+            + galat_terakhir();
+        sdl_keluar(0, 0, 0, 0);
+        return jendela_gagal(pesan);
+    }
+    // Indeks -1 (pertama yang cocok), SDL_RENDERER_SOFTWARE=1.
+    let renderer: i64 = buat_renderer(handle, 0 - 1, 1, 0);
+    if renderer == 0 {
+        let pesan: String = "SDL_CreateRenderer gagal: "
+            + galat_terakhir();
+        hancur_jendela(handle, 0, 0, 0);
+        sdl_keluar(0, 0, 0, 0);
+        return jendela_gagal(pesan);
+    }
+    return Jendela {
+        handle: handle,
+        renderer: renderer,
+        lebar: w,
+        tinggi: h,
+        galat: ""
+    };
+}
+
+// Tutup renderer + jendela dan SDL_Quit. Idempoten.
+pub fn tutup(j: &mut Jendela) {
+    if j.handle == 0 && j.renderer == 0 {
+        return;
+    }
+    let pustaka: *mut i64 = muat();
+    if pustaka != null {
+        let mut env_r: Vec<i64> =
+            [dlsym(pustaka, "SDL_DestroyRenderer"), 0];
+        let mut env_w: Vec<i64> =
+            [dlsym(pustaka, "SDL_DestroyWindow"), 0];
+        let mut env_q: Vec<i64> =
+            [dlsym(pustaka, "SDL_Quit"), 0];
+        if env_r[0] != 0 && j.renderer != 0 {
+            let f: fn(i64, i64, i64, i64) -> i64 =
+                memcpy(&mut env_r[0], null, 0);
+            f(j.renderer, 0, 0, 0);
+        }
+        if env_w[0] != 0 && j.handle != 0 {
+            let f: fn(i64, i64, i64, i64) -> i64 =
+                memcpy(&mut env_w[0], null, 0);
+            f(j.handle, 0, 0, 0);
+        }
+        if env_q[0] != 0 {
+            let f: fn(i64, i64, i64, i64) -> i64 =
+                memcpy(&mut env_q[0], null, 0);
+            f(0, 0, 0, 0);
+        }
+    }
+    j.handle = 0;
+    j.renderer = 0;
+}
+
+// --- Menggambar ---------------------------------------------------------
+
+fn jepit_warna(v: i64) -> i64 {
+    if v < 0 { return 0; }
+    if v > 255 { return 255; }
+    return v;
+}
+
+// Atur warna gambar kini (r/g/b dijepit 0..255, alfa 255).
+pub fn atur_warna(j: &Jendela, r: i64, g: i64, b: i64)
+        -> bool {
+    if j.renderer == 0 {
+        return false;
+    }
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return false;
+    }
+    let mut env: Vec<i64> =
+        [dlsym(pustaka, "SDL_SetRenderDrawColor"), 0];
+    if env[0] == 0 {
+        return false;
+    }
+    let f: fn(i64, i64, i64, i64, i64) -> i64 =
+        imaxabs(labs(&mut env[0]));
+    return f(j.renderer, jepit_warna(r), jepit_warna(g),
+        jepit_warna(b), 255) == 0;
+}
+
+// Bersihkan renderer dengan warna gambar kini.
+pub fn bersihkan(j: &Jendela) -> bool {
+    return panggil_renderer(j, "SDL_RenderClear");
+}
+
+// Tampilkan hasil gambar ke jendela (SDL_RenderPresent).
+pub fn tampilkan(j: &Jendela) -> bool {
+    return panggil_renderer(j, "SDL_RenderPresent");
+}
+
+fn panggil_renderer(j: &Jendela, nama: String) -> bool {
+    if j.renderer == 0 {
+        return false;
+    }
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return false;
+    }
+    let mut env: Vec<i64> = [dlsym(pustaka, nama), 0];
+    if env[0] == 0 {
+        return false;
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    return f(j.renderer, 0, 0, 0) == 0;
+}
+
+// Kemas SDL_Rect {x, y, w, h} (4x i32) menjadi 2 i64
+// little-endian. Murni, untuk tes dan pemanggilan FFI.
+pub fn kemas_rect(x: i64, y: i64, w: i64, h: i64)
+        -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    hasil.push(kemas_pasangan(x, y));
+    hasil.push(kemas_pasangan(w, h));
+    return hasil;
+}
+
+fn kemas_pasangan(a: i64, b: i64) -> i64 {
+    let mut ra: i64 = a % 4294967296;
+    if ra < 0 { ra = ra + 4294967296; }
+    let mut rb: i64 = b % 4294967296;
+    if rb < 0 { rb = rb + 4294967296; }
+    return ra + rb * 4294967296;
+}
+
+// Persegi terisi warna (SDL_RenderFillRect).
+pub fn kotak(j: &Jendela, x: i64, y: i64, w: i64, h: i64,
+        r: i64, g: i64, b: i64) -> bool {
+    if !atur_warna(j, r, g, b) {
+        return false;
+    }
+    return rect(j, "SDL_RenderFillRect", x, y, w, h);
+}
+
+// Persegi garis tepi warna (SDL_RenderDrawRect).
+pub fn kotak_garis(j: &Jendela, x: i64, y: i64, w: i64,
+        h: i64, r: i64, g: i64, b: i64) -> bool {
+    if !atur_warna(j, r, g, b) {
+        return false;
+    }
+    return rect(j, "SDL_RenderDrawRect", x, y, w, h);
+}
+
+fn rect(j: &Jendela, nama: String, x: i64, y: i64,
+        w: i64, h: i64) -> bool {
+    if j.renderer == 0 {
+        return false;
+    }
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return false;
+    }
+    let mut env: Vec<i64> = [dlsym(pustaka, nama), 0];
+    if env[0] == 0 {
+        return false;
+    }
+    let f: fn(i64, *mut i64, i64, i64) -> i64 =
+        mempcpy(&mut env[0], null, 0);
+    let mut r: Vec<i64> = kemas_rect(x, y, w, h);
+    return f(j.renderer, &mut r[0], 0, 0) == 0;
+}
+
+// Garis warna dari (x1, y1) ke (x2, y2).
+pub fn garis(j: &Jendela, x1: i64, y1: i64, x2: i64,
+        y2: i64, r: i64, g: i64, b: i64) -> bool {
+    if j.renderer == 0 || !atur_warna(j, r, g, b) {
+        return false;
+    }
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return false;
+    }
+    let mut env: Vec<i64> =
+        [dlsym(pustaka, "SDL_RenderDrawLine"), 0];
+    if env[0] == 0 {
+        return false;
+    }
+    let f: fn(i64, i64, i64, i64, i64) -> i64 =
+        imaxabs(labs(&mut env[0]));
+    return f(j.renderer, x1, y1, x2, y2) == 0;
+}
+
+// Titik warna di (x, y).
+pub fn titik(j: &Jendela, x: i64, y: i64, r: i64, g: i64,
+        b: i64) -> bool {
+    if j.renderer == 0 || !atur_warna(j, r, g, b) {
+        return false;
+    }
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return false;
+    }
+    let mut env: Vec<i64> =
+        [dlsym(pustaka, "SDL_RenderDrawPoint"), 0];
+    if env[0] == 0 {
+        return false;
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    return f(j.renderer, x, y, 0) == 0;
+}
+
+// Tunda ms milidetik (SDL_Delay; tanpa SDL memakai
+// sleep_ms builtin). ms <= 0 tidak berbuat apa-apa.
+pub fn tunda(ms: i64) {
+    if ms <= 0 {
+        return;
+    }
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        sleep_ms(ms);
+        return;
+    }
+    let mut env: Vec<i64> = [dlsym(pustaka, "SDL_Delay"), 0];
+    if env[0] == 0 {
+        sleep_ms(ms);
+        return;
+    }
+    let f: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env[0], null, 0);
+    f(ms, 0, 0, 0);
+}
+
+// --- Kejadian -----------------------------------------------------------
+
+pub fn kejadian_tidak_ada() -> i64 { return 0; }
+pub fn kejadian_keluar() -> i64 { return 1; }
+pub fn kejadian_tombol_turun() -> i64 { return 2; }
+pub fn kejadian_tombol_naik() -> i64 { return 3; }
+pub fn kejadian_gerak_mouse() -> i64 { return 4; }
+pub fn kejadian_klik_mouse() -> i64 { return 5; }
+pub fn kejadian_lepas_mouse() -> i64 { return 6; }
+pub fn kejadian_lain() -> i64 { return 99; }
+
+// Kode tombol SDL (keysym.sym) yang sering dipakai.
+pub fn tombol_escape() -> i64 { return 27; }
+pub fn tombol_q() -> i64 { return 113; }
+pub fn tombol_atas() -> i64 { return 1073741906; }
+pub fn tombol_bawah() -> i64 { return 1073741905; }
+pub fn tombol_kiri() -> i64 { return 1073741904; }
+pub fn tombol_kanan() -> i64 { return 1073741903; }
+pub fn tombol_spasi() -> i64 { return 32; }
+pub fn tombol_masuk() -> i64 { return 13; }
+
+pub struct Kejadian {
+    pub jenis: i64,
+    pub tombol: i64,
+    pub x: i64,
+    pub y: i64
+}
+
+pub fn nama_kejadian(jenis: i64) -> String {
+    if jenis == kejadian_tidak_ada() {
+        return "tidak-ada";
+    }
+    if jenis == kejadian_keluar() { return "keluar"; }
+    if jenis == kejadian_tombol_turun() {
+        return "tombol-turun";
+    }
+    if jenis == kejadian_tombol_naik() {
+        return "tombol-naik";
+    }
+    if jenis == kejadian_gerak_mouse() {
+        return "gerak-mouse";
+    }
+    if jenis == kejadian_klik_mouse() {
+        return "klik-mouse";
+    }
+    if jenis == kejadian_lepas_mouse() {
+        return "lepas-mouse";
+    }
+    return "lain";
+}
+
+fn baca_i32(byte: &Vec<i64>, offset: i64) -> i64 {
+    if byte.get(offset + 3).is_none() {
+        return 0;
+    }
+    let v: i64 = byte[offset] + byte[offset + 1] * 256
+        + byte[offset + 2] * 65536
+        + byte[offset + 3] * 16777216;
+    if v >= 2147483648 {
+        return v - 4294967296;
+    }
+    return v;
+}
+
+// Urai byte SDL_Event (union 56 byte) menjadi Kejadian.
+// Murni. Tata letak yang dipakai:
+//   type u32 offset 0 (SDL_QUIT=0x100, KEYDOWN=0x300,
+//   KEYUP=0x301, MOUSEMOTION=0x400, MOUSEBUTTONDOWN=0x401,
+//   MOUSEBUTTONUP=0x402)
+//   papan ketik: keysym.sym i32 offset 20
+//   gerak mouse: x i32 offset 24, y offset 28
+//   tombol mouse: x offset 20, y offset 24,
+//                 tombol (1=kiri,2=tengah,3=kanan) di field
+//                 tombol Kejadian dari byte offset 16
+pub fn urai_kejadian(byte: &Vec<i64>) -> Kejadian {
+    let kosong: Kejadian = Kejadian {
+        jenis: kejadian_tidak_ada(),
+        tombol: 0,
+        x: 0,
+        y: 0
+    };
+    if byte.len() < 4 {
+        return kosong;
+    }
+    let tipe: i64 = baca_i32(byte, 0);
+    if tipe == 256 {
+        return Kejadian {
+            jenis: kejadian_keluar(),
+            tombol: 0, x: 0, y: 0
+        };
+    }
+    if tipe == 768 || tipe == 769 {
+        let mut jenis: i64 = kejadian_tombol_turun();
+        if tipe == 769 {
+            jenis = kejadian_tombol_naik();
+        }
+        return Kejadian {
+            jenis: jenis,
+            tombol: baca_i32(byte, 20),
+            x: 0, y: 0
+        };
+    }
+    if tipe == 1024 {
+        return Kejadian {
+            jenis: kejadian_gerak_mouse(),
+            tombol: 0,
+            x: baca_i32(byte, 24),
+            y: baca_i32(byte, 28)
+        };
+    }
+    if tipe == 1025 || tipe == 1026 {
+        let mut jenis: i64 = kejadian_klik_mouse();
+        if tipe == 1026 {
+            jenis = kejadian_lepas_mouse();
+        }
+        let mut tombol_mouse: i64 = 0;
+        if byte.get(16).is_some() {
+            tombol_mouse = byte[16];
+        }
+        return Kejadian {
+            jenis: jenis,
+            tombol: tombol_mouse,
+            x: baca_i32(byte, 20),
+            y: baca_i32(byte, 24)
+        };
+    }
+    return Kejadian {
+        jenis: kejadian_lain(),
+        tombol: tipe,
+        x: 0, y: 0
+    };
+}
+
+// Ambil satu kejadian dari antrean SDL tanpa memblokir
+// (SDL_PollEvent). Antrean kosong/SDL absen ->
+// kejadian_tidak_ada(). Perlu buka() lebih dulu supaya
+// SDL terinisialisasi.
+pub fn kejadian_berikutnya() -> Kejadian {
+    let kosong: Kejadian = Kejadian {
+        jenis: kejadian_tidak_ada(),
+        tombol: 0, x: 0, y: 0
+    };
+    let pustaka: *mut i64 = muat();
+    if pustaka == null {
+        return kosong;
+    }
+    let mut env: Vec<i64> =
+        [dlsym(pustaka, "SDL_PollEvent"), 0];
+    if env[0] == 0 {
+        return kosong;
+    }
+    let f: fn(i64, *mut i64, i64, i64) -> i64 =
+        mempcpy(&mut env[0], null, 0);
+    // SDL_Event 56 byte; buffer 8 i64 = 64 byte.
+    let mut buf: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+    // PollEvent(event*) satu argumen penunjuk: argumen
+    // pertama bentuk fn ini adalah i64, jadi alamat buffer
+    // dilewatkan sebagai i64 lewat labs.
+    let ada: i64 = f(labs(&mut buf[0]), null, 0, 0);
+    if ada == 0 {
+        return kosong;
+    }
+    let mut byte: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 56 {
+        byte.push(byte_di(&buf, i));
+        i = i + 1;
+    }
+    return urai_kejadian(&byte);
+}

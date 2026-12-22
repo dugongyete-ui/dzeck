@@ -1,0 +1,280 @@
+// stdlib/log.dzeck — logging terstruktur murni DZECK.
+//
+//     use stdlib::log;
+//     fn main() {
+//         let pencatat: log::Pencatat = log::buat("aplikasi");
+//         pencatat.debug("memulai");
+//         pencatat.info("siap menerima permintaan");
+//         pencatat.warn("konfig bawaan dipakai");
+//         pencatat.error("gagal membuka berkas");
+//     }
+//
+// Keluaran ke stderr (stdout tetap bersih untuk data CLI):
+//   teks: 2026-12-22T07:58:33.123Z INFO  [aplikasi] siap ...
+//   JSON: {"waktu":"2026-12-22T07:58:33.123Z","level":"info",
+//          "pencatat":"aplikasi","pesan":"siap ..."}
+// Waktu adalah UTC ISO 8601 dari builtin time_ms() (epoch
+// milidetik); format_waktu(ms) adalah bentuk murninya.
+//
+// Lingkungan (dibaca log::buat):
+//   DZECK_LOG_LEVEL   debug|info|warn|error|mati
+//                     (bawaan info; "warning" = warn,
+//                     nilai tak dikenal jatuh ke info)
+//   DZECK_LOG_FORMAT  teks|json (bawaan teks)
+// Level di bawah batas tidak dicetak; metode mengembalikan
+// true bila baris benar-benar dicetak. log::dengan(nama,
+// level_min, json) membuat pencatat eksplisit tanpa env,
+// dan Pencatat.ke_stderr bisa dimatikan untuk stdout.
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+}
+
+const DEBUG: i64 = 10;
+const INFO: i64 = 20;
+const WARN: i64 = 30;
+const ERROR: i64 = 40;
+const MATI: i64 = 99;
+
+// Nilai level (const antar-modul belum bisa diimpor,
+// jadi diakses lewat fungsi ini).
+pub fn level_debug() -> i64 { return DEBUG; }
+pub fn level_info() -> i64 { return INFO; }
+pub fn level_warn() -> i64 { return WARN; }
+pub fn level_error() -> i64 { return ERROR; }
+pub fn level_mati() -> i64 { return MATI; }
+
+pub struct Pencatat {
+    pub nama: String,
+    pub level_min: i64,
+    pub json: bool,
+    pub ke_stderr: bool
+}
+
+// Nama level -> nilai; -1 bila tidak dikenal.
+pub fn level_dari_nama(nama: String) -> i64 {
+    let n: String = lower(trim(nama));
+    if n == "debug" { return DEBUG; }
+    if n == "info" { return INFO; }
+    if n == "warn" || n == "warning" { return WARN; }
+    if n == "error" { return ERROR; }
+    if n == "mati" || n == "off" { return MATI; }
+    return 0 - 1;
+}
+
+pub fn nama_level(level: i64) -> String {
+    if level <= DEBUG { return "debug"; }
+    if level <= INFO { return "info"; }
+    if level <= WARN { return "warn"; }
+    if level <= ERROR { return "error"; }
+    return "mati";
+}
+
+// Pencatat eksplisit tanpa membaca lingkungan.
+pub fn dengan(nama: String, level_min: i64,
+        json: bool) -> Pencatat {
+    return Pencatat {
+        nama: nama, level_min: level_min,
+        json: json, ke_stderr: true
+    };
+}
+
+// Pencatat dari lingkungan DZECK_LOG_LEVEL/DZECK_LOG_FORMAT.
+pub fn buat(nama: String) -> Pencatat {
+    let mut level: i64 = level_dari_nama(
+        env_var("DZECK_LOG_LEVEL").unwrap_or("info"));
+    if level < 0 {
+        level = INFO;
+    }
+    let format: String = lower(trim(
+        env_var("DZECK_LOG_FORMAT").unwrap_or("teks")));
+    return dengan(nama, level, format == "json");
+}
+
+// --- Waktu ------------------------------------------------------------------
+
+fn pad2(n: i64) -> String {
+    if n < 10 {
+        return "0" + to_string(n);
+    }
+    return to_string(n);
+}
+
+fn pad3(n: i64) -> String {
+    if n < 10 {
+        return "00" + to_string(n);
+    }
+    if n < 100 {
+        return "0" + to_string(n);
+    }
+    return to_string(n);
+}
+
+fn pad4(n: i64) -> String {
+    let mut hasil: String = to_string(n);
+    while hasil.len() < 4 {
+        hasil = "0" + hasil;
+    }
+    return hasil;
+}
+
+// Epoch milidetik -> "2026-12-22T07:58:33.123Z" (UTC).
+// Konversi hari-ke-tanggal algoritma civil-from-days
+// (Howard Hinnant), aritmetika bilangan bulat murni.
+pub fn format_waktu(ms: i64) -> String {
+    let mut detik_total: i64 = ms / 1000;
+    let mut mili: i64 = ms % 1000;
+    if mili < 0 {
+        mili = mili + 1000;
+        detik_total = detik_total - 1;
+    }
+    let mut hari: i64 = detik_total / 86400;
+    let mut detik_hari: i64 = detik_total % 86400;
+    if detik_hari < 0 {
+        detik_hari = detik_hari + 86400;
+        hari = hari - 1;
+    }
+    let jam: i64 = detik_hari / 3600;
+    let menit: i64 = (detik_hari % 3600) / 60;
+    let detik: i64 = detik_hari % 60;
+    // Geser epoch ke 0000-03-01 supaya tahun kabisat rapi.
+    let z: i64 = hari + 719468;
+    let mut era: i64 = z / 146097;
+    if z < 0 && z % 146097 != 0 {
+        era = era - 1;
+    }
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524
+        - doe / 146096) / 365;
+    let mut tahun: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let tanggal: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let mut bulan: i64 = mp + 3;
+    if mp >= 10 {
+        bulan = mp - 9;
+    }
+    if bulan <= 2 {
+        tahun = tahun + 1;
+    }
+    return pad4(tahun) + "-" + pad2(bulan) + "-" + pad2(tanggal)
+        + "T" + pad2(jam) + ":" + pad2(menit) + ":" + pad2(detik)
+        + "." + pad3(mili) + "Z";
+}
+
+// --- Format baris -------------------------------------------------------------
+
+fn escape_json(s: String) -> String {
+    let hex: String = "0123456789abcdef";
+    let hcs: Vec<char> = chars(hex);
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '"' {
+            hasil.push_str("\\\"");
+        } else if c == '\\' {
+            hasil.push_str("\\\\");
+        } else if c == '\n' {
+            hasil.push_str("\\n");
+        } else if c == '\r' {
+            hasil.push_str("\\r");
+        } else if c == '\t' {
+            hasil.push_str("\\t");
+        } else if c < ' ' {
+            // Cari kode kontrolnya (1..31) untuk \u00XX.
+            // Escape literal \u{..} di String DZECK belum
+            // menghasilkan byte kontrol, jadi bandingkan
+            // dengan strndup per kode.
+            let mut kode: i64 = 0;
+            let mut k: i64 = 1;
+            while k < 32 {
+                let mut buf: Vec<i64> = [k];
+                let satu: String = strndup(&mut buf[0], 1);
+                let scs: Vec<char> = chars(satu);
+                if scs.len() > 0 && scs[0] == c {
+                    kode = k;
+                }
+                k = k + 1;
+            }
+            hasil.push_str("\\u00");
+            hasil.push_str(to_string(hcs[kode / 16]));
+            hasil.push_str(to_string(hcs[kode % 16]));
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Satu baris log tanpa baris baru di akhir; bentuk murni
+// dari yang dicetak catat() (waktu diberikan eksplisit).
+pub fn format_baris(nama: String, level: i64, pesan: String,
+        waktu_ms: i64, json: bool) -> String {
+    let waktu: String = format_waktu(waktu_ms);
+    if json {
+        return "{\"waktu\":\"" + waktu
+            + "\",\"level\":\"" + nama_level(level)
+            + "\",\"pencatat\":\"" + escape_json(nama)
+            + "\",\"pesan\":\"" + escape_json(pesan) + "\"}";
+    }
+    let mut label: String = upper(nama_level(level));
+    while label.len() < 5 {
+        label.push_str(" ");
+    }
+    return waktu + " " + label + " [" + nama + "] " + pesan;
+}
+
+impl Pencatat {
+    // Cetak satu baris bila level lolos filter; kembalikan
+    // true bila dicetak.
+    pub fn catat(&self, level: i64, pesan: String) -> bool {
+        if level < self.level_min {
+            return false;
+        }
+        let baris: String = format_baris(self.nama.clone(),
+            level, pesan, time_ms(), self.json) + "\n";
+        if self.ke_stderr {
+            write(2, baris.clone(), baris.len());
+        } else {
+            print(baris);
+        }
+        return true;
+    }
+
+    pub fn debug(&self, pesan: String) -> bool {
+        return self.catat(DEBUG, pesan);
+    }
+
+    pub fn info(&self, pesan: String) -> bool {
+        return self.catat(INFO, pesan);
+    }
+
+    pub fn warn(&self, pesan: String) -> bool {
+        return self.catat(WARN, pesan);
+    }
+
+    pub fn error(&self, pesan: String) -> bool {
+        return self.catat(ERROR, pesan);
+    }
+}
+
+// Pintasan pencatat bawaan "dzeck" dari lingkungan.
+pub fn debug_bawaan(pesan: String) -> bool {
+    return buat("dzeck").debug(pesan);
+}
+
+pub fn info_bawaan(pesan: String) -> bool {
+    return buat("dzeck").info(pesan);
+}
+
+pub fn warn_bawaan(pesan: String) -> bool {
+    return buat("dzeck").warn(pesan);
+}
+
+pub fn error_bawaan(pesan: String) -> bool {
+    return buat("dzeck").error(pesan);
+}

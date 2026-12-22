@@ -1,0 +1,103 @@
+// Contoh data/biner DZECK: bytes + base64 + peta + xml + yaml.
+//
+//   ./data_biner            (menulis data_biner.bin di direktori
+//                            kerja, lalu membacanya lagi)
+//
+// String DZECK berakhir NUL sehingga byte 0x00 tidak bisa
+// disimpan di dalamnya; stdlib::bytes menyimpan penunjuk +
+// panjang + kapasitas eksplisit. Di atasnya base64 mengkode
+// byte mentah, peta memakai String/i64/Bytes sebagai kunci
+// hash, dan xml/yaml mengurai dokumen terstruktur.
+
+use stdlib::bytes;
+use stdlib::base64;
+use stdlib::peta;
+use stdlib::xml;
+use stdlib::yaml;
+
+fn bool_teks(b: bool) -> String {
+    if b {
+        return "true";
+    }
+    return "false";
+}
+
+fn main() {
+    // --- Bytes: 0x00 dan 0xff utuh, termasuk lewat berkas ---
+    let mut data: bytes::Bytes = bytes::baru();
+    data.push(0);
+    data.push(255);
+    data.push(65);
+    let nama: String = "DZECK";
+    data.push_string(&nama);
+    println("bytes.panjang=" + to_string(data.panjang()));
+    println("bytes.hex=" + data.hex());
+    println("bytes.ada_nul=" + bool_teks(data.ada_nul()));
+    println("bytes.tulis="
+        + bool_teks(data.tulis_ke_berkas("data_biner.bin")));
+    let baca: bytes::Hasil = bytes::baca_berkas("data_biner.bin");
+    println("berkas.galat=[" + baca.galat.clone() + "]");
+    println("berkas.hex=" + baca.data.hex());
+    println("berkas.sama=" + bool_teks(baca.data.sama(&data)));
+
+    // --- Base64 di atas byte mentah ---
+    let terkode: String = base64::encode(&data);
+    println("base64=" + terkode.clone());
+    let terdekode: bytes::Hasil = base64::decode(&terkode);
+    println("base64.roundtrip="
+        + bool_teks(terdekode.data.sama(&data)));
+    let halo: String = "halo dunia";
+    println("base64.teks=" + base64::encode_teks(&halo));
+
+    // --- Peta: kunci String, i64, dan Bytes sekaligus ---
+    let mut p: peta::Peta = peta::baru();
+    p.sisip_teks("apel", 3);
+    p.sisip_bulat(42, 7);
+    let mut kunci_byte: bytes::Bytes = bytes::baru();
+    kunci_byte.push(0);
+    kunci_byte.push(255);
+    p.sisip_byte(&kunci_byte, 99);
+    let apel: String = "apel";
+    println("peta.apel="
+        + to_string(p.ambil_teks(&apel).unwrap_or(0 - 1)));
+    println("peta.42="
+        + to_string(p.ambil_bulat(42).unwrap_or(0 - 1)));
+    println("peta.byte="
+        + to_string(p.ambil_byte(&kunci_byte).unwrap_or(0 - 1)));
+    println("peta.jumlah=" + to_string(p.jumlah()));
+    let foobar: String = "foobar";
+    println("peta.hash_foobar="
+        + to_string(peta::hash_teks(&foobar)));
+
+    // --- XML ---
+    let teks_xml: String =
+        "<katalog><buku id=\"1\"><judul>DZECK</judul>"
+        + "<harga>15000</harga></buku></katalog>";
+    let dok_xml: xml::Dokumen = xml::parse(&teks_xml);
+    println("xml.galat=[" + dok_xml.galat.clone() + "]");
+    println("xml.akar=" + dok_xml.akar.nama);
+    let buku: xml::Elemen =
+        xml::anak_pertama(&dok_xml.akar, "buku")
+            .unwrap_or(xml::elemen_kosong());
+    println("xml.buku.id=" + xml::atribut(&buku, "id"));
+    println("xml.buku.teks=" + xml::teks_gabung(&buku));
+
+    // --- YAML ---
+    let teks_yaml: String = "judul: DZECK\nserver:\n"
+        + "  port: 8080\n  debug: true\n"
+        + "tags:\n  - cli\n  - data\n";
+    let dok_yaml: yaml::Dokumen = yaml::parse(&teks_yaml);
+    println("yaml.galat=[" + dok_yaml.galat.clone() + "]");
+    println("yaml.judul=" + yaml::teks(&dok_yaml, "judul", ""));
+    println("yaml.server.port="
+        + to_string(yaml::bulat(&dok_yaml, "server.port", 80)));
+    println("yaml.server.debug="
+        + bool_teks(yaml::logika(&dok_yaml, "server.debug",
+            false)));
+    println("yaml.tags="
+        + join(yaml::daftar_teks(&dok_yaml, "tags"), ","));
+
+    data.bebas();
+    kunci_byte.bebas();
+    p.bersihkan();
+}

@@ -35,7 +35,10 @@
 //   tidak dibagi antar proses, dan nama session terlihat oleh
 //   proses anak yang di-spawn server. Token 128-bit dari
 //   getrandom(2) Linux + nomor urut; bukan pengganti session
-//   store produksi (tanpa kedaluwarsa, tanpa rotasi).
+//   store produksi (tanpa kedaluwarsa, tanpa rotasi). Untuk
+//   produksi pakai stdlib/session.dzeck (SQLite persisten +
+//   kedaluwarsa) dan stdlib/server.dzeck (concurrent +
+//   keep-alive + rate limit/CORS/gzip/TLS).
 // - Upload hanya mengambil bagian berkas pertama dari multipart;
 //   nama berkas disanitasi ke ASCII aman (huruf lain jadi "_").
 

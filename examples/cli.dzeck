@@ -1,0 +1,152 @@
+// Contoh CLI DZECK: argumen + terminal + toml + log.
+//
+//   ./cli --help
+//   ./cli sapa --nama Ani -v halo dunia
+//   ./cli sapa -n=Ani --konfig aplikasi.toml
+//   ./cli info
+//   DZECK_LOG_LEVEL=error ./cli sapa
+//   DZECK_LOG_FORMAT=json ./cli sapa --format json
+//
+// stdout berisi hasil program; log terstruktur ke stderr.
+// Konfig bawaan tertanam di bawah; --konfig membaca berkas
+// TOML lain dengan bentuk yang sama.
+
+use stdlib::argumen;
+use stdlib::log;
+use stdlib::terminal;
+use stdlib::toml;
+
+fn konfig_bawaan() -> String {
+    return "judul = \"Aplikasi DZECK\"\n"
+        + "tags = [\"cli\", \"toml\", \"log\"]\n"
+        + "rasio = 1.5\n"
+        + "\n[pesan]\n"
+        + "sapaan = \"Halo\"\n"
+        + "nama_bawaan = \"Dunia\"\n"
+        + "ulangi = 1\n"
+        + "\n[server]\n"
+        + "port = 8080\n"
+        + "debug = true\n";
+}
+
+fn bool_teks(b: bool) -> String {
+    if b {
+        return "true";
+    }
+    return "false";
+}
+
+fn main() {
+    let mut skema: argumen::Skema = argumen::skema("sapa",
+        "Contoh CLI DZECK: sapa seseorang memakai konfig TOML.");
+    skema.tambah_bendera("verbose", "v",
+        "Tampilkan log debug");
+    skema.tambah_bendera("tanpa-warna", "",
+        "Matikan warna ANSI");
+    skema.tambah_opsi("nama", "n",
+        "Nama yang disapa (bawaan dari konfig)", "");
+    skema.tambah_opsi("konfig", "c",
+        "Berkas konfig TOML", "");
+    skema.tambah_opsi("format", "f",
+        "Format log: teks atau json", "teks");
+    skema.tambah_sub("sapa", "Sapa seseorang");
+    skema.tambah_sub("info", "Tampilkan ringkasan konfig");
+    let hasil: argumen::Hasil = skema.urai_atau_keluar();
+
+    if hasil.subperintah == "" {
+        print(skema.bantuan());
+        return;
+    }
+
+    let format: String = hasil.nilai("format");
+    let mut pencatat: log::Pencatat = log::buat("sapa");
+    if format == "json" {
+        pencatat.json = true;
+    } else if format != "teks" {
+        pencatat.error("format tidak dikenal: " + format
+            + " (pilih teks atau json)");
+        exit(2);
+    }
+    if hasil.ada("verbose") {
+        pencatat.level_min = log::level_debug();
+    }
+    pencatat.debug("memulai subperintah " + hasil.subperintah);
+
+    let jalur_konfig: String = hasil.nilai("konfig");
+    let teks_bawaan: String = konfig_bawaan();
+    let mut dok: toml::Dokumen = toml::parse(&teks_bawaan);
+    if jalur_konfig != "" {
+        dok = toml::parse_berkas(jalur_konfig.clone());
+    }
+    if dok.galat != "" {
+        pencatat.error("konfig tidak valid: " + dok.galat.clone());
+        exit(1);
+    }
+    if jalur_konfig == "" {
+        pencatat.warn("konfig bawaan dipakai");
+    } else {
+        pencatat.info("konfig dimuat dari " + jalur_konfig);
+    }
+
+    let judul: String = toml::teks(&dok, "judul", "(tanpa judul)");
+    let port: i64 = toml::bulat(&dok, "server.port", 80);
+    let debug_server: bool =
+        toml::logika(&dok, "server.debug", false);
+    let tags: Vec<String> = toml::daftar_teks(&dok, "tags");
+
+    if hasil.subperintah == "info" {
+        println("subperintah: info");
+        println("judul: " + judul);
+        println("port: " + to_string(port));
+        println("debug: " + bool_teks(debug_server));
+        println("tags: " + join(tags, ","));
+        println("rasio: "
+            + to_string(toml::angka(&dok, "rasio", 0.0)));
+        println("progres: " + terminal::bilah_progres(5, 5, 10));
+        println("spinner: " + terminal::bingkai_spinner(0)
+            + " " + terminal::bingkai_spinner(1)
+            + " " + terminal::bingkai_spinner(2)
+            + " " + terminal::bingkai_spinner(3));
+        pencatat.info("ringkasan konfig ditampilkan");
+        return;
+    }
+
+    // Subperintah sapa.
+    let mut nama: String = hasil.nilai("nama");
+    if nama == "" {
+        nama = toml::teks(&dok, "pesan.nama_bawaan", "Dunia");
+    }
+    let sapaan: String = toml::teks(&dok, "pesan.sapaan", "Halo");
+    let mut ulangi: i64 = toml::bulat(&dok, "pesan.ulangi", 1);
+    if ulangi < 1 { ulangi = 1; }
+    if ulangi > 5 { ulangi = 5; }
+
+    println("subperintah: sapa");
+    println("nama: " + nama.clone());
+    println("verbose: " + bool_teks(hasil.ada("verbose")));
+    if hasil.posisional.len() == 0 {
+        println("posisional: (tidak ada)");
+    } else {
+        println("posisional: "
+            + join(hasil.posisional.clone(), ","));
+    }
+    println("judul: " + judul);
+    println("port: " + to_string(port));
+    println("debug: " + bool_teks(debug_server));
+    println("tags: " + join(tags, ","));
+
+    let warna: bool = terminal::warna_aktif()
+        && !hasil.ada("tanpa-warna");
+    let mut i: i64 = 0;
+    while i < ulangi {
+        println(terminal::tebal_dengan(
+            terminal::hijau_dengan(
+                sapaan.clone() + ", " + nama.clone() + "!",
+                warna),
+            warna));
+        i = i + 1;
+    }
+    println("progres: " + terminal::bilah_progres(3, 5, 10));
+    println("spinner: " + terminal::spinner(1, "memproses"));
+    pencatat.info("menyapa " + nama);
+}
