@@ -1,0 +1,620 @@
+// stdlib/builder_gui.dzeck — GUI builder/desainer visual
+// (fase 63) murni DZECK: model desain widget, editor
+// visual HTML yang dihasilkan dari desain, format
+// spesifikasi teks yang bisa diimpor/ekspor, dan
+// generator kode DZECK yang memakai stdlib::gui.
+//
+//     use stdlib::builder_gui;
+//
+//     let mut d: builder_gui::Desain =
+//         builder_gui::contoh_desain();
+//     builder_gui::geser(&mut d, "kirim", 40, 180);
+//     let kode: String = builder_gui::hasilkan_kode(&d);
+//     let html: String = builder_gui::hasilkan_html(&d);
+//
+// Alur visualnya: hasilkan_html() membuat satu berkas
+// HTML mandiri — kanvas dengan widget yang bisa diseret
+// (pointer events), palet tambah label/input/tombol/
+// centang, panel properti untuk teks widget terpilih,
+// tombol hapus, dan kotak ekspor spesifikasi. Spesifikasi
+// hasil ekspor dibaca urai_spesifikasi() (atau alat
+// tools/gui_builder.dzeck --dari) lalu hasilkan_kode()
+// mengubahnya menjadi program DZECK utuh: buat_ui()
+// membangun Antarmuka yang sama, --uji mencetak ringkasan
+// widget/fokus, tanpa argumen membuka jendela SDL
+// interaktif. Kode hasil generator teruji dikompilasi dan
+// dijalankan di scripts/gui-mobile-test.sh.
+//
+// Format spesifikasi (satu widget per baris):
+//   judul|<judul jendela>
+//   ukuran|<lebar>|<tinggi>
+//   label|input|tombol|centang|<id>|<teks>|<x>|<y>|<lebar>|<tinggi>
+// Baris kosong dan baris diawali '#' dilewati. Id harus
+// [a-z_][a-z0-9_]* dan unik; teks tidak boleh mengandung
+// '|' atau baris baru. Galat urai berbahasa Indonesia
+// dengan nomor baris.
+//
+// Batas jujur: editor HTML adalah berkas statis hasil
+// generate (ekspor lewat salin/tempel atau unduh
+// spesifikasi dari peramban, belum ada server sinkron
+// dua arah), widget yang didukung empat jenis
+// stdlib::gui, dan tata letak hasil desain adalah posisi
+// absolut (bukan layout responsif).
+
+use stdlib::gui;
+use stdlib::komponen;
+
+/// Satu elemen desain (cermin gui::Widget tanpa keadaan
+/// runtime seperti fokus/nilai).
+pub struct Elemen {
+    pub id: String,
+    pub jenis: i64,
+    pub teks: String,
+    pub x: i64,
+    pub y: i64,
+    pub lebar: i64,
+    pub tinggi: i64
+}
+
+/// Desain jendela: judul, ukuran, daftar elemen.
+pub struct Desain {
+    pub judul: String,
+    pub lebar: i64,
+    pub tinggi: i64,
+    pub elemen: Vec<Elemen>
+}
+
+/// Hasil urai spesifikasi; galat kosong = sukses.
+pub struct HasilUrai {
+    pub desain: Desain,
+    pub galat: String
+}
+
+/// Desain kosong.
+pub fn baru(judul: String, lebar: i64, tinggi: i64)
+        -> Desain {
+    let elemen: Vec<Elemen> = Vec::new();
+    return Desain {
+        judul: judul,
+        lebar: lebar,
+        tinggi: tinggi,
+        elemen: elemen
+    };
+}
+
+/// Desain contoh formulir (dipakai alat + tes).
+pub fn contoh_desain() -> Desain {
+    let mut d: Desain = baru("Formulir DZECK", 480, 360);
+    tambah(&mut d, gui::jenis_label(), "judul",
+        "Formulir Pendaftaran", 24, 24, 320, 24);
+    tambah(&mut d, gui::jenis_input(), "nama",
+        "Nama Anda", 24, 60, 320, 40);
+    tambah(&mut d, gui::jenis_input(), "kota",
+        "Kota", 24, 112, 320, 40);
+    tambah(&mut d, gui::jenis_centang(), "setuju",
+        "Saya setuju", 24, 164, 320, 32);
+    tambah(&mut d, gui::jenis_tombol(), "kirim",
+        "Kirim", 24, 208, 160, 44);
+    return d;
+}
+
+fn jumlah(d: &Desain) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < d.elemen.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Indeks elemen ber-id, -1 bila tidak ada.
+pub fn indeks(d: &Desain, id: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < jumlah(d) {
+        if d.elemen[i].id.clone() == id.clone() {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// Id sah: [a-z_][a-z0-9_]*.
+pub fn id_sah(id: String) -> bool {
+    let cs: Vec<char> = chars(id);
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = c >= 'a' && c <= 'z';
+        let angka: bool = c >= '0' && c <= '9';
+        if i == 0 {
+            if !huruf && c != '_' {
+                return false;
+            }
+        } else if !huruf && !angka && c != '_' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Tambah elemen; false bila id tidak sah/duplikat atau
+/// teks mengandung '|' / baris baru.
+pub fn tambah(d: &mut Desain, jenis: i64, id: String,
+        teks: String, x: i64, y: i64, lebar: i64,
+        tinggi: i64) -> bool {
+    if !id_sah(id.clone()) || indeks(d, id.clone()) >= 0 {
+        return false;
+    }
+    if teks.contains("|") || teks.contains("\n") {
+        return false;
+    }
+    d.elemen.push(Elemen {
+        id: id,
+        jenis: jenis,
+        teks: teks,
+        x: x,
+        y: y,
+        lebar: lebar,
+        tinggi: tinggi
+    });
+    return true;
+}
+
+/// Hapus elemen ber-id; false bila tidak ada. Elemen
+/// sesudahnya bergeser naik (urutan gambar dipertahankan).
+pub fn hapus(d: &mut Desain, id: String) -> bool {
+    let i: i64 = indeks(d, id);
+    if i < 0 {
+        return false;
+    }
+    let mut sisa: Vec<Elemen> = Vec::new();
+    let mut j: i64 = 0;
+    while j < jumlah(d) {
+        if j != i {
+            sisa.push(d.elemen[j].clone());
+        }
+        j = j + 1;
+    }
+    d.elemen = sisa;
+    return true;
+}
+
+/// Geser elemen ke (x, y) baru (seret di editor).
+pub fn geser(d: &mut Desain, id: String, x: i64, y: i64)
+        -> bool {
+    let i: i64 = indeks(d, id);
+    if i < 0 {
+        return false;
+    }
+    let mut e: Elemen = d.elemen[i].clone();
+    e.x = x;
+    e.y = y;
+    d.elemen.set(i, e);
+    return true;
+}
+
+/// Ubah teks elemen (panel properti editor).
+pub fn ubah_teks(d: &mut Desain, id: String, teks: String)
+        -> bool {
+    if teks.contains("|") || teks.contains("\n") {
+        return false;
+    }
+    let i: i64 = indeks(d, id);
+    if i < 0 {
+        return false;
+    }
+    let mut e: Elemen = d.elemen[i].clone();
+    e.teks = teks;
+    d.elemen.set(i, e);
+    return true;
+}
+
+/// Id elemen teratas di titik (x, y) — pilihan klik di
+/// editor; "" bila tidak ada.
+pub fn pilih_di(d: &Desain, x: i64, y: i64) -> String {
+    let mut i: i64 = jumlah(d);
+    while i > 0 {
+        i = i - 1;
+        let e: Elemen = d.elemen[i].clone();
+        if x >= e.x && x < e.x + e.lebar
+                && y >= e.y && y < e.y + e.tinggi {
+            return e.id.clone();
+        }
+    }
+    return "";
+}
+
+/// Nama jenis untuk spesifikasi/kode.
+pub fn nama_jenis(jenis: i64) -> String {
+    if jenis == gui::jenis_tombol() { return "tombol"; }
+    if jenis == gui::jenis_input() { return "input"; }
+    if jenis == gui::jenis_centang() { return "centang"; }
+    return "label";
+}
+
+fn jenis_dari_nama(nama: String) -> i64 {
+    if nama.clone() == "tombol" {
+        return gui::jenis_tombol();
+    }
+    if nama.clone() == "input" {
+        return gui::jenis_input();
+    }
+    if nama.clone() == "centang" {
+        return gui::jenis_centang();
+    }
+    if nama.clone() == "label" {
+        return gui::jenis_label();
+    }
+    return 0;
+}
+
+/// Spesifikasi teks desain (format di kepala berkas).
+pub fn ke_spesifikasi(d: &Desain) -> String {
+    let mut hasil: String = "judul|" + d.judul.clone()
+        + "\nukuran|" + to_string(d.lebar) + "|"
+        + to_string(d.tinggi) + "\n";
+    let mut i: i64 = 0;
+    while i < jumlah(d) {
+        let e: Elemen = d.elemen[i].clone();
+        hasil.push_str(nama_jenis(e.jenis) + "|"
+            + e.id.clone() + "|" + e.teks.clone() + "|"
+            + to_string(e.x) + "|" + to_string(e.y) + "|"
+            + to_string(e.lebar) + "|"
+            + to_string(e.tinggi) + "\n");
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn angka(teks: String) -> i64 {
+    return parse_i64(trim(teks)).unwrap_or(0 - 999999);
+}
+
+/// Urai spesifikasi teks menjadi desain. Galat pertama
+/// menghentikan urai dengan pesan + nomor baris.
+pub fn urai_spesifikasi(teks: String) -> HasilUrai {
+    let mut d: Desain = baru("Tanpa Judul", 480, 360);
+    let baris: Vec<String> = split(teks, "\n");
+    let mut n: usize = 0;
+    while n < baris.len() {
+        let bersih: String = trim(baris[n].clone());
+        let nomor: i64 = parse_i64(to_string(n))
+            .unwrap_or(0) + 1;
+        if bersih.clone() != ""
+                && !bersih.starts_with("#") {
+            let kolom: Vec<String> = split(bersih, "|");
+            let kepala: String = trim(kolom[0].clone());
+            if kepala.clone() == "judul" {
+                if kolom.len() < 2 {
+                    return HasilUrai {
+                        desain: d,
+                        galat: "baris " + to_string(nomor)
+                            + ": judul butuh nilai"
+                    };
+                }
+                d.judul = kolom[1].clone();
+            } else if kepala.clone() == "ukuran" {
+                if kolom.len() < 3
+                        || angka(kolom[1].clone()) < 1
+                        || angka(kolom[2].clone()) < 1 {
+                    return HasilUrai {
+                        desain: d,
+                        galat: "baris " + to_string(nomor)
+                            + ": ukuran harus "
+                            + "ukuran|<lebar>|<tinggi> positif"
+                    };
+                }
+                d.lebar = angka(kolom[1].clone());
+                d.tinggi = angka(kolom[2].clone());
+            } else {
+                let jenis: i64 = jenis_dari_nama(kepala.clone());
+                if jenis == 0 {
+                    return HasilUrai {
+                        desain: d,
+                        galat: "baris " + to_string(nomor)
+                            + ": jenis tidak dikenal: "
+                            + kepala.clone()
+                    };
+                }
+                if kolom.len() != 7 {
+                    return HasilUrai {
+                        desain: d,
+                        galat: "baris " + to_string(nomor)
+                            + ": format widget harus "
+                            + "jenis|id|teks|x|y|lebar|tinggi"
+                    };
+                }
+                let x: i64 = angka(kolom[3].clone());
+                let y: i64 = angka(kolom[4].clone());
+                let lebar: i64 = angka(kolom[5].clone());
+                let tinggi: i64 = angka(kolom[6].clone());
+                if x == 0 - 999999 || y == 0 - 999999
+                        || lebar < 1 || tinggi < 1 {
+                    return HasilUrai {
+                        desain: d,
+                        galat: "baris " + to_string(nomor)
+                            + ": x/y/lebar/tinggi harus "
+                            + "bilangan, lebar/tinggi positif"
+                    };
+                }
+                if !tambah(&mut d, jenis,
+                        trim(kolom[1].clone()),
+                        kolom[2].clone(), x, y, lebar,
+                        tinggi) {
+                    return HasilUrai {
+                        desain: d,
+                        galat: "baris " + to_string(nomor)
+                            + ": id tidak sah atau duplikat: "
+                            + trim(kolom[1].clone())
+                    };
+                }
+            }
+        }
+        n = n + 1;
+    }
+    return HasilUrai { desain: d, galat: "" };
+}
+
+// Escape string untuk literal kode DZECK hasil generator.
+fn literal(s: String) -> String {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "\"";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '"' {
+            hasil.push_str("\\\"");
+        } else if c == '\\' {
+            hasil.push_str("\\\\");
+        } else if c == '\n' {
+            hasil.push_str("\\n");
+        } else if c == '\t' {
+            hasil.push_str("\\t");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("\"");
+    return hasil;
+}
+
+/// Hasilkan program DZECK utuh dari desain: buat_ui()
+/// membangun Antarmuka stdlib::gui yang sama, --uji
+/// mencetak ringkasan, tanpa argumen jendela SDL
+/// interaktif (klik/Tab/ketik; aksi dicetak).
+pub fn hasilkan_kode(d: &Desain) -> String {
+    let mut kode: String =
+        "// Dihasilkan builder_gui dari desain \""
+        + d.judul.clone() + "\".\n"
+        + "// Ubah lewat editor visual/spesifikasi, "
+        + "lalu hasilkan ulang.\n\n"
+        + "use stdlib::gui;\nuse stdlib::sdl;\n\n"
+        + "fn buat_ui() -> gui::Antarmuka {\n"
+        + "    let mut ui: gui::Antarmuka = gui::baru("
+        + to_string(d.lebar) + ", " + to_string(d.tinggi)
+        + ");\n";
+    let mut i: i64 = 0;
+    while i < jumlah(d) {
+        let e: Elemen = d.elemen[i].clone();
+        kode.push_str("    gui::tambah_di(&mut ui, "
+            + literal(e.id.clone()) + ", gui::jenis_"
+            + nama_jenis(e.jenis) + "(), "
+            + literal(e.teks.clone()) + ", "
+            + to_string(e.x) + ", " + to_string(e.y) + ", "
+            + to_string(e.lebar) + ", "
+            + to_string(e.tinggi) + ");\n");
+        i = i + 1;
+    }
+    kode.push_str(
+        "    return ui;\n}\n\n"
+        + "fn uji() {\n"
+        + "    let mut ui: gui::Antarmuka = buat_ui();\n"
+        + "    let urutan: Vec<String> = "
+        + "gui::urutan_fokus(&ui);\n"
+        + "    let mut ids: String = \"\";\n"
+        + "    let mut i: usize = 0;\n"
+        + "    while i < urutan.len() {\n"
+        + "        if i > 0 { ids.push_str(\",\"); }\n"
+        + "        ids.push_str(urutan[i].clone());\n"
+        + "        i = i + 1;\n"
+        + "    }\n"
+        + "    println(\"widget=\" + to_string(ui.widget.len()));\n"
+        + "    println(\"fokus-urutan=\" + ids);\n"
+        + "    println(\"masalah-akses=\" + to_string("
+        + "gui::periksa_akses(&ui).len()));\n"
+        + "    print(gui::pohon_akses(&ui));\n"
+        + "}\n\n"
+        + "fn interaktif() {\n"
+        + "    let mut ui: gui::Antarmuka = buat_ui();\n"
+        + "    let mut j: sdl::Jendela = sdl::buka("
+        + literal(d.judul.clone()) + ", "
+        + to_string(d.lebar) + ", " + to_string(d.tinggi)
+        + ");\n"
+        + "    if j.galat != \"\" {\n"
+        + "        println(j.galat);\n"
+        + "        exit(1);\n"
+        + "    }\n"
+        + "    let mut shift: bool = false;\n"
+        + "    let mut jalan: bool = true;\n"
+        + "    while jalan {\n"
+        + "        sdl::atur_warna(&j, 18, 24, 38);\n"
+        + "        sdl::bersihkan(&j);\n"
+        + "        gui::gambar(&ui, &j);\n"
+        + "        sdl::tampilkan(&j);\n"
+        + "        let ev: sdl::Kejadian = "
+        + "sdl::kejadian_berikutnya();\n"
+        + "        if ev.jenis == sdl::kejadian_keluar() {\n"
+        + "            jalan = false;\n"
+        + "        } else if ev.jenis == "
+        + "sdl::kejadian_tombol_turun() && (ev.tombol == "
+        + "gui::tombol_shift_kiri() || ev.tombol == "
+        + "gui::tombol_shift_kanan()) {\n"
+        + "            shift = true;\n"
+        + "        } else if ev.jenis == "
+        + "sdl::kejadian_tombol_naik() && (ev.tombol == "
+        + "gui::tombol_shift_kiri() || ev.tombol == "
+        + "gui::tombol_shift_kanan()) {\n"
+        + "            shift = false;\n"
+        + "        } else {\n"
+        + "            let aksi: String = "
+        + "gui::tangani_kejadian(&mut ui, &ev, shift);\n"
+        + "            if aksi.clone() != \"\" {\n"
+        + "                println(\"aksi=\" + aksi);\n"
+        + "            }\n"
+        + "        }\n"
+        + "        sdl::tunda(16);\n"
+        + "    }\n"
+        + "    sdl::tutup(&mut j);\n"
+        + "}\n\n"
+        + "fn main() {\n"
+        + "    let argumen: Vec<String> = args();\n"
+        + "    if argumen.len() > 1 && argumen[1].clone() "
+        + "== \"--uji\" {\n"
+        + "        uji();\n"
+        + "    } else {\n"
+        + "        interaktif();\n"
+        + "    }\n"
+        + "}\n");
+    return kode;
+}
+
+/// Editor visual HTML mandiri untuk desain ini: kanvas
+/// seret-lepas, palet tambah widget, panel properti teks,
+/// hapus widget terpilih, dan ekspor spesifikasi yang
+/// dibaca urai_spesifikasi()/tools/gui_builder.
+pub fn hasilkan_html(d: &Desain) -> String {
+    let mut elemen_html: String = "";
+    let mut i: i64 = 0;
+    while i < jumlah(d) {
+        let e: Elemen = d.elemen[i].clone();
+        elemen_html.push_str(
+            "<div class=\"el " + nama_jenis(e.jenis)
+            + "\" data-id=\"" + komponen::escape_html(e.id.clone())
+            + "\" data-jenis=\"" + nama_jenis(e.jenis)
+            + "\" data-teks=\""
+            + komponen::escape_html(e.teks.clone())
+            + "\" style=\"left:" + to_string(e.x)
+            + "px;top:" + to_string(e.y) + "px;width:"
+            + to_string(e.lebar) + "px;height:"
+            + to_string(e.tinggi) + "px\">"
+            + komponen::escape_html(e.teks.clone())
+            + "</div>");
+        i = i + 1;
+    }
+    let judul: String = komponen::escape_html(d.judul.clone());
+    let html: String =
+        "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>Builder GUI — " + judul.clone() + "</title>"
+        + "<style>body{font-family:system-ui,sans-serif;margin:1em}"
+        + "#kanvas{position:relative;background:#121826;"
+        + "border:2px solid #445;width:" + to_string(d.lebar)
+        + "px;height:" + to_string(d.tinggi) + "px;max-width:100%}"
+        + ".el{position:absolute;box-sizing:border-box;cursor:move;"
+        + "display:flex;align-items:center;padding:0 .5em;"
+        + "color:#ebf0fa;user-select:none;touch-action:none}"
+        + ".el.tombol{background:#2e60be;justify-content:center;"
+        + "color:#fff;border-radius:.3em}"
+        + ".el.input{background:#f5f7fc;color:#888;"
+        + "border:1px solid #788296}"
+        + ".el.centang::before{content:\"☐ \";font-size:1.2em}"
+        + ".el.terpilih{outline:3px solid #ffd65a}"
+        + "button{padding:.5em 1em;margin:.2em;cursor:pointer}"
+        + "textarea{width:100%;height:10em;font-family:monospace}"
+        + "</style></head><body>"
+        + "<h1>Builder GUI — " + judul + "</h1>"
+        + "<p>Seret widget untuk memindahkan, klik untuk "
+        + "memilih, ubah teksnya, lalu ekspor spesifikasi "
+        + "dan hasilkan kode DZECK dengan "
+        + "<code>gui_builder --dari desain.txt --ke "
+        + "hasil.dzeck</code>.</p>"
+        + "<div id=\"palet\" role=\"toolbar\" "
+        + "aria-label=\"Palet widget\">"
+        + "<button data-tambah=\"label\">+ Label</button>"
+        + "<button data-tambah=\"input\">+ Input</button>"
+        + "<button data-tambah=\"tombol\">+ Tombol</button>"
+        + "<button data-tambah=\"centang\">+ Centang</button>"
+        + "</div>"
+        + "<div id=\"kanvas\" data-judul=\""
+        + komponen::escape_html(d.judul.clone())
+        + "\" data-lebar=\"" + to_string(d.lebar)
+        + "\" data-tinggi=\"" + to_string(d.tinggi) + "\">"
+        + elemen_html + "</div>"
+        + "<p><label>Teks terpilih <input id=\"properti\" "
+        + "type=\"text\"></label> "
+        + "<button id=\"hapus\">Hapus terpilih</button> "
+        + "<button id=\"ekspor\">Ekspor spesifikasi</button> "
+        + "<button id=\"unduh\">Unduh desain.txt</button></p>"
+        + "<label>Spesifikasi<textarea id=\"keluaran\" "
+        + "readonly></textarea></label>"
+        + "<script>"
+        + "const kanvas=document.getElementById('kanvas');"
+        + "let terpilih=null,nomor=100;"
+        + "function pilih(el){document.querySelectorAll('.el')"
+        + ".forEach(e=>e.classList.remove('terpilih'));"
+        + "terpilih=el;if(el){el.classList.add('terpilih');"
+        + "document.getElementById('properti').value="
+        + "el.dataset.teks;}}"
+        + "function seret(el){el.addEventListener('pointerdown',"
+        + "ev=>{pilih(el);const dx=ev.clientX-el.offsetLeft,"
+        + "dy=ev.clientY-el.offsetTop;el.setPointerCapture("
+        + "ev.pointerId);const gerak=e=>{el.style.left="
+        + "Math.max(0,e.clientX-dx)+'px';el.style.top="
+        + "Math.max(0,e.clientY-dy)+'px';};"
+        + "const lepas=()=>{el.removeEventListener("
+        + "'pointermove',gerak);el.removeEventListener("
+        + "'pointerup',lepas);ekspor();};"
+        + "el.addEventListener('pointermove',gerak);"
+        + "el.addEventListener('pointerup',lepas);});}"
+        + "document.querySelectorAll('.el').forEach(seret);"
+        + "document.querySelectorAll('[data-tambah]')"
+        + ".forEach(b=>b.addEventListener('click',()=>{"
+        + "const jenis=b.dataset.tambah;nomor++;"
+        + "const el=document.createElement('div');"
+        + "el.className='el '+jenis;"
+        + "el.dataset.id=jenis+nomor;el.dataset.jenis=jenis;"
+        + "el.dataset.teks=jenis==='tombol'?'Tombol':"
+        + "jenis==='input'?'Isian':jenis==='centang'?"
+        + "'Pilihan':'Label';el.textContent=el.dataset.teks;"
+        + "el.style.left='24px';el.style.top='24px';"
+        + "el.style.width='200px';el.style.height="
+        + "jenis==='label'?'24px':'40px';"
+        + "kanvas.appendChild(el);seret(el);pilih(el);"
+        + "ekspor();}));"
+        + "document.getElementById('properti')"
+        + ".addEventListener('input',e=>{if(terpilih){"
+        + "terpilih.dataset.teks=e.target.value;"
+        + "terpilih.textContent=e.target.value;ekspor();}});"
+        + "document.getElementById('hapus')"
+        + ".addEventListener('click',()=>{if(terpilih){"
+        + "terpilih.remove();pilih(null);ekspor();}});"
+        + "function ekspor(){let s='judul|'+kanvas.dataset.judul"
+        + "+'\\nukuran|'+kanvas.dataset.lebar+'|'"
+        + "+kanvas.dataset.tinggi+'\\n';"
+        + "document.querySelectorAll('.el').forEach(el=>{"
+        + "s+=el.dataset.jenis+'|'+el.dataset.id+'|'"
+        + "+el.dataset.teks.replaceAll('|','/')+'|'"
+        + "+el.offsetLeft+'|'+el.offsetTop+'|'"
+        + "+el.offsetWidth+'|'+el.offsetHeight+'\\n';});"
+        + "document.getElementById('keluaran').value=s;"
+        + "return s;}"
+        + "document.getElementById('ekspor')"
+        + ".addEventListener('click',ekspor);"
+        + "document.getElementById('unduh')"
+        + ".addEventListener('click',()=>{const a="
+        + "document.createElement('a');a.href="
+        + "URL.createObjectURL(new Blob([ekspor()],"
+        + "{type:'text/plain'}));a.download='desain.txt';"
+        + "a.click();});"
+        + "ekspor();"
+        + "</script></body></html>";
+    return html;
+}

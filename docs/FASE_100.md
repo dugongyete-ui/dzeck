@@ -30,7 +30,7 @@ HTTP/ORM 75/75, situs komponen/i18n/cari/blog-ecommerce-
 chat 38/38) dan bukti perangkat Termux asli fase 64,
 dihitung ulang dari tabel di bawah dengan
 grep baris `| <no> | ... | <status> |`:
-69 selesai sebagian, 25 belum,
+89 selesai sebagian, 5 belum,
 6 butuh perangkat (total 100). Belum ada fase yang
 selesai penuh. Kenaikan dari 66/27/7 pada integrasi
 2.2.0 berasal dari batch bahasa (fase 9 makro dan 11
@@ -61,7 +61,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 9 | Makro deklaratif higienis | `makro nama(p) { ekspresi }` + `nama!(arg)`: substitusi token berkurung, higiene nama lokal let/for, makro bersarang, batas ekspansi 64, galat E0219 Indonesia (`scripts/bahasa-baru-test.sh` 31/31, `examples/bahasa_baru.dzeck`); sisa: tidak diekspor antar-modul, badan satu ekspresi saja (bukan item/pernyataan), binding pola/closure di badan tidak diganti nama, diagnostik belum menunjuk span asal makro | selesai sebagian |
 | 10 | Async penuh: trait Future, `select`, timeout, cancellation | Tes async deterministik tanpa sleep rapuh | selesai sebagian |
 | 11 | Operator overloading lewat trait (Add/Sub/Index/dll.) | Metode bernama Indonesia pada impl biasa/trait: tambah/kurang/kali/bagi/sisa/sama/kurang_dari/kurang_sama/lebih_dari/lebih_sama/negasi/ambil/taruh, desugar panggilan metode, petunjuk metode pada galat E0205 (`scripts/bahasa-baru-test.sh` 31/31); sisa: `&&`/`||` tidak dapat di-overload, tidak ada trait operator bawaan bernama baku (Tambah dsb. didefinisikan pengguna), penerima generik bergantung tebakan tipe codegen | selesai sebagian |
-| 12 | Spesifikasi bahasa 1.0 yang dibekukan + suite uji kesesuaian | Suite spesifikasi jalan di CI, perubahan sintaks wajib edisi baru | belum |
+| 12 | Spesifikasi bahasa 1.0 yang dibekukan + suite uji kesesuaian | Suite spesifikasi jalan di CI, perubahan sintaks wajib edisi baru | Spesifikasi Edisi 1 dibekukan docs/SPESIFIKASI.md + suite 30/30 scripts/spesifikasi-test.sh; sisa CI/label, FFI/modul/async di luar normatif | selesai sebagian |
 
 ## Compiler (13–24)
 
@@ -77,7 +77,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 20 | Linker multi-objek, PIE, shared library `.so`, arsip `.a` | Executable multi-objek + `.so` dimuat program lain | selesai sebagian |
 | 21 | Builtin inti (print, berkas, HTTP, SQLite) dipindah dari runtime assembly ke kode DZECK | Compiler tanpa runtime assembly, paritas hijau | selesai sebagian |
 | 22 | Cross-compile semua target dari satu binary tanpa alat luar | Satu binary menghasilkan semua target di CI | selesai sebagian |
-| 23 | Fuzzing compiler + korpus regresi + mode sanitizer | Fuzz terjadwal, temuan jadi tes regresi | belum |
+| 23 | Fuzzing compiler + korpus regresi + mode sanitizer | Fuzz terjadwal, temuan jadi tes regresi | Fuzz deterministik scripts/fuzz-dzeck.py + korpus 24 + sanitizer subset, tanda-fuzz-audit 58/58; sisa terjadwal/coverage-guided/ASan native | selesai sebagian |
 | 24 | Reproduksibilitas: bibit dibangun ulang identik di CI bersih + panduan verifikasi pihak ketiga | Dua build independen hash sama | selesai sebagian |
 
 ## Stdlib (25–36)
@@ -120,10 +120,10 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 |----|--------------|---------------|--------|
 | 49 | `dzeck new` scaffolding proyek (template web/CLI/API) | Proyek hasil scaffold langsung jalan | selesai sebagian |
 | 50 | Satu CLI terpadu `dzeck build/run/test/fmt/doc/pkg` | Semua subcommand teruji satu binary | selesai sebagian |
-| 51 | Manajer versi `dzeckup`: pasang versi, update, rollback | Update lalu rollback teruji | belum |
-| 52 | Shell completion bash/zsh/fish + man page | Completion terpasang dan bekerja | belum |
+| 51 | Manajer versi `dzeckup`: pasang versi, update, rollback | Update lalu rollback teruji | tools/dzeckup.dzeck pasang/perbarui/rollback offline teruji cli-lanjut 44/44; sisa kanal online | selesai sebagian |
+| 52 | Shell completion bash/zsh/fish + man page | Completion terpasang dan bekerja | tools/lengkap.dzeck completion bash/zsh/fish + man Indonesia; fish/groff struktural di VM | selesai sebagian |
 | 53 | Framework TUI widget lengkap: input, tabel, scroll, fokus | Contoh TUI interaktif teruji | selesai sebagian |
-| 54 | REPL interaktif: riwayat, multiline, bantuan | Sesi REPL terekam di tes | belum |
+| 54 | REPL interaktif: riwayat, multiline, bantuan | Sesi REPL terekam di tes | tools/repl.dzeck riwayat/multiline/editor TTY teruji; sisa efek samping sesi diulang | selesai sebagian |
 | 55 | Profiler CPU/memori + flamegraph | `tools/profil.dzeck` pembungkus fn tingkat atas: panggilan/total/rata-rata/maks waktu inklusif resolusi 1 ms, rekursi terhitung, program contoh terbaca (`scripts/tools2-test.sh`); sisa: sampling CPU, profil memori, flamegraph, metode impl/fn bersarang, resolusi sub-ms, fungsi keluar lewat exit/panic tidak tercatat | selesai sebagian |
 | 56 | Alur paket CLI ujung-ke-ujung di proyek baru: init → install → build | Proyek baru memakai paket registry | selesai sebagian |
 
@@ -132,12 +132,12 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | No | Fase konkret | Bukti selesai | Status |
 |----|--------------|---------------|--------|
 | 57 | SDL lengkap: tekstur, font, audio, gamepad | Contoh SDL semua subsistem (headless + nyata) | selesai sebagian |
-| 58 | Jendela native + widget GUI: tombol, input, layout | Aplikasi GUI contoh jalan | belum |
+| 58 | Jendela native + widget GUI: tombol, input, layout | Aplikasi GUI contoh jalan | stdlib/gui.dzeck widget/layout/hit-test SDL headless gui-mobile 81/81; sisa widget majemuk/screen reader | selesai sebagian |
 | 59 | Binding GPU OpenGL/Vulkan + contoh render | Segitiga GPU ter-render | belum |
-| 60 | Text shaping font + IME | Teks kompleks tampil benar | belum |
-| 61 | Aksesibilitas: screen reader, navigasi keyboard penuh | Uji aksesibilitas tercatat | belum |
+| 60 | Text shaping font + IME | Teks kompleks tampil benar | stdlib/bentuk_teks.dzeck bidi/Arab/ligatur/IME subset; bukan HarfBuzz | selesai sebagian |
+| 61 | Aksesibilitas: screen reader, navigasi keyboard penuh | Uji aksesibilitas tercatat | Fokus keyboard/pohon akses/kontras WCAG di gui.dzeck; belum AT-SPI/UIA/VoiceOver | selesai sebagian |
 | 62 | Game contoh lengkap 2D: aset, suara, level, skor | Game dapat dimainkan ujung-ke-ujung | selesai sebagian |
-| 63 | GUI builder/desainer visual | Desain visual menghasilkan kode DZECK | belum |
+| 63 | GUI builder/desainer visual | Desain visual menghasilkan kode DZECK | stdlib/builder_gui.dzeck + editor HTML + generator kode teruji ujung-ke-ujung; editor statis | selesai sebagian |
 
 ## Mobile (64–70)
 
@@ -146,9 +146,9 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 64 | Termux ARM64: rantai DZECK jalan di perangkat Android asli | Paket nyata `dist/dzeck_2.2.0_aarch64.deb` (24.012 byte) berisi binary ARM64 statis hasil target DZECK: dzeck-halo/website/ular/jalankan (interpreter subset) + dzeck-termux, `scripts/termux-test.sh` 16/16 simulasi instruksi+curl; **terbukti di perangkat Termux asli pengguna 2026-12-22: `pkg install dzeck` 2.2.0 berhasil dan `dzeck-halo` mengeluarkan `fib(20) = 6765`**; sisa: compiler penuh ARM64, bukti perangkat untuk dzeck-website/ular/jalankan, dan perluasan subset interpreter (String nilai/Vec/struct/enum/modul) | selesai sebagian |
 | 65 | Android: APK contoh DZECK terbangun (NDK) | APK terpasang dan jalan | belum |
 | 66 | iOS: aplikasi contoh DZECK di perangkat/simulator Apple | Jalan di iOS asli | butuh perangkat |
-| 67 | UI mobile: sentuh, layout responsif, navigasi | Contoh UI mobile teruji | belum |
+| 67 | UI mobile: sentuh, layout responsif, navigasi | Contoh UI mobile teruji | stdlib/mobile.dzeck UI sentuh responsif web; bukan native | selesai sebagian |
 | 68 | API perangkat: notifikasi, kamera, GPS, penyimpanan | Tiap API terbukti di perangkat | butuh perangkat |
-| 69 | Contoh toko mobile memakai backend DZECK yang sama | Toko mobile checkout nyata | belum |
+| 69 | Contoh toko mobile memakai backend DZECK yang sama | Toko mobile checkout nyata | Toko mobile checkout backend/session/SQLite sama teruji curl dua arah; web bukan native | selesai sebagian |
 | 70 | Pipeline rilis Play Store / TestFlight | Build terunggah ke kanal uji | butuh perangkat |
 
 ## Target (71–79)
@@ -159,9 +159,9 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 72 | macOS: binary jalan di macOS asli + notarization | Log jalan di Mac asli | butuh perangkat |
 | 73 | ARM64 Linux: jalan di perangkat + bibit bootstrap ARM64 | Rantai penuh di ARM64 asli | butuh perangkat |
 | 74 | WebAssembly penuh: stdlib web, DOM, WASI | Program Wasm di browser + WASI | selesai sebagian |
-| 75 | Backend RISC-V | Executable RISC-V jalan (emulator/perangkat) | belum |
-| 76 | musl statis + paket Alpine | Binary statis jalan di Alpine | belum |
-| 77 | FreeBSD/OpenBSD | Rantai jalan di BSD | belum |
+| 75 | Backend RISC-V | Executable RISC-V jalan (emulator/perangkat) | target riscv-exe ELF RV64IM simulasi target-baru 17/17; belum CPU/qemu asli | selesai sebagian |
+| 76 | musl statis + paket Alpine | Binary statis jalan di Alpine | linux-musl-exe statis jalan + .apk Alpine; belum Alpine asli/tanda tangan | selesai sebagian |
+| 77 | FreeBSD/OpenBSD | Rantai jalan di BSD | freebsd/openbsd-exe struktur/syscall; belum OS asli, OpenBSD pinsyscalls | selesai sebagian |
 | 78 | Bare metal/embedded (Cortex-M) | Firmware contoh jalan di papan | belum |
 | 79 | Backend bytecode JVM/.NET (bukan hanya jembatan) | Kelas/assembly hasil DZECK jalan | selesai sebagian |
 
@@ -173,7 +173,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 81 | Registry publik: volume persisten terkonfirmasi + backup terjadwal yang terbukti restore | Redeploy tanpa kehilangan paket + restore teruji | selesai sebagian |
 | 82 | Registry: verifikasi email, reset token, pencabutan token, rate limit | Rate limit per IP 429+Retry-After (XFF opt-in) + reset token sendiri/admin teruji `keamanan-test.sh` 41/41; sisa: verifikasi email, pencabutan token tanpa pengganti, reset mandiri saat token hilang | selesai sebagian |
 | 83 | Paket resmi tambahan terbit di registry (bukan hanya contoh pertama) | Paket resmi terpasang dari registry publik | selesai sebagian |
-| 84 | Tanda tangan paket + provenance/SBOM | Paket bertanda tangan terverifikasi klien | belum |
+| 84 | Tanda tangan paket + provenance/SBOM | Paket bertanda tangan terverifikasi klien | stdlib/tools tanda_paket HMAC+SBOM CycloneDX+provenance, pkg/registry integrasi; bukan Ed25519/GPG | selesai sebagian |
 | 85 | Distribusi resmi: repo apt, Homebrew tap binary nyata, winget | Pasang dari tiap kanal resmi | selesai sebagian |
 | 86 | Ekstensi VS Code terbit di marketplace + LSP penuh (rename, workspace) | Terpasang dari marketplace, LSP teruji | selesai sebagian |
 | 87 | Playground: simpan/bagikan kode, contoh interaktif, batas sumber daya | Tautan berbagi jalan, batas terbukti | selesai sebagian |
@@ -182,12 +182,12 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 
 | No | Fase konkret | Bukti selesai | Status |
 |----|--------------|---------------|--------|
-| 88 | Audit keamanan compiler/stdlib + perbaikan temuan | Laporan audit + tes regresi temuan | belum |
-| 89 | Fuzzing berkelanjutan parser/server/registry | Fuzz terjadwal, temuan jadi tes | belum |
+| 88 | Audit keamanan compiler/stdlib + perbaikan temuan | Laporan audit + tes regresi temuan | Audit docs/KEAMANAN.md 7 temuan diperbaiki+regresi termasuk segfault sarang E0221 | selesai sebagian |
+| 89 | Fuzzing berkelanjutan parser/server/registry | Fuzz terjadwal, temuan jadi tes | Fuzz parser/JSON/HTTP/registry deterministik + korpus; belum terjadwal berkelanjutan | selesai sebagian |
 | 90 | Sandbox eksekusi kode tak tepercaya (playground/registry) | Kode jahat uji terkurung | selesai sebagian |
 | 91 | Rantai pasok: semua unduhan di-pin hash, rilis bertanda tangan | Verifikasi gagal bila hash berubah | selesai sebagian |
 | 92 | Manajemen rahasia: env aman, redaksi log, rotasi token | Rotasi token registry (sendiri/admin, lama langsung tidak sah) + rotasi kunci webhook HMAC teruji; sisa: redaksi log menyeluruh, rotasi terjadwal | selesai sebagian |
-| 93 | `SECURITY.md`, proses disclosure, penomoran CVE | Kebijakan terbit dan terpakai | belum |
+| 93 | `SECURITY.md`, proses disclosure, penomoran CVE | Kebijakan terbit dan terpakai | SECURITY.md disclosure GHSA/CVE; private reporting perlu diaktifkan pemilik | selesai sebagian |
 
 ## Dokumentasi (94–97)
 
@@ -196,13 +196,13 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | 94 | Buku DZECK lengkap pemula → produksi (Bahasa Indonesia) | Buku terbit, contohnya teruji CI | selesai sebagian |
 | 95 | Referensi stdlib otomatis lengkap terbit di situs | Setiap fungsi publik terdokumentasi | selesai sebagian |
 | 96 | Contoh proyek nyata per domain (toko, API, CLI, game) teruji CI | Tiap contoh punya tes curl/jalan di CI; tambahan batch situs: `examples/situs_lengkap/` blog + ecommerce + chat + pencarian dokumentasi satu binary (CSRF, i18n id/en `stdlib/i18n.dzeck`, indeks cari `stdlib/cari_dok.dzeck` + `tools/indeks_dok.dzeck` -> `docs/indeks-cari.json` 27 halaman dimuat `docs/index.html`), teruji `scripts/situs-test.sh` 38/38; tambahan template siap pakai `templates/{website,blog,toko,game-ular,game-2d}` + `docs/MULAI.md`, teruji `scripts/template-test.sh` 34/34; sisa: contoh domain lain dan bukti CI untuk contoh terbaru (belum push saat catatan ini ditulis) | selesai sebagian |
-| 97 | Terjemahan dokumentasi Inggris + glosarium istilah | Docs Inggris setara Indonesia | belum |
+| 97 | Terjemahan dokumentasi Inggris + glosarium istilah | Docs Inggris setara Indonesia | docs/en/README+GLOSSARY; teks Indonesia normatif, belum setara penuh | selesai sebagian |
 
 ## Komunitas (98–100)
 
 | No | Fase konkret | Bukti selesai | Status |
 |----|--------------|---------------|--------|
-| 98 | `CONTRIBUTING.md`, kode etik, template issue/PR, label | Berkas terbit di repo | belum |
+| 98 | `CONTRIBUTING.md`, kode etik, template issue/PR, label | Berkas terbit di repo | CONTRIBUTING/CODE_OF_CONDUCT/template issue PR; label GitHub perlu dibuat pemilik | selesai sebagian |
 | 99 | Kanal komunitas pengguna + showcase proyek DZECK | Komunitas hidup, showcase terisi | belum |
 | 100 | Rilis berkala terjadwal + kebijakan LTS + roadmap publik diperbarui tiap rilis | Dua rilis berurutan sesuai jadwal | selesai sebagian |
 
@@ -310,6 +310,14 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
   compiler penuh ARM64 dan bukti perangkat untuk
   website/ular/interpreter). Hitungan menjadi 69 selesai
   sebagian, 25 belum, 6 butuh perangkat.
+- Batch fase-belum VM (2026-12-22 malam): 20 fase
+  belum -> selesai sebagian (12,23,51,52,54,58,60,61,
+  63,67,69,75,76,77,84,88,89,93,97,98) teruji
+  cli-lanjut 44/44, spesifikasi 30/30,
+  tanda-fuzz-audit 58/58, target-baru 17/17,
+  gui-mobile 81/81. Sisa belum: 44 HTTP/2, 59 GPU,
+  65 APK Android, 78 bare metal, 99 komunitas hidup.
+  Hitungan 89/5/6, belum push saat catatan ditulis.
 - Fase berstatus *butuh perangkat* tidak boleh dinaikkan
   statusnya hanya dengan mock/simulasi; buktinya harus dari
   OS/perangkat/akun asli.

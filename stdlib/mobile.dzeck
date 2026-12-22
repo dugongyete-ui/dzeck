@@ -1,0 +1,318 @@
+// stdlib/mobile.dzeck — UI mobile web responsif/sentuh
+// (fase 67) murni DZECK: halaman, navigasi bawah, kartu,
+// tombol dan isian ramah sentuh, lencana, titik putus
+// responsif, dan pemeriksa heuristik.
+//
+//     use stdlib::mobile;
+//
+//     let nav: Vec<String> = [
+//         "Beranda|/mobile", "Keranjang|/mobile/keranjang"
+//     ];
+//     let html: String = mobile::halaman("Toko",
+//         "<h1>Produk</h1>" + mobile::kartu(...),
+//         "/mobile", nav);
+//
+// Yang dijaga modul ini (bukan sekadar viewport):
+// - target sentuh semua tautan/tombol/isian minimal
+//   48px (di atas minimum WCAG 2.5.8 24px dan pedoman
+//   platform 44-48dp), touch-action: manipulation
+//   (tanpa jeda ketuk-ganda), tanpa sorotan ketuk biru;
+// - huruf isian 16px supaya iOS tidak memperbesar
+//   otomatis saat fokus; inputmode/autocomplete diteruskan
+//   agar papan ketik sentuh yang tepat muncul;
+// - grid kartu 1 kolom di ponsel, 2 di >=600px, 3 di
+//   >=900px; titik_putus()/kolom_grid() adalah padanan
+//   murni yang bisa diuji tanpa peramban;
+// - navigasi bawah tetap (pola aplikasi mobile) dengan
+//   safe-area-inset-bottom untuk ponsel berponi, isi
+//   diberi bantalan bawah agar tidak tertutup;
+// - viewport-fit=cover + theme-color, skip link,
+//   :focus-visible, prefers-reduced-motion, label isian
+//   eksplisit, aria-current pada nav aktif.
+//
+// Batas jujur: ini UI web mobile (bukan aplikasi native
+// Android/iOS — fase 65/66), tanpa JavaScript (formulir
+// dan tautan biasa; gestur geser/pull-to-refresh belum
+// ada), dan pemeriksa_sentuh() heuristik teks, bukan
+// pengukuran tata letak peramban sungguhan.
+
+use stdlib::komponen;
+
+/// Titik putus responsif dari lebar viewport piksel:
+/// "ponsel" (<600), "tablet" (600-899), "desktop"
+/// (>=900).
+pub fn titik_putus(lebar: i64) -> String {
+    if lebar < 600 {
+        return "ponsel";
+    }
+    if lebar < 900 {
+        return "tablet";
+    }
+    return "desktop";
+}
+
+/// Kolom grid kartu pada lebar viewport ini (1/2/3),
+/// sama dengan media query di css().
+pub fn kolom_grid(lebar: i64) -> i64 {
+    if lebar < 600 {
+        return 1;
+    }
+    if lebar < 900 {
+        return 2;
+    }
+    return 3;
+}
+
+/// Ukuran target sentuh minimum yang dipakai modul ini.
+pub fn target_sentuh_minimum() -> i64 {
+    return 48;
+}
+
+/// CSS responsif/sentuh modul ini (tanpa <style>).
+pub fn css() -> String {
+    return "*{box-sizing:border-box}"
+        + "body{font-family:system-ui,sans-serif;margin:0;"
+        + "line-height:1.55;color:#17202e;background:#f6f8fb;"
+        + "-webkit-tap-highlight-color:transparent}"
+        + "header.situs{background:#123a6d;color:#fff;"
+        + "padding:.8em 1em}"
+        + "header.situs strong{font-size:1.15em}"
+        + "main{max-width:64em;margin:0 auto;padding:1em;"
+        + "padding-bottom:6.5em}"
+        + ".lewati{position:absolute;left:-9999px}"
+        + ".lewati:focus{position:static}"
+        + ":focus-visible{outline:3px solid #6c5cff;"
+        + "outline-offset:2px}"
+        + ".grid{display:grid;grid-template-columns:1fr;"
+        + "gap:1em}"
+        + "@media (min-width:600px){.grid{"
+        + "grid-template-columns:repeat(2,1fr)}}"
+        + "@media (min-width:900px){.grid{"
+        + "grid-template-columns:repeat(3,1fr)}}"
+        + ".kartu{background:#fff;border:1px solid #d4dce8;"
+        + "border-radius:.8em;padding:1em}"
+        + ".kartu h2{margin:.2em 0;font-size:1.15em}"
+        + ".harga{font-weight:700;font-size:1.1em}"
+        + "a.tombol,button.tombol{display:flex;"
+        + "align-items:center;justify-content:center;"
+        + "min-height:48px;padding:.7em 1.2em;"
+        + "border-radius:.7em;border:1px solid #123a6d;"
+        + "background:#fff;color:#123a6d;font-size:1em;"
+        + "text-decoration:none;cursor:pointer;width:100%;"
+        + "touch-action:manipulation}"
+        + "a.tombol.utama,button.tombol.utama{"
+        + "background:#123a6d;color:#fff}"
+        + "label{display:block;margin:.8em 0 .3em;"
+        + "font-weight:600}"
+        + "input,select,textarea{width:100%;min-height:48px;"
+        + "padding:.6em .8em;font-size:16px;"
+        + "border:1px solid #9fb0c4;border-radius:.6em;"
+        + "background:#fff;touch-action:manipulation}"
+        + "nav.bawah{position:fixed;left:0;right:0;bottom:0;"
+        + "background:#fff;border-top:1px solid #d4dce8;"
+        + "display:flex;padding-bottom:"
+        + "env(safe-area-inset-bottom)}"
+        + "nav.bawah a{flex:1;display:flex;flex-direction:"
+        + "column;align-items:center;justify-content:center;"
+        + "min-height:56px;padding:.4em .2em;color:#40506a;"
+        + "text-decoration:none;font-size:.85em;"
+        + "touch-action:manipulation}"
+        + "nav.bawah a[aria-current]{color:#123a6d;"
+        + "font-weight:700;box-shadow:inset 0 3px 0 #123a6d}"
+        + ".lencana{display:inline-block;min-width:1.5em;"
+        + "text-align:center;background:#b00020;color:#fff;"
+        + "border-radius:1em;padding:0 .4em;font-size:.85em;"
+        + "font-weight:700}"
+        + "table{border-collapse:collapse;width:100%}"
+        + "td,th{border-bottom:1px solid #d4dce8;"
+        + "padding:.6em .4em;text-align:left}"
+        + ".galat{color:#b00020}"
+        + "@media (prefers-reduced-motion:reduce){"
+        + "*{animation:none;transition:none}}";
+}
+
+/// Navigasi bawah tetap. Item "Label|/url"; yang url-nya
+/// sama dengan aktif diberi aria-current="page".
+pub fn navigasi_bawah(aktif: String, item: Vec<String>)
+        -> String {
+    let mut hasil: String =
+        "<nav class=\"bawah\" aria-label=\"Navigasi utama\">";
+    let mut i: usize = 0;
+    while i < item.len() {
+        let pisah: Vec<String> = split(item[i].clone(), "|");
+        let label: String = pisah[0].clone();
+        let url: String = if pisah.len() > 1 {
+            pisah[1].clone()
+        } else {
+            "#"
+        };
+        hasil.push_str("<a href=\""
+            + komponen::escape_html(url.clone()) + "\"");
+        if url.clone() == aktif.clone() {
+            hasil.push_str(" aria-current=\"page\"");
+        }
+        hasil.push_str(">" + komponen::escape_html(label)
+            + "</a>");
+        i = i + 1;
+    }
+    hasil.push_str("</nav>");
+    return hasil;
+}
+
+/// Dokumen HTML mobile lengkap: viewport-fit, theme
+/// color, skip link, header, main, navigasi bawah.
+/// isi adalah HTML tepercaya (mentah).
+pub fn halaman(judul: String, nama_situs: String,
+        isi: String, aktif: String, nav: Vec<String>)
+        -> String {
+    let hasil: String =
+        "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, "
+        + "initial-scale=1, viewport-fit=cover\">"
+        + "<meta name=\"theme-color\" content=\"#123a6d\">"
+        + "<title>" + komponen::escape_html(judul)
+        + " — " + komponen::escape_html(nama_situs.clone())
+        + "</title><style>" + css() + "</style></head><body>"
+        + "<a class=\"lewati\" href=\"#konten\">"
+        + "Lewati ke konten utama</a>"
+        + "<header class=\"situs\"><strong>"
+        + komponen::escape_html(nama_situs)
+        + "</strong></header>"
+        + "<main id=\"konten\" tabindex=\"-1\">" + isi
+        + "</main>"
+        + navigasi_bawah(aktif, nav)
+        + "</body></html>";
+    return hasil;
+}
+
+/// Kartu isi; href tidak kosong membuat judulnya tautan
+/// target sentuh penuh. isi mentah tepercaya.
+pub fn kartu(judul: String, href: String, isi: String)
+        -> String {
+    let mut hasil: String = "<article class=\"kartu\"><h2>";
+    if href.clone() != "" {
+        hasil.push_str("<a href=\""
+            + komponen::escape_html(href) + "\">"
+            + komponen::escape_html(judul) + "</a>");
+    } else {
+        hasil.push_str(komponen::escape_html(judul));
+    }
+    hasil.push_str("</h2>" + isi + "</article>");
+    return hasil;
+}
+
+/// Tautan berbentuk tombol sentuh (>=48px). utama=true
+/// untuk aksi pokok halaman.
+pub fn tombol_tautan(label: String, href: String,
+        utama: bool) -> String {
+    let mut kelas: String = "tombol";
+    if utama {
+        kelas = "tombol utama";
+    }
+    return "<a class=\"" + kelas + "\" href=\""
+        + komponen::escape_html(href) + "\">"
+        + komponen::escape_html(label) + "</a>";
+}
+
+/// Tombol kirim formulir sentuh.
+pub fn tombol_kirim(label: String, utama: bool) -> String {
+    let mut kelas: String = "tombol";
+    if utama {
+        kelas = "tombol utama";
+    }
+    return "<button class=\"" + kelas
+        + "\" type=\"submit\">"
+        + komponen::escape_html(label) + "</button>";
+}
+
+/// Isian berlabel ramah sentuh: label eksplisit,
+/// autocomplete + inputmode untuk papan ketik yang tepat
+/// (mis. tipe tel/inputmode tel, tipe number/inputmode
+/// numeric). Kosongkan autocomplete/inputmode bila tidak
+/// relevan.
+pub fn isian(id: String, label: String, tipe: String,
+        nama: String, nilai: String, autocomplete: String,
+        inputmode: String) -> String {
+    let mut hasil: String = "<label for=\""
+        + komponen::escape_html(id.clone()) + "\">"
+        + komponen::escape_html(label) + "</label>"
+        + "<input id=\"" + komponen::escape_html(id)
+        + "\" type=\"" + komponen::escape_html(tipe)
+        + "\" name=\"" + komponen::escape_html(nama)
+        + "\" value=\"" + komponen::escape_html(nilai)
+        + "\"";
+    if autocomplete.clone() != "" {
+        hasil.push_str(" autocomplete=\""
+            + komponen::escape_html(autocomplete) + "\"");
+    }
+    if inputmode.clone() != "" {
+        hasil.push_str(" inputmode=\""
+            + komponen::escape_html(inputmode) + "\"");
+    }
+    hasil.push_str(">");
+    return hasil;
+}
+
+/// Pemilih jumlah sentuh: isian angka inputmode numeric
+/// min 1 (maks > 0 membatasi), label eksplisit.
+pub fn pemilih_jumlah(id: String, nama: String,
+        nilai: i64, maks: i64) -> String {
+    let mut hasil: String = "<label for=\""
+        + komponen::escape_html(id.clone())
+        + "\">Jumlah</label>"
+        + "<input id=\"" + komponen::escape_html(id)
+        + "\" type=\"number\" inputmode=\"numeric\" name=\""
+        + komponen::escape_html(nama) + "\" value=\""
+        + to_string(nilai) + "\" min=\"1\"";
+    if maks > 0 {
+        hasil.push_str(" max=\"" + to_string(maks) + "\"");
+    }
+    hasil.push_str(">");
+    return hasil;
+}
+
+/// Lencana angka (mis. isi keranjang) dengan nama
+/// aksesibel; jumlah <= 0 menghasilkan "".
+pub fn lencana(label: String, jumlah: i64) -> String {
+    if jumlah <= 0 {
+        return "";
+    }
+    return "<span class=\"lencana\" aria-label=\""
+        + komponen::escape_html(label) + ": "
+        + to_string(jumlah) + "\">" + to_string(jumlah)
+        + "</span>";
+}
+
+/// Periksa heuristik halaman mobile: viewport +
+/// viewport-fit, target sentuh 48px, nav bawah berlabel,
+/// huruf isian 16px, safe-area. Kosong = lulus subset ini.
+pub fn periksa_sentuh(html: String) -> Vec<String> {
+    let mut masalah: Vec<String> =
+        komponen::periksa_html(html.clone());
+    if !html.contains("name=\"viewport\"") {
+        masalah.push("meta viewport hilang");
+    }
+    if !html.contains("viewport-fit=cover") {
+        masalah.push("viewport-fit=cover hilang");
+    }
+    if !html.contains("min-height:48px") {
+        masalah.push(
+            "target sentuh min-height:48px tidak ditemukan");
+    }
+    if !html.contains("font-size:16px") {
+        masalah.push(
+            "huruf isian 16px (anti-zoom iOS) tidak ditemukan");
+    }
+    if !html.contains("safe-area-inset-bottom") {
+        masalah.push("safe-area-inset-bottom tidak ditemukan");
+    }
+    if !html.contains("touch-action:manipulation") {
+        masalah.push(
+            "touch-action:manipulation tidak ditemukan");
+    }
+    if !html.contains("aria-label=\"Navigasi utama\"") {
+        masalah.push("navigasi bawah berlabel tidak ditemukan");
+    }
+    return masalah;
+}

@@ -1,0 +1,203 @@
+// Contoh widget GUI SDL DZECK (fase 58) + navigasi
+// keyboard/fokus & aksesibilitas (fase 61) di atas
+// stdlib::gui: formulir pendaftaran dengan label, dua
+// input, centang, dan tombol.
+//
+//   ./gui_widget            interaktif: Tab/Shift-Tab dan
+//                           panah memindah fokus, ketik di
+//                           input, Spasi/Enter mengaktifkan,
+//                           klik mouse, q di luar input /
+//                           Esc dua kali keluar
+//   ./gui_widget --demo     headless-friendly: gambar 30
+//                           bingkai + simulasi Tab/ketik/
+//                           klik, ringkasan lalu keluar
+//                           (SDL_VIDEODRIVER=dummy)
+//   ./gui_widget --uji      uji logika murni tanpa SDL
+//   ./gui_widget --bantuan  bantuan ini
+
+use stdlib::gui;
+use stdlib::sdl;
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn buat_ui() -> gui::Antarmuka {
+    let mut ui: gui::Antarmuka = gui::baru(480, 360);
+    gui::tambah_label(&mut ui, "judul",
+        "Formulir Pendaftaran");
+    gui::tambah_input(&mut ui, "nama", "Nama Anda");
+    gui::tambah_input(&mut ui, "kota", "Kota");
+    gui::tambah_centang(&mut ui, "setuju",
+        "Saya setuju dengan ketentuan");
+    gui::tambah_tombol(&mut ui, "kirim", "Kirim");
+    gui::tata_vertikal(&mut ui, 24, 24, 340, 14);
+    return ui;
+}
+
+fn gagal(pesan: String) {
+    let baris: String = "gui_widget: " + pesan + "\n";
+    write(2, baris.clone(), baris.len());
+    exit(1);
+}
+
+fn uji() {
+    let mut ui: gui::Antarmuka = buat_ui();
+    let mut ok: bool = true;
+    // Tab masuk ke input pertama, ketik, Shift-Tab kembali.
+    ok = gui::tangani_tombol(&mut ui, gui::tombol_tab(),
+        false).clone() == "fokus:nama" && ok;
+    gui::ketik(&mut ui, "Budi");
+    ok = gui::nilai_input(&ui, "nama").clone() == "Budi"
+        && ok;
+    ok = gui::tangani_tombol(&mut ui, gui::tombol_tab(),
+        false).clone() == "fokus:kota" && ok;
+    ok = gui::tangani_tombol(&mut ui, gui::tombol_tab(),
+        true).clone() == "fokus:nama" && ok;
+    // Klik centang lalu tombol.
+    let centang_y: i64 = ui.widget[3].y + 5;
+    ok = gui::tangani_klik(&mut ui, 30, centang_y).clone()
+        == "centang:setuju:true" && ok;
+    let tombol_y: i64 = ui.widget[4].y + 5;
+    ok = gui::tangani_klik(&mut ui, 30, tombol_y).clone()
+        == "tombol:kirim" && ok;
+    ok = gui::periksa_akses(&ui).len() == 0 && ok;
+    ok = gui::kontras_cukup_aa(255, 255, 255, 46, 96, 190,
+        false) && ok;
+    println("uji.fokus=" + gui::fokus_id(&ui));
+    println("uji.nama=" + gui::nilai_input(&ui, "nama"));
+    print(gui::pohon_akses(&ui));
+    println("uji.ok=" + to_string(ok));
+    if !ok {
+        exit(1);
+    }
+}
+
+fn gambar_bingkai(ui: &gui::Antarmuka, j: &sdl::Jendela)
+        -> bool {
+    let mut ok: bool = sdl::atur_warna(j, 18, 24, 38);
+    ok = sdl::bersihkan(j) && ok;
+    ok = gui::gambar(ui, j) && ok;
+    ok = sdl::tampilkan(j) && ok;
+    return ok;
+}
+
+fn demo() {
+    let mut ui: gui::Antarmuka = buat_ui();
+    let mut j: sdl::Jendela =
+        sdl::buka("DZECK GUI Widget", 480, 360);
+    if j.galat != "" {
+        gagal(j.galat.clone());
+    }
+    // Simulasi pengguna: Tab, ketik nama, Tab, centang
+    // dengan Spasi, Tab, Enter pada tombol.
+    let mut aksi: Vec<String> = Vec::new();
+    aksi.push(gui::tangani_tombol(&mut ui,
+        gui::tombol_tab(), false));
+    aksi.push(gui::ketik(&mut ui, "Budi"));
+    aksi.push(gui::tangani_tombol(&mut ui,
+        gui::tombol_tab(), false));
+    aksi.push(gui::tangani_tombol(&mut ui,
+        gui::tombol_tab(), false));
+    aksi.push(gui::tangani_tombol(&mut ui,
+        sdl::tombol_spasi(), false));
+    aksi.push(gui::tangani_tombol(&mut ui,
+        gui::tombol_tab(), false));
+    aksi.push(gui::tangani_tombol(&mut ui,
+        sdl::tombol_masuk(), false));
+    let mut gambar_ok: bool = true;
+    let mut bingkai: i64 = 0;
+    while bingkai < 30 {
+        gambar_ok = gambar_bingkai(&ui, &j) && gambar_ok;
+        bingkai = bingkai + 1;
+    }
+    sdl::tutup(&mut j);
+    let mut gabung: String = "";
+    let mut i: usize = 0;
+    while i < aksi.len() {
+        if i > 0 {
+            gabung.push_str(",");
+        }
+        gabung.push_str(aksi[i].clone());
+        i = i + 1;
+    }
+    println("demo.aksi=" + gabung);
+    println("demo.nama=" + gui::nilai_input(&ui, "nama"));
+    println("demo.setuju="
+        + to_string(gui::dipilih(&ui, "setuju")));
+    println("demo.gambar=" + to_string(gambar_ok));
+    if !gambar_ok {
+        exit(1);
+    }
+    println("demo.ok=true");
+}
+
+fn interaktif() {
+    let mut ui: gui::Antarmuka = buat_ui();
+    let mut j: sdl::Jendela =
+        sdl::buka("DZECK GUI Widget", 480, 360);
+    if j.galat != "" {
+        gagal(j.galat.clone());
+    }
+    let mut shift: bool = false;
+    let mut jalan: bool = true;
+    while jalan {
+        gambar_bingkai(&ui, &j);
+        let ev: sdl::Kejadian = sdl::kejadian_berikutnya();
+        if ev.jenis == sdl::kejadian_keluar() {
+            jalan = false;
+        } else if ev.jenis == sdl::kejadian_tombol_turun()
+                && (ev.tombol == gui::tombol_shift_kiri()
+                    || ev.tombol
+                        == gui::tombol_shift_kanan()) {
+            shift = true;
+        } else if ev.jenis == sdl::kejadian_tombol_naik()
+                && (ev.tombol == gui::tombol_shift_kiri()
+                    || ev.tombol
+                        == gui::tombol_shift_kanan()) {
+            shift = false;
+        } else if ev.jenis == sdl::kejadian_tombol_turun()
+                && ev.tombol == sdl::tombol_q()
+                && gui::fokus_id(&ui).clone() == "" {
+            jalan = false;
+        } else {
+            let aksi: String =
+                gui::tangani_kejadian(&mut ui, &ev, shift);
+            if aksi.clone() != "" {
+                println("aksi=" + aksi.clone());
+                if aksi.clone() == "tombol:kirim" {
+                    println("nama="
+                        + gui::nilai_input(&ui, "nama")
+                        + " kota="
+                        + gui::nilai_input(&ui, "kota")
+                        + " setuju="
+                        + to_string(gui::dipilih(&ui,
+                            "setuju")));
+                }
+            }
+        }
+        sdl::tunda(16);
+    }
+    sdl::tutup(&mut j);
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() < 2 {
+        interaktif();
+        return;
+    }
+    let mode: String = argumen[1].clone();
+    if mode.clone() == "--uji" {
+        uji();
+    } else if mode.clone() == "--demo" {
+        demo();
+    } else if mode.clone() == "--bantuan"
+            || mode.clone() == "-h" {
+        println("gui_widget [--demo|--uji|--bantuan]");
+        println("  (tanpa argumen) jendela interaktif, "
+            + "Tab fokus, ketik, klik, q keluar");
+    } else {
+        gagal("argumen tidak dikenal: " + mode.clone());
+    }
+}

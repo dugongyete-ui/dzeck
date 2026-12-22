@@ -1,0 +1,130 @@
+// tools/gui_builder.dzeck — alat GUI builder visual
+// (fase 63) di atas stdlib::builder_gui.
+//
+//   gui_builder --contoh-html editor.html
+//       tulis editor visual HTML desain contoh; buka di
+//       peramban, seret widget, ekspor/unduh desain.txt
+//   gui_builder --dari desain.txt --ke hasil.dzeck
+//       ubah spesifikasi hasil ekspor menjadi kode DZECK
+//   gui_builder --contoh-kode
+//       cetak kode DZECK desain contoh ke stdout
+//   gui_builder --contoh-spesifikasi
+//       cetak spesifikasi desain contoh ke stdout
+//   gui_builder --uji
+//       uji mandiri: urai/roundtrip/generator, exit
+//       non-nol bila gagal
+//   gui_builder --bantuan
+
+use stdlib::builder_gui;
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn gagal(pesan: String) {
+    let baris: String = "gui_builder: " + pesan + "\n";
+    write(2, baris.clone(), baris.len());
+    exit(1);
+}
+
+fn bantuan() {
+    println("Penggunaan: gui_builder <mode>");
+    println("  --contoh-html <berkas>   editor visual HTML");
+    println("  --dari <spec> --ke <kode.dzeck>");
+    println("                           spesifikasi -> kode DZECK");
+    println("  --contoh-kode            kode desain contoh");
+    println("  --contoh-spesifikasi     spesifikasi contoh");
+    println("  --uji                    uji mandiri");
+    println("  --bantuan                bantuan ini");
+}
+
+fn uji() {
+    let mut d: builder_gui::Desain =
+        builder_gui::contoh_desain();
+    let mut ok: bool = d.elemen.len() == 5;
+    ok = builder_gui::geser(&mut d, "kirim", 40, 220) && ok;
+    ok = builder_gui::ubah_teks(&mut d, "kirim",
+        "Kirim Sekarang") && ok;
+    ok = builder_gui::pilih_di(&d, 50, 230).clone()
+        == "kirim" && ok;
+    let spec: String = builder_gui::ke_spesifikasi(&d);
+    let hasil: builder_gui::HasilUrai =
+        builder_gui::urai_spesifikasi(spec.clone());
+    ok = hasil.galat.clone() == "" && ok;
+    ok = builder_gui::ke_spesifikasi(&hasil.desain).clone()
+        == spec.clone() && ok;
+    let kode: String = builder_gui::hasilkan_kode(&d);
+    ok = kode.contains("gui::tambah_di") && ok;
+    ok = kode.contains("Kirim Sekarang") && ok;
+    let html: String = builder_gui::hasilkan_html(&d);
+    ok = html.contains("id=\"kanvas\"") && ok;
+    ok = html.contains("data-tambah=\"tombol\"") && ok;
+    let rusak: builder_gui::HasilUrai =
+        builder_gui::urai_spesifikasi(
+            "tombol|1salah|Kirim|0|0|100|40\n");
+    ok = rusak.galat.clone() != "" && ok;
+    println("uji.elemen=" + to_string(d.elemen.len()));
+    println("uji.galat-rusak=" + rusak.galat.clone());
+    println("uji.ok=" + to_string(ok));
+    if !ok {
+        exit(1);
+    }
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() < 2 {
+        bantuan();
+        exit(2);
+    }
+    let mode: String = argumen[1].clone();
+    if mode.clone() == "--bantuan" || mode.clone() == "-h" {
+        bantuan();
+    } else if mode.clone() == "--uji" {
+        uji();
+    } else if mode.clone() == "--contoh-kode" {
+        let d: builder_gui::Desain =
+            builder_gui::contoh_desain();
+        print(builder_gui::hasilkan_kode(&d));
+    } else if mode.clone() == "--contoh-spesifikasi" {
+        let d: builder_gui::Desain =
+            builder_gui::contoh_desain();
+        print(builder_gui::ke_spesifikasi(&d));
+    } else if mode.clone() == "--contoh-html" {
+        if argumen.len() < 3 {
+            gagal("--contoh-html butuh nama berkas");
+        }
+        let d: builder_gui::Desain =
+            builder_gui::contoh_desain();
+        let html: String = builder_gui::hasilkan_html(&d);
+        if !write_file(argumen[2].clone(), html) {
+            gagal("gagal menulis " + argumen[2].clone());
+        }
+        println("editor=" + argumen[2].clone());
+    } else if mode.clone() == "--dari" {
+        if argumen.len() < 5 || argumen[3].clone() != "--ke" {
+            gagal("pakai: --dari <spec> --ke <kode.dzeck>");
+        }
+        let isi: Option<String> =
+            read_file(argumen[2].clone());
+        if isi.is_none() {
+            gagal("tidak bisa membaca " + argumen[2].clone());
+        }
+        let hasil: builder_gui::HasilUrai =
+            builder_gui::urai_spesifikasi(
+                isi.unwrap_or(""));
+        if hasil.galat.clone() != "" {
+            gagal(hasil.galat.clone());
+        }
+        let kode: String =
+            builder_gui::hasilkan_kode(&hasil.desain);
+        if !write_file(argumen[4].clone(), kode) {
+            gagal("gagal menulis " + argumen[4].clone());
+        }
+        println("kode=" + argumen[4].clone()
+            + " widget="
+            + to_string(hasil.desain.elemen.len()));
+    } else {
+        gagal("argumen tidak dikenal: " + mode.clone());
+    }
+}

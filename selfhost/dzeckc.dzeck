@@ -103,7 +103,11 @@ struct Parser {
     // makro_toks[makro_mulai[i]..makro_akhir[i]].
     makro_nama: Vec<String>, makro_param: Vec<String>,
     makro_toks: Vec<Token>, makro_mulai: Vec<usize>,
-    makro_akhir: Vec<usize>, makro_seq: i32, ekspansi: i32
+    makro_akhir: Vec<usize>, makro_seq: i32, ekspansi: i32,
+    // Kedalaman rekursi parser saat ini (audit fase 88/89):
+    // masukan bersarang sangat dalam (kurung/unary/blok/pola)
+    // ditolak dengan diagnostik, bukan segfault stack.
+    dalam: i32
 }
 struct Gen {
     out: Vec<String>,
@@ -1908,7 +1912,40 @@ fn parse_fn_item(p: &mut Parser, owner: String) -> Node {
     return n;
 }
 
+// Penjaga kedalaman rekursi parser (audit fase 88, fuzz
+// fase 23/89): tanpa ini, sumber seperti 50000 kurung
+// bersarang atau blok bersarang membuat compiler segfault
+// (stack habis) alih-alih diagnostik. Batas 256 jauh di
+// atas kode wajar dan di bawah ambang crash terukur
+// (~500-1000 tingkat pada bibit). Rantai operator/postfix
+// datar yang sangat panjang juga dibatasi per tingkat
+// presedensi (jaga_rantai) karena AST-nya dalam ke kiri
+// dan rekursi codegen ikut sedalam rantainya.
+fn jaga_dalam(p: &mut Parser) {
+    p.dalam = p.dalam + 1;
+    if p.dalam > 256 {
+        gagal_kode("E0221", "ekspresi/blok bersarang terlalu "
+            + "dalam (maks 256 tingkat); pecah menjadi "
+            + "variabel atau fungsi antara");
+    }
+}
+
+fn jaga_rantai(jumlah: i32) {
+    if jumlah > 200 {
+        gagal_kode("E0221", "rantai operator/postfix terlalu "
+            + "panjang dalam satu ekspresi (maks 200); pecah "
+            + "menjadi variabel antara");
+    }
+}
+
 fn parse_pattern(p: &mut Parser) -> Node {
+    jaga_dalam(p);
+    let hasil: Node = parse_pattern_dalam(p);
+    p.dalam = p.dalam - 1;
+    return hasil;
+}
+
+fn parse_pattern_dalam(p: &mut Parser) -> Node {
     let kind: i32 = peek_kind(p);
     if accept(p, "-") {
         let mut n: Node = node(k_pattern(), "literal");
@@ -1992,6 +2029,13 @@ fn parse_match(p: &mut Parser) -> Node {
 }
 
 fn parse_block(p: &mut Parser) -> Node {
+    jaga_dalam(p);
+    let hasil: Node = parse_block_dalam(p);
+    p.dalam = p.dalam - 1;
+    return hasil;
+}
+
+fn parse_block_dalam(p: &mut Parser) -> Node {
     expect(p, "{");
     let mut n: Node = node(k_block(), "");
     while peek_sym(p) != "}" && peek_kind(p) != 0 {
@@ -2047,14 +2091,19 @@ fn parse_stmt(p: &mut Parser) -> Node {
     return s;
 }
 
-fn parse_expr(p: &mut Parser) -> Node { return parse_assign(p); }
+fn parse_expr(p: &mut Parser) -> Node {
+    jaga_dalam(p);
+    let hasil: Node = parse_assign(p);
+    p.dalam = p.dalam - 1;
+    return hasil;
+}
 
 fn parse_assign(p: &mut Parser) -> Node {
     let kiri: Node = parse_or(p);
     let t: String = peek_sym(p);
     if t == "=" || t == "+=" || t == "-=" || t == "*=" || t == "/=" || t == "%=" {
         advance(p);
-        let kanan: Node = parse_assign(p);
+        let kanan: Node = parse_expr(p);
         let mut n: Node = node(k_assign(), "");
         if t == "=" {
             n.kids.push(kiri);
@@ -2086,7 +2135,10 @@ fn clone_node(n: &Node) -> Node {
 
 fn parse_or(p: &mut Parser) -> Node {
     let mut kiri: Node = parse_and(p);
+    let mut rantai: i32 = 0;
     while accept(p, "||") {
+        rantai = rantai + 1;
+        jaga_rantai(rantai);
         let mut n: Node = node(k_binary(), "||");
         n.kids.push(kiri);
         n.kids.push(parse_and(p));
@@ -2097,7 +2149,10 @@ fn parse_or(p: &mut Parser) -> Node {
 
 fn parse_and(p: &mut Parser) -> Node {
     let mut kiri: Node = parse_eq(p);
+    let mut rantai: i32 = 0;
     while accept(p, "&&") {
+        rantai = rantai + 1;
+        jaga_rantai(rantai);
         let mut n: Node = node(k_binary(), "&&");
         n.kids.push(kiri);
         n.kids.push(parse_eq(p));
@@ -2108,7 +2163,10 @@ fn parse_and(p: &mut Parser) -> Node {
 
 fn parse_eq(p: &mut Parser) -> Node {
     let mut kiri: Node = parse_cmp(p);
+    let mut rantai: i32 = 0;
     while peek_sym(p) == "==" || peek_sym(p) == "!=" {
+        rantai = rantai + 1;
+        jaga_rantai(rantai);
         let op: String = peek_sym(p);
         advance(p);
         let mut n: Node = node(k_binary(), op);
@@ -2121,7 +2179,10 @@ fn parse_eq(p: &mut Parser) -> Node {
 
 fn parse_cmp(p: &mut Parser) -> Node {
     let mut kiri: Node = parse_add(p);
+    let mut rantai: i32 = 0;
     while peek_sym(p) == "<" || peek_sym(p) == ">" || peek_sym(p) == "<=" || peek_sym(p) == ">=" {
+        rantai = rantai + 1;
+        jaga_rantai(rantai);
         let op: String = peek_sym(p);
         advance(p);
         let mut n: Node = node(k_binary(), op);
@@ -2134,7 +2195,10 @@ fn parse_cmp(p: &mut Parser) -> Node {
 
 fn parse_add(p: &mut Parser) -> Node {
     let mut kiri: Node = parse_mul(p);
+    let mut rantai: i32 = 0;
     while peek_sym(p) == "+" || peek_sym(p) == "-" {
+        rantai = rantai + 1;
+        jaga_rantai(rantai);
         let op: String = peek_sym(p);
         advance(p);
         let mut n: Node = node(k_binary(), op);
@@ -2147,7 +2211,10 @@ fn parse_add(p: &mut Parser) -> Node {
 
 fn parse_mul(p: &mut Parser) -> Node {
     let mut kiri: Node = parse_unary(p);
+    let mut rantai: i32 = 0;
     while peek_sym(p) == "*" || peek_sym(p) == "/" || peek_sym(p) == "%" {
+        rantai = rantai + 1;
+        jaga_rantai(rantai);
         let op: String = peek_sym(p);
         advance(p);
         let mut n: Node = node(k_binary(), op);
@@ -2159,6 +2226,13 @@ fn parse_mul(p: &mut Parser) -> Node {
 }
 
 fn parse_unary(p: &mut Parser) -> Node {
+    jaga_dalam(p);
+    let hasil: Node = parse_unary_dalam(p);
+    p.dalam = p.dalam - 1;
+    return hasil;
+}
+
+fn parse_unary_dalam(p: &mut Parser) -> Node {
     let t: String = peek_sym(p);
     if t == "-" || t == "!" || t == "*" {
         advance(p);
@@ -2187,7 +2261,10 @@ fn parse_args(p: &mut Parser, n: &mut Node) {
 
 fn parse_postfix(p: &mut Parser) -> Node {
     let mut e: Node = parse_primary(p);
+    let mut rantai: i32 = 0;
     while true {
+        rantai = rantai + 1;
+        jaga_rantai(rantai);
         if accept(p, ".") {
             let nama: String = expect_ident(p);
             if peek_sym(p) == "(" {
@@ -3408,7 +3485,8 @@ fn load_program(path: String) -> Node {
         toks: lex(&src), pos: 0,
         makro_nama: Vec::new(), makro_param: Vec::new(),
         makro_toks: Vec::new(), makro_mulai: Vec::new(),
-        makro_akhir: Vec::new(), makro_seq: 0, ekspansi: 0
+        makro_akhir: Vec::new(), makro_seq: 0, ekspansi: 0,
+        dalam: 0
     };
     pisahkan_makro(&mut parser);
     let prog: Node = parse_program(&mut parser);

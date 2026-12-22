@@ -2,11 +2,13 @@
 //
 // Pakai:
 //     target wasm|arm64|windows|macos <masukan.dzeck> <keluaran>
-//     target windows-exe|macos-exe|arm64-exe <masukan.dzeck> <keluaran>
+//     target windows-exe|macos-exe|arm64-exe|riscv-exe|
+//         freebsd-exe|openbsd-exe|linux-musl-exe
+//         <masukan.dzeck> <keluaran>
 //
 // Mode *-exe menulis executable native langsung dari kode DZECK
-// ini (encoder x86-64/AArch64 + penulis format PE32+/Mach-O/
-// ELF di bawah, tanpa clang/cc/ld):
+// ini (encoder x86-64/AArch64/RISC-V + penulis format PE32+/
+// Mach-O/ELF di bawah, tanpa clang/cc/ld):
 // - windows-exe: PE32+ x86-64, impor KERNEL32.dll
 //   GetStdHandle/WriteFile/ExitProcess, entry memanggil main.
 // - macos-exe: Mach-O 64 x86-64, LC_MAIN + impor libSystem
@@ -14,10 +16,31 @@
 // - arm64-exe: ELF64 AArch64 statis, syscall Linux langsung
 //   (write/exit + builtin Termux di bawah), PT_LOAD R+X +
 //   PT_LOAD RW BSS 256KiB (buffer global), tanpa PT_INTERP.
-// BELUM dijalankan di Windows/macOS/ARM asli (tidak ada OS/CPU
-// itu di sini); buktinya struktur header/impor + eksekusi kode
-// mesin x86-64 dengan mock KERNEL32/libSystem di Linux +
-// simulasi instruksi AArch64 (scripts/target-native-test.sh).
+// - riscv-exe: ELF64 RISC-V (RV64IM, e_machine 243) statis,
+//   syscall Linux langsung (write=64/exit=93 lewat ecall,
+//   a7=nomor, a0-a2 argumen), PT_LOAD R+X, tanpa PT_INTERP.
+//   Maks 8 parameter, frame/slot maks 253 slot i64 (offset
+//   ld/sd 12 bit dari s0). Indeks array dinamis dan builtin
+//   Termux ditolak (khusus arm64-exe).
+// - freebsd-exe/openbsd-exe: ELF64 x86-64 statis, OSABI
+//   FreeBSD (9, + PT_NOTE ABI tag "FreeBSD") / OpenBSD (12),
+//   syscall BSD langsung (write=4/exit=1, rdi/rsi/rdx),
+//   PT_LOAD R+X, tanpa PT_INTERP.
+// - linux-musl-exe: ELF64 x86-64 statis OSABI System V,
+//   syscall Linux langsung (write=1/exit=60), tanpa libc
+//   sama sekali sehingga jalan di Alpine/musl maupun glibc.
+// BELUM dijalankan di Windows/macOS/ARM/RISC-V/BSD asli
+// (tidak ada OS/CPU itu di sini; linux-musl-exe memang jalan
+// di Linux x86-64 ini); buktinya struktur header/impor +
+// eksekusi kode mesin x86-64 dengan mock KERNEL32/libSystem
+// di Linux + simulasi instruksi AArch64/RISC-V + perbandingan
+// kode BSD vs linux-musl-exe (scripts/target-native-test.sh,
+// scripts/target-baru-test.sh). Khusus OpenBSD modern:
+// syscall langsung di luar libc umumnya diblokir
+// pinsyscalls (PT_OPENBSD_SYSCALLS belum ditulis), jadi
+// openbsd-exe baru terbukti struktur, kemungkinan besar
+// BELUM jalan di OpenBSD asli. Lihat
+// docs/TARGET_RISCV_BSD_ALPINE.md.
 //
 // Parser DZECK subset sendiri di alat ini, lalu codegen per target:
 // - wasm: modul WebAssembly biner. Impor env.print_i64(i64),
@@ -2245,6 +2268,8 @@ fn gen_nol(g: &mut Gen) {
         wasm_konst(g, 0);
     } else if g.mode == 6 {
         arm_mov_imm(g, 0, 0);
+    } else if g.mode == 7 {
+        rv_addi(g, 10, 0, 0);
     } else if g.mode >= 4 {
         nbs(g, [0x31, 0xc0]);
     } else if g.mode == 1 {
@@ -2265,6 +2290,8 @@ fn gen_muat(g: &mut Gen, slot: i64) {
         wasm_local(g, 32, slot);
     } else if g.mode == 6 {
         arm_ldr_sp(g, 0, 16 + slot * 8);
+    } else if g.mode == 7 {
+        rv_ld_slot(g, 10, slot);
     } else if g.mode >= 4 {
         nbs(g, [0x48, 0x8b, 0x85]);
         nu32_code(g, 0 - (slot + 1) * 8);
@@ -2281,6 +2308,8 @@ fn gen_simpan_tee(g: &mut Gen, slot: i64) {
         wasm_local(g, 34, slot);
     } else if g.mode == 6 {
         arm_str_sp(g, 0, 16 + slot * 8);
+    } else if g.mode == 7 {
+        rv_sd_slot(g, 10, slot);
     } else if g.mode >= 4 {
         x86_simpan_reg_slot(g, 0, slot);
     } else if g.mode == 1 {
@@ -4404,9 +4433,139 @@ fn arm_svc_ret(g: &mut Gen, nr: i64) {
     arm_kata(g, 0xd65f03c0);
 }
 
+
+// --- RISC-V RV64IM (mode 7 riscv-exe) ---
+// Register: ra=1 sp=2 t0=5 t1=6 t2=7 s0=8 a0=10 a1=11
+// a2=12 a7=17 t3=28 t4=29. Akumulator a0, slot lokal di
+// s0-16-(slot+1)*8, argumen a0-a7, syscall Linux ecall.
+
+fn rv_kata(g: &mut Gen, kata: i64) {
+    nu32_code(g, kata);
+}
+
+// Medan imm12 tak bertanda untuk encoding I/S/B.
+fn rv_imm12(imm: i64) -> i64 {
+    return ((imm % 4096) + 4096) % 4096;
+}
+
+fn rv_addi(g: &mut Gen, rd: i64, rs: i64, imm: i64) {
+    rv_kata(g, rv_imm12(imm) * 1048576 + rs * 32768
+        + rd * 128 + 0x13);
+}
+
+fn rv_itype(g: &mut Gen, rd: i64, rs: i64, imm: i64,
+        funct3: i64, opcode: i64) {
+    rv_kata(g, rv_imm12(imm) * 1048576 + rs * 32768
+        + funct3 * 4096 + rd * 128 + opcode);
+}
+
+fn rv_rtype(g: &mut Gen, rd: i64, rs1: i64, rs2: i64,
+        funct3: i64, funct7: i64) {
+    rv_kata(g, funct7 * 33554432 + rs2 * 1048576
+        + rs1 * 32768 + funct3 * 4096 + rd * 128 + 0x33);
+}
+
+fn rv_sd(g: &mut Gen, rs2: i64, offset: i64, rs1: i64) {
+    let m: i64 = rv_imm12(offset);
+    rv_kata(g, (m / 32) * 33554432 + rs2 * 1048576
+        + rs1 * 32768 + 3 * 4096 + (m % 32) * 128 + 0x23);
+}
+
+fn rv_sb(g: &mut Gen, rs2: i64, offset: i64, rs1: i64) {
+    let m: i64 = rv_imm12(offset);
+    rv_kata(g, (m / 32) * 33554432 + rs2 * 1048576
+        + rs1 * 32768 + (m % 32) * 128 + 0x23);
+}
+
+// Slot di bawah 16 byte cadangan ra/s0 di puncak frame.
+fn rv_offset_slot(slot: i64) -> i64 {
+    let offset: i64 = 0 - 16 - (slot + 1) * 8;
+    if offset < 0 - 2048 {
+        gagal("terlalu banyak variabel lokal untuk target "
+            + "riscv-exe (slot maks 253, offset ld/sd 12 bit)");
+    }
+    return offset;
+}
+
+fn rv_ld_slot(g: &mut Gen, rd: i64, slot: i64) {
+    rv_itype(g, rd, 8, rv_offset_slot(slot), 3, 0x03);
+}
+
+fn rv_sd_slot(g: &mut Gen, rs: i64, slot: i64) {
+    rv_sd(g, rs, rv_offset_slot(slot), 8);
+}
+
+fn rv_push_a0(g: &mut Gen) {
+    rv_addi(g, 2, 2, 0 - 8);
+    rv_sd(g, 10, 0, 2);
+}
+
+// li rd, nilai i64 penuh: addi byte teratas lalu
+// slli 8 + ori byte, modulo 2^64 persis.
+fn rv_li(g: &mut Gen, rd: i64, nilai: i64) {
+    if nilai >= 0 - 2048 && nilai <= 2047 {
+        rv_addi(g, rd, 0, nilai);
+        return;
+    }
+    let mut byte: Vec<i64> = Vec::new();
+    let mut v: i64 = nilai;
+    let mut i: i64 = 0;
+    while i < 8 {
+        let b: i64 = ((v % 256) + 256) % 256;
+        byte.push(b);
+        v = (v - b) / 256;
+        i = i + 1;
+    }
+    let atas: i64 = byte[7];
+    rv_addi(g, rd, 0, if atas >= 128 { atas - 256 } else { atas });
+    let mut j: i64 = 6;
+    while j >= 0 {
+        // slli rd, rd, 8
+        rv_itype(g, rd, rd, 8, 1, 0x13);
+        if byte[j] != 0 {
+            // ori rd, rd, byte (imm positif, nol di atas bit 7)
+            rv_itype(g, rd, rd, byte[j], 6, 0x13);
+        }
+        j = j - 1;
+    }
+}
+
+// jal rd, label (fixup jenis 6, jangkauan +-1MiB).
+fn rv_jal(g: &mut Gen, rd: i64, nama: String) {
+    nfix(g, 6, rd, nama);
+}
+
+// Cabang bersyarat ke label sejauh apa pun (dalam +-1MiB):
+// branch terbalik melewati jal x0, label.
+fn rv_branch_ke(g: &mut Gen, rs1: i64, rs2: i64,
+        funct3: i64, nama: String) {
+    let balik: i64 = if funct3 % 2 == 0 {
+        funct3 + 1
+    } else {
+        funct3 - 1
+    };
+    // B-type offset +8: imm[4:1]=4 -> medan 4*256.
+    rv_kata(g, rs2 * 1048576 + rs1 * 32768 + balik * 4096
+        + 4 * 256 + 0x63);
+    rv_jal(g, 0, nama);
+}
+
+// auipc rd, label + addi rd, rd, lo (fixup jenis 8, dua kata).
+fn rv_alamat(g: &mut Gen, rd: i64, nama: String) {
+    nfix(g, 8, rd, nama);
+    nb(g, 0);
+    nb(g, 0);
+    nb(g, 0);
+    nb(g, 0);
+}
+
 // --- bersama native ---
 
 fn gen_konst_native(g: &mut Gen, nilai: i64) {
+    if g.mode == 7 {
+        rv_li(g, 10, nilai);
+        return;
+    }
     if g.mode == 6 {
         let mut v: i64 = nilai;
         let mut geser: i64 = 0;
@@ -4437,6 +4596,8 @@ fn gen_konst_native(g: &mut Gen, nilai: i64) {
 fn gen_lompat_native(g: &mut Gen, nama: String) {
     if g.mode == 6 {
         arm_b(g, nama);
+    } else if g.mode == 7 {
+        rv_jal(g, 0, nama);
     } else {
         x86_jmp(g, nama);
     }
@@ -4446,6 +4607,21 @@ fn gen_lompat_syarat_native(g: &mut Gen, kondisi: String,
         nama: String) {
     if g.mode == 6 {
         arm_bcond(g, kondisi, nama);
+    } else if g.mode == 7 {
+        // Kondisi atas a0 vs 0 (gen_cmp_nol_native riscv no-op).
+        if kondisi == "eq" {
+            rv_branch_ke(g, 10, 0, 0, nama);
+        } else if kondisi == "ne" {
+            rv_branch_ke(g, 10, 0, 1, nama);
+        } else if kondisi == "lt" {
+            rv_branch_ke(g, 10, 0, 4, nama);
+        } else if kondisi == "ge" {
+            rv_branch_ke(g, 10, 0, 5, nama);
+        } else if kondisi == "gt" {
+            rv_branch_ke(g, 0, 10, 4, nama);
+        } else {
+            rv_branch_ke(g, 0, 10, 5, nama);
+        }
     } else {
         x86_jcc(g, x86_cc(kondisi), nama);
     }
@@ -4454,6 +4630,8 @@ fn gen_lompat_syarat_native(g: &mut Gen, kondisi: String,
 fn gen_cmp_nol_native(g: &mut Gen) {
     if g.mode == 6 {
         arm_cmp_x0_0(g);
+    } else if g.mode == 7 {
+        // RISC-V membandingkan a0 langsung di branch.
     } else {
         x86_cmp_rax_0(g);
     }
@@ -4462,6 +4640,22 @@ fn gen_cmp_nol_native(g: &mut Gen) {
 fn gen_panggil_native(p: &Par, g: &mut Gen, nama: String,
         argumen: &Vec<i64>) {
     let n: i64 = ulen(argumen.len());
+    if g.mode == 7 {
+        let mut i: i64 = n - 1;
+        while i >= 0 {
+            gen_expr(p, g, argumen[i]);
+            rv_push_a0(g);
+            i = i - 1;
+        }
+        let mut j: i64 = 0;
+        while j < n {
+            rv_itype(g, 10 + j, 2, 0, 3, 0x03);
+            rv_addi(g, 2, 2, 8);
+            j = j + 1;
+        }
+        rv_jal(g, 1, "fn_" + nama.clone());
+        return;
+    }
     if g.mode == 6 {
         let mut i: i64 = n - 1;
         while i >= 0 {
@@ -4519,6 +4713,10 @@ fn gen_print_native(p: &Par, g: &mut Gen, arg: i64,
             arm_adr(g, 1, "str" + to_string(idx));
             arm_mov_imm(g, 2, panjang);
             arm_bl(g, "rt_write".clone());
+        } else if g.mode == 7 {
+            rv_alamat(g, 11, "str" + to_string(idx));
+            rv_li(g, 12, panjang);
+            rv_jal(g, 1, "rt_write".clone());
         } else {
             nbs(g, [0x48, 0x8d, 0x35]);
             nfix(g, 1, 0, "str" + to_string(idx));
@@ -4530,6 +4728,8 @@ fn gen_print_native(p: &Par, g: &mut Gen, arg: i64,
         gen_expr(p, g, arg);
         if g.mode == 6 {
             arm_bl(g, "rt_print_i64".clone());
+        } else if g.mode == 7 {
+            rv_jal(g, 1, "rt_print_i64".clone());
         } else {
             x86_call_label(g, "rt_print_i64".clone());
         }
@@ -4537,6 +4737,8 @@ fn gen_print_native(p: &Par, g: &mut Gen, arg: i64,
     if newline {
         if g.mode == 6 {
             arm_bl(g, "rt_print_nl".clone());
+        } else if g.mode == 7 {
+            rv_jal(g, 1, "rt_print_nl".clone());
         } else {
             x86_call_label(g, "rt_print_nl".clone());
         }
@@ -4547,7 +4749,61 @@ fn gen_print_native(p: &Par, g: &mut Gen, arg: i64,
 // rdx=len, rt_print_i64 rax=nilai; rbx (handle stdout PE)
 // dipertahankan dan tidak disentuh kode hasil generate.
 // AArch64: rt_write x1=buf x2=len, rt_print_i64 x0=nilai.
+// RISC-V: rt_write a1=buf a2=len, rt_print_i64 a0=nilai,
+// syscall Linux write=64 (a7), ecall.
+// x86-64 BSD/musl (mode 8/9/10): rt_write rsi=buf rdx=len,
+// syscall langsung write=4 (BSD) / 1 (Linux), tanpa libc.
 fn emisi_runtime_native(g: &mut Gen) {
+    if g.mode == 7 {
+        nlabel(g, "rt_write".clone());
+        nlabel(g, "rt_print_str".clone());
+        rv_addi(g, 10, 0, 1);
+        rv_addi(g, 17, 0, 64);
+        rv_kata(g, 0x00000073);
+        rv_kata(g, 0x00008067);
+        nlabel(g, "rt_print_nl".clone());
+        rv_alamat(g, 11, "str_nl".clone());
+        rv_addi(g, 12, 0, 1);
+        rv_jal(g, 0, "rt_write".clone());
+        // rt_print_i64: frame 48, simpan ra/s0 di atas,
+        // digit ditulis mundur dari s0-16. Negasi INT64_MIN
+        // meluap ke pola bit yang sama; divu/remu membaca
+        // magnitudonya benar (9223372036854775808).
+        nlabel(g, "rt_print_i64".clone());
+        rv_addi(g, 2, 2, 0 - 48);
+        rv_sd(g, 1, 40, 2);
+        rv_sd(g, 8, 32, 2);
+        rv_addi(g, 8, 2, 48);
+        rv_addi(g, 6, 8, 0 - 16);
+        rv_addi(g, 7, 0, 0);
+        rv_branch_ke(g, 10, 0, 5, "rt_i64_pos".clone());
+        rv_rtype(g, 10, 0, 10, 0, 0x20);
+        rv_addi(g, 7, 0, 1);
+        nlabel(g, "rt_i64_pos".clone());
+        rv_addi(g, 28, 0, 10);
+        nlabel(g, "rt_i64_loop".clone());
+        rv_rtype(g, 29, 10, 28, 7, 1);
+        rv_rtype(g, 10, 10, 28, 5, 1);
+        rv_addi(g, 29, 29, 48);
+        rv_addi(g, 6, 6, 0 - 1);
+        rv_sb(g, 29, 0, 6);
+        rv_branch_ke(g, 10, 0, 1, "rt_i64_loop".clone());
+        rv_branch_ke(g, 7, 0, 0, "rt_i64_tulis".clone());
+        rv_addi(g, 6, 6, 0 - 1);
+        rv_addi(g, 29, 0, 45);
+        rv_sb(g, 29, 0, 6);
+        nlabel(g, "rt_i64_tulis".clone());
+        rv_addi(g, 12, 8, 0 - 16);
+        rv_rtype(g, 12, 12, 6, 0, 0x20);
+        rv_addi(g, 11, 6, 0);
+        rv_jal(g, 1, "rt_write".clone());
+        rv_itype(g, 1, 8, 0 - 8, 3, 0x03);
+        rv_itype(g, 5, 8, 0 - 16, 3, 0x03);
+        rv_addi(g, 2, 8, 0);
+        rv_addi(g, 8, 5, 0);
+        rv_kata(g, 0x00008067);
+        return;
+    }
     if g.mode == 6 {
         nlabel(g, "rt_write".clone());
         nlabel(g, "rt_print_str".clone());
@@ -4894,7 +5150,15 @@ fn emisi_runtime_native(g: &mut Gen) {
     nb(g, 0x55);
     nbs(g, [0x48, 0x89, 0xe5]);
     nbs(g, [0x48, 0x83, 0xe4, 0xf0]);
-    if g.mode == 4 {
+    if g.mode >= 8 {
+        // BSD/musl: rsi/rdx sudah buf/len; syscall merusak
+        // rcx/r11 saja, frame rt_print_i64 aman.
+        nbs(g, [0x48, 0xc7, 0xc7]);
+        nu32_code(g, 1);
+        nb(g, 0xb8);
+        nu32_code(g, if g.mode == 10 { 1 } else { 4 });
+        nbs(g, [0x0f, 0x05]);
+    } else if g.mode == 4 {
         x86_sub_rsp(g, 48);
         nbs(g, [0x48, 0x89, 0xd9]);
         nbs(g, [0x49, 0x89, 0xd0]);
@@ -4969,6 +5233,8 @@ fn gen_un_native(g: &mut Gen, op: String) {
     if op == "-" {
         if g.mode == 6 {
             arm_kata(g, 0xcb0003e0);
+        } else if g.mode == 7 {
+            rv_rtype(g, 10, 0, 10, 0, 0x20);
         } else {
             nbs(g, [0x48, 0xf7, 0xd8]);
         }
@@ -4977,6 +5243,9 @@ fn gen_un_native(g: &mut Gen, op: String) {
     if g.mode == 6 {
         arm_cmp_x0_0(g);
         arm_kata(g, 0x9a9f17e0);
+    } else if g.mode == 7 {
+        // sltiu a0, a0, 1
+        rv_itype(g, 10, 10, 1, 3, 0x13);
     } else {
         x86_cmp_rax_0(g);
         nbs(g, [0x0f, 0x94, 0xc0]);
@@ -4986,6 +5255,55 @@ fn gen_un_native(g: &mut Gen, op: String) {
 
 fn gen_bin_native(p: &Par, g: &mut Gen, node: i64, op: String) {
     gen_expr(p, g, p.node_a[node]);
+    if g.mode == 7 {
+        rv_push_a0(g);
+        gen_expr(p, g, p.node_b[node]);
+        rv_addi(g, 11, 10, 0);
+        rv_itype(g, 10, 2, 0, 3, 0x03);
+        rv_addi(g, 2, 2, 8);
+        if op == "+" {
+            rv_rtype(g, 10, 10, 11, 0, 0);
+        } else if op == "-" {
+            rv_rtype(g, 10, 10, 11, 0, 0x20);
+        } else if op == "*" {
+            rv_rtype(g, 10, 10, 11, 0, 1);
+        } else if op == "/" || op == "%" {
+            // RISC-V div/rem nol tidak trap; samakan semantik
+            // target lain: ebreak. INT64_MIN / -1 juga trap.
+            let ltrap: String = label_baru(g, "trap".clone());
+            let lok: String = label_baru(g, "divok".clone());
+            rv_branch_ke(g, 11, 0, 0, ltrap.clone());
+            rv_addi(g, 5, 11, 1);
+            rv_branch_ke(g, 5, 0, 1, lok.clone());
+            rv_li(g, 5, 0 - 9223372036854775807 - 1);
+            rv_branch_ke(g, 10, 5, 1, lok.clone());
+            nlabel(g, ltrap.clone());
+            rv_kata(g, 0x00100073);
+            nlabel(g, lok.clone());
+            if op == "/" {
+                rv_rtype(g, 10, 10, 11, 4, 1);
+            } else {
+                rv_rtype(g, 10, 10, 11, 6, 1);
+            }
+        } else if op == "==" {
+            rv_rtype(g, 10, 10, 11, 4, 0);
+            rv_itype(g, 10, 10, 1, 3, 0x13);
+        } else if op == "!=" {
+            rv_rtype(g, 10, 10, 11, 4, 0);
+            rv_rtype(g, 10, 0, 10, 3, 0);
+        } else if op == "<" {
+            rv_rtype(g, 10, 10, 11, 2, 0);
+        } else if op == ">" {
+            rv_rtype(g, 10, 11, 10, 2, 0);
+        } else if op == "<=" {
+            rv_rtype(g, 10, 11, 10, 2, 0);
+            rv_itype(g, 10, 10, 1, 4, 0x13);
+        } else {
+            rv_rtype(g, 10, 10, 11, 2, 0);
+            rv_itype(g, 10, 10, 1, 4, 0x13);
+        }
+        return;
+    }
     if g.mode == 6 {
         arm_kata(g, 0xf81f0fe0);
     } else {
@@ -5083,6 +5401,9 @@ fn gen_hubungsingkat_native(p: &Par, g: &mut Gen, node: i64,
     gen_cmp_nol_native(g);
     if g.mode == 6 {
         arm_kata(g, 0x9a9f07e0);
+    } else if g.mode == 7 {
+        // sltu a0, zero, a0
+        rv_rtype(g, 10, 0, 10, 3, 0);
     } else {
         nbs(g, [0x0f, 0x95, 0xc0]);
         nbs(g, [0x48, 0x0f, 0xb6, 0xc0]);
@@ -5148,6 +5469,27 @@ fn gen_for_native(p: &Par, g: &mut Gen, node: i64,
     let lcont: String = label_baru(g, "forcont".clone());
     let lend: String = label_baru(g, "endfor".clone());
     nlabel(g, lloop.clone());
+    if g.mode == 7 {
+        rv_ld_slot(g, 10, slot_var);
+        rv_ld_slot(g, 11, slot_akhir);
+        if inklusif {
+            rv_branch_ke(g, 11, 10, 4, lend.clone());
+        } else {
+            rv_branch_ke(g, 10, 11, 5, lend.clone());
+        }
+        g.loop_break.push(lend.clone());
+        g.loop_cont.push(lcont.clone());
+        gen_blok(p, g, p.node_d[node], false);
+        g.loop_break.pop();
+        g.loop_cont.pop();
+        nlabel(g, lcont.clone());
+        gen_muat(g, slot_var);
+        rv_addi(g, 10, 10, 1);
+        gen_simpan_tee(g, slot_var);
+        gen_lompat_native(g, lloop.clone());
+        nlabel(g, lend.clone());
+        return;
+    }
     if g.mode == 6 {
         arm_ldr_sp(g, 0, 16 + slot_var * 8);
         arm_ldr_sp(g, 1, 16 + slot_akhir * 8);
@@ -5314,6 +5656,39 @@ fn selesaikan_fixup(g: &mut Gen, code_va: i64,
                 gagal("lompatan x86-64 native di luar jangkauan "
                     + "rel32: " + nama.clone());
             }
+        } else if jenis == 6 || jenis == 8 {
+            let selisih: i64 = target - (code_va + pos);
+            if jenis == 6 {
+                if selisih % 2 != 0
+                        || selisih < 0 - 1048576
+                        || selisih > 1048574 {
+                    gagal("lompatan RISC-V jal di luar jangkauan "
+                        + "+-1MiB: " + nama.clone());
+                }
+                let medan: i64 = ((selisih % 2097152) + 2097152)
+                    % 2097152;
+                kata = (medan / 1048576) * 2147483648
+                    + ((medan / 2) % 1024) * 2097152
+                    + ((medan / 2048) % 2) * 1048576
+                    + ((medan / 4096) % 256) * 4096
+                    + g.fix_base[f] * 128 + 0x6f;
+            } else {
+                // auipc rd, hi ; addi rd, rd, lo
+                let hi: i64 = bagi_lantai(selisih + 2048, 4096);
+                let lo: i64 = selisih - hi * 4096;
+                let rd: i64 = g.fix_base[f];
+                kata = ((hi % 1048576) + 1048576) % 1048576
+                    * 4096 + rd * 128 + 0x17;
+                let kata2: i64 = ((lo % 4096) + 4096) % 4096
+                    * 1048576 + rd * 32768 + rd * 128 + 0x13;
+                let mut sisa2: i64 = kata2;
+                let mut b2: i64 = 0;
+                while b2 < 4 {
+                    g.code[pos + 4 + b2] = sisa2 % 256;
+                    sisa2 = sisa2 / 256;
+                    b2 = b2 + 1;
+                }
+            }
         } else {
             let selisih: i64 = target - (code_va + pos);
             if jenis == 5 {
@@ -5385,6 +5760,19 @@ fn emisi_kode_native(p: &Par, g: &mut Gen) {
         nfix(g, 1, 0, "got_exit".clone());
         nbs(g, [0xff, 0xd0]);
         nb(g, 0xc3);
+    } else if g.mode == 7 {
+        rv_jal(g, 1, "fn_main".clone());
+        rv_addi(g, 10, 0, 0);
+        rv_addi(g, 17, 0, 93);
+        rv_kata(g, 0x00000073);
+    } else if g.mode >= 8 {
+        // BSD exit=1 / Linux exit=60, kode 0 di rdi.
+        x86_call_label(g, "fn_main".clone());
+        nbs(g, [0x31, 0xff]);
+        nb(g, 0xb8);
+        nu32_code(g, if g.mode == 10 { 60 } else { 1 });
+        nbs(g, [0x0f, 0x05]);
+        nb(g, 0xc3);
     } else {
         // Simpan sp awal (argc/argv kernel) ke buf_global+0
         // untuk builtin arg_*/buka_arg.
@@ -5403,7 +5791,33 @@ fn emisi_kode_native(p: &Par, g: &mut Gen) {
         let total: i64 = total_slot(p, idx);
         gen_siap_fungsi(p, g, idx);
         nlabel(g, "fn_" + nama.clone());
-        if g.mode == 6 {
+        if g.mode == 7 {
+            if 16 + total * 8 > 2048 {
+                gagal("terlalu banyak variabel lokal untuk target "
+                    + "riscv-exe di fungsi '" + nama.clone()
+                    + "' (frame maks 2048 byte)");
+            }
+            let frame: i64 = ((16 + total * 8 + 15) / 16) * 16;
+            rv_addi(g, 2, 2, 0 - frame);
+            rv_sd(g, 1, frame - 8, 2);
+            rv_sd(g, 8, frame - 16, 2);
+            rv_addi(g, 8, 2, frame);
+            let mut i: i64 = 0;
+            while i < p.fn_param_jumlah[idx] {
+                rv_sd_slot(g, 10 + i, i);
+                i = i + 1;
+            }
+            gen_blok(p, g, p.fn_badan[idx], p.fn_ret[idx] == 1);
+            if nama == "main" {
+                rv_addi(g, 10, 0, 0);
+            }
+            nlabel(g, g.epilog.clone());
+            rv_itype(g, 1, 8, 0 - 8, 3, 0x03);
+            rv_itype(g, 5, 8, 0 - 16, 3, 0x03);
+            rv_addi(g, 2, 8, 0);
+            rv_addi(g, 8, 5, 0);
+            rv_kata(g, 0x00008067);
+        } else if g.mode == 6 {
             if 16 + total * 8 > 32760 {
                 gagal("terlalu banyak variabel lokal untuk target "
                     + "arm64-exe di fungsi '" + nama.clone() + "'");
@@ -5893,6 +6307,93 @@ fn tulis_elf_arm(g: &mut Gen) -> Vec<i64> {
     return buf;
 }
 
+
+// ELF64 statis satu PT_LOAD R+X (header+kode+string) +
+// PT_GNU_STACK, tanpa PT_INTERP/PT_DYNAMIC. Dipakai
+// riscv-exe (mesin 243, OSABI 0) dan x86-64 BSD/musl
+// (mesin 62, OSABI 9/12/0; FreeBSD + PT_NOTE ABI tag).
+fn tulis_elf_statis(g: &mut Gen, mesin: i64, osabi: i64,
+        note_freebsd: bool) -> Vec<i64> {
+    let blob: BlobString = blob_string(g);
+    let code_ukuran: i64 = ulen(g.code.len());
+    let basis: i64 = 0x400000;
+    // Note FreeBSD: namesz 8 "FreeBSD\0", descsz 4, type 1
+    // (NT_FREEBSD_ABI_TAG), desc versi 1400000 (14.0).
+    let note_ukuran: i64 = if note_freebsd { 32 } else { 0 };
+    let jumlah_phdr: i64 = if note_freebsd { 3 } else { 2 };
+    let code_off: i64 = 64 + jumlah_phdr * 56 + note_ukuran;
+    let total: i64 = code_off + code_ukuran
+        + ulen(blob.bytes.len());
+    let mut data_nama: Vec<String> = Vec::new();
+    let mut data_va: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < ulen(blob.offset.len()) {
+        data_nama.push("str" + to_string(i));
+        data_va.push(basis + code_off + code_ukuran + blob.offset[i]);
+        i = i + 1;
+    }
+    data_nama.push("str_nl".clone());
+    data_va.push(basis + code_off + code_ukuran + blob.offset_nl);
+    selesaikan_fixup(g, basis + code_off, &data_nama, &data_va);
+    let mut buf: Vec<i64> = Vec::new();
+    buf_bytes(&mut buf, [127, 69, 76, 70, 2, 1, 1, osabi]);
+    buf_pad(&mut buf, 16);
+    buf_u16(&mut buf, 2);
+    buf_u16(&mut buf, mesin);
+    buf_u32(&mut buf, 1);
+    buf_u64(&mut buf, basis + code_off);
+    buf_u64(&mut buf, 64);
+    buf_u64(&mut buf, 0);
+    buf_u32(&mut buf, 0);
+    buf_u16(&mut buf, 64);
+    buf_u16(&mut buf, 56);
+    buf_u16(&mut buf, jumlah_phdr);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    buf_u16(&mut buf, 0);
+    // PT_LOAD R+X seluruh berkas.
+    buf_u32(&mut buf, 1);
+    buf_u32(&mut buf, 5);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, basis);
+    buf_u64(&mut buf, basis);
+    buf_u64(&mut buf, total);
+    buf_u64(&mut buf, total);
+    buf_u64(&mut buf, 4096);
+    if note_freebsd {
+        // PT_NOTE di sesudah phdr.
+        buf_u32(&mut buf, 4);
+        buf_u32(&mut buf, 4);
+        buf_u64(&mut buf, 64 + jumlah_phdr * 56);
+        buf_u64(&mut buf, basis + 64 + jumlah_phdr * 56);
+        buf_u64(&mut buf, basis + 64 + jumlah_phdr * 56);
+        buf_u64(&mut buf, note_ukuran);
+        buf_u64(&mut buf, note_ukuran);
+        buf_u64(&mut buf, 4);
+    }
+    // PT_GNU_STACK RW (tidak executable).
+    buf_u32(&mut buf, 0x6474e551);
+    buf_u32(&mut buf, 6);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 16);
+    if note_freebsd {
+        buf_u32(&mut buf, 8);
+        buf_u32(&mut buf, 4);
+        buf_u32(&mut buf, 1);
+        buf_teks(&mut buf, "FreeBSD".clone(), true);
+        buf_pad(&mut buf, 64 + jumlah_phdr * 56 + 20);
+        buf_u32(&mut buf, 1400000);
+        buf_pad(&mut buf, 64 + jumlah_phdr * 56 + note_ukuran);
+    }
+    buf_bytes(&mut buf, g.code.clone());
+    buf_bytes(&mut buf, blob.bytes.clone());
+    return buf;
+}
+
 fn emisi_native(p: &Par, g: &mut Gen) -> Vec<i64> {
     emisi_kode_native(p, g);
     if g.mode == 4 {
@@ -5901,7 +6402,19 @@ fn emisi_native(p: &Par, g: &mut Gen) -> Vec<i64> {
     if g.mode == 5 {
         return tulis_macho(g);
     }
-    return tulis_elf_arm(g);
+    if g.mode == 6 {
+        return tulis_elf_arm(g);
+    }
+    if g.mode == 7 {
+        return tulis_elf_statis(g, 243, 0, false);
+    }
+    if g.mode == 8 {
+        return tulis_elf_statis(g, 62, 9, true);
+    }
+    if g.mode == 9 {
+        return tulis_elf_statis(g, 62, 12, false);
+    }
+    return tulis_elf_statis(g, 62, 0, false);
 }
 
 // --- wasm module ---
@@ -6171,7 +6684,9 @@ fn main() {
     let a: Vec<String> = args();
     if a.len() != 4 {
         println("pakai: target wasm|arm64|windows|macos|windows-exe"
-            + "|macos-exe|arm64-exe <masukan.dzeck> <keluaran>");
+            + "|macos-exe|arm64-exe|riscv-exe|freebsd-exe"
+            + "|openbsd-exe|linux-musl-exe"
+            + " <masukan.dzeck> <keluaran>");
         exit(2);
     }
     let target: String = a[1].clone();
@@ -6190,10 +6705,19 @@ fn main() {
         mode = 5;
     } else if target == "arm64-exe" {
         mode = 6;
+    } else if target == "riscv-exe" {
+        mode = 7;
+    } else if target == "freebsd-exe" {
+        mode = 8;
+    } else if target == "openbsd-exe" {
+        mode = 9;
+    } else if target == "linux-musl-exe" {
+        mode = 10;
     } else {
         println("error: target: target tidak dikenal: " + target.clone()
             + " (pilih wasm, arm64, windows, macos, windows-exe, "
-            + "macos-exe, atau arm64-exe)");
+            + "macos-exe, arm64-exe, riscv-exe, freebsd-exe, "
+            + "openbsd-exe, atau linux-musl-exe)");
         exit(2);
     }
     let src: String = baca_berkas(a[2].clone());
@@ -6230,7 +6754,8 @@ fn main() {
         gagal("fn main target subset tanpa parameter dan tanpa "
             + "nilai kembalian");
     }
-    let maks_param: i64 = if mode == 1 || mode == 6 { 8 } else { 12 };
+    let maks_param: i64 = if mode == 1 || mode == 6
+        || mode == 7 { 8 } else { 12 };
     let mut idx: i64 = 0;
     while idx < ulen(p.fn_nama.len()) {
         if p.fn_param_jumlah[idx] > maks_param {

@@ -1,0 +1,68 @@
+# APKBUILD DZECK untuk Alpine (abuild) — KERANGKA, belum diuji
+# dengan abuild dan belum masuk repo resmi Alpine (aports).
+# Paket .apk yang benar-benar dibangun+diuji strukturnya di
+# repo ini dibuat packaging/alpine/build-apk.sh.
+#
+# Masalah ayam-telur: membangun DZECK butuh compiler DZECK.
+# Bibit bootstrap/ di repo adalah binary dinamis glibc, tidak
+# jalan di Alpine. Jadi build() memakai rantai statis yang
+# sudah terpasang (dari build-apk.sh / apk sebelumnya) di
+# $DZECK_SEED (default /usr/bin: dzeckc-dzeck + asm-dzeck),
+# lalu me-link statis dengan gcc Alpine (= musl-gcc, hasil
+# statis musl murni). Sumber diambil dari checkout lokal
+# $DZECK_SRC (default $startdir/../..), bukan tarball rilis,
+# karena tarball/tag rilis publik belum tersedia.
+pkgname=dzeck
+pkgver=2.2.2
+pkgrel=0
+pkgdesc="Bahasa pemrograman DZECK (compiler+assembler+linker+target statis x86-64)"
+url="https://dugongyete-ui.github.io/dzeck/"
+arch="x86_64"
+license="MIT"
+depends="/bin/sh"
+makedepends="gcc musl-dev"
+options="!check" # tes repo butuh rantai penuh; lihat scripts/target-baru-test.sh
+source=""
+
+build() {
+	local seed="${DZECK_SEED:-/usr/bin}"
+	local src="${DZECK_SRC:-$startdir/../..}"
+	mkdir -p "$builddir"
+	for pasang in \
+		"selfhost/dzeckc.dzeck dzeckc-dzeck" \
+		"tools/asm.dzeck asm-dzeck" \
+		"tools/link.dzeck link-dzeck" \
+		"tools/target.dzeck dzeck-target"; do
+		set -- $pasang
+		"$seed/dzeckc-dzeck" "$src/$1" "$builddir/$2.s"
+		"$seed/asm-dzeck" "$builddir/$2.s" "$builddir/$2.o"
+		gcc -static -s "$builddir/$2.o" -o "$builddir/$2" -lm -ldl -lpthread
+	done
+	"$builddir/dzeck-target" linux-musl-exe \
+		"$src/examples/target_native.dzeck" \
+		"$builddir/dzeck-halo-statis"
+}
+
+package() {
+	local src="${DZECK_SRC:-$startdir/../..}"
+	install -Dm755 "$builddir/dzeckc-dzeck" \
+		"$pkgdir/usr/bin/dzeckc-dzeck"
+	install -Dm755 "$builddir/asm-dzeck" "$pkgdir/usr/bin/asm-dzeck"
+	install -Dm755 "$builddir/link-dzeck" "$pkgdir/usr/bin/link-dzeck"
+	install -Dm755 "$builddir/dzeck-target" \
+		"$pkgdir/usr/bin/dzeck-target"
+	install -Dm755 "$builddir/dzeck-halo-statis" \
+		"$pkgdir/usr/bin/dzeck-halo-statis"
+	install -Dm755 "$src/packaging/alpine/dzeckc-wrapper.sh" \
+		"$pkgdir/usr/bin/dzeckc"
+	mkdir -p "$pkgdir/usr/share/dzeck/stdlib" \
+		"$pkgdir/usr/share/dzeck/tools" \
+		"$pkgdir/usr/share/dzeck/examples" \
+		"$pkgdir/usr/share/doc/dzeck"
+	cp "$src"/stdlib/*.dzeck "$pkgdir/usr/share/dzeck/stdlib/"
+	cp "$src"/tools/*.dzeck "$pkgdir/usr/share/dzeck/tools/"
+	cp "$src"/examples/*.dzeck "$pkgdir/usr/share/dzeck/examples/"
+	cp "$src/README.md" "$src/CHANGELOG.md" "$src/LICENSE" \
+		"$src/docs/TARGET_RISCV_BSD_ALPINE.md" \
+		"$pkgdir/usr/share/doc/dzeck/"
+}

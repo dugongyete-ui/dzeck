@@ -1,0 +1,36 @@
+name: Usulan fitur
+description: Usulkan kemampuan baru untuk bahasa, stdlib, atau tools DZECK
+title: "[fitur] "
+labels: ["fitur"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Jelaskan masalahnya dulu, baru solusinya. Perubahan
+        bahasa yang mematahkan program sah Edisi 1 wajib
+        edisi baru (docs/SPESIFIKASI.md) — sebutkan bila
+        usulan Anda termasuk itu.
+  - type: textarea
+    id: masalah
+    attributes:
+      label: Masalah yang ingin diselesaikan
+    validations:
+      required: true
+  - type: textarea
+    id: usulan
+    attributes:
+      label: Usulan dan contoh program
+      description: Contoh .dzeck dan perilaku yang diharapkan
+      render: dzeck
+    validations:
+      required: true
+  - type: textarea
+    id: alternatif
+    attributes:
+      label: Alternatif yang sudah dipertimbangkan
+  - type: input
+    id: fase
+    attributes:
+      label: Fase terkait
+      description: Nomor fase di docs/FASE_100.md bila ada
+      placeholder: "mis. fase 44"

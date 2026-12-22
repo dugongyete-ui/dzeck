@@ -1,0 +1,1144 @@
+// tools/dzeckup.dzeck — manajer versi DZECK (fase 51),
+// ditulis dalam DZECK sendiri.
+//
+// Pakai:
+//     dzeckup pasang <versi> --dari <dir|tarball.tar.gz>
+//             [--sha256 <hash>] [--tanpa-aktif] [--timpa]
+//     dzeckup perbarui <versi> --dari <dir|tarball.tar.gz>
+//             [--sha256 <hash>] [--timpa]
+//     dzeckup rollback            kembali ke versi aktif sebelumnya
+//     dzeckup pakai <versi>       aktifkan versi yang sudah terpasang
+//     dzeckup daftar              daftar versi terpasang (* = aktif)
+//     dzeckup aktif               cetak versi aktif
+//     dzeckup hapus <versi>       hapus versi (bukan yang aktif)
+//     dzeckup bantuan | --help    bantuan ini
+//     dzeckup versi | --version   versi dzeckup
+// Alias Inggris diterima: install/update/use/list/current/
+// remove/help/version.
+//
+// Tata letak (DZECKUP_HOME, bawaan ~/.local/dzeckup):
+//     versi/<versi>/   satu instalasi utuh (bin/stdlib/tools/...)
+//     aktif -> versi/<versi>
+//     bin/             shim dzeck/dzeckc/dzeckup/dzeck-repl/pkg/
+//                      doc/fmt/lengkap + rantai dzeckc-dzeck dkk.,
+//                      semuanya symlink ke ../aktif/bin/...
+//     stdlib -> aktif/stdlib, tools -> aktif/tools
+//     aktif.txt        versi aktif (cadangan bila readlink absen)
+//     riwayat.txt      tumpukan versi aktif sebelumnya (rollback)
+//
+// Sumber pemasangan LOKAL dan offline: direktori checkout/
+// tarball terekstrak, atau berkas .tar.gz lokal. Tarball wajib
+// --sha256 (fail-closed, seperti install.sh) dan ditolak bila
+// berisi path absolut/".."/symlink/hardlink. Hash bibit
+// bootstrap/SHA256SUMS selalu diverifikasi; tanpa sha256sum
+// pemasangan berhenti. Instalasi dibangun di staging lalu
+// ditukar utuh: gagal di tengah tidak merusak versi aktif.
+// Tools pkg/doc/fmt/dzeckup/dzeck-repl/lengkap dibangun dari
+// sumber .dzeck oleh rantai versi itu sendiri bila berkasnya
+// ada di sumber (versi lama tanpa tools itu tetap terpasang).
+// Uji asap examples/hello.dzeck dijalankan bila ada.
+//
+// Batas jujur: TIDAK mengunduh apa pun (tidak ada kanal
+// online/daftar versi jarak jauh); --dari http(s):// ditolak
+// dengan pesan jelas. Bergantung alat shell POSIX (sh, cp,
+// mv, ln, tar, sha256sum) untuk operasi berkas; target
+// Linux x86-64 seperti bibit bootstrap. Rollback sesudah
+// rollback kembali ke versi sebelum rollback (toggle),
+// karena versi yang ditinggalkan dicatat lagi.
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn ke_stderr(pesan: String) {
+    write(2, pesan.clone() + "\n", pesan.len() + 1);
+}
+
+fn kesalahan(pesan: String) {
+    ke_stderr("kesalahan: " + pesan);
+}
+
+fn kutip(s: String) -> String {
+    let mut hasil: String = "'";
+    let cs: Vec<char> = chars(s);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+// Jalankan perintah shell; kembalikan [keluaran gabungan
+// stdout+stderr, kode exit sebagai teks].
+fn jalan(perintah: String) -> Vec<String> {
+    let mentah: String = run_command(
+        "( " + perintah + " ) 2>&1; printf '\\n__KODE__:%s\\n' \"$?\"");
+    let baris: Vec<String> = split(mentah, "\n");
+    let mut kode: String = "-1";
+    let mut isi: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if baris[i].starts_with("__KODE__:") {
+            let bagian: Vec<String> = split(baris[i].clone(), ":");
+            if bagian.len() > 1 {
+                kode = trim(bagian[1].clone());
+            }
+        } else {
+            isi.push(baris[i].clone());
+        }
+        i = i + 1;
+    }
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(join(isi, "\n"));
+    hasil.push(kode);
+    return hasil;
+}
+
+fn berhasil(perintah: String) -> bool {
+    let h: Vec<String> = jalan(perintah);
+    return h[1] == "0";
+}
+
+fn berakhir(s: &String, akhiran: String) -> bool {
+    let cs: Vec<char> = chars(s.clone());
+    let ca: Vec<char> = chars(akhiran);
+    if ca.len() > cs.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < ca.len() {
+        if cs[cs.len() - ca.len() + i] != ca[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tanpa_garis_akhir(s: String) -> String {
+    let mut hasil: String = s;
+    while hasil.len() > 1 && berakhir(&hasil, "/") {
+        let cs: Vec<char> = chars(hasil.clone());
+        let mut baru: String = "";
+        let mut i: usize = 0;
+        while i + 1 < cs.len() {
+            baru.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+        hasil = baru;
+    }
+    return hasil;
+}
+
+fn nama_dasar(path: String) -> String {
+    let bersih: String = tanpa_garis_akhir(path);
+    let bagian: Vec<String> = split(bersih.clone(), "/");
+    if bagian.len() == 0 {
+        return bersih;
+    }
+    return bagian[bagian.len() - 1].clone();
+}
+
+fn versi_sah(versi: &String) -> bool {
+    if versi.len() == 0 || versi.len() > 64 {
+        return false;
+    }
+    if versi.contains("..") {
+        return false;
+    }
+    let cs: Vec<char> = chars(versi.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9');
+        if i == 0 && !huruf {
+            return false;
+        }
+        if !huruf && c != '.' && c != '_' && c != '-'
+            && c != '+' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn dir_dari(path: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut i: usize = cs.len();
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            let mut hasil: String = "";
+            let mut j: usize = 0;
+            while j < i {
+                hasil.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            if hasil == "" {
+                return "/";
+            }
+            return hasil;
+        }
+    }
+    return "";
+}
+
+// Rumah dzeckup: env DZECKUP_HOME, else lokasi executable ini
+// bila ia shim <rumah>/bin/dzeckup atau binary
+// <rumah>/versi/<versi>/bin/dzeckup, else ~/.local/dzeckup.
+fn rumah_dzeckup(exe: String) -> String {
+    let dari_env: String = env_var("DZECKUP_HOME").unwrap_or("");
+    if dari_env != "" {
+        return tanpa_garis_akhir(dari_env);
+    }
+    let dir_exe: String = dir_dari(exe);
+    if nama_dasar(dir_exe.clone()) == "bin" {
+        let induk: String = dir_dari(dir_exe.clone());
+        if berhasil("test -d " + kutip(induk.clone()
+            + "/versi")) {
+            return induk;
+        }
+        let kakek: String = dir_dari(induk.clone());
+        if nama_dasar(kakek.clone()) == "versi" {
+            let calon: String = dir_dari(kakek);
+            if berhasil("test -d " + kutip(calon.clone()
+                + "/versi")) {
+                return calon;
+            }
+        }
+    }
+    let home: String = env_var("HOME").unwrap_or("");
+    if home == "" {
+        return "";
+    }
+    return tanpa_garis_akhir(home) + "/.local/dzeckup";
+}
+
+fn bantuan_teks() -> String {
+    return "dzeckup — manajer versi DZECK (offline, sumber lokal)\n"
+        + "\n"
+        + "Penggunaan: dzeckup <SUBPERINTAH> [ARGUMEN...]\n"
+        + "\n"
+        + "Subperintah:\n"
+        + "  pasang <versi> --dari <dir|tarball.tar.gz> [--sha256 <hash>]\n"
+        + "                 [--tanpa-aktif] [--timpa]\n"
+        + "                 pasang versi dari sumber lokal, lalu aktifkan\n"
+        + "  perbarui <versi> --dari <dir|tarball.tar.gz> [--sha256 <hash>]\n"
+        + "                 [--timpa]\n"
+        + "                 pasang + aktifkan versi baru (wajib ada versi\n"
+        + "                 aktif; versi lama dicatat untuk rollback)\n"
+        + "  rollback       kembali ke versi aktif sebelumnya\n"
+        + "  pakai <versi>  aktifkan versi yang sudah terpasang\n"
+        + "  daftar         daftar versi terpasang (* = aktif)\n"
+        + "  aktif          cetak versi aktif\n"
+        + "  hapus <versi>  hapus versi terpasang (bukan yang aktif)\n"
+        + "  bantuan        tampilkan bantuan ini\n"
+        + "  versi          tampilkan versi dzeckup\n"
+        + "\n"
+        + "Opsi pasang/perbarui:\n"
+        + "  --dari <path>     direktori sumber DZECK atau .tar.gz lokal\n"
+        + "                    (bawaan: env DZECKUP_SUMBER)\n"
+        + "  --sha256 <hash>   SHA-256 tarball (wajib untuk .tar.gz)\n"
+        + "  --tanpa-aktif     pasang saja, jangan aktifkan (pasang)\n"
+        + "  --timpa           ganti versi sama yang sudah terpasang\n"
+        + "\n"
+        + "Lingkungan:\n"
+        + "  DZECKUP_HOME    rumah dzeckup (bawaan ~/.local/dzeckup)\n"
+        + "  DZECKUP_SUMBER  sumber lokal bawaan untuk --dari\n"
+        + "\n"
+        + "Contoh:\n"
+        + "  dzeckup pasang 2.2.0 --dari ~/dzeck\n"
+        + "  dzeckup perbarui 2.3.0 --dari ~/dzeck-2.3.0.tar.gz --sha256 <hash>\n"
+        + "  dzeckup rollback\n"
+        + "  dzeckup daftar\n"
+        + "\n"
+        + "dzeckup tidak mengunduh apa pun: unduh tarball rilis lebih\n"
+        + "dulu, lalu pasang dari berkas lokal dengan --sha256.\n"
+        + "Tambahkan <DZECKUP_HOME>/bin ke PATH agar dzeck/dzeckc/\n"
+        + "dzeckup/dzeck-repl mengikuti versi aktif.\n";
+}
+
+fn cetak_bantuan(ke_galat: bool) {
+    if ke_galat {
+        write(2, bantuan_teks(), bantuan_teks().len());
+    } else {
+        print(bantuan_teks());
+    }
+}
+
+// Versi aktif menurut symlink aktif, cadangan aktif.txt.
+// "" bila belum ada.
+fn baca_aktif(rumah: String) -> String {
+    let h: Vec<String> = jalan(
+        "readlink " + kutip(rumah.clone() + "/aktif"));
+    if h[1] == "0" {
+        let target: String = trim(h[0].clone());
+        if target != "" {
+            return nama_dasar(target);
+        }
+    }
+    let dari_berkas: String = trim(
+        read_file(rumah + "/aktif.txt").unwrap_or(""));
+    return dari_berkas;
+}
+
+fn baca_riwayat(rumah: String) -> Vec<String> {
+    let isi: String = read_file(rumah + "/riwayat.txt")
+        .unwrap_or("");
+    let mut hasil: Vec<String> = Vec::new();
+    let baris: Vec<String> = split(isi, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let v: String = trim(baris[i].clone());
+        if v != "" {
+            hasil.push(v);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn tulis_riwayat(rumah: String, daftar: Vec<String>) {
+    let mut isi: String = "";
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        isi.push_str(daftar[i].clone());
+        isi.push_str("\n");
+        i = i + 1;
+    }
+    write_file(rumah + "/riwayat.txt", isi);
+}
+
+// Pasang symlink shim bin/ + stdlib/tools ke versi aktif.
+fn pasang_shim(rumah: String, versi: String) {
+    berhasil("mkdir -p " + kutip(rumah.clone() + "/bin"));
+    let alat: Vec<String> = ["dzeck", "dzeckc", "dzeckc-dzeck",
+        "asm-dzeck", "link-dzeck", "dzeckup", "dzeck-repl",
+        "lengkap", "pkg", "doc", "fmt"];
+    let mut i: usize = 0;
+    while i < alat.len() {
+        let nama: String = alat[i].clone();
+        let target_nyata: String = rumah.clone() + "/versi/"
+            + versi.clone() + "/bin/" + nama.clone();
+        if file_exists(target_nyata) {
+            berhasil("ln -sfn "
+                + kutip("../aktif/bin/" + nama.clone()) + " "
+                + kutip(rumah.clone() + "/bin/" + nama.clone()));
+        } else {
+            berhasil("rm -f "
+                + kutip(rumah.clone() + "/bin/" + nama.clone()));
+        }
+        i = i + 1;
+    }
+    berhasil("ln -sfn aktif/stdlib "
+        + kutip(rumah.clone() + "/stdlib"));
+    berhasil("ln -sfn aktif/tools "
+        + kutip(rumah + "/tools"));
+}
+
+// Aktifkan versi terpasang. catat=true mencatat versi aktif
+// sebelumnya ke riwayat untuk rollback. Mengembalikan kode
+// exit (0 berhasil).
+fn aktifkan(rumah: String, versi: String, catat: bool) -> i32 {
+    let dir_versi: String = rumah.clone() + "/versi/"
+        + versi.clone();
+    if !file_exists(dir_versi.clone() + "/bin/dzeckc") {
+        kesalahan("versi " + versi.clone()
+            + " belum terpasang (lihat 'dzeckup daftar')");
+        return 1;
+    }
+    let sebelum: String = baca_aktif(rumah.clone());
+    if !berhasil("ln -sfn " + kutip("versi/" + versi.clone())
+        + " " + kutip(rumah.clone() + "/aktif")) {
+        kesalahan("gagal menunjuk symlink aktif ke versi "
+            + versi.clone());
+        return 1;
+    }
+    write_file(rumah.clone() + "/aktif.txt", versi.clone() + "\n");
+    pasang_shim(rumah.clone(), versi.clone());
+    if catat && sebelum != "" && sebelum != versi {
+        let mut riwayat: Vec<String> = baca_riwayat(rumah.clone());
+        let mut terakhir: String = "";
+        if riwayat.len() > 0 {
+            terakhir = riwayat[riwayat.len() - 1].clone();
+        }
+        if terakhir != sebelum {
+            riwayat.push(sebelum);
+            tulis_riwayat(rumah, riwayat);
+        }
+    }
+    return 0;
+}
+
+fn pembungkus_dzeckc() -> String {
+    return "#!/bin/sh\n" +
+        "# dzeck/dzeckc hasil dzeckup: sumber -> executable lewat\n" +
+        "# rantai DZECK versi ini, tanpa cc.\n" +
+        "SELF=\"$0\"\n" +
+        "if command -v readlink >/dev/null 2>&1; then\n" +
+        "    TERSELESAI=\"$(readlink -f \"$0\" 2>/dev/null || echo \"$0\")\"\n" +
+        "    SELF=\"$TERSELESAI\"\n" +
+        "fi\n" +
+        "DIR=\"$(cd \"$(dirname \"$SELF\")/..\" && pwd)\"\n" +
+        "case \"${1:-}\" in\n" +
+        "    --version|-V|--versi|versi)\n" +
+        "        echo \"dzeck $(cat \"$DIR/VERSI\" 2>/dev/null || echo tidak-dikenal)\"\n" +
+        "        exit 0\n" +
+        "        ;;\n" +
+        "    --help|-h|bantuan)\n" +
+        "        echo \"Penggunaan: dzeck <sumber.dzeck> -o <executable>\"\n" +
+        "        echo \"            dzeck <sumber.dzeck> [keluaran.s]  (assembly saja)\"\n" +
+        "        echo \"            dzeck --version\"\n" +
+        "        echo \"Alat lain versi ini: dzeckup, dzeck-repl, lengkap, pkg, doc, fmt\"\n" +
+        "        exit 0\n" +
+        "        ;;\n" +
+        "esac\n" +
+        "if [ $# -lt 1 ]; then\n" +
+        "    echo \"kesalahan: berkas sumber .dzeck diharapkan\" >&2\n" +
+        "    echo \"Jalankan 'dzeck --help' untuk bantuan.\" >&2\n" +
+        "    exit 2\n" +
+        "fi\n" +
+        "export DZECK_STDLIB=\"${DZECK_STDLIB:-$DIR/stdlib}\"\n" +
+        "if [ \"${2:-}\" = \"-o\" ] && [ -n \"${3:-}\" ]; then\n" +
+        "    TMP=\"$(mktemp -d)\"\n" +
+        "    trap 'rm -rf \"$TMP\"' EXIT\n" +
+        "    \"$DIR/bin/dzeckc-dzeck\" \"$1\" \"$TMP/program.s\" || exit $?\n" +
+        "    \"$DIR/bin/asm-dzeck\" \"$TMP/program.s\" \"$TMP/program.o\" || exit $?\n" +
+        "    \"$DIR/bin/link-dzeck\" \"$TMP/program.o\" \"$3\" || exit $?\n" +
+        "    chmod +x \"$3\"\n" +
+        "    echo \"OK: executable '$3' dihasilkan tanpa cc\"\n" +
+        "else\n" +
+        "    exec \"$DIR/bin/dzeckc-dzeck\" \"$@\"\n" +
+        "fi\n";
+}
+
+// Hash SHA-256 satu berkas lewat sha256sum; "" bila gagal.
+fn sha256_berkas(path: String) -> String {
+    let h: Vec<String> = jalan("sha256sum " + kutip(path));
+    if h[1] != "0" {
+        return "";
+    }
+    let bagian: Vec<String> = split(trim(h[0].clone()), " ");
+    if bagian.len() == 0 {
+        return "";
+    }
+    return trim(bagian[0].clone());
+}
+
+// Verifikasi bootstrap/SHA256SUMS sumber. "" bila cocok,
+// pesan galat bila tidak.
+fn verifikasi_bibit(sumber: String) -> String {
+    let daftar: String = read_file(
+        sumber.clone() + "/bootstrap/SHA256SUMS").unwrap_or("");
+    if daftar == "" {
+        return "bootstrap/SHA256SUMS tidak ada di " + sumber
+            + "; menolak memasang bibit tanpa hash";
+    }
+    let alat: Vec<String> = ["dzeckc-dzeck", "asm-dzeck",
+        "link-dzeck"];
+    let mut i: usize = 0;
+    while i < alat.len() {
+        let nama: String = alat[i].clone();
+        let mut diharapkan: String = "";
+        let baris: Vec<String> = split(daftar.clone(), "\n");
+        let mut j: usize = 0;
+        while j < baris.len() {
+            let b: String = trim(baris[j].clone());
+            if berakhir(&b, " " + nama.clone())
+                || berakhir(&b, "\t" + nama.clone()) {
+                let bagian: Vec<String> = split(b.clone(), " ");
+                if bagian.len() > 0 {
+                    diharapkan = trim(bagian[0].clone());
+                }
+            }
+            j = j + 1;
+        }
+        if diharapkan == "" {
+            return "bootstrap/SHA256SUMS tidak memuat " + nama;
+        }
+        let aktual: String = sha256_berkas(
+            sumber.clone() + "/bootstrap/" + nama.clone());
+        if aktual == "" {
+            return "gagal menghitung SHA-256 bibit bootstrap/"
+                + nama + " (sha256sum wajib ada)";
+        }
+        if aktual != diharapkan {
+            return "SHA-256 bibit bootstrap/" + nama
+                + " tidak cocok (diharapkan " + diharapkan
+                + ", didapat " + aktual
+                + "); tidak ada yang dipasang";
+        }
+        println("OK: SHA-256 bibit bootstrap/" + nama + " cocok");
+        i = i + 1;
+    }
+    return "";
+}
+
+// Ekstrak tarball lokal dengan aman ke direktori tujuan;
+// kembalikan akar sumber ("" + pesan di elemen kedua bila
+// gagal). Hasil: [akar, pesan_galat].
+fn ekstrak_tarball(tarball: String, tujuan: String)
+    -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let daftar: Vec<String> = jalan(
+        "tar -tzf " + kutip(tarball.clone()));
+    if daftar[1] != "0" {
+        hasil.push("");
+        hasil.push("tarball tidak bisa dibaca sebagai .tar.gz: "
+            + tarball);
+        return hasil;
+    }
+    let baris: Vec<String> = split(daftar[0].clone(), "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let b: String = trim(baris[i].clone());
+        if b.starts_with("/") || b == ".."
+            || b.starts_with("../") || b.contains("/../")
+            || berakhir(&b, "/..") {
+            hasil.push("");
+            hasil.push("tarball mengandung path absolut atau "
+                + "'..' (" + b + "); ditolak");
+            return hasil;
+        }
+        i = i + 1;
+    }
+    let rinci: Vec<String> = jalan(
+        "tar -tvzf " + kutip(tarball.clone()));
+    if rinci[1] == "0" {
+        let rbaris: Vec<String> = split(rinci[0].clone(), "\n");
+        let mut j: usize = 0;
+        while j < rbaris.len() {
+            let rb: String = rbaris[j].clone();
+            if rb.starts_with("l") || rb.starts_with("h") {
+                hasil.push("");
+                hasil.push("tarball mengandung symlink/hardlink"
+                    + "; ditolak");
+                return hasil;
+            }
+            j = j + 1;
+        }
+    }
+    if !berhasil("mkdir -p " + kutip(tujuan.clone())
+        + " && tar -xzf " + kutip(tarball.clone())
+        + " -C " + kutip(tujuan.clone())) {
+        hasil.push("");
+        hasil.push("gagal mengekstrak tarball: " + tarball);
+        return hasil;
+    }
+    if file_exists(tujuan.clone() + "/bootstrap/dzeckc-dzeck") {
+        hasil.push(tujuan);
+        hasil.push("");
+        return hasil;
+    }
+    let isi: Vec<String> = jalan("ls -1 " + kutip(tujuan.clone()));
+    let nama_nama: Vec<String> = split(isi[0].clone(), "\n");
+    let mut k: usize = 0;
+    while k < nama_nama.len() {
+        let nama: String = trim(nama_nama[k].clone());
+        if nama != "" && file_exists(tujuan.clone() + "/"
+            + nama.clone() + "/bootstrap/dzeckc-dzeck") {
+            hasil.push(tujuan + "/" + nama);
+            hasil.push("");
+            return hasil;
+        }
+        k = k + 1;
+    }
+    hasil.push("");
+    hasil.push("tarball tidak mengandung bootstrap/dzeckc-dzeck");
+    return hasil;
+}
+
+// Bangun satu tool dari sumber .dzeck di staging bila ada.
+// Mengembalikan "" bila berhasil/dilewati, pesan bila gagal.
+fn bangun_tool(stage: String, nama_bin: String,
+    nama_sumber: String) -> String {
+    let sumber: String = stage.clone() + "/tools/"
+        + nama_sumber.clone();
+    if !file_exists(sumber.clone()) {
+        return "";
+    }
+    let h: Vec<String> = jalan(
+        kutip(stage.clone() + "/bin/dzeckc") + " "
+        + kutip(sumber) + " -o "
+        + kutip(stage.clone() + "/bin/" + nama_bin.clone()));
+    if h[1] != "0" {
+        return "gagal membangun tools/" + nama_sumber
+            + " dengan rantai versi ini:\n" + h[0].clone();
+    }
+    berhasil("chmod +x "
+        + kutip(stage.clone() + "/bin/" + nama_bin.clone()));
+    println("OK: tools/" + nama_sumber + " dibangun -> bin/"
+        + nama_bin);
+    return "";
+}
+
+// Pasang satu versi. Mengembalikan kode exit.
+fn pasang(rumah: String, versi: String, sumber_awal: String,
+    sha256: String, timpa: bool, aktifkan_setelah: bool,
+    wajib_aktif_lain: bool) -> i32 {
+    if !versi_sah(&versi) {
+        kesalahan("nama versi tidak sah: '" + versi
+            + "' (huruf/angka di awal, lalu huruf/angka/./_/-/+"
+            + ", tanpa '..')");
+        return 2;
+    }
+    if sumber_awal == "" {
+        kesalahan("sumber lokal wajib: beri --dari <dir|"
+            + "tarball.tar.gz> atau setel DZECKUP_SUMBER "
+            + "(dzeckup offline, tidak mengunduh)");
+        return 2;
+    }
+    if sumber_awal.starts_with("http://")
+        || sumber_awal.starts_with("https://") {
+        kesalahan("dzeckup tidak mengunduh dari jaringan: "
+            + sumber_awal + " — unduh tarballnya dulu, lalu "
+            + "pasang dari berkas lokal dengan --sha256");
+        return 2;
+    }
+    let aktif_kini: String = baca_aktif(rumah.clone());
+    if wajib_aktif_lain && aktif_kini == "" {
+        kesalahan("belum ada versi aktif; pakai 'dzeckup pasang "
+            + versi.clone() + " --dari ...' untuk pemasangan "
+            + "pertama");
+        return 1;
+    }
+    if wajib_aktif_lain && aktif_kini == versi {
+        kesalahan("versi " + versi.clone()
+            + " sudah aktif; perbarui ke versi lain atau pakai "
+            + "'dzeckup rollback'");
+        return 1;
+    }
+    let dir_versi: String = rumah.clone() + "/versi/"
+        + versi.clone();
+    let sudah_ada: bool = file_exists(dir_versi.clone());
+    if sudah_ada && !timpa {
+        kesalahan("versi " + versi.clone()
+            + " sudah terpasang; beri --timpa untuk menggantinya"
+            + " atau 'dzeckup pakai " + versi.clone() + "'");
+        return 1;
+    }
+    if sudah_ada && timpa && aktif_kini == versi {
+        kesalahan("versi " + versi.clone()
+            + " sedang aktif; aktifkan versi lain dulu sebelum "
+            + "--timpa");
+        return 1;
+    }
+    if !berhasil("command -v sha256sum >/dev/null 2>&1") {
+        kesalahan("sha256sum tidak ditemukan; verifikasi hash "
+            + "wajib, pemasangan berhenti");
+        return 1;
+    }
+    if !berhasil("mkdir -p " + kutip(rumah.clone() + "/versi")
+        + " " + kutip(rumah.clone() + "/bin")) {
+        kesalahan("gagal membuat rumah dzeckup di " + rumah);
+        return 1;
+    }
+
+    // Tentukan direktori sumber (ekstrak tarball bila perlu).
+    let mut sumber: String = tanpa_garis_akhir(sumber_awal.clone());
+    let mut dir_ekstrak: String = "";
+    let adalah_dir: bool = berhasil(
+        "test -d " + kutip(sumber.clone()));
+    if !adalah_dir {
+        if !file_exists(sumber.clone()) {
+            kesalahan("sumber tidak ditemukan: " + sumber);
+            return 1;
+        }
+        if !berakhir(&sumber, ".tar.gz")
+            && !berakhir(&sumber, ".tgz") {
+            kesalahan("sumber harus direktori DZECK atau berkas "
+                + ".tar.gz lokal: " + sumber);
+            return 2;
+        }
+        if sha256 == "" {
+            kesalahan("tarball wajib disertai --sha256 <hash> "
+                + "(fail-closed); tidak ada yang dipasang");
+            return 2;
+        }
+        let aktual: String = sha256_berkas(sumber.clone());
+        if aktual != lower(sha256.clone()) {
+            kesalahan("SHA-256 tarball tidak cocok (diharapkan "
+                + lower(sha256.clone()) + ", didapat " + aktual
+                + "); tidak ada yang dipasang");
+            return 1;
+        }
+        println("OK: SHA-256 tarball cocok");
+        let buat: Vec<String> = jalan("mktemp -d "
+            + kutip(rumah.clone() + "/.ekstrak.XXXXXX"));
+        dir_ekstrak = trim(buat[0].clone());
+        let hasil_ekstrak: Vec<String> = ekstrak_tarball(
+            sumber.clone(), dir_ekstrak.clone());
+        if hasil_ekstrak[1] != "" {
+            kesalahan(hasil_ekstrak[1].clone());
+            berhasil("rm -rf " + kutip(dir_ekstrak));
+            return 1;
+        }
+        sumber = hasil_ekstrak[0].clone();
+    }
+
+    let mut kode_gagal: i32 = 0;
+    let mut pesan_gagal: String = "";
+    if !file_exists(sumber.clone() + "/bootstrap/dzeckc-dzeck")
+        || !file_exists(sumber.clone() + "/bootstrap/asm-dzeck")
+        || !file_exists(sumber.clone() + "/bootstrap/link-dzeck") {
+        pesan_gagal = "bootstrap/{dzeckc,asm,link}-dzeck tidak "
+            + "lengkap di " + sumber.clone();
+        kode_gagal = 1;
+    }
+    if kode_gagal == 0
+        && (!berhasil("test -d " + kutip(sumber.clone()
+        + "/stdlib"))
+        || !berhasil("test -d " + kutip(sumber.clone()
+            + "/tools"))) {
+        pesan_gagal = "stdlib/ atau tools/ tidak ditemukan di "
+            + sumber.clone();
+        kode_gagal = 1;
+    }
+    if kode_gagal == 0 {
+        let galat_bibit: String = verifikasi_bibit(sumber.clone());
+        if galat_bibit != "" {
+            pesan_gagal = galat_bibit;
+            kode_gagal = 1;
+        }
+    }
+
+    // Bangun instalasi di staging.
+    let mut stage: String = "";
+    if kode_gagal == 0 {
+        let buat: Vec<String> = jalan("mktemp -d "
+            + kutip(rumah.clone() + "/.staging.XXXXXX"));
+        stage = trim(buat[0].clone());
+        if stage == "" || buat[1] != "0" {
+            pesan_gagal = "gagal membuat direktori staging di "
+                + rumah.clone();
+            kode_gagal = 1;
+        }
+    }
+    if kode_gagal == 0 {
+        let salin: String = "mkdir -p "
+            + kutip(stage.clone() + "/bin") + " "
+            + kutip(stage.clone() + "/stdlib") + " "
+            + kutip(stage.clone() + "/tools") + " "
+            + kutip(stage.clone() + "/examples/toko") + " "
+            + kutip(stage.clone() + "/scripts")
+            + " && cp " + kutip(sumber.clone()
+            + "/bootstrap/dzeckc-dzeck") + " "
+            + kutip(sumber.clone() + "/bootstrap/asm-dzeck")
+            + " " + kutip(sumber.clone()
+            + "/bootstrap/link-dzeck") + " "
+            + kutip(stage.clone() + "/bin/")
+            + " && cp " + kutip(sumber.clone()) + "/stdlib/*.dzeck "
+            + kutip(stage.clone() + "/stdlib/")
+            + " && cp " + kutip(sumber.clone()) + "/tools/*.dzeck "
+            + kutip(stage.clone() + "/tools/")
+            + " && chmod +x " + kutip(stage.clone()
+            + "/bin/dzeckc-dzeck") + " "
+            + kutip(stage.clone() + "/bin/asm-dzeck") + " "
+            + kutip(stage.clone() + "/bin/link-dzeck");
+        if !berhasil(salin) {
+            pesan_gagal = "gagal menyalin rantai/stdlib/tools "
+                + "dari " + sumber.clone();
+            kode_gagal = 1;
+        }
+    }
+    if kode_gagal == 0 {
+        // Berkas pendamping opsional; ketiadaannya bukan galat.
+        berhasil("cp " + kutip(sumber.clone()
+            + "/stdlib/README.md") + " "
+            + kutip(stage.clone() + "/stdlib/") + " 2>/dev/null; "
+            + "cp " + kutip(sumber.clone() + "/tools/README.md")
+            + " " + kutip(stage.clone() + "/tools/")
+            + " 2>/dev/null; "
+            + "cp " + kutip(sumber.clone()
+                + "/examples/hello.dzeck") + " "
+            + kutip(sumber.clone() + "/examples/website.dzeck")
+            + " " + kutip(stage.clone() + "/examples/")
+            + " 2>/dev/null; "
+            + "cp " + kutip(sumber.clone()
+                + "/examples/toko/main.dzeck") + " "
+            + kutip(stage.clone() + "/examples/toko/")
+            + " 2>/dev/null; "
+            + "cp " + kutip(sumber.clone()
+                + "/scripts/rantai-dzeck.sh") + " "
+            + kutip(stage.clone() + "/scripts/")
+            + " 2>/dev/null; "
+            + "if test -d " + kutip(sumber.clone()
+                + "/templates") + "; then cp -r "
+            + kutip(sumber.clone() + "/templates") + " "
+            + kutip(stage.clone() + "/templates") + "; fi; "
+            + "if test -d " + kutip(sumber.clone() + "/docs")
+            + "; then mkdir -p " + kutip(stage.clone() + "/docs")
+            + " && cp " + kutip(sumber.clone()) + "/docs/*.md "
+            + kutip(stage.clone() + "/docs/")
+            + " 2>/dev/null; fi; true");
+        write_file(stage.clone() + "/VERSI", versi.clone() + "\n");
+        write_file(stage.clone() + "/SUMBER.txt",
+            "sumber: " + sumber_awal.clone() + "\n"
+            + "dipasang_ms: " + to_string(time_ms()) + "\n");
+        if !write_file(stage.clone() + "/bin/dzeckc",
+            pembungkus_dzeckc())
+            || !write_file(stage.clone() + "/bin/dzeck",
+            pembungkus_dzeckc())
+            || !berhasil("chmod +x "
+            + kutip(stage.clone() + "/bin/dzeckc") + " "
+            + kutip(stage.clone() + "/bin/dzeck")) {
+            pesan_gagal = "gagal menulis pembungkus bin/dzeckc";
+            kode_gagal = 1;
+        }
+    }
+    if kode_gagal == 0 {
+        let pasangan: Vec<String> = ["pkg:pkg.dzeck",
+            "doc:doc.dzeck", "fmt:fmt.dzeck",
+            "dzeckup:dzeckup.dzeck", "dzeck-repl:repl.dzeck",
+            "lengkap:lengkap.dzeck"];
+        let mut i: usize = 0;
+        while i < pasangan.len() && kode_gagal == 0 {
+            let bagian: Vec<String> = split(
+                pasangan[i].clone(), ":");
+            let galat_tool: String = bangun_tool(stage.clone(),
+                bagian[0].clone(), bagian[1].clone());
+            if galat_tool != "" {
+                pesan_gagal = galat_tool;
+                kode_gagal = 1;
+            }
+            i = i + 1;
+        }
+    }
+    if kode_gagal == 0
+        && file_exists(stage.clone() + "/examples/hello.dzeck") {
+        let asap: Vec<String> = jalan(
+            kutip(stage.clone() + "/bin/dzeckc") + " "
+            + kutip(stage.clone() + "/examples/hello.dzeck")
+            + " -o " + kutip(stage.clone() + "/.hello-uji")
+            + " && " + kutip(stage.clone() + "/.hello-uji"));
+        berhasil("rm -f " + kutip(stage.clone() + "/.hello-uji"));
+        if asap[1] != "0"
+            || !asap[0].contains("Hello from DZECK") {
+            pesan_gagal = "uji asap hello gagal untuk versi "
+                + versi.clone() + ":\n" + asap[0].clone();
+            kode_gagal = 1;
+        } else {
+            println("OK: uji asap hello jalan");
+        }
+    }
+
+    // Tukar staging menjadi versi terpasang.
+    if kode_gagal == 0 {
+        let tukar: String = "lama=\"\"; "
+            + "if test -e " + kutip(dir_versi.clone())
+            + "; then lama=$(mktemp -d "
+            + kutip(rumah.clone() + "/.lama.XXXXXX")
+            + ") && rmdir \"$lama\" && mv "
+            + kutip(dir_versi.clone()) + " \"$lama\" || exit 1; fi; "
+            + "if ! mv " + kutip(stage.clone()) + " "
+            + kutip(dir_versi.clone())
+            + "; then if test -n \"$lama\"; then mv \"$lama\" "
+            + kutip(dir_versi.clone()) + "; fi; exit 1; fi; "
+            + "if test -n \"$lama\"; then rm -rf \"$lama\"; fi";
+        if !berhasil(tukar) {
+            pesan_gagal = "gagal memasang ke " + dir_versi.clone()
+                + " (instalasi lama dipulihkan bila ada)";
+            kode_gagal = 1;
+        } else {
+            stage = "";
+        }
+    }
+    if stage != "" {
+        berhasil("rm -rf " + kutip(stage));
+    }
+    if dir_ekstrak != "" {
+        berhasil("rm -rf " + kutip(dir_ekstrak));
+    }
+    if kode_gagal != 0 {
+        kesalahan(pesan_gagal);
+        return kode_gagal;
+    }
+    println("OK: DZECK " + versi.clone() + " terpasang di "
+        + dir_versi);
+    if aktifkan_setelah {
+        let kode: i32 = aktifkan(rumah.clone(), versi.clone(),
+            true);
+        if kode != 0 {
+            return kode;
+        }
+        println("OK: versi aktif sekarang " + versi.clone());
+        if aktif_kini != "" && aktif_kini != versi {
+            println("Versi sebelumnya " + aktif_kini
+                + " dicatat; kembali dengan 'dzeckup rollback'.");
+        }
+    } else {
+        println("Versi aktif tidak diubah; aktifkan dengan "
+            + "'dzeckup pakai " + versi.clone() + "'.");
+    }
+    return 0;
+}
+
+fn daftar(rumah: String) -> i32 {
+    let aktif_kini: String = baca_aktif(rumah.clone());
+    let h: Vec<String> = jalan("ls -1 "
+        + kutip(rumah.clone() + "/versi") + " 2>/dev/null | sort");
+    let mut ada: bool = false;
+    let baris: Vec<String> = split(h[0].clone(), "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let v: String = trim(baris[i].clone());
+        if v != "" && file_exists(rumah.clone() + "/versi/"
+            + v.clone() + "/bin/dzeckc") {
+            ada = true;
+            if v == aktif_kini {
+                println("* " + v.clone() + " (aktif)");
+            } else {
+                println("  " + v.clone());
+            }
+        }
+        i = i + 1;
+    }
+    if !ada {
+        println("belum ada versi terpasang di " + rumah
+            + "; pasang dengan 'dzeckup pasang <versi> "
+            + "--dari <sumber-lokal>'");
+    }
+    return 0;
+}
+
+fn rollback(rumah: String) -> i32 {
+    let kini: String = baca_aktif(rumah.clone());
+    let riwayat: Vec<String> = baca_riwayat(rumah.clone());
+    let mut sisa: Vec<String> = Vec::new();
+    let mut target: String = "";
+    let mut i: usize = 0;
+    while i < riwayat.len() {
+        sisa.push(riwayat[i].clone());
+        i = i + 1;
+    }
+    while sisa.len() > 0 && target == "" {
+        let calon: String = sisa[sisa.len() - 1].clone();
+        let mut baru: Vec<String> = Vec::new();
+        let mut j: usize = 0;
+        while j + 1 < sisa.len() {
+            baru.push(sisa[j].clone());
+            j = j + 1;
+        }
+        sisa = baru;
+        if calon != kini && file_exists(rumah.clone()
+            + "/versi/" + calon.clone() + "/bin/dzeckc") {
+            target = calon;
+        }
+    }
+    if target == "" {
+        kesalahan("tidak ada versi sebelumnya untuk rollback "
+            + "(riwayat kosong atau versinya sudah dihapus)");
+        return 1;
+    }
+    tulis_riwayat(rumah.clone(), sisa);
+    let kode: i32 = aktifkan(rumah, target.clone(), true);
+    if kode != 0 {
+        return kode;
+    }
+    println("OK: rollback ke DZECK " + target
+        + " (sebelumnya " + kini + ")");
+    return 0;
+}
+
+fn hapus(rumah: String, versi: String) -> i32 {
+    if !versi_sah(&versi) {
+        kesalahan("nama versi tidak sah: '" + versi + "'");
+        return 2;
+    }
+    if baca_aktif(rumah.clone()) == versi {
+        kesalahan("versi " + versi.clone()
+            + " sedang aktif; aktifkan versi lain atau rollback "
+            + "dulu sebelum menghapus");
+        return 1;
+    }
+    let dir_versi: String = rumah.clone() + "/versi/"
+        + versi.clone();
+    if !file_exists(dir_versi.clone()) {
+        kesalahan("versi " + versi.clone()
+            + " belum terpasang (lihat 'dzeckup daftar')");
+        return 1;
+    }
+    if !berhasil("rm -rf " + kutip(dir_versi)) {
+        kesalahan("gagal menghapus versi " + versi.clone());
+        return 1;
+    }
+    let riwayat: Vec<String> = baca_riwayat(rumah.clone());
+    let mut sisa: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < riwayat.len() {
+        if riwayat[i] != versi {
+            sisa.push(riwayat[i].clone());
+        }
+        i = i + 1;
+    }
+    tulis_riwayat(rumah, sisa);
+    println("OK: DZECK " + versi + " dihapus");
+    return 0;
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() < 2 {
+        kesalahan("subperintah diharapkan");
+        cetak_bantuan(true);
+        exit(2);
+    }
+    let sub: String = a[1].clone();
+    if sub == "bantuan" || sub == "help" || sub == "--help"
+        || sub == "-h" {
+        cetak_bantuan(false);
+        exit(0);
+    }
+    if sub == "versi" || sub == "version" || sub == "--version"
+        || sub == "-V" {
+        println("dzeckup 1.0.0 (manajer versi DZECK, offline)");
+        exit(0);
+    }
+    let rumah: String = rumah_dzeckup(a[0].clone());
+    let home: String = tanpa_garis_akhir(
+        env_var("HOME").unwrap_or(""));
+    if rumah == "" || rumah == "/" || rumah == home {
+        kesalahan("DZECKUP_HOME/HOME tidak aman atau kosong: '"
+            + rumah + "'");
+        exit(1);
+    }
+
+    if sub == "daftar" || sub == "list" {
+        if a.len() > 2 {
+            kesalahan("argumen tidak dikenal: " + a[2].clone());
+            exit(2);
+        }
+        exit(daftar(rumah));
+    }
+    if sub == "aktif" || sub == "current" {
+        if a.len() > 2 {
+            kesalahan("argumen tidak dikenal: " + a[2].clone());
+            exit(2);
+        }
+        let kini: String = baca_aktif(rumah.clone());
+        if kini == "" {
+            kesalahan("belum ada versi aktif; pasang dengan "
+                + "'dzeckup pasang <versi> --dari <sumber-lokal>'");
+            exit(1);
+        }
+        println(kini);
+        exit(0);
+    }
+    if sub == "rollback" || sub == "kembali" {
+        if a.len() > 2 {
+            kesalahan("argumen tidak dikenal: " + a[2].clone());
+            exit(2);
+        }
+        exit(rollback(rumah));
+    }
+    if sub == "pakai" || sub == "use" {
+        if a.len() != 3 {
+            kesalahan("pakai: dzeckup pakai <versi>");
+            exit(2);
+        }
+        if !versi_sah(&a[2]) {
+            kesalahan("nama versi tidak sah: '" + a[2].clone()
+                + "'");
+            exit(2);
+        }
+        let kode: i32 = aktifkan(rumah, a[2].clone(), true);
+        if kode == 0 {
+            println("OK: versi aktif sekarang " + a[2].clone());
+        }
+        exit(kode);
+    }
+    if sub == "hapus" || sub == "remove" || sub == "uninstall" {
+        if a.len() != 3 {
+            kesalahan("pakai: dzeckup hapus <versi>");
+            exit(2);
+        }
+        exit(hapus(rumah, a[2].clone()));
+    }
+    if sub == "pasang" || sub == "install"
+        || sub == "perbarui" || sub == "update" {
+        let perbarui: bool = sub == "perbarui"
+            || sub == "update";
+        let mut versi: String = "";
+        let mut dari: String = env_var("DZECKUP_SUMBER")
+            .unwrap_or("");
+        let mut sha256: String = "";
+        let mut timpa: bool = false;
+        let mut tanpa_aktif: bool = false;
+        let mut i: usize = 2;
+        while i < a.len() {
+            let arg: String = a[i].clone();
+            if arg == "--dari" || arg == "--sha256" {
+                if i + 1 >= a.len() {
+                    kesalahan("opsi " + arg.clone()
+                        + " kurang nilai");
+                    exit(2);
+                }
+                i = i + 1;
+                if arg == "--dari" {
+                    dari = a[i].clone();
+                } else {
+                    sha256 = a[i].clone();
+                }
+            } else if arg.starts_with("--dari=") {
+                dari = arg.clone();
+                // Buang awalan "--dari=" (7 karakter).
+                let cs: Vec<char> = chars(dari.clone());
+                let mut sisa: String = "";
+                let mut j: usize = 7;
+                while j < cs.len() {
+                    sisa.push_str(to_string(cs[j]));
+                    j = j + 1;
+                }
+                dari = sisa;
+            } else if arg.starts_with("--sha256=") {
+                let cs: Vec<char> = chars(arg.clone());
+                let mut sisa: String = "";
+                let mut j: usize = 9;
+                while j < cs.len() {
+                    sisa.push_str(to_string(cs[j]));
+                    j = j + 1;
+                }
+                sha256 = sisa;
+            } else if arg == "--timpa" {
+                timpa = true;
+            } else if arg == "--tanpa-aktif" {
+                if perbarui {
+                    kesalahan("--tanpa-aktif hanya untuk "
+                        + "'pasang'; 'perbarui' selalu mengaktifkan");
+                    exit(2);
+                }
+                tanpa_aktif = true;
+            } else if arg.starts_with("-") {
+                kesalahan("opsi tidak dikenal: " + arg);
+                ke_stderr("Jalankan 'dzeckup bantuan' untuk "
+                    + "bantuan.");
+                exit(2);
+            } else if versi == "" {
+                versi = arg;
+            } else {
+                kesalahan("argumen berlebih: " + arg);
+                exit(2);
+            }
+            i = i + 1;
+        }
+        if versi == "" {
+            kesalahan("versi diharapkan: dzeckup " + sub
+                + " <versi> --dari <sumber-lokal>");
+            exit(2);
+        }
+        exit(pasang(rumah, versi, dari, sha256, timpa,
+            !tanpa_aktif, perbarui));
+    }
+    kesalahan("subperintah tidak dikenal: " + sub);
+    ke_stderr("Jalankan 'dzeckup bantuan' untuk bantuan.");
+    exit(2);
+}

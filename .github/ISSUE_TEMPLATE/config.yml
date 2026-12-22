@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Laporkan kerentanan keamanan (privat)
+    url: https://github.com/dugongyete-ui/dzeck/security
+    about: Jangan membuka issue publik untuk kerentanan yang belum diperbaiki; ikuti SECURITY.md.
+  - name: Spesifikasi bahasa Edisi 1
+    url: https://github.com/dugongyete-ui/dzeck/blob/main/docs/SPESIFIKASI.md
+    about: Kontrak bahasa yang dibekukan dan suite kesesuaiannya.
+  - name: Daftar pekerjaan sisa (100 fase)
+    url: https://github.com/dugongyete-ui/dzeck/blob/main/docs/FASE_100.md
+    about: Cek dulu apakah kebutuhan Anda sudah tercatat sebagai fase.

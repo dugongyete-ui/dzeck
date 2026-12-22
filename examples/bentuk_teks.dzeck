@@ -1,0 +1,99 @@
+// Contoh text shaping subset DZECK (fase 60) di atas
+// stdlib::bentuk_teks: arah teks, urutan visual bidi,
+// bentuk huruf Arab + ligatur lam-alef, ligatur Latin,
+// lebar tampilan, potong/bungkus aman grafem, dan buffer
+// komposisi IME.
+//
+//   ./bentuk_teks          cetak semua contoh
+//   ./bentuk_teks --uji    sama + exit non-nol bila hasil
+//                          tidak sesuai harapan
+
+use stdlib::bentuk_teks;
+use stdlib::grafem;
+
+fn kode(s: String) -> String {
+    let k: Vec<i64> = grafem::kode_poin(&s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < k.len() {
+        if i > 0 {
+            hasil.push_str(",");
+        }
+        hasil.push_str(to_string(k[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut ok: bool = true;
+
+    println("arah.latin="
+        + bentuk_teks::deteksi_arah("halo dunia"));
+    println("arah.arab="
+        + bentuk_teks::deteksi_arah("مرحبا بالعالم"));
+    println("arah.angka="
+        + bentuk_teks::deteksi_arah("12345"));
+    ok = bentuk_teks::deteksi_arah("مرحبا").clone()
+        == "rtl" && ok;
+
+    // Run RTL di tengah teks LTR dibalik per grafem untuk
+    // renderer kiri-ke-kanan sederhana.
+    let visual: String =
+        bentuk_teks::urutan_visual("halo مرحبا dunia");
+    println("visual=" + visual.clone());
+    ok = visual.clone() == "halo ابحرم dunia" && ok;
+    println("visual.rtl="
+        + bentuk_teks::urutan_visual("אבג abc"));
+
+    // Bentuk presentasi Arab: seen awal + ligatur
+    // lam-alef akhir + meem terpisah.
+    let salam: String = bentuk_teks::bentuk_arab("سلام");
+    println("arab.salam=" + salam.clone()
+        + " kode=" + kode(salam.clone()));
+    ok = kode(salam.clone()).clone() == "65203,65276,65249"
+        && ok;
+    println("arab.beh=kode="
+        + kode(bentuk_teks::bentuk_arab("ببب")));
+    println("arab.visual="
+        + bentuk_teks::bentuk_visual("سلام dunia"));
+
+    println("ligatur="
+        + bentuk_teks::bentuk_ligatur("office staff"));
+    ok = bentuk_teks::bentuk_ligatur("ffi").clone()
+        == grafem::dari_kode_poin(0xFB03) && ok;
+
+    println("lebar.latin="
+        + to_string(bentuk_teks::satuan_lebar("halo")));
+    println("lebar.cjk="
+        + to_string(bentuk_teks::satuan_lebar("你好a")));
+    println("lebar.emoji="
+        + to_string(bentuk_teks::satuan_lebar("e\u{301}🇮🇩")));
+    ok = bentuk_teks::satuan_lebar("你好a") == 5 && ok;
+    println("potong="
+        + bentuk_teks::potong_lebar("halo dunia sekali", 8));
+    let baris: Vec<String> = bentuk_teks::bungkus(
+        "satu dua tiga empat lima enam", 12);
+    let mut i: usize = 0;
+    while i < baris.len() {
+        println("bungkus=" + baris[i].clone());
+        i = i + 1;
+    }
+
+    // Komposisi IME: praedit berubah-ubah, commit sekali.
+    let mut ime: bentuk_teks::KomposisiIme =
+        bentuk_teks::ime_baru();
+    bentuk_teks::ime_perbarui(&mut ime, "ni");
+    bentuk_teks::ime_perbarui(&mut ime, "你好");
+    println("ime.praedit=" + ime.praedit.clone());
+    let commit: String = bentuk_teks::ime_selesai(&mut ime);
+    println("ime.commit=" + commit.clone());
+    ok = commit.clone() == "你好" && !ime.aktif && ok;
+
+    println("uji.ok=" + to_string(ok));
+    if argumen.len() > 1 && argumen[1].clone() == "--uji"
+            && !ok {
+        exit(1);
+    }
+}

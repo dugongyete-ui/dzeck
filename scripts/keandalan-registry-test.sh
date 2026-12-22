@@ -394,16 +394,33 @@ cat >"$TMP/flaky.py" <<'PYEOF'
 # (mode drop: koneksi ditutup tanpa respons; mode 500:
 # dijawab 500), sesudahnya dijawab normal dengan data contoh
 # alice/hitung. Jumlah request ditulis ke FLAKY_COUNT.
-import json, os, socket, sys
+import hashlib, json, os, socket, sys
 
 port = int(sys.argv[1])
 drop = int(os.environ.get("FLAKY_DROP", "2"))
 mode = os.environ.get("FLAKY_MODE", "drop")
 berkas_hitung = os.environ["FLAKY_COUNT"]
 
+# Checksum payload kanonik yang sah: pkg kini menolak
+# payload tanpa checksum (audit fase 88), jadi mock harus
+# berperilaku seperti registry sungguhan.
+_kanonik = {"pemilik": "alice", "nama": "hitung",
+            "versi": "1.0.0",
+            "deskripsi": "Kalkulator sederhana",
+            "dependensi": [],
+            "berkas": [
+                {"path": "dzeck.toml",
+                 "isi": "[paket]\nnama = \"hitung\"\n"},
+                {"path": "src/lib.dzeck",
+                 "isi": "pub fn kali(a: i64, b: i64) -> i64 "
+                        "{ return a * b; }\n"}]}
+_checksum = hashlib.sha256(json.dumps(
+    _kanonik, separators=(",", ":"),
+    ensure_ascii=False).encode()).hexdigest()
 item = {"pemilik": "alice", "nama": "hitung", "versi": "1.0.0",
         "deskripsi": "Kalkulator sederhana", "unduhan": 3,
-        "deprecated": False, "checksum": "", "dependensi": []}
+        "deprecated": False, "checksum": _checksum,
+        "dependensi": []}
 rute = {
     "/cari": (200, {"paket": [item]}),
     "/publish": (201, {"status": "diterbitkan"}),
@@ -413,6 +430,7 @@ rute = {
     "/paket/alice/hitung/1.0.0": (200, {
         "pemilik": "alice", "nama": "hitung", "versi": "1.0.0",
         "deskripsi": "Kalkulator sederhana", "dependensi": [],
+        "checksum": _checksum,
         "berkas": [
             {"path": "dzeck.toml",
              "isi": "[paket]\nnama = \"hitung\"\n"},

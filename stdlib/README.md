@@ -162,6 +162,20 @@ menyebut jalur-jalur itu.
   JSON ganda ditolak; galat `Hasil{token,payload,galat}`
   berbahasa Indonesia. Vektor RFC 7515 A.1 cocok.
   Belum JWK/kid/JWE/pencabutan token.
+- `tanda_paket.dzeck` — tanda tangan paket + SBOM +
+  provenance (fase 84): `sbom(...)` subset CycloneDX 1.5
+  deterministik (hash SHA-256 per berkas + dependensi),
+  `provenance(...)` subset in-toto/SLSA v1,
+  `tandatangani(kunci, ...)` amplop JSON HMAC-SHA256 atas
+  pesan kanonik berawalan panjang (identitas + checksum
+  payload + hash SBOM/provenance), `verifikasi(...)`
+  membangun ulang SBOM/provenance dari berkas yang diterima
+  dan gagal bila ada yang diubah; kunci minimal 32
+  karakter, perbandingan waktu-konstan. Batas jujur: HMAC
+  simetris, bukan Ed25519/GPG — pemverifikasi memegang
+  kunci yang sama dengan penerbit. CLI:
+  `tools/tanda_paket.dzeck`, integrasi pkg/registry,
+  tes `scripts/tanda-fuzz-audit-test.sh`.
 - `peran.dzeck` — otorisasi peran (RBAC) gagal-tertutup:
   hierarki `tamu < pengguna < moderator < admin <
   pemilik`, izin `baca/tulis/moderasi/hapus/

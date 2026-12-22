@@ -42,6 +42,8 @@
 //   POST /deprecate              tandai versi deprecated
 //                                (hanya pemilik namespace)
 //   GET  /paket/<pemilik>/<nama>/<versi>   payload + checksum
+//                                (+ tanda_paket bila diterbitkan
+//                                bertanda tangan, fase 84)
 //   GET  /paket/<nama>/<versi>             jalur lama v1
 //   GET  /info/<pemilik>/<nama>  metadata + semua versi JSON
 //   GET  /dok/<pemilik>/<nama>   dokumentasi HTML versi terbaru
@@ -1175,6 +1177,7 @@ fn tangani_publish(req: &http::Permintaan) -> String {
         return error_json(400, "payload tidak punya daftar berkas");
     }
     let mut berkas_bersih: json::Json = json::array_kosong();
+    let mut path_terlihat: Vec<String> = Vec::new();
     let mut ada_toml: bool = false;
     let mut ada_lib: bool = false;
     let mut sumber_lib: String = "";
@@ -1193,6 +1196,17 @@ fn tangani_publish(req: &http::Permintaan) -> String {
             return error_json(400,
                 "isi berkas harus teks: '" + path + "'");
         }
+        // Path ganda: isi akhir bergantung urutan dan SBOM
+        // ambigu, tolak di pintu masuk (audit fase 88).
+        let mut q: usize = 0;
+        while q < path_terlihat.len() {
+            if path_terlihat[q] == path {
+                return error_json(400,
+                    "path berkas ganda: '" + path + "'");
+            }
+            q = q + 1;
+        }
+        path_terlihat.push(path.clone());
         if path == "dzeck.toml" { ada_toml = true; }
         if path == "src/lib.dzeck" {
             ada_lib = true;
@@ -1226,8 +1240,65 @@ fn tangani_publish(req: &http::Permintaan) -> String {
     payload = json::tambah_field(payload, "berkas", berkas_bersih);
     let dependensi_teks: String = json::stringify(
         json::field(&payload, "dependensi"));
-    let tersimpan: String = json::stringify(payload);
-    let checksum: String = sha256::hex(tersimpan.clone());
+    let kanonik: String = json::stringify(payload.clone());
+    let checksum: String = sha256::hex(kanonik.clone());
+    // Fase 84: amplop tanda_paket opsional dari pkg. Registry
+    // tidak memegang kunci HMAC penerbit sehingga tidak bisa
+    // memverifikasi tanda tangannya; yang divalidasi di sini
+    // bentuk + konsistensinya (format/algoritma/identitas/
+    // checksum sama dengan payload, hash SBOM/provenance
+    // cocok dengan isinya, tanda/kunci_id hex). Verifikasi
+    // kriptografisnya di klien pkg saat install. Amplop yang
+    // tidak konsisten ditolak, bukan disimpan apa adanya.
+    let mut tersimpan: String = kanonik;
+    let tanda_masuk: json::Json = json::field(&data,
+        "tanda_paket");
+    if json::jenis(&tanda_masuk) != "null" {
+        if json::jenis(&tanda_masuk) != "teks" {
+            return error_json(400,
+                "tanda_paket harus teks amplop JSON");
+        }
+        let amplop_teks: String = json::sebagai_teks(
+            tanda_masuk);
+        if amplop_teks.len() > 1048576
+            || !json::valid(&amplop_teks) {
+            return error_json(400,
+                "amplop tanda_paket tidak sah atau terlalu besar");
+        }
+        let amplop: json::Json = json::parse(&amplop_teks);
+        let sbom_teks: String = json::sebagai_teks(
+            json::field(&amplop, "sbom"));
+        let prov_teks: String = json::sebagai_teks(
+            json::field(&amplop, "provenance"));
+        if json::jenis(&amplop) != "objek"
+            || json::sebagai_teks(json::field(&amplop,
+                "format")) != "dzeck-tanda-paket/1"
+            || json::sebagai_teks(json::field(&amplop,
+                "algoritma")) != "HMAC-SHA256"
+            || json::sebagai_teks(json::field(&amplop,
+                "pemilik")) != pemilik
+            || json::sebagai_teks(json::field(&amplop,
+                "nama")) != nama
+            || json::sebagai_teks(json::field(&amplop,
+                "versi")) != versi
+            || json::sebagai_teks(json::field(&amplop,
+                "checksum")) != checksum
+            || json::sebagai_teks(json::field(&amplop,
+                "sbom_sha256")) != sha256::hex(sbom_teks)
+            || json::sebagai_teks(json::field(&amplop,
+                "provenance_sha256")) != sha256::hex(prov_teks)
+            || json::sebagai_teks(json::field(&amplop,
+                "tanda")).len() != 64
+            || json::sebagai_teks(json::field(&amplop,
+                "kunci_id")).len() != 16 {
+            return error_json(400,
+                "amplop tanda_paket tidak konsisten dengan "
+                + "payload paket");
+        }
+        payload = json::tambah_field(payload, "tanda_paket",
+            json::dari_teks(amplop_teks));
+        tersimpan = json::stringify(payload);
+    }
 
     let b: db::Db = basis();
     // Semver wajib naik dari versi tertinggi yang sudah ada.

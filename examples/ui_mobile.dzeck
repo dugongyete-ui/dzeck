@@ -1,0 +1,188 @@
+// Contoh UI mobile web responsif/sentuh DZECK (fase 67)
+// di atas stdlib::mobile + kerangka + server: katalog
+// kuliner dengan grid kartu responsif, navigasi bawah,
+// detail, dan formulir pesan ramah sentuh.
+//
+//   ./ui_mobile 18081     layani http://127.0.0.1:18081/
+//   ./ui_mobile --uji     uji logika murni (titik putus,
+//                         pemeriksa sentuh), tanpa server
+//
+// Buka di peramban ponsel/DevTools: 1 kolom di ponsel,
+// 2 kolom >=600px, 3 kolom >=900px; semua target sentuh
+// >=48px; isian telepon/jumlah memunculkan papan ketik
+// yang tepat (type/inputmode).
+
+use stdlib::kerangka;
+use stdlib::mobile;
+use stdlib::server;
+
+fn nav() -> Vec<String> {
+    return ["Beranda|/", "Menu|/menu", "Pesan|/pesan"];
+}
+
+fn halaman(judul: String, isi: String, aktif: String)
+        -> String {
+    return kerangka::html(200, mobile::halaman(judul,
+        "Kuliner DZECK", isi, aktif, nav()));
+}
+
+fn kartu_menu(nama: String, harga: String,
+        keterangan: String, href: String) -> String {
+    return mobile::kartu(nama, href.clone(),
+        "<p>" + kerangka::escape_html(keterangan)
+        + "</p><p class=\"harga\">"
+        + kerangka::escape_html(harga) + "</p>"
+        + mobile::tombol_tautan("Lihat detail", href,
+            false));
+}
+
+fn beranda(ctx: kerangka::Konteks) -> String {
+    let isi: String = "<h1>Kuliner DZECK</h1>"
+        + "<p>Warung contoh dengan UI mobile: grid kartu "
+        + "responsif, navigasi bawah, target sentuh "
+        + "besar.</p><div class=\"grid\">"
+        + kartu_menu("Nasi Padang", "Rp25.000",
+            "Rendang, sambal ijo, sayur singkong.",
+            "/menu/1")
+        + kartu_menu("Sate Ayam", "Rp20.000",
+            "Bumbu kacang, lontong, acar.",
+            "/menu/2")
+        + kartu_menu("Es Teh Manis", "Rp5.000",
+            "Teh melati dingin, gula asli.",
+            "/menu/3")
+        + "</div>";
+    return halaman("Beranda", isi, "/");
+}
+
+fn menu(ctx: kerangka::Konteks) -> String {
+    let isi: String = "<h1>Menu</h1><div class=\"grid\">"
+        + kartu_menu("Nasi Padang", "Rp25.000",
+            "Rendang sapi empuk.", "/menu/1")
+        + kartu_menu("Sate Ayam", "Rp20.000",
+            "Sepuluh tusuk + lontong.", "/menu/2")
+        + kartu_menu("Es Teh Manis", "Rp5.000",
+            "Gelas besar.", "/menu/3")
+        + "</div>";
+    return halaman("Menu", isi, "/menu");
+}
+
+fn detail(ctx: kerangka::Konteks) -> String {
+    let id: String = kerangka::param(&ctx, "id");
+    let mut nama: String = "";
+    let mut harga: String = "";
+    if id.clone() == "1" {
+        nama = "Nasi Padang";
+        harga = "Rp25.000";
+    } else if id.clone() == "2" {
+        nama = "Sate Ayam";
+        harga = "Rp20.000";
+    } else if id.clone() == "3" {
+        nama = "Es Teh Manis";
+        harga = "Rp5.000";
+    }
+    if nama.clone() == "" {
+        return kerangka::html(404, mobile::halaman(
+            "Tidak ditemukan", "Kuliner DZECK",
+            "<h1>404 — menu tidak ditemukan</h1>"
+            + mobile::tombol_tautan("Kembali ke menu",
+                "/menu", true),
+            "/menu", nav()));
+    }
+    let isi: String = "<h1>" + kerangka::escape_html(nama)
+        + "</h1><p class=\"harga\">"
+        + kerangka::escape_html(harga) + "</p>"
+        + "<form method=\"post\" action=\"/pesan\">"
+        + mobile::pemilih_jumlah("jumlah", "jumlah", 1, 20)
+        + mobile::tombol_kirim("Pesan sekarang", true)
+        + "</form>";
+    return halaman("Detail menu", isi, "/menu");
+}
+
+fn form_pesan(ctx: kerangka::Konteks) -> String {
+    let isi: String = "<h1>Pesan</h1>"
+        + "<form method=\"post\" action=\"/pesan\">"
+        + mobile::isian("nama", "Nama", "text", "nama",
+            "", "name", "")
+        + mobile::isian("telepon", "Telepon", "tel",
+            "telepon", "", "tel", "tel")
+        + mobile::pemilih_jumlah("jumlah", "jumlah", 1, 20)
+        + mobile::tombol_kirim("Kirim pesanan", true)
+        + "</form>";
+    return halaman("Pesan", isi, "/pesan");
+}
+
+fn kirim_pesan(ctx: kerangka::Konteks) -> String {
+    let nama: String = trim(kerangka::form(&ctx, "nama"));
+    let jumlah: i64 =
+        parse_i64(kerangka::form(&ctx, "jumlah"))
+            .unwrap_or(0);
+    if jumlah < 1 {
+        return kerangka::html(400, mobile::halaman(
+            "Galat", "Kuliner DZECK",
+            "<h1 class=\"galat\">400 — jumlah minimal 1</h1>"
+            + mobile::tombol_tautan("Kembali", "/pesan",
+                true),
+            "/pesan", nav()));
+    }
+    let sapa: String = if nama.clone() == "" {
+        "Pesanan diterima".clone()
+    } else {
+        "Terima kasih, " + kerangka::escape_html(nama)
+    };
+    let isi: String = "<h1>" + sapa + "</h1>"
+        + "<p>Pesanan " + to_string(jumlah)
+        + " porsi dicatat. "
+        + mobile::lencana("Pesanan aktif", 1) + "</p>"
+        + mobile::tombol_tautan("Kembali ke beranda", "/",
+            true);
+    return halaman("Pesanan diterima", isi, "/pesan");
+}
+
+fn handler(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.get("/", beranda);
+    app.get("/menu", menu);
+    app.get("/menu/[id]", detail);
+    app.get("/pesan", form_pesan);
+    app.post("/pesan", kirim_pesan);
+    return app.tangani(request);
+}
+
+fn uji() {
+    let mut ok: bool = true;
+    ok = mobile::titik_putus(360).clone() == "ponsel" && ok;
+    ok = mobile::kolom_grid(360) == 1 && ok;
+    ok = mobile::kolom_grid(768) == 2 && ok;
+    ok = mobile::kolom_grid(1280) == 3 && ok;
+    let isi: String = "<h1>Uji</h1>"
+        + mobile::tombol_tautan("Mulai", "/", true);
+    let html: String = mobile::halaman("Uji",
+        "Kuliner DZECK", isi, "/", nav());
+    ok = mobile::periksa_sentuh(html.clone()).len() == 0
+        && ok;
+    println("uji.titik-putus="
+        + mobile::titik_putus(360) + "/"
+        + mobile::titik_putus(768) + "/"
+        + mobile::titik_putus(1280));
+    println("uji.ok=" + to_string(ok));
+    if !ok {
+        exit(1);
+    }
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() > 1 && argumen[1].clone() == "--uji" {
+        uji();
+        return;
+    }
+    let mut port: i64 = 18081;
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(port);
+    }
+    println("UI mobile DZECK di http://127.0.0.1:"
+        + to_string(port) + "/");
+    if !server::layani(port, handler) {
+        exit(1);
+    }
+}

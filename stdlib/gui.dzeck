@@ -1,0 +1,977 @@
+// stdlib/gui.dzeck — widget GUI di atas stdlib::sdl
+// (fase 58) + navigasi keyboard/fokus dan pohon
+// aksesibilitas (fase 61), murni DZECK.
+//
+//     use stdlib::gui;
+//     use stdlib::sdl;
+//
+//     let mut ui: gui::Antarmuka = gui::baru(480, 320);
+//     gui::tambah_label(&mut ui, "judul", "Formulir");
+//     gui::tambah_input(&mut ui, "nama", "Nama Anda");
+//     gui::tambah_centang(&mut ui, "setuju", "Saya setuju");
+//     gui::tambah_tombol(&mut ui, "kirim", "Kirim");
+//     gui::tata_vertikal(&mut ui, 24, 24, 320, 12);
+//     // di loop kejadian:
+//     //   let aksi: String =
+//     //       gui::tangani_kejadian(&mut ui, &ev, shift);
+//     //   gui::gambar(&ui, &jendela);
+//
+// Modelnya daftar widget datar (label/tombol/input/
+// centang) dengan posisi eksplisit atau hasil layout
+// (tata_vertikal/tata_horizontal/tata_grid). Semua logika
+// — hit-test klik, urutan fokus Tab/Shift-Tab, panah,
+// Enter/Spasi mengaktifkan, penyuntingan input per grafem
+// (kursor, hapus belakang/depan, Home/End) — adalah
+// fungsi murni atas Antarmuka, jadi teruji headless tanpa
+// jendela; gambar() menggambarnya ke jendela SDL (juga
+// jalan dengan SDL_VIDEODRIVER=dummy).
+//
+// Aksi yang dikembalikan tangani_klik/tangani_tombol/
+// tangani_kejadian ("" = tidak ada):
+//   "tombol:<id>"          tombol diklik/diaktifkan
+//   "centang:<id>:true"    centang berubah (true/false)
+//   "fokus:<id>"           fokus pindah ke widget itu
+//   "fokus:"               fokus dilepas (Esc/klik kosong)
+//   "ubah:<id>"            isi input berubah
+//
+// Aksesibilitas subset: peran() (button/textbox/checkbox/
+// text), pohon_akses() — daftar peran + nama aksesibel +
+// keadaan fokus/aktif/dipilih, satu baris per widget,
+// bentuk yang akan dibacakan pembaca layar —
+// periksa_akses() (label kosong, id duplikat/kosong,
+// target sentuh/klik di bawah 24px, fokus menunjuk widget
+// yang tidak bisa difokus), dan rasio_kontras()/
+// kontras_cukup_aa() (WCAG 2.x, luminansi relatif sRGB).
+// Batas jujur: belum ada jembatan ke pembaca layar asli
+// (AT-SPI/UIA/VoiceOver), belum ada widget majemuk
+// (daftar, menu, tab, slider), teks widget digambar font
+// bitmap ASCII stdlib::sdl (unicode jadi "?"; untuk teks
+// kompleks lihat stdlib::bentuk_teks), dan modifier
+// Shift/Ctrl dilacak pemanggil dari kejadian tombol
+// naik/turun lalu diteruskan sebagai parameter.
+
+use stdlib::grafem;
+use stdlib::sdl;
+
+// Jenis widget.
+pub fn jenis_label() -> i64 { return 1; }
+pub fn jenis_tombol() -> i64 { return 2; }
+pub fn jenis_input() -> i64 { return 3; }
+pub fn jenis_centang() -> i64 { return 4; }
+
+/// Satu widget. teks = label/placeholder; nilai = isi
+/// input; kursor dalam satuan grafem; dipilih = centang.
+pub struct Widget {
+    pub id: String,
+    pub jenis: i64,
+    pub teks: String,
+    pub nilai: String,
+    pub x: i64,
+    pub y: i64,
+    pub lebar: i64,
+    pub tinggi: i64,
+    pub aktif: bool,
+    pub terlihat: bool,
+    pub dipilih: bool,
+    pub kursor: i64
+}
+
+/// Keadaan antarmuka: widget + indeks fokus (-1 = tidak
+/// ada) + ukuran area gambar.
+pub struct Antarmuka {
+    pub widget: Vec<Widget>,
+    pub fokus: i64,
+    pub lebar: i64,
+    pub tinggi: i64
+}
+
+/// Antarmuka kosong selebar x setinggi piksel.
+pub fn baru(lebar: i64, tinggi: i64) -> Antarmuka {
+    let widget: Vec<Widget> = Vec::new();
+    return Antarmuka {
+        widget: widget,
+        fokus: 0 - 1,
+        lebar: lebar,
+        tinggi: tinggi
+    };
+}
+
+fn widget_baru(id: String, jenis: i64, teks: String)
+        -> Widget {
+    let mut tinggi: i64 = 40;
+    if jenis == jenis_label() {
+        tinggi = 24;
+    }
+    return Widget {
+        id: id,
+        jenis: jenis,
+        teks: teks,
+        nilai: "",
+        x: 0,
+        y: 0,
+        lebar: 200,
+        tinggi: tinggi,
+        aktif: true,
+        terlihat: true,
+        dipilih: false,
+        kursor: 0
+    };
+}
+
+/// Tambah label teks (tidak bisa difokus).
+pub fn tambah_label(ui: &mut Antarmuka, id: String,
+        teks: String) {
+    ui.widget.push(widget_baru(id, jenis_label(), teks));
+}
+
+/// Tambah tombol berlabel teks.
+pub fn tambah_tombol(ui: &mut Antarmuka, id: String,
+        teks: String) {
+    ui.widget.push(widget_baru(id, jenis_tombol(), teks));
+}
+
+/// Tambah isian teks satu baris; teks = placeholder yang
+/// juga jadi nama aksesibelnya.
+pub fn tambah_input(ui: &mut Antarmuka, id: String,
+        placeholder: String) {
+    ui.widget.push(widget_baru(id, jenis_input(),
+        placeholder));
+}
+
+/// Tambah kotak centang berlabel teks.
+pub fn tambah_centang(ui: &mut Antarmuka, id: String,
+        teks: String) {
+    ui.widget.push(widget_baru(id, jenis_centang(), teks));
+}
+
+/// Tambah widget dengan posisi/ukuran eksplisit.
+pub fn tambah_di(ui: &mut Antarmuka, id: String,
+        jenis: i64, teks: String, x: i64, y: i64,
+        lebar: i64, tinggi: i64) {
+    let mut w: Widget = widget_baru(id, jenis, teks);
+    w.x = x;
+    w.y = y;
+    w.lebar = lebar;
+    w.tinggi = tinggi;
+    ui.widget.push(w);
+}
+
+fn jumlah(ui: &Antarmuka) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < ui.widget.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Indeks widget ber-id ini, -1 bila tidak ada.
+pub fn indeks(ui: &Antarmuka, id: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < jumlah(ui) {
+        if ui.widget[i].id.clone() == id.clone() {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ubah_widget(ui: &mut Antarmuka, i: i64, w: Widget) {
+    ui.widget.set(i, w);
+}
+
+/// Atur posisi/ukuran widget ber-id; false bila tidak ada.
+pub fn atur_rect(ui: &mut Antarmuka, id: String, x: i64,
+        y: i64, lebar: i64, tinggi: i64) -> bool {
+    let i: i64 = indeks(ui, id);
+    if i < 0 {
+        return false;
+    }
+    let mut w: Widget = ui.widget[i].clone();
+    w.x = x;
+    w.y = y;
+    w.lebar = lebar;
+    w.tinggi = tinggi;
+    ubah_widget(ui, i, w);
+    return true;
+}
+
+/// Aktif/nonaktifkan widget; widget nonaktif yang sedang
+/// fokus kehilangan fokusnya.
+pub fn atur_aktif(ui: &mut Antarmuka, id: String,
+        aktif: bool) -> bool {
+    let i: i64 = indeks(ui, id);
+    if i < 0 {
+        return false;
+    }
+    let mut w: Widget = ui.widget[i].clone();
+    w.aktif = aktif;
+    ubah_widget(ui, i, w);
+    if !aktif && ui.fokus == i {
+        ui.fokus = 0 - 1;
+    }
+    return true;
+}
+
+/// Tampilkan/sembunyikan widget (yang tersembunyi dilewati
+/// layout, klik, dan urutan fokus).
+pub fn atur_terlihat(ui: &mut Antarmuka, id: String,
+        terlihat: bool) -> bool {
+    let i: i64 = indeks(ui, id);
+    if i < 0 {
+        return false;
+    }
+    let mut w: Widget = ui.widget[i].clone();
+    w.terlihat = terlihat;
+    ubah_widget(ui, i, w);
+    if !terlihat && ui.fokus == i {
+        ui.fokus = 0 - 1;
+    }
+    return true;
+}
+
+/// Isi input ber-id ("" bila tidak ada/bukan input).
+pub fn nilai_input(ui: &Antarmuka, id: String) -> String {
+    let i: i64 = indeks(ui, id);
+    if i < 0 {
+        return "";
+    }
+    return ui.widget[i].nilai.clone();
+}
+
+/// Atur isi input + kursor ke akhir; false bila tidak ada.
+pub fn atur_nilai(ui: &mut Antarmuka, id: String,
+        nilai: String) -> bool {
+    let i: i64 = indeks(ui, id);
+    if i < 0 {
+        return false;
+    }
+    let mut w: Widget = ui.widget[i].clone();
+    w.nilai = nilai.clone();
+    w.kursor = grafem::jumlah(&nilai);
+    ubah_widget(ui, i, w);
+    return true;
+}
+
+/// Keadaan centang ber-id.
+pub fn dipilih(ui: &Antarmuka, id: String) -> bool {
+    let i: i64 = indeks(ui, id);
+    if i < 0 {
+        return false;
+    }
+    return ui.widget[i].dipilih;
+}
+
+/// Id widget yang sedang fokus, "" bila tidak ada.
+pub fn fokus_id(ui: &Antarmuka) -> String {
+    if ui.fokus < 0 || ui.fokus >= jumlah(ui) {
+        return "";
+    }
+    return ui.widget[ui.fokus].id.clone();
+}
+
+// --- Layout -----------------------------------------------------------
+
+/// Susun widget terlihat vertikal dari (x, y) selebar
+/// lebar, jarak antar widget; tinggi mengikuti widget.
+/// Mengembalikan y sesudah widget terakhir.
+pub fn tata_vertikal(ui: &mut Antarmuka, x: i64, y: i64,
+        lebar: i64, jarak: i64) -> i64 {
+    let mut cy: i64 = y;
+    let mut i: i64 = 0;
+    while i < jumlah(ui) {
+        let mut w: Widget = ui.widget[i].clone();
+        if w.terlihat {
+            w.x = x;
+            w.y = cy;
+            w.lebar = lebar;
+            cy = cy + w.tinggi + jarak;
+            ubah_widget(ui, i, w);
+        }
+        i = i + 1;
+    }
+    if cy > y {
+        return cy - jarak;
+    }
+    return cy;
+}
+
+/// Susun widget terlihat horizontal dari (x, y) setinggi
+/// tinggi, jarak antar widget; lebar mengikuti widget.
+/// Mengembalikan x sesudah widget terakhir.
+pub fn tata_horizontal(ui: &mut Antarmuka, x: i64, y: i64,
+        tinggi: i64, jarak: i64) -> i64 {
+    let mut cx: i64 = x;
+    let mut i: i64 = 0;
+    while i < jumlah(ui) {
+        let mut w: Widget = ui.widget[i].clone();
+        if w.terlihat {
+            w.x = cx;
+            w.y = y;
+            w.tinggi = tinggi;
+            cx = cx + w.lebar + jarak;
+            ubah_widget(ui, i, w);
+        }
+        i = i + 1;
+    }
+    if cx > x {
+        return cx - jarak;
+    }
+    return cx;
+}
+
+/// Susun widget terlihat dalam grid kolom kolom; sel
+/// selebar lebar_sel, tinggi baris = widget tertinggi di
+/// baris itu. Mengembalikan y sesudah baris terakhir.
+pub fn tata_grid(ui: &mut Antarmuka, x: i64, y: i64,
+        kolom: i64, lebar_sel: i64, jarak: i64) -> i64 {
+    let mut kol: i64 = kolom;
+    if kol < 1 {
+        kol = 1;
+    }
+    let mut cx: i64 = x;
+    let mut cy: i64 = y;
+    let mut di_baris: i64 = 0;
+    let mut tinggi_baris: i64 = 0;
+    let mut i: i64 = 0;
+    while i < jumlah(ui) {
+        let mut w: Widget = ui.widget[i].clone();
+        if w.terlihat {
+            if di_baris >= kol {
+                cx = x;
+                cy = cy + tinggi_baris + jarak;
+                di_baris = 0;
+                tinggi_baris = 0;
+            }
+            w.x = cx;
+            w.y = cy;
+            w.lebar = lebar_sel;
+            if w.tinggi > tinggi_baris {
+                tinggi_baris = w.tinggi;
+            }
+            cx = cx + lebar_sel + jarak;
+            di_baris = di_baris + 1;
+            ubah_widget(ui, i, w);
+        }
+        i = i + 1;
+    }
+    return cy + tinggi_baris;
+}
+
+/// Lebar minimum yang disarankan untuk teks widget pada
+/// font bitmap skala 2 (bantalan 24px; centang + kotak).
+pub fn lebar_minimum(w: &Widget) -> i64 {
+    let mut lebar: i64 =
+        sdl::lebar_teks(&w.teks, 2) + 24;
+    if w.jenis == jenis_centang() {
+        lebar = lebar + 28;
+    }
+    if lebar < 48 {
+        lebar = 48;
+    }
+    return lebar;
+}
+
+// --- Fokus & keyboard -------------------------------------------------
+
+fn bisa_fokus(w: &Widget) -> bool {
+    return w.terlihat && w.aktif
+        && w.jenis != jenis_label();
+}
+
+/// Id widget dalam urutan Tab (urutan tambah, yang bisa
+/// difokus saja).
+pub fn urutan_fokus(ui: &Antarmuka) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: i64 = 0;
+    while i < jumlah(ui) {
+        if bisa_fokus(&ui.widget[i]) {
+            hasil.push(ui.widget[i].id.clone());
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+/// Pindahkan fokus ke widget ber-id; false bila tidak ada
+/// atau tidak bisa difokus.
+pub fn fokus_ke(ui: &mut Antarmuka, id: String) -> bool {
+    let i: i64 = indeks(ui, id);
+    if i < 0 || !bisa_fokus(&ui.widget[i]) {
+        return false;
+    }
+    ui.fokus = i;
+    return true;
+}
+
+fn geser_fokus(ui: &mut Antarmuka, arah: i64) -> String {
+    let n: i64 = jumlah(ui);
+    if n == 0 {
+        return "";
+    }
+    let mut i: i64 = ui.fokus;
+    let mut langkah: i64 = 0;
+    while langkah < n {
+        i = i + arah;
+        if i >= n {
+            i = 0;
+        }
+        if i < 0 {
+            i = n - 1;
+        }
+        if bisa_fokus(&ui.widget[i]) {
+            ui.fokus = i;
+            return "fokus:" + ui.widget[i].id.clone();
+        }
+        langkah = langkah + 1;
+    }
+    return "";
+}
+
+/// Fokus berikutnya (Tab), membungkus ke awal; melewati
+/// label/nonaktif/tersembunyi.
+pub fn fokus_berikutnya(ui: &mut Antarmuka) -> String {
+    return geser_fokus(ui, 1);
+}
+
+/// Fokus sebelumnya (Shift-Tab), membungkus ke akhir.
+pub fn fokus_sebelumnya(ui: &mut Antarmuka) -> String {
+    return geser_fokus(ui, 0 - 1);
+}
+
+/// Aktifkan widget fokus (Enter/Spasi): tombol ->
+/// "tombol:<id>", centang -> berbalik keadaan.
+pub fn aktifkan_fokus(ui: &mut Antarmuka) -> String {
+    if ui.fokus < 0 || ui.fokus >= jumlah(ui) {
+        return "";
+    }
+    let mut w: Widget = ui.widget[ui.fokus].clone();
+    if !bisa_fokus(&w) {
+        return "";
+    }
+    if w.jenis == jenis_tombol() {
+        return "tombol:" + w.id.clone();
+    }
+    if w.jenis == jenis_centang() {
+        w.dipilih = !w.dipilih;
+        let aksi: String = "centang:" + w.id.clone() + ":"
+            + to_string(w.dipilih);
+        ubah_widget(ui, ui.fokus, w);
+        return aksi;
+    }
+    return "";
+}
+
+/// Sisipkan teks ke input yang fokus pada posisi kursor
+/// (satuan grafem). "" bila fokus bukan input.
+pub fn ketik(ui: &mut Antarmuka, teks: String) -> String {
+    if ui.fokus < 0 || ui.fokus >= jumlah(ui) {
+        return "";
+    }
+    let mut w: Widget = ui.widget[ui.fokus].clone();
+    if w.jenis != jenis_input() || !w.aktif {
+        return "";
+    }
+    let sebelum: String =
+        grafem::iris(&w.nilai, 0, w.kursor);
+    let sesudah: String =
+        grafem::iris(&w.nilai, w.kursor, 0 - 1);
+    w.nilai = sebelum + teks.clone() + sesudah;
+    w.kursor = w.kursor + grafem::jumlah(&teks);
+    let aksi: String = "ubah:" + w.id.clone();
+    ubah_widget(ui, ui.fokus, w);
+    return aksi;
+}
+
+fn hapus_grafem(ui: &mut Antarmuka, arah: i64) -> String {
+    if ui.fokus < 0 || ui.fokus >= jumlah(ui) {
+        return "";
+    }
+    let mut w: Widget = ui.widget[ui.fokus].clone();
+    if w.jenis != jenis_input() || !w.aktif {
+        return "";
+    }
+    let total: i64 = grafem::jumlah(&w.nilai);
+    if arah < 0 && w.kursor > 0 {
+        let sebelum: String =
+            grafem::iris(&w.nilai, 0, w.kursor - 1);
+        let sesudah: String =
+            grafem::iris(&w.nilai, w.kursor, 0 - 1);
+        w.nilai = sebelum + sesudah;
+        w.kursor = w.kursor - 1;
+    } else if arah > 0 && w.kursor < total {
+        let sebelum: String =
+            grafem::iris(&w.nilai, 0, w.kursor);
+        let sesudah: String =
+            grafem::iris(&w.nilai, w.kursor + 1, 0 - 1);
+        w.nilai = sebelum + sesudah;
+    } else {
+        return "";
+    }
+    let aksi: String = "ubah:" + w.id.clone();
+    ubah_widget(ui, ui.fokus, w);
+    return aksi;
+}
+
+/// Hapus satu grafem sebelum kursor input fokus
+/// (Backspace).
+pub fn hapus_belakang(ui: &mut Antarmuka) -> String {
+    return hapus_grafem(ui, 0 - 1);
+}
+
+/// Hapus satu grafem sesudah kursor input fokus (Delete).
+pub fn hapus_depan(ui: &mut Antarmuka) -> String {
+    return hapus_grafem(ui, 1);
+}
+
+fn geser_kursor(ui: &mut Antarmuka, ke: i64) -> String {
+    if ui.fokus < 0 || ui.fokus >= jumlah(ui) {
+        return "";
+    }
+    let mut w: Widget = ui.widget[ui.fokus].clone();
+    if w.jenis != jenis_input() {
+        return "";
+    }
+    let total: i64 = grafem::jumlah(&w.nilai);
+    let mut baru: i64 = ke;
+    if baru < 0 {
+        baru = 0;
+    }
+    if baru > total {
+        baru = total;
+    }
+    w.kursor = baru;
+    let aksi: String = "kursor:" + w.id.clone() + ":"
+        + to_string(baru);
+    ubah_widget(ui, ui.fokus, w);
+    return aksi;
+}
+
+/// Karakter dari keysym SDL subset (huruf/angka/tanda baca
+/// umum) dengan Shift; "" bila bukan karakter cetak.
+pub fn karakter_dari_tombol(kode: i64, shift: bool)
+        -> String {
+    if kode >= 97 && kode <= 122 {
+        let mut cp: i64 = kode;
+        if shift {
+            cp = kode - 32;
+        }
+        return grafem::dari_kode_poin(cp);
+    }
+    if kode >= 48 && kode <= 57 {
+        if shift {
+            let simbol: String = ")!@#$%^&*(";
+            let cs: Vec<char> = chars(simbol);
+            return to_string(cs[kode - 48]);
+        }
+        return grafem::dari_kode_poin(kode);
+    }
+    if kode == 32 {
+        return " ";
+    }
+    // Tanda baca: pasangan tanpa-shift / dengan-shift.
+    let pasangan: Vec<i64> = [
+        45, 95, 61, 43, 91, 123, 93, 125, 92, 124,
+        59, 58, 39, 34, 44, 60, 46, 62, 47, 63, 96, 126
+    ];
+    let mut i: usize = 0;
+    while i < pasangan.len() {
+        if pasangan[i] == kode {
+            let mut cp: i64 = pasangan[i];
+            if shift {
+                cp = pasangan[i + 1];
+            }
+            return grafem::dari_kode_poin(cp);
+        }
+        i = i + 2;
+    }
+    return "";
+}
+
+// Kode keysym SDL yang dipakai (selain sdl::tombol_*).
+pub fn tombol_tab() -> i64 { return 9; }
+pub fn tombol_backspace() -> i64 { return 8; }
+pub fn tombol_delete() -> i64 { return 127; }
+pub fn tombol_home() -> i64 { return 1073741898; }
+pub fn tombol_end() -> i64 { return 1073741901; }
+pub fn tombol_shift_kiri() -> i64 { return 1073742049; }
+pub fn tombol_shift_kanan() -> i64 { return 1073742050; }
+
+/// Tangani satu penekanan tombol (keysym SDL + keadaan
+/// Shift): Tab/Shift-Tab dan panah atas/bawah memindah
+/// fokus, Enter/Spasi mengaktifkan tombol/centang (Spasi
+/// pada input mengetik spasi), panah kiri/kanan/Home/End
+/// menggerakkan kursor input (pada widget lain kiri/kanan
+/// memindah fokus), Backspace/Delete menyunting, Esc
+/// melepas fokus, karakter cetak masuk ke input fokus.
+pub fn tangani_tombol(ui: &mut Antarmuka, kode: i64,
+        shift: bool) -> String {
+    if kode == tombol_tab() {
+        if shift {
+            return fokus_sebelumnya(ui);
+        }
+        return fokus_berikutnya(ui);
+    }
+    if kode == sdl::tombol_escape() {
+        if ui.fokus >= 0 {
+            ui.fokus = 0 - 1;
+            return "fokus:";
+        }
+        return "";
+    }
+    if kode == sdl::tombol_bawah() {
+        return fokus_berikutnya(ui);
+    }
+    if kode == sdl::tombol_atas() {
+        return fokus_sebelumnya(ui);
+    }
+    let fokus_input: bool = ui.fokus >= 0
+        && ui.fokus < jumlah(ui)
+        && ui.widget[ui.fokus].jenis == jenis_input();
+    if kode == sdl::tombol_kiri() {
+        if fokus_input {
+            return geser_kursor(ui,
+                ui.widget[ui.fokus].kursor - 1);
+        }
+        return fokus_sebelumnya(ui);
+    }
+    if kode == sdl::tombol_kanan() {
+        if fokus_input {
+            return geser_kursor(ui,
+                ui.widget[ui.fokus].kursor + 1);
+        }
+        return fokus_berikutnya(ui);
+    }
+    if kode == tombol_home() && fokus_input {
+        return geser_kursor(ui, 0);
+    }
+    if kode == tombol_end() && fokus_input {
+        return geser_kursor(ui,
+            grafem::jumlah(&ui.widget[ui.fokus].nilai));
+    }
+    if kode == tombol_backspace() {
+        return hapus_belakang(ui);
+    }
+    if kode == tombol_delete() {
+        return hapus_depan(ui);
+    }
+    if kode == sdl::tombol_masuk() {
+        return aktifkan_fokus(ui);
+    }
+    if kode == sdl::tombol_spasi() && !fokus_input {
+        return aktifkan_fokus(ui);
+    }
+    let karakter: String = karakter_dari_tombol(kode, shift);
+    if karakter.clone() != "" {
+        return ketik(ui, karakter);
+    }
+    return "";
+}
+
+// --- Klik / sentuh ----------------------------------------------------
+
+/// Id widget teratas yang terlihat di titik (x, y), ""
+/// bila tidak ada. Yang ditambah terakhir menang.
+pub fn widget_di(ui: &Antarmuka, x: i64, y: i64) -> String {
+    let mut i: i64 = jumlah(ui);
+    while i > 0 {
+        i = i - 1;
+        let w: Widget = ui.widget[i].clone();
+        if w.terlihat && x >= w.x && x < w.x + w.lebar
+                && y >= w.y && y < w.y + w.tinggi {
+            return w.id.clone();
+        }
+    }
+    return "";
+}
+
+/// Tangani klik/sentuh di (x, y): widget bisa-fokus
+/// menerima fokus; tombol langsung aktif, centang
+/// berbalik, input menempatkan kursor kira-kira dari
+/// posisi x. Klik area kosong melepas fokus.
+pub fn tangani_klik(ui: &mut Antarmuka, x: i64, y: i64)
+        -> String {
+    let id: String = widget_di(ui, x, y);
+    if id.clone() == "" {
+        if ui.fokus >= 0 {
+            ui.fokus = 0 - 1;
+            return "fokus:";
+        }
+        return "";
+    }
+    let i: i64 = indeks(ui, id);
+    let mut w: Widget = ui.widget[i].clone();
+    if !bisa_fokus(&w) {
+        return "";
+    }
+    ui.fokus = i;
+    if w.jenis == jenis_tombol() {
+        return "tombol:" + w.id.clone();
+    }
+    if w.jenis == jenis_centang() {
+        w.dipilih = !w.dipilih;
+        let aksi: String = "centang:" + w.id.clone() + ":"
+            + to_string(w.dipilih);
+        ubah_widget(ui, i, w);
+        return aksi;
+    }
+    if w.jenis == jenis_input() {
+        // Perkiraan kursor dari x: lebar karakter font
+        // bitmap skala 2 = 12px, bantalan kiri 8px.
+        let mut kursor: i64 = (x - w.x - 8) / 12;
+        let total: i64 = grafem::jumlah(&w.nilai);
+        if kursor < 0 {
+            kursor = 0;
+        }
+        if kursor > total {
+            kursor = total;
+        }
+        w.kursor = kursor;
+        let aksi: String = "fokus:" + w.id.clone();
+        ubah_widget(ui, i, w);
+        return aksi;
+    }
+    return "fokus:" + w.id.clone();
+}
+
+/// Tangani kejadian SDL: klik mouse kiri dan tombol turun.
+/// shift = keadaan Shift yang dilacak pemanggil.
+pub fn tangani_kejadian(ui: &mut Antarmuka,
+        ev: &sdl::Kejadian, shift: bool) -> String {
+    if ev.jenis == sdl::kejadian_klik_mouse()
+            && ev.tombol == 1 {
+        return tangani_klik(ui, ev.x, ev.y);
+    }
+    if ev.jenis == sdl::kejadian_tombol_turun() {
+        return tangani_tombol(ui, ev.tombol, shift);
+    }
+    return "";
+}
+
+// --- Aksesibilitas ----------------------------------------------------
+
+/// Peran aksesibel widget: button/textbox/checkbox/text.
+pub fn peran(jenis: i64) -> String {
+    if jenis == jenis_tombol() { return "button"; }
+    if jenis == jenis_input() { return "textbox"; }
+    if jenis == jenis_centang() { return "checkbox"; }
+    return "text";
+}
+
+/// Pohon aksesibilitas sebagai teks, satu baris per widget
+/// terlihat: peran "nama" fokus=.. aktif=.. [dipilih=..]
+/// [nilai=".."]. Ini representasi yang akan diteruskan ke
+/// pembaca layar; jembatan platformnya belum ada.
+pub fn pohon_akses(ui: &Antarmuka) -> String {
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < jumlah(ui) {
+        let w: Widget = ui.widget[i].clone();
+        if w.terlihat {
+            hasil.push_str(peran(w.jenis) + " \""
+                + w.teks.clone() + "\" fokus="
+                + to_string(ui.fokus == i) + " aktif="
+                + to_string(w.aktif));
+            if w.jenis == jenis_centang() {
+                hasil.push_str(" dipilih="
+                    + to_string(w.dipilih));
+            }
+            if w.jenis == jenis_input() {
+                hasil.push_str(" nilai=\"" + w.nilai.clone()
+                    + "\"");
+            }
+            hasil.push_str("\n");
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+/// Periksa masalah aksesibilitas dasar; daftar kosong =
+/// lulus pemeriksaan subset ini.
+pub fn periksa_akses(ui: &Antarmuka) -> Vec<String> {
+    let mut masalah: Vec<String> = Vec::new();
+    let mut i: i64 = 0;
+    while i < jumlah(ui) {
+        let w: Widget = ui.widget[i].clone();
+        if w.id.clone() == "" {
+            masalah.push("widget ke-" + to_string(i)
+                + " tidak punya id");
+        }
+        let mut j: i64 = i + 1;
+        while j < jumlah(ui) {
+            if ui.widget[j].id.clone() == w.id.clone()
+                    && w.id.clone() != "" {
+                masalah.push("id duplikat: " + w.id.clone());
+            }
+            j = j + 1;
+        }
+        if w.terlihat && trim(w.teks.clone()) == "" {
+            masalah.push(peran(w.jenis) + " " + w.id.clone()
+                + " tanpa nama aksesibel (label kosong)");
+        }
+        if w.terlihat && w.jenis != jenis_label()
+                && (w.lebar < 24 || w.tinggi < 24) {
+            masalah.push(peran(w.jenis) + " " + w.id.clone()
+                + " target di bawah 24px ("
+                + to_string(w.lebar) + "x"
+                + to_string(w.tinggi) + ")");
+        }
+        i = i + 1;
+    }
+    if ui.fokus >= 0 && (ui.fokus >= jumlah(ui)
+            || !bisa_fokus(&ui.widget[ui.fokus])) {
+        masalah.push(
+            "fokus menunjuk widget yang tidak bisa difokus");
+    }
+    return masalah;
+}
+
+fn ke_f64(n: i64) -> f64 {
+    return parse_f64(to_string(n)).unwrap_or(0.0);
+}
+
+fn luminansi(r: i64, g: i64, b: i64) -> f64 {
+    // Luminansi relatif WCAG: linearisasi sRGB lalu
+    // 0.2126R + 0.7152G + 0.0722B.
+    let mut komponen: Vec<i64> = [r, g, b];
+    let mut hasil: f64 = 0.0;
+    let bobot: Vec<f64> = [0.2126, 0.7152, 0.0722];
+    let mut i: usize = 0;
+    while i < 3 {
+        let mut c: f64 = ke_f64(komponen[i]) / 255.0;
+        if c < 0.0 {
+            c = 0.0;
+        }
+        if c > 1.0 {
+            c = 1.0;
+        }
+        let lin: f64 = if c <= 0.03928 {
+            c / 12.92
+        } else {
+            pow_f64((c + 0.055) / 1.055, 2.4)
+        };
+        hasil = hasil + bobot[i] * lin;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+/// Rasio kontras WCAG antara warna teks (r1,g1,b1) dan
+/// latar (r2,g2,b2): 1.0..21.0.
+pub fn rasio_kontras(r1: i64, g1: i64, b1: i64,
+        r2: i64, g2: i64, b2: i64) -> f64 {
+    let l1: f64 = luminansi(r1, g1, b1);
+    let l2: f64 = luminansi(r2, g2, b2);
+    let terang: f64 = if l1 > l2 { l1 } else { l2 };
+    let gelap: f64 = if l1 > l2 { l2 } else { l1 };
+    return (terang + 0.05) / (gelap + 0.05);
+}
+
+/// true bila kontras memenuhi WCAG AA: >= 4.5 untuk teks
+/// biasa, >= 3.0 untuk teks besar (besar=true).
+pub fn kontras_cukup_aa(r1: i64, g1: i64, b1: i64,
+        r2: i64, g2: i64, b2: i64, besar: bool) -> bool {
+    let rasio: f64 = rasio_kontras(r1, g1, b1, r2, g2, b2);
+    if besar {
+        return rasio >= 3.0;
+    }
+    return rasio >= 4.5;
+}
+
+// --- Gambar ke SDL ----------------------------------------------------
+
+fn gambar_widget(ui: &Antarmuka, j: &sdl::Jendela, i: i64)
+        -> bool {
+    let w: Widget = ui.widget[i].clone();
+    if !w.terlihat {
+        return true;
+    }
+    let mut ok: bool = true;
+    let skala: i64 = 2;
+    let teks_y: i64 = w.y + (w.tinggi - 14) / 2;
+    if w.jenis == jenis_label() {
+        ok = sdl::teks(j, w.x, teks_y, w.teks.clone(),
+            skala, 235, 240, 250) && ok;
+    } else if w.jenis == jenis_tombol() {
+        let mut r: i64 = 46;
+        let mut g: i64 = 96;
+        let mut b: i64 = 190;
+        if !w.aktif {
+            r = 90;
+            g = 96;
+            b = 110;
+        }
+        ok = sdl::kotak(j, w.x, w.y, w.lebar, w.tinggi,
+            r, g, b) && ok;
+        let lebar_teks: i64 = sdl::lebar_teks(&w.teks, skala);
+        ok = sdl::teks(j, w.x + (w.lebar - lebar_teks) / 2,
+            teks_y, w.teks.clone(), skala, 255, 255, 255)
+            && ok;
+    } else if w.jenis == jenis_input() {
+        ok = sdl::kotak(j, w.x, w.y, w.lebar, w.tinggi,
+            245, 247, 252) && ok;
+        ok = sdl::kotak_garis(j, w.x, w.y, w.lebar, w.tinggi,
+            120, 130, 150) && ok;
+        if w.nilai.clone() == "" {
+            ok = sdl::teks(j, w.x + 8, teks_y, w.teks.clone(),
+                skala, 140, 150, 170) && ok;
+        } else {
+            ok = sdl::teks(j, w.x + 8, teks_y, w.nilai.clone(),
+                skala, 20, 26, 40) && ok;
+        }
+        if ui.fokus == i {
+            let sebelum: String =
+                grafem::iris(&w.nilai, 0, w.kursor);
+            let kursor_x: i64 = w.x + 8
+                + sdl::lebar_teks(&sebelum, skala);
+            ok = sdl::garis(j, kursor_x, w.y + 6, kursor_x,
+                w.y + w.tinggi - 6, 20, 26, 40) && ok;
+        }
+    } else if w.jenis == jenis_centang() {
+        let sisi: i64 = 20;
+        let kotak_y: i64 = w.y + (w.tinggi - sisi) / 2;
+        ok = sdl::kotak(j, w.x, kotak_y, sisi, sisi,
+            245, 247, 252) && ok;
+        ok = sdl::kotak_garis(j, w.x, kotak_y, sisi, sisi,
+            120, 130, 150) && ok;
+        if w.dipilih {
+            ok = sdl::garis(j, w.x + 4, kotak_y + 10,
+                w.x + 8, kotak_y + 15, 30, 140, 70) && ok;
+            ok = sdl::garis(j, w.x + 8, kotak_y + 15,
+                w.x + 16, kotak_y + 5, 30, 140, 70) && ok;
+        }
+        let mut r: i64 = 235;
+        if !w.aktif {
+            r = 130;
+        }
+        ok = sdl::teks(j, w.x + sisi + 8, teks_y,
+            w.teks.clone(), skala, r, r, r) && ok;
+    }
+    if ui.fokus == i && bisa_fokus(&w) {
+        // Cincin fokus ganda supaya terlihat di latar apa pun.
+        ok = sdl::kotak_garis(j, w.x - 3, w.y - 3,
+            w.lebar + 6, w.tinggi + 6, 255, 214, 90) && ok;
+        ok = sdl::kotak_garis(j, w.x - 5, w.y - 5,
+            w.lebar + 10, w.tinggi + 10, 20, 26, 40) && ok;
+    }
+    return ok;
+}
+
+/// Gambar semua widget ke jendela (tanpa membersihkan/
+/// menampilkan; pemanggil mengatur latar + tampilkan()).
+/// false bila renderer tidak ada atau ada yang gagal.
+pub fn gambar(ui: &Antarmuka, j: &sdl::Jendela) -> bool {
+    if j.renderer == 0 {
+        return false;
+    }
+    let mut ok: bool = true;
+    let mut i: i64 = 0;
+    while i < jumlah(ui) {
+        ok = gambar_widget(ui, j, i) && ok;
+        i = i + 1;
+    }
+    return ok;
+}

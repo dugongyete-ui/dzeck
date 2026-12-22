@@ -1,0 +1,52 @@
+name: Laporan bug
+description: Laporkan perilaku DZECK yang salah dan dapat direproduksi
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Kerentanan keamanan jangan dilaporkan di sini —
+        ikuti SECURITY.md. Terima kasih sudah melapor.
+  - type: input
+    id: versi
+    attributes:
+      label: Versi DZECK
+      description: Keluaran versi, commit, atau artefak yang dipakai
+      placeholder: "mis. 2.2.0 / commit abc1234"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS dan arsitektur
+      placeholder: "mis. Ubuntu 24.04 x86-64 / Termux ARM64"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduksi
+    attributes:
+      label: Reproduksi minimal
+      description: Berkas .dzeck terkecil yang memicu masalah, plus perintah persisnya
+      render: dzeck
+    validations:
+      required: true
+  - type: textarea
+    id: diharapkan
+    attributes:
+      label: Hasil yang diharapkan
+    validations:
+      required: true
+  - type: textarea
+    id: nyata
+    attributes:
+      label: Hasil nyata
+      description: stdout/stderr dan kode keluar apa adanya
+    validations:
+      required: true
+  - type: textarea
+    id: tambahan
+    attributes:
+      label: Keterangan tambahan
+      description: Fase terkait di docs/FASE_100.md bila tahu, dugaan penyebab, dll.

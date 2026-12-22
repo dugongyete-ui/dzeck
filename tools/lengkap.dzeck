@@ -1,0 +1,995 @@
+// tools/lengkap.dzeck — shell completion + man page DZECK
+// (fase 52), ditulis dalam DZECK sendiri.
+//
+// Pakai:
+//     lengkap bash|zsh|fish        cetak skrip completion
+//     lengkap pasang bash|zsh|fish [--tujuan <dir>]
+//                                  pasang completion di bawah
+//                                  <dir> (bawaan $HOME)
+//     lengkap man [dzeck|dzeckup|dzeck-repl|lengkap]
+//                                  cetak man page (roff)
+//     lengkap pasang-man [--tujuan <dir>]
+//                                  pasang man page ke
+//                                  <dir>/.local/share/man/man1
+//     lengkap bantuan | --help
+//     lengkap versi | --version
+//
+// Completion mencakup dzeck/dzeckc (berkas .dzeck, -o),
+// dzeckup (subperintah, opsi --dari/--sha256, dan versi
+// terpasang dinamis dari ${DZECKUP_HOME:-~/.local/dzeckup}/
+// versi untuk pakai/hapus), dzeck-repl (opsi), lengkap
+// sendiri, dan tools pkg/fmt/doc/uji/debug/lint/cakupan/
+// profil/kerangka/target/frontend/bindgen/lsp/indeks_dok
+// (berkas .dzeck). Lokasi pasang baku:
+//   bash  ~/.local/share/bash-completion/completions/<perintah>
+//   zsh   ~/.local/share/zsh/site-functions/_dzeck
+//         (perlu fpath + compinit di .zshrc, dicetak saat pasang)
+//   fish  ~/.config/fish/completions/<perintah>.fish
+// Man page: dzeck(1), dzeckup(1), dzeck-repl(1), lengkap(1)
+// berbahasa Indonesia, format roff man.
+//
+// Catatan: teks tertanam ditulis per baris sebagai
+// konkatenasi string kecil, bukan satu literal raksasa,
+// karena literal string besar membuat compiler DZECK
+// sangat lambat (terukur: 1 KB ~3 dtk, 4 KB >30 dtk).
+//
+// Batas jujur: isi completion/man adalah teks tertanam di
+// berkas ini; bila subperintah/opsi tool berubah, perbarui
+// di sini juga (tes scripts/cli-lanjut-test.sh memeriksa
+// kesesuaian nama subperintah utama). Nama berkas ber-spasi
+// pada completion bash bisa terpotong (compgen klasik).
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn ke_stderr(pesan: String) {
+    write(2, pesan.clone() + "\n", pesan.len() + 1);
+}
+
+fn kutip(s: String) -> String {
+    let mut hasil: String = "'";
+    let cs: Vec<char> = chars(s);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+fn jalan(perintah: String) -> Vec<String> {
+    let mentah: String = run_command(
+        "( " + perintah + " ) 2>&1; printf '\\n__KODE__:%s\\n' \"$?\"");
+    let baris: Vec<String> = split(mentah, "\n");
+    let mut kode: String = "-1";
+    let mut isi: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if baris[i].starts_with("__KODE__:") {
+            let bagian: Vec<String> = split(baris[i].clone(), ":");
+            if bagian.len() > 1 {
+                kode = trim(bagian[1].clone());
+            }
+        } else {
+            isi.push(baris[i].clone());
+        }
+        i = i + 1;
+    }
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(join(isi, "\n"));
+    hasil.push(kode);
+    return hasil;
+}
+
+fn bantuan_teks() -> String {
+    return "lengkap — shell completion + man page DZECK\n"
+        + "\n"
+        + "Penggunaan: lengkap <SUBPERINTAH> [ARGUMEN...]\n"
+        + "\n"
+        + "Subperintah:\n"
+        + "  bash|zsh|fish          cetak skrip completion ke stdout\n"
+        + "  pasang <shell>         pasang completion (bash/zsh/fish)\n"
+        + "  man [nama]             cetak man page: dzeck (bawaan),\n"
+        + "                         dzeckup, dzeck-repl, lengkap\n"
+        + "  pasang-man             pasang semua man page\n"
+        + "  bantuan                tampilkan bantuan ini\n"
+        + "  versi                  tampilkan versi lengkap\n"
+        + "\n"
+        + "Opsi pasang/pasang-man:\n"
+        + "  --tujuan <dir>   akar pemasangan (bawaan $HOME); berkas\n"
+        + "                   ditulis di bawah <dir>/.local/... atau\n"
+        + "                   <dir>/.config/fish/completions\n"
+        + "\n"
+        + "Contoh:\n"
+        + "  lengkap pasang bash\n"
+        + "  lengkap pasang zsh\n"
+        + "  lengkap pasang-man && man dzeckup\n"
+        + "  lengkap fish > ~/.config/fish/completions/dzeck.fish\n";
+}
+
+fn completion_bash() -> String {
+    return "# Completion bash DZECK — dihasilkan oleh: lengkap bash\n" +
+        "# Pasang: lengkap pasang bash\n" +
+        "# (atau salin ke ~/.local/share/bash-completion/completions/dzeck)\n" +
+        "\n" +
+        "_dzeck_versi_terpasang() {\n" +
+        "    local rumah=\"${DZECKUP_HOME:-$HOME/.local/dzeckup}\"\n" +
+        "    ls \"$rumah/versi\" 2>/dev/null\n" +
+        "}\n" +
+        "\n" +
+        "_dzeck_berkas_dzeck() {\n" +
+        "    local cur=\"$1\"\n" +
+        "    COMPREPLY=( $(compgen -f -X '!*.dzeck' -- \"$cur\") \\\n" +
+        "                $(compgen -d -- \"$cur\") )\n" +
+        "}\n" +
+        "\n" +
+        "_dzeck() {\n" +
+        "    local cur prev\n" +
+        "    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n" +
+        "    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n" +
+        "    if [ \"$prev\" = \"-o\" ]; then\n" +
+        "        COMPREPLY=( $(compgen -f -- \"$cur\") )\n" +
+        "        return\n" +
+        "    fi\n" +
+        "    case \"$cur\" in\n" +
+        "        -*)\n" +
+        "            COMPREPLY=( $(compgen -W \"-o --help --version --versi bantuan versi\" -- \"$cur\") )\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            _dzeck_berkas_dzeck \"$cur\"\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "}\n" +
+        "\n" +
+        "_dzeckup() {\n" +
+        "    local cur prev sub\n" +
+        "    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n" +
+        "    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n" +
+        "    sub=\"${COMP_WORDS[1]}\"\n" +
+        "    if [ \"$COMP_CWORD\" -eq 1 ]; then\n" +
+        "        COMPREPLY=( $(compgen -W \"pasang perbarui rollback kembali pakai daftar aktif hapus bantuan versi install update use list current remove help version --help --version\" -- \"$cur\") )\n" +
+        "        return\n" +
+        "    fi\n" +
+        "    case \"$prev\" in\n" +
+        "        --dari)\n" +
+        "            COMPREPLY=( $(compgen -f -- \"$cur\") $(compgen -d -- \"$cur\") )\n" +
+        "            return\n" +
+        "            ;;\n" +
+        "        --sha256)\n" +
+        "            COMPREPLY=()\n" +
+        "            return\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "    case \"$sub\" in\n" +
+        "        pasang|install|perbarui|update)\n" +
+        "            case \"$cur\" in\n" +
+        "                -*)\n" +
+        "                    COMPREPLY=( $(compgen -W \"--dari --sha256 --timpa --tanpa-aktif\" -- \"$cur\") )\n" +
+        "                    ;;\n" +
+        "                *)\n" +
+        "                    COMPREPLY=()\n" +
+        "                    ;;\n" +
+        "            esac\n" +
+        "            ;;\n" +
+        "        pakai|use|hapus|remove|uninstall)\n" +
+        "            COMPREPLY=( $(compgen -W \"$(_dzeck_versi_terpasang)\" -- \"$cur\") )\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            COMPREPLY=()\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "}\n" +
+        "\n" +
+        "_dzeck_repl() {\n" +
+        "    local cur prev\n" +
+        "    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n" +
+        "    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n" +
+        "    case \"$prev\" in\n" +
+        "        --riwayat)\n" +
+        "            COMPREPLY=( $(compgen -f -- \"$cur\") )\n" +
+        "            return\n" +
+        "            ;;\n" +
+        "        -e|--eval)\n" +
+        "            COMPREPLY=()\n" +
+        "            return\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "    case \"$cur\" in\n" +
+        "        -*)\n" +
+        "            COMPREPLY=( $(compgen -W \"-e --eval --tanpa-prompt --riwayat --tanpa-riwayat --help --version --versi bantuan versi\" -- \"$cur\") )\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            COMPREPLY=()\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "}\n" +
+        "\n" +
+        "_lengkap() {\n" +
+        "    local cur prev sub\n" +
+        "    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n" +
+        "    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n" +
+        "    sub=\"${COMP_WORDS[1]}\"\n" +
+        "    if [ \"$prev\" = \"--tujuan\" ]; then\n" +
+        "        COMPREPLY=( $(compgen -d -- \"$cur\") )\n" +
+        "        return\n" +
+        "    fi\n" +
+        "    if [ \"$COMP_CWORD\" -eq 1 ]; then\n" +
+        "        COMPREPLY=( $(compgen -W \"bash zsh fish man pasang pasang-man bantuan versi --help --version\" -- \"$cur\") )\n" +
+        "        return\n" +
+        "    fi\n" +
+        "    case \"$sub\" in\n" +
+        "        pasang)\n" +
+        "            case \"$cur\" in\n" +
+        "                -*)\n" +
+        "                    COMPREPLY=( $(compgen -W \"--tujuan\" -- \"$cur\") )\n" +
+        "                    ;;\n" +
+        "                *)\n" +
+        "                    COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") )\n" +
+        "                    ;;\n" +
+        "            esac\n" +
+        "            ;;\n" +
+        "        man)\n" +
+        "            COMPREPLY=( $(compgen -W \"dzeck dzeckup dzeck-repl lengkap\" -- \"$cur\") )\n" +
+        "            ;;\n" +
+        "        pasang-man)\n" +
+        "            COMPREPLY=( $(compgen -W \"--tujuan\" -- \"$cur\") )\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            COMPREPLY=()\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "}\n" +
+        "\n" +
+        "_dzeck_tool() {\n" +
+        "    local cur\n" +
+        "    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n" +
+        "    case \"$cur\" in\n" +
+        "        -*)\n" +
+        "            COMPREPLY=( $(compgen -W \"--help\" -- \"$cur\") )\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            _dzeck_berkas_dzeck \"$cur\"\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "}\n" +
+        "\n" +
+        "complete -F _dzeck dzeck dzeckc\n" +
+        "complete -F _dzeckup dzeckup\n" +
+        "complete -F _dzeck_repl dzeck-repl\n" +
+        "complete -F _lengkap lengkap\n" +
+        "complete -F _dzeck_tool pkg fmt doc uji debug lint cakupan \\\n" +
+        "    profil kerangka target frontend bindgen lsp indeks_dok\n";
+}
+
+fn completion_zsh() -> String {
+    return "#compdef dzeck dzeckc dzeckup dzeck-repl lengkap pkg fmt doc uji debug lint cakupan profil kerangka target frontend bindgen lsp indeks_dok\n" +
+        "# Completion zsh DZECK — dihasilkan oleh: lengkap zsh\n" +
+        "# Pasang: lengkap pasang zsh, lalu di .zshrc:\n" +
+        "#   fpath+=(\"$HOME/.local/share/zsh/site-functions\")\n" +
+        "#   autoload -Uz compinit && compinit\n" +
+        "\n" +
+        "_dzeck_versi_terpasang() {\n" +
+        "    local rumah=\"${DZECKUP_HOME:-$HOME/.local/dzeckup}\"\n" +
+        "    local -a versi\n" +
+        "    versi=(${(f)\"$(ls \"$rumah/versi\" 2>/dev/null)\"})\n" +
+        "    compadd -a versi\n" +
+        "}\n" +
+        "\n" +
+        "_dzeck() {\n" +
+        "    case \"$service\" in\n" +
+        "        dzeck|dzeckc)\n" +
+        "            _arguments \\\n" +
+        "                '-o[berkas executable keluaran]:executable:_files' \\\n" +
+        "                '--help[tampilkan bantuan]' \\\n" +
+        "                '--version[tampilkan versi]' \\\n" +
+        "                '--versi[tampilkan versi]' \\\n" +
+        "                '*:berkas sumber:_files -g \"*.dzeck\"'\n" +
+        "            ;;\n" +
+        "        dzeckup)\n" +
+        "            local -a subperintah\n" +
+        "            subperintah=(\n" +
+        "                'pasang:pasang versi dari sumber lokal'\n" +
+        "                'perbarui:pasang dan aktifkan versi baru'\n" +
+        "                'rollback:kembali ke versi aktif sebelumnya'\n" +
+        "                'kembali:kembali ke versi aktif sebelumnya'\n" +
+        "                'pakai:aktifkan versi terpasang'\n" +
+        "                'daftar:daftar versi terpasang'\n" +
+        "                'aktif:cetak versi aktif'\n" +
+        "                'hapus:hapus versi terpasang'\n" +
+        "                'bantuan:tampilkan bantuan'\n" +
+        "                'versi:tampilkan versi dzeckup'\n" +
+        "            )\n" +
+        "            if (( CURRENT == 2 )); then\n" +
+        "                _describe 'subperintah dzeckup' subperintah\n" +
+        "            else\n" +
+        "                case \"${words[2]}\" in\n" +
+        "                    pasang|perbarui|install|update)\n" +
+        "                        _arguments \\\n" +
+        "                            '--dari[sumber lokal]:sumber:_files' \\\n" +
+        "                            '--sha256[SHA-256 tarball]:hash:' \\\n" +
+        "                            '--timpa[ganti versi sama yang terpasang]' \\\n" +
+        "                            '--tanpa-aktif[pasang saja, jangan aktifkan]' \\\n" +
+        "                            '*:versi:'\n" +
+        "                        ;;\n" +
+        "                    pakai|use|hapus|remove|uninstall)\n" +
+        "                        _dzeck_versi_terpasang\n" +
+        "                        ;;\n" +
+        "                esac\n" +
+        "            fi\n" +
+        "            ;;\n" +
+        "        dzeck-repl)\n" +
+        "            _arguments \\\n" +
+        "                '-e[nilai kode lalu keluar]:kode:' \\\n" +
+        "                '--eval[nilai kode lalu keluar]:kode:' \\\n" +
+        "                '--tanpa-prompt[tanpa banner/prompt]' \\\n" +
+        "                '--riwayat[berkas riwayat]:berkas:_files' \\\n" +
+        "                '--tanpa-riwayat[jangan baca/tulis riwayat]' \\\n" +
+        "                '--help[tampilkan bantuan]' \\\n" +
+        "                '--version[tampilkan versi]'\n" +
+        "            ;;\n" +
+        "        lengkap)\n" +
+        "            local -a subperintah\n" +
+        "            subperintah=(\n" +
+        "                'bash:cetak completion bash'\n" +
+        "                'zsh:cetak completion zsh'\n" +
+        "                'fish:cetak completion fish'\n" +
+        "                'man:cetak man page'\n" +
+        "                'pasang:pasang completion'\n" +
+        "                'pasang-man:pasang man page'\n" +
+        "                'bantuan:tampilkan bantuan'\n" +
+        "                'versi:tampilkan versi lengkap'\n" +
+        "            )\n" +
+        "            if (( CURRENT == 2 )); then\n" +
+        "                _describe 'subperintah lengkap' subperintah\n" +
+        "            else\n" +
+        "                case \"${words[2]}\" in\n" +
+        "                    pasang)\n" +
+        "                        _arguments \\\n" +
+        "                            '--tujuan[akar pemasangan]:direktori:_files -/' \\\n" +
+        "                            '*:shell:(bash zsh fish)'\n" +
+        "                        ;;\n" +
+        "                    man)\n" +
+        "                        _arguments '*:man page:(dzeck dzeckup dzeck-repl lengkap)'\n" +
+        "                        ;;\n" +
+        "                    pasang-man)\n" +
+        "                        _arguments \\\n" +
+        "                            '--tujuan[akar pemasangan]:direktori:_files -/'\n" +
+        "                        ;;\n" +
+        "                esac\n" +
+        "            fi\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            _arguments \\\n" +
+        "                '--help[tampilkan bantuan]' \\\n" +
+        "                '*:berkas:_files -g \"*.dzeck\"'\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "}\n" +
+        "\n" +
+        "_dzeck \"$@\"\n";
+}
+
+fn completion_fish() -> String {
+    return "# Completion fish DZECK — dihasilkan oleh: lengkap fish\n" +
+        "# Pasang: lengkap pasang fish\n" +
+        "# (atau salin ke ~/.config/fish/completions/dzeck.fish)\n" +
+        "\n" +
+        "function __dzeck_versi_terpasang\n" +
+        "    set -l rumah $DZECKUP_HOME\n" +
+        "    if test -z \"$rumah\"\n" +
+        "        set rumah $HOME/.local/dzeckup\n" +
+        "    end\n" +
+        "    ls $rumah/versi 2>/dev/null\n" +
+        "end\n" +
+        "\n" +
+        "# dzeck / dzeckc\n" +
+        "complete -c dzeck -f -a '(__fish_complete_suffix .dzeck)'\n" +
+        "complete -c dzeckc -f -a '(__fish_complete_suffix .dzeck)'\n" +
+        "complete -c dzeck -s o -r -d 'Berkas executable keluaran'\n" +
+        "complete -c dzeckc -s o -r -d 'Berkas executable keluaran'\n" +
+        "complete -c dzeck -l help -d 'Tampilkan bantuan'\n" +
+        "complete -c dzeck -l version -d 'Tampilkan versi'\n" +
+        "complete -c dzeckc -l help -d 'Tampilkan bantuan'\n" +
+        "complete -c dzeckc -l version -d 'Tampilkan versi'\n" +
+        "\n" +
+        "# dzeckup\n" +
+        "complete -c dzeckup -f\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a pasang -d 'Pasang versi dari sumber lokal'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a perbarui -d 'Pasang dan aktifkan versi baru'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a rollback -d 'Kembali ke versi aktif sebelumnya'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a kembali -d 'Kembali ke versi aktif sebelumnya'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a pakai -d 'Aktifkan versi terpasang'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a daftar -d 'Daftar versi terpasang'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a aktif -d 'Cetak versi aktif'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a hapus -d 'Hapus versi terpasang'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a bantuan -d 'Tampilkan bantuan'\n" +
+        "complete -c dzeckup -n __fish_use_subcommand -a versi -d 'Tampilkan versi dzeckup'\n" +
+        "complete -c dzeckup -n '__fish_seen_subcommand_from pasang perbarui install update' -l dari -r -F -d 'Sumber lokal (dir/tarball)'\n" +
+        "complete -c dzeckup -n '__fish_seen_subcommand_from pasang perbarui install update' -l sha256 -r -d 'SHA-256 tarball'\n" +
+        "complete -c dzeckup -n '__fish_seen_subcommand_from pasang perbarui install update' -l timpa -d 'Ganti versi sama yang terpasang'\n" +
+        "complete -c dzeckup -n '__fish_seen_subcommand_from pasang install' -l tanpa-aktif -d 'Pasang saja, jangan aktifkan'\n" +
+        "complete -c dzeckup -n '__fish_seen_subcommand_from pakai use hapus remove uninstall' -a '(__dzeck_versi_terpasang)' -d 'Versi terpasang'\n" +
+        "\n" +
+        "# dzeck-repl\n" +
+        "complete -c dzeck-repl -f\n" +
+        "complete -c dzeck-repl -s e -l eval -r -d 'Nilai kode lalu keluar'\n" +
+        "complete -c dzeck-repl -l tanpa-prompt -d 'Tanpa banner/prompt'\n" +
+        "complete -c dzeck-repl -l riwayat -r -F -d 'Berkas riwayat'\n" +
+        "complete -c dzeck-repl -l tanpa-riwayat -d 'Jangan baca/tulis riwayat'\n" +
+        "complete -c dzeck-repl -l help -d 'Tampilkan bantuan'\n" +
+        "complete -c dzeck-repl -l version -d 'Tampilkan versi'\n" +
+        "\n" +
+        "# lengkap\n" +
+        "complete -c lengkap -f\n" +
+        "complete -c lengkap -n __fish_use_subcommand -a 'bash zsh fish' -d 'Cetak skrip completion'\n" +
+        "complete -c lengkap -n __fish_use_subcommand -a man -d 'Cetak man page'\n" +
+        "complete -c lengkap -n __fish_use_subcommand -a pasang -d 'Pasang completion'\n" +
+        "complete -c lengkap -n __fish_use_subcommand -a pasang-man -d 'Pasang man page'\n" +
+        "complete -c lengkap -n __fish_use_subcommand -a bantuan -d 'Tampilkan bantuan'\n" +
+        "complete -c lengkap -n __fish_use_subcommand -a versi -d 'Tampilkan versi lengkap'\n" +
+        "complete -c lengkap -n '__fish_seen_subcommand_from pasang' -a 'bash zsh fish' -d 'Shell tujuan'\n" +
+        "complete -c lengkap -n '__fish_seen_subcommand_from man' -a 'dzeck dzeckup dzeck-repl lengkap' -d 'Man page'\n" +
+        "complete -c lengkap -n '__fish_seen_subcommand_from pasang pasang-man' -l tujuan -r -F -d 'Akar pemasangan'\n" +
+        "\n" +
+        "# Tools DZECK lain: berkas .dzeck\n" +
+        "for alat in pkg fmt doc uji debug lint cakupan profil kerangka target frontend bindgen lsp indeks_dok\n" +
+        "    complete -c $alat -f -a '(__fish_complete_suffix .dzeck)'\n" +
+        "end\n";
+}
+
+fn man_dzeck() -> String {
+    return ".TH DZECK 1 \"\" \"DZECK\" \"Perintah Pengguna\"\n" +
+        ".SH NAMA\n" +
+        "dzeck, dzeckc \\- compiler bahasa DZECK (rantai tanpa cc)\n" +
+        ".SH SINOPSIS\n" +
+        ".B dzeck\n" +
+        ".I sumber.dzeck\n" +
+        ".B \\-o\n" +
+        ".I executable\n" +
+        ".br\n" +
+        ".B dzeck\n" +
+        ".I sumber.dzeck\n" +
+        ".RI [ keluaran.s ]\n" +
+        ".br\n" +
+        ".B dzeck \\-\\-version\n" +
+        ".SH DESKRIPSI\n" +
+        ".B dzeck\n" +
+        "mengompilasi berkas sumber DZECK menjadi executable native\n" +
+        "lewat rantai DZECK sendiri: compiler\n" +
+        ".B dzeckc\\-dzeck\n" +
+        "menghasilkan assembly, assembler\n" +
+        ".B asm\\-dzeck\n" +
+        "merakitnya menjadi objek, dan linker\n" +
+        ".B link\\-dzeck\n" +
+        "menautkannya menjadi executable, semuanya tanpa cc dan\n" +
+        "tanpa Rust. Tanpa\n" +
+        ".B \\-o\n" +
+        "hanya assembly yang dihasilkan. Versi yang berjalan adalah\n" +
+        "versi aktif dzeckup bila dipasang lewat\n" +
+        ".BR dzeckup (1).\n" +
+        ".SH OPSI\n" +
+        ".TP\n" +
+        ".BI \\-o \" executable\"\n" +
+        "Tulis executable hasil kompilasi ke berkas ini.\n" +
+        ".TP\n" +
+        ".B \\-\\-help, \\-h, bantuan\n" +
+        "Tampilkan bantuan singkat berbahasa Indonesia.\n" +
+        ".TP\n" +
+        ".B \\-\\-version, \\-V, \\-\\-versi, versi\n" +
+        "Tampilkan versi DZECK terpasang.\n" +
+        ".SH LINGKUNGAN\n" +
+        ".TP\n" +
+        ".B DZECK_STDLIB\n" +
+        "Direktori stdlib untuk\n" +
+        ".B use stdlib::modul;\n" +
+        "bawaan stdlib di samping instalasi ini.\n" +
+        ".SH CONTOH\n" +
+        ".nf\n" +
+        "dzeck hello.dzeck \\-o hello\n" +
+        "\\&./hello\n" +
+        ".fi\n" +
+        ".SH LIHAT JUGA\n" +
+        ".BR dzeckup (1),\n" +
+        ".BR dzeck\\-repl (1),\n" +
+        ".BR lengkap (1)\n";
+}
+
+fn man_dzeckup() -> String {
+    return ".TH DZECKUP 1 \"\" \"DZECK\" \"Perintah Pengguna\"\n" +
+        ".SH NAMA\n" +
+        "dzeckup \\- manajer versi DZECK (pasang, perbarui, rollback)\n" +
+        ".SH SINOPSIS\n" +
+        ".B dzeckup pasang\n" +
+        ".I versi\n" +
+        ".B \\-\\-dari\n" +
+        ".I sumber\\-lokal\n" +
+        ".RB [ \\-\\-sha256\n" +
+        ".IR hash ]\n" +
+        ".RB [ \\-\\-tanpa\\-aktif ]\n" +
+        ".RB [ \\-\\-timpa ]\n" +
+        ".br\n" +
+        ".B dzeckup perbarui\n" +
+        ".I versi\n" +
+        ".B \\-\\-dari\n" +
+        ".I sumber\\-lokal\n" +
+        ".RB [ \\-\\-sha256\n" +
+        ".IR hash ]\n" +
+        ".RB [ \\-\\-timpa ]\n" +
+        ".br\n" +
+        ".B dzeckup rollback\n" +
+        ".br\n" +
+        ".B dzeckup pakai\n" +
+        ".I versi\n" +
+        ".br\n" +
+        ".B dzeckup daftar\n" +
+        ".br\n" +
+        ".B dzeckup aktif\n" +
+        ".br\n" +
+        ".B dzeckup hapus\n" +
+        ".I versi\n" +
+        ".SH DESKRIPSI\n" +
+        ".B dzeckup\n" +
+        "memasang beberapa versi DZECK berdampingan dari sumber\n" +
+        "LOKAL (direktori checkout atau tarball .tar.gz) dan\n" +
+        "mengaktifkan satu versi lewat symlink. Ia tidak mengunduh\n" +
+        "apa pun dari jaringan: unduh tarball rilis lebih dulu, lalu\n" +
+        "pasang dari berkas lokal. Tarball wajib disertai\n" +
+        ".B \\-\\-sha256\n" +
+        "dan ditolak bila berisi path absolut, titik\\-titik, symlink,\n" +
+        "atau hardlink. Hash bibit bootstrap selalu diverifikasi\n" +
+        "terhadap bootstrap/SHA256SUMS. Instalasi dibangun di\n" +
+        "direktori staging lalu ditukar utuh, sehingga kegagalan di\n" +
+        "tengah tidak merusak versi aktif. Tools pkg, doc, fmt,\n" +
+        "dzeckup, dzeck\\-repl, dan lengkap dibangun dari sumber\n" +
+        "\\&.dzeck oleh rantai versi itu sendiri bila ada di sumber,\n" +
+        "dan uji asap hello dijalankan bila contohnya ada.\n" +
+        ".PP\n" +
+        ".B perbarui\n" +
+        "memasang lalu mengaktifkan versi baru dan mencatat versi\n" +
+        "sebelumnya.\n" +
+        ".B rollback\n" +
+        "kembali ke versi aktif sebelumnya; rollback sekali lagi\n" +
+        "kembali ke versi sebelum rollback. Alias Inggris diterima:\n" +
+        "install, update, use, list, current, remove, help, version.\n" +
+        ".SH OPSI\n" +
+        ".TP\n" +
+        ".BI \\-\\-dari \" path\"\n" +
+        "Direktori sumber DZECK atau berkas .tar.gz lokal. Bawaan\n" +
+        "dari lingkungan DZECKUP_SUMBER.\n" +
+        ".TP\n" +
+        ".BI \\-\\-sha256 \" hash\"\n" +
+        "SHA\\-256 tarball; wajib untuk sumber .tar.gz.\n" +
+        ".TP\n" +
+        ".B \\-\\-tanpa\\-aktif\n" +
+        "Pasang saja tanpa mengaktifkan (hanya pasang).\n" +
+        ".TP\n" +
+        ".B \\-\\-timpa\n" +
+        "Ganti versi sama yang sudah terpasang; versi aktif tidak\n" +
+        "boleh ditimpa.\n" +
+        ".SH BERKAS\n" +
+        ".TP\n" +
+        ".I ~/.local/dzeckup/versi/<versi>/\n" +
+        "Satu instalasi utuh per versi.\n" +
+        ".TP\n" +
+        ".I ~/.local/dzeckup/aktif\n" +
+        "Symlink ke versi aktif.\n" +
+        ".TP\n" +
+        ".I ~/.local/dzeckup/bin/\n" +
+        "Shim dzeck, dzeckc, dzeckup, dzeck\\-repl, lengkap, pkg,\n" +
+        "doc, dan fmt yang mengikuti versi aktif; tambahkan ke PATH.\n" +
+        ".TP\n" +
+        ".I ~/.local/dzeckup/riwayat.txt\n" +
+        "Tumpukan versi aktif sebelumnya untuk rollback.\n" +
+        ".SH LINGKUNGAN\n" +
+        ".TP\n" +
+        ".B DZECKUP_HOME\n" +
+        "Rumah dzeckup; bawaan ~/.local/dzeckup. Bila tidak disetel\n" +
+        "dan dzeckup dijalankan dari shim instalasi, rumahnya\n" +
+        "dideteksi dari lokasi executable.\n" +
+        ".TP\n" +
+        ".B DZECKUP_SUMBER\n" +
+        "Sumber lokal bawaan untuk \\-\\-dari.\n" +
+        ".SH CONTOH\n" +
+        ".nf\n" +
+        "dzeckup pasang 2.2.0 \\-\\-dari ~/dzeck\n" +
+        "dzeckup perbarui 2.3.0 \\-\\-dari ~/dzeck\\-2.3.0.tar.gz \\-\\-sha256 HASH\n" +
+        "dzeckup rollback\n" +
+        "dzeckup daftar\n" +
+        ".fi\n" +
+        ".SH LIHAT JUGA\n" +
+        ".BR dzeck (1),\n" +
+        ".BR dzeck\\-repl (1),\n" +
+        ".BR lengkap (1)\n";
+}
+
+fn man_repl() -> String {
+    return ".TH DZECK\\-REPL 1 \"\" \"DZECK\" \"Perintah Pengguna\"\n" +
+        ".SH NAMA\n" +
+        "dzeck\\-repl \\- REPL interaktif bahasa DZECK\n" +
+        ".SH SINOPSIS\n" +
+        ".B dzeck\\-repl\n" +
+        ".RB [ \\-e\n" +
+        ".IR kode ]\n" +
+        ".RB [ \\-\\-tanpa\\-prompt ]\n" +
+        ".RB [ \\-\\-riwayat\n" +
+        ".IR berkas ]\n" +
+        ".RB [ \\-\\-tanpa\\-riwayat ]\n" +
+        ".SH DESKRIPSI\n" +
+        ".B dzeck\\-repl\n" +
+        "menilai entri DZECK satu per satu dalam sesi yang bertahan.\n" +
+        "Ekspresi dicetak sebagai panah nilai, pernyataan let dan\n" +
+        "sejenisnya disimpan sehingga variabel bertahan antar entri,\n" +
+        "dan deklarasi fn, struct, enum, trait, impl, const, use,\n" +
+        "dan mod disimpan di tingkat atas sesi. Entri multiline\n" +
+        "dilanjutkan otomatis selama kurung belum seimbang, dengan\n" +
+        "prompt titik\\-titik. Di terminal sungguhan tersedia editor\n" +
+        "baris mode mentah: panah atas/bawah untuk riwayat, panah\n" +
+        "kiri/kanan, Home/End, Ctrl\\-A/E/K/U/W/L, Ctrl\\-C membatalkan\n" +
+        "entri, Ctrl\\-D keluar, dan Tab melengkapi kata kunci,\n" +
+        "perintah, dan nama deklarasi sesi.\n" +
+        ".PP\n" +
+        "Karena DZECK bahasa terkompilasi, tiap entri mengompilasi\n" +
+        "ulang seluruh sesi lewat rantai DZECK lalu menjalankannya;\n" +
+        "hanya keluaran entri baru yang ditampilkan. Efek samping\n" +
+        "pernyataan lama terjadi lagi tiap entri baru, stdin program\n" +
+        "sesi adalah /dev/null, dan exit() di entri ditolak. Entri\n" +
+        "yang gagal kompilasi, runtime, atau melewati batas waktu\n" +
+        "dibatalkan dan sesi tidak berubah. Deklarasi tidak dapat\n" +
+        "didefinisikan ulang; gunakan :reset untuk mulai bersih.\n" +
+        ".SH PERINTAH SESI\n" +
+        ".TP\n" +
+        ".B :bantuan\n" +
+        "Tampilkan bantuan sesi.\n" +
+        ".TP\n" +
+        ".B :keluar\n" +
+        "Keluar dari REPL.\n" +
+        ".TP\n" +
+        ".B :riwayat\n" +
+        "Tampilkan riwayat entri.\n" +
+        ".TP\n" +
+        ".B :reset\n" +
+        "Hapus deklarasi dan pernyataan sesi.\n" +
+        ".TP\n" +
+        ".B :tampil\n" +
+        "Tampilkan program sesi saat ini.\n" +
+        ".TP\n" +
+        ".BI :simpan \" berkas\"\n" +
+        "Simpan program sesi ke berkas .dzeck.\n" +
+        ".TP\n" +
+        ".B :versi\n" +
+        "Tampilkan versi dzeck\\-repl.\n" +
+        ".SH OPSI\n" +
+        ".TP\n" +
+        ".BI \\-e \", \" \\-\\-eval \" kode\"\n" +
+        "Nilai kode lalu keluar; dapat diulang dan berbagi sesi.\n" +
+        "Keluar 1 bila ada entri yang gagal.\n" +
+        ".TP\n" +
+        ".B \\-\\-tanpa\\-prompt\n" +
+        "Tanpa banner dan prompt, untuk pipa.\n" +
+        ".TP\n" +
+        ".BI \\-\\-riwayat \" berkas\"\n" +
+        "Berkas riwayat; bawaan ~/.dzeck_repl_riwayat.\n" +
+        ".TP\n" +
+        ".B \\-\\-tanpa\\-riwayat\n" +
+        "Jangan membaca atau menulis riwayat.\n" +
+        ".SH LINGKUNGAN\n" +
+        ".TP\n" +
+        ".B DZECK_REPL_RIWAYAT\n" +
+        "Berkas riwayat bawaan.\n" +
+        ".TP\n" +
+        ".B DZECK_REPL_TIMEOUT\n" +
+        "Batas detik jalan program sesi; bawaan 10, 0 tanpa batas.\n" +
+        ".SH CONTOH\n" +
+        ".nf\n" +
+        "dzeck> let x: i64 = 5;\n" +
+        "dzeck> x * 3\n" +
+        "=> 15\n" +
+        "dzeck> fn tambah(a: i64, b: i64) -> i64 {\n" +
+        "...>     return a + b;\n" +
+        "...> }\n" +
+        "OK: fn tambah terdefinisi\n" +
+        "dzeck> tambah(x, 10)\n" +
+        "=> 15\n" +
+        ".fi\n" +
+        ".SH LIHAT JUGA\n" +
+        ".BR dzeck (1),\n" +
+        ".BR dzeckup (1),\n" +
+        ".BR lengkap (1)\n";
+}
+
+fn man_lengkap() -> String {
+    return ".TH LENGKAP 1 \"\" \"DZECK\" \"Perintah Pengguna\"\n" +
+        ".SH NAMA\n" +
+        "lengkap \\- shell completion dan man page DZECK\n" +
+        ".SH SINOPSIS\n" +
+        ".B lengkap bash|zsh|fish\n" +
+        ".br\n" +
+        ".B lengkap pasang bash|zsh|fish\n" +
+        ".RB [ \\-\\-tujuan\n" +
+        ".IR dir ]\n" +
+        ".br\n" +
+        ".B lengkap man\n" +
+        ".RI [ dzeck|dzeckup|dzeck\\-repl|lengkap ]\n" +
+        ".br\n" +
+        ".B lengkap pasang\\-man\n" +
+        ".RB [ \\-\\-tujuan\n" +
+        ".IR dir ]\n" +
+        ".SH DESKRIPSI\n" +
+        ".B lengkap\n" +
+        "mencetak atau memasang skrip completion bash, zsh, dan\n" +
+        "fish untuk dzeck, dzeckc, dzeckup, dzeck\\-repl, lengkap,\n" +
+        "dan tools DZECK lain, termasuk versi terpasang dinamis\n" +
+        "untuk subperintah pakai dan hapus dzeckup. Ia juga mencetak\n" +
+        "dan memasang man page berbahasa Indonesia dzeck(1),\n" +
+        "dzeckup(1), dzeck\\-repl(1), dan lengkap(1).\n" +
+        ".SH OPSI\n" +
+        ".TP\n" +
+        ".BI \\-\\-tujuan \" dir\"\n" +
+        "Akar pemasangan; bawaan direktori HOME. Completion bash\n" +
+        "ditulis ke .local/share/bash\\-completion/completions, zsh\n" +
+        "ke .local/share/zsh/site\\-functions, fish ke\n" +
+        "\\&.config/fish/completions, dan man page ke\n" +
+        "\\&.local/share/man/man1 di bawah akar tersebut.\n" +
+        ".SH CONTOH\n" +
+        ".nf\n" +
+        "lengkap pasang bash\n" +
+        "lengkap pasang zsh\n" +
+        "lengkap pasang fish\n" +
+        "lengkap pasang\\-man\n" +
+        "man dzeckup\n" +
+        ".fi\n" +
+        ".SH LIHAT JUGA\n" +
+        ".BR dzeck (1),\n" +
+        ".BR dzeckup (1),\n" +
+        ".BR dzeck\\-repl (1)\n";
+}
+
+fn man_untuk(nama: String) -> String {
+    if nama == "dzeck" {
+        return man_dzeck();
+    }
+    if nama == "dzeckup" {
+        return man_dzeckup();
+    }
+    if nama == "dzeck-repl" {
+        return man_repl();
+    }
+    if nama == "lengkap" {
+        return man_lengkap();
+    }
+    return "";
+}
+
+fn completion_untuk(shell: String) -> String {
+    if shell == "bash" {
+        return completion_bash();
+    }
+    if shell == "zsh" {
+        return completion_zsh();
+    }
+    if shell == "fish" {
+        return completion_fish();
+    }
+    return "";
+}
+
+// Tulis berkas, buat direktorinya; "" bila berhasil.
+fn tulis_berkas(path: String, isi: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut dir: String = "";
+    let mut i: usize = cs.len();
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            let mut j: usize = 0;
+            while j < i {
+                dir.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            break;
+        }
+    }
+    if dir != "" {
+        let h: Vec<String> = jalan("mkdir -p " + kutip(dir));
+        if h[1] != "0" {
+            return "gagal membuat direktori untuk " + path;
+        }
+    }
+    if !write_file(path.clone(), isi) {
+        return "gagal menulis " + path;
+    }
+    return "";
+}
+
+fn pasang_completion(shell: String, akar: String) -> i32 {
+    let isi: String = completion_untuk(shell.clone());
+    if isi == "" {
+        ke_stderr("kesalahan: shell tidak dikenal: " + shell
+            + " (pilih bash, zsh, atau fish)");
+        return 2;
+    }
+    let mut tujuan: Vec<String> = Vec::new();
+    if shell == "bash" {
+        let dir: String = akar.clone()
+            + "/.local/share/bash-completion/completions";
+        let perintah: Vec<String> = ["dzeck", "dzeckup",
+            "dzeck-repl", "lengkap"];
+        let mut i: usize = 0;
+        while i < perintah.len() {
+            tujuan.push(dir.clone() + "/" + perintah[i].clone());
+            i = i + 1;
+        }
+    } else if shell == "zsh" {
+        tujuan.push(akar.clone()
+            + "/.local/share/zsh/site-functions/_dzeck");
+    } else {
+        let dir: String = akar.clone()
+            + "/.config/fish/completions";
+        let perintah: Vec<String> = ["dzeck", "dzeckup",
+            "dzeck-repl", "lengkap"];
+        let mut i: usize = 0;
+        while i < perintah.len() {
+            tujuan.push(dir.clone() + "/" + perintah[i].clone()
+                + ".fish");
+            i = i + 1;
+        }
+    }
+    let mut i: usize = 0;
+    while i < tujuan.len() {
+        let galat: String = tulis_berkas(tujuan[i].clone(),
+            isi.clone());
+        if galat != "" {
+            ke_stderr("kesalahan: " + galat);
+            return 1;
+        }
+        println("OK: completion " + shell.clone()
+            + " terpasang di " + tujuan[i].clone());
+        i = i + 1;
+    }
+    if shell == "bash" {
+        println("Buka terminal baru agar completion aktif; "
+            + "bila paket bash-completion belum aktif, jalankan: "
+            + "source " + tujuan[0].clone());
+    } else if shell == "zsh" {
+        println("Tambahkan ke .zshrc lalu buka terminal baru:");
+        println("  fpath+=(\"" + akar
+            + "/.local/share/zsh/site-functions\")");
+        println("  autoload -Uz compinit && compinit");
+    } else {
+        println("Fish memuat completion ini otomatis di sesi "
+            + "baru.");
+    }
+    return 0;
+}
+
+fn pasang_man(akar: String) -> i32 {
+    let nama: Vec<String> = ["dzeck", "dzeckup", "dzeck-repl",
+        "lengkap"];
+    let mut i: usize = 0;
+    while i < nama.len() {
+        let tujuan: String = akar.clone()
+            + "/.local/share/man/man1/" + nama[i].clone() + ".1";
+        let galat: String = tulis_berkas(tujuan.clone(),
+            man_untuk(nama[i].clone()));
+        if galat != "" {
+            ke_stderr("kesalahan: " + galat);
+            return 1;
+        }
+        println("OK: man page " + nama[i].clone()
+            + "(1) terpasang di " + tujuan);
+        i = i + 1;
+    }
+    println("Baca dengan: man dzeckup (bila belum ketemu, "
+        + "tambahkan " + akar
+        + "/.local/share/man ke MANPATH).");
+    return 0;
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() < 2 {
+        ke_stderr("kesalahan: subperintah diharapkan");
+        write(2, bantuan_teks(), bantuan_teks().len());
+        exit(2);
+    }
+    let sub: String = a[1].clone();
+    if sub == "bantuan" || sub == "help" || sub == "--help"
+        || sub == "-h" {
+        print(bantuan_teks());
+        exit(0);
+    }
+    if sub == "versi" || sub == "version" || sub == "--version"
+        || sub == "-V" {
+        println("lengkap 1.0.0 (completion + man page DZECK)");
+        exit(0);
+    }
+    if sub == "bash" || sub == "zsh" || sub == "fish" {
+        if a.len() > 2 {
+            ke_stderr("kesalahan: argumen tidak dikenal: "
+                + a[2].clone());
+            exit(2);
+        }
+        print(completion_untuk(sub));
+        exit(0);
+    }
+    if sub == "man" {
+        let mut nama: String = "dzeck";
+        if a.len() > 2 {
+            nama = a[2].clone();
+        }
+        if a.len() > 3 {
+            ke_stderr("kesalahan: argumen berlebih: "
+                + a[3].clone());
+            exit(2);
+        }
+        let isi: String = man_untuk(nama.clone());
+        if isi == "" {
+            ke_stderr("kesalahan: man page tidak dikenal: "
+                + nama
+                + " (pilih dzeck, dzeckup, dzeck-repl, lengkap)");
+            exit(2);
+        }
+        print(isi);
+        exit(0);
+    }
+    if sub == "pasang" || sub == "pasang-man" {
+        let mut shell: String = "";
+        let mut akar: String = env_var("HOME").unwrap_or("");
+        let mut i: usize = 2;
+        while i < a.len() {
+            let arg: String = a[i].clone();
+            if arg == "--tujuan" {
+                if i + 1 >= a.len() {
+                    ke_stderr("kesalahan: opsi --tujuan kurang "
+                        + "nilai");
+                    exit(2);
+                }
+                i = i + 1;
+                akar = a[i].clone();
+            } else if arg.starts_with("--tujuan=") {
+                let cs: Vec<char> = chars(arg.clone());
+                let mut sisa: String = "";
+                let mut j: usize = 9;
+                while j < cs.len() {
+                    sisa.push_str(to_string(cs[j]));
+                    j = j + 1;
+                }
+                akar = sisa;
+            } else if arg.starts_with("-") {
+                ke_stderr("kesalahan: opsi tidak dikenal: "
+                    + arg);
+                exit(2);
+            } else if shell == "" && sub == "pasang" {
+                shell = arg;
+            } else {
+                ke_stderr("kesalahan: argumen berlebih: " + arg);
+                exit(2);
+            }
+            i = i + 1;
+        }
+        if akar == "" || akar == "/" {
+            ke_stderr("kesalahan: tujuan pemasangan tidak aman "
+                + "atau kosong: '" + akar
+                + "' (beri --tujuan <dir>)");
+            exit(1);
+        }
+        if sub == "pasang-man" {
+            exit(pasang_man(akar));
+        }
+        if shell == "" {
+            ke_stderr("kesalahan: shell diharapkan: lengkap "
+                + "pasang bash|zsh|fish");
+            exit(2);
+        }
+        exit(pasang_completion(shell, akar));
+    }
+    ke_stderr("kesalahan: subperintah tidak dikenal: " + sub);
+    ke_stderr("Jalankan 'lengkap bantuan' untuk bantuan.");
+    exit(2);
+}

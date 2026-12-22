@@ -1,0 +1,660 @@
+// stdlib/bentuk_teks.dzeck — text shaping subset murni
+// DZECK (fase 60): arah teks, urutan visual bidi sederhana,
+// bentuk huruf Arab (presentation forms), ligatur Latin,
+// lebar tampilan per grafem, potong/bungkus baris yang aman
+// grafem, dan buffer komposisi IME (praedit -> commit).
+//
+//     use stdlib::bentuk_teks;
+//
+//     let visual: String =
+//         bentuk_teks::urutan_visual("halo مرحبا dunia");
+//     let arab: String = bentuk_teks::bentuk("سلام");
+//     let baris: Vec<String> =
+//         bentuk_teks::bungkus("teks panjang ...", 20);
+//
+// Ini BUKAN HarfBuzz/FreeType: tidak ada berkas font,
+// kerning, atau tabel OpenType. Yang dikerjakan di sini
+// adalah lapisan logika shaping yang bisa diuji tanpa font:
+//
+// - deteksi_arah(): arah kuat pertama (Latin/Yunani/Kiril/
+//   CJK = ltr; Ibrani/Arab = rtl; selain itu netral).
+// - urutan_visual(): bidi sederhana ala UAX #9 yang
+//   disederhanakan — teks dipecah menjadi run arah kuat,
+//   netral di antara dua run sekelas bergabung ke run itu
+//   dan di perbatasan arah jadi run sendiri yang tidak
+//   dibalik, run RTL dibalik per grafem, dan urutan run
+//   dibalik bila arah dasar RTL. Angka Eropa (0-9) adalah
+//   run lemah LTR yang tidak dibalik isinya. Belum ada
+//   embedding/isolate eksplisit (LRE/RLE/FSI), aturan
+//   angka Arab-Indic, atau penempatan tanda baca netral
+//   persis UAX #9 — tanda netral di perbatasan bisa beda
+//   dari peramban.
+// - bentuk_arab(): huruf Arab dasar (U+0622..U+064A subset
+//   umum + tatweel) dipilihkan bentuk terpisah/akhir/awal/
+//   tengah (Presentation Forms-B) menurut tetangga yang
+//   menyambung, termasuk ligatur lam-alef. Tanda gabung
+//   (harakat U+064B..U+0652, U+0670) transparan untuk
+//   penyambungan dan dipertahankan sesudah huruf dasarnya.
+//   Huruf Arab di luar subset (mis. Persia/Urdu U+067E,
+//   U+0686, U+06AF) dibiarkan apa adanya. Hasilnya untuk
+//   renderer sederhana yang menggambar code point apa
+//   adanya (mis. font bitmap); renderer yang sudah
+//   melakukan shaping sendiri (peramban, HarfBuzz) TIDAK
+//   boleh diberi hasil ini — beri teks logis aslinya.
+// - bentuk_ligatur(): ff/fi/fl/ffi/ffl/st Latin menjadi
+//   U+FB00..U+FB06. bentuk() = ligatur + Arab.
+// - satuan_lebar(): lebar tampilan kasar per grafem
+//   (0 untuk gabung/ZWJ/kontrol, 2 untuk Asia Timur lebar/
+//   penuh + emoji umum, 1 selain itu) — subset tabel East
+//   Asian Width, bukan wcwidth penuh. potong_lebar() dan
+//   bungkus() memakai satuan ini dan tidak pernah memotong
+//   di tengah klaster grafem (stdlib::grafem).
+// - KomposisiIme: buffer praedit IME — perbarui() selama
+//   pengguna menyusun (mis. pinyin/kana), selesai()
+//   mengembalikan teks commit, batal() membuangnya.
+//   Ini mesin keadaan komposisinya saja; sumber kejadian
+//   IME sungguhan (SDL_TEXTEDITING, platform) belum
+//   dirangkai — pemanggil menyuapkan teks praeditnya.
+
+use stdlib::grafem;
+
+// --- Kelas arah -------------------------------------------------------
+
+// Kode kelas bidi subset.
+pub fn kelas_ltr() -> i64 { return 1; }
+pub fn kelas_rtl() -> i64 { return 2; }
+pub fn kelas_angka() -> i64 { return 3; }
+pub fn kelas_netral() -> i64 { return 0; }
+
+fn di(cp: i64, awal: i64, akhir: i64) -> bool {
+    return cp >= awal && cp <= akhir;
+}
+
+/// Kelas arah satu code point: kuat LTR, kuat RTL, angka
+/// Eropa (lemah), atau netral.
+pub fn kelas_bidi(cp: i64) -> i64 {
+    if di(cp, 48, 57) {
+        return kelas_angka();
+    }
+    // Ibrani, Arab, Arab Suplemen/Tambahan, Syriac, Thaana,
+    // Nko, Samaritan, Mandaic, presentasi Ibrani/Arab.
+    if di(cp, 0x0590, 0x05FF) || di(cp, 0x0600, 0x06FF)
+            || di(cp, 0x0700, 0x074F) || di(cp, 0x0780, 0x07BF)
+            || di(cp, 0x07C0, 0x07FF) || di(cp, 0x0800, 0x085F)
+            || di(cp, 0x08A0, 0x08FF) || di(cp, 0xFB1D, 0xFB4F)
+            || di(cp, 0xFB50, 0xFDFF) || di(cp, 0xFE70, 0xFEFF) {
+        // Angka Arab-Indic di dalam blok Arab adalah lemah,
+        // bukan kuat RTL.
+        if di(cp, 0x0660, 0x0669) || di(cp, 0x06F0, 0x06F9) {
+            return kelas_angka();
+        }
+        return kelas_rtl();
+    }
+    // Latin, Latin tambahan, Yunani, Kiril, Armenia, Georgia,
+    // CJK, Hiragana/Katakana, Hangul, Thai, Devanagari.
+    if di(cp, 65, 90) || di(cp, 97, 122)
+            || di(cp, 0x00C0, 0x024F) || di(cp, 0x0370, 0x03FF)
+            || di(cp, 0x0400, 0x04FF) || di(cp, 0x0530, 0x058F)
+            || di(cp, 0x0900, 0x097F) || di(cp, 0x0E00, 0x0E7F)
+            || di(cp, 0x10A0, 0x10FF) || di(cp, 0x3040, 0x30FF)
+            || di(cp, 0x3400, 0x4DBF) || di(cp, 0x4E00, 0x9FFF)
+            || di(cp, 0xAC00, 0xD7AF) || di(cp, 0xF900, 0xFAFF)
+            || di(cp, 0xFF00, 0xFF60) {
+        return kelas_ltr();
+    }
+    return kelas_netral();
+}
+
+/// Nama kelas bidi untuk diagnostik: "ltr"/"rtl"/"angka"/
+/// "netral".
+pub fn nama_kelas_bidi(cp: i64) -> String {
+    let k: i64 = kelas_bidi(cp);
+    if k == kelas_ltr() { return "ltr"; }
+    if k == kelas_rtl() { return "rtl"; }
+    if k == kelas_angka() { return "angka"; }
+    return "netral";
+}
+
+/// Arah dasar teks dari karakter kuat pertama:
+/// "ltr", "rtl", atau "netral" (tidak ada yang kuat).
+pub fn deteksi_arah(s: String) -> String {
+    let kode: Vec<i64> = grafem::kode_poin(&s);
+    let mut i: usize = 0;
+    while i < kode.len() {
+        let k: i64 = kelas_bidi(kode[i]);
+        if k == kelas_ltr() {
+            return "ltr";
+        }
+        if k == kelas_rtl() {
+            return "rtl";
+        }
+        i = i + 1;
+    }
+    return "netral";
+}
+
+// Kelas satu grafem = kelas code point pertamanya yang
+// bukan netral-gabung; grafem murni tanda gabung netral.
+fn kelas_grafem(g: String) -> i64 {
+    let kode: Vec<i64> = grafem::kode_poin(&g);
+    let mut i: usize = 0;
+    while i < kode.len() {
+        let k: i64 = kelas_bidi(kode[i]);
+        if k != kelas_netral() {
+            return k;
+        }
+        i = i + 1;
+    }
+    return kelas_netral();
+}
+
+fn balik_grafem(s: String) -> String {
+    return grafem::balik(&s);
+}
+
+/// Urutan visual sederhana untuk renderer yang menggambar
+/// kiri-ke-kanan apa adanya. Teks LTR murni dikembalikan
+/// utuh; run RTL di dalamnya dibalik per grafem; teks
+/// berdasar RTL urutan run-nya dibalik. Lihat batas subset
+/// di kepala berkas.
+pub fn urutan_visual(s: String) -> String {
+    let arah: String = deteksi_arah(s.clone());
+    let semua: Vec<String> = grafem::daftar(&s);
+    if semua.len() == 0 {
+        return "";
+    }
+    // Pecah menjadi run. Netral ditahan dulu: bila run
+    // kuat berikutnya sekelas dengan sebelumnya, netral
+    // bergabung ke run itu; bila beda kelas, netral jadi
+    // run sendiri yang tidak dibalik (spasi/tanda baca di
+    // perbatasan arah tetap di tempatnya).
+    let mut run_teks: Vec<String> = Vec::new();
+    let mut run_kelas: Vec<i64> = Vec::new();
+    let mut tertahan: String = "";
+    let mut n_run: i64 = 0;
+    let mut i: usize = 0;
+    while i < semua.len() {
+        let k: i64 = kelas_grafem(semua[i].clone());
+        if k == kelas_netral() {
+            tertahan.push_str(semua[i].clone());
+        } else {
+            if tertahan.clone() != "" {
+                if n_run > 0 && run_kelas[n_run - 1] == k {
+                    let mut gabung: String =
+                        run_teks[n_run - 1].clone();
+                    gabung.push_str(tertahan.clone());
+                    run_teks.set(n_run - 1, gabung);
+                } else {
+                    run_teks.push(tertahan.clone());
+                    run_kelas.push(kelas_netral());
+                    n_run = n_run + 1;
+                }
+                tertahan = "";
+            }
+            if n_run > 0 && run_kelas[n_run - 1] == k {
+                let mut gabung: String =
+                    run_teks[n_run - 1].clone();
+                gabung.push_str(semua[i].clone());
+                run_teks.set(n_run - 1, gabung);
+            } else {
+                run_teks.push(semua[i].clone());
+                run_kelas.push(k);
+                n_run = n_run + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if tertahan.clone() != "" {
+        run_teks.push(tertahan);
+        run_kelas.push(kelas_netral());
+    }
+    // Susun: dasar RTL -> run dibalik urutannya; isi run RTL
+    // selalu dibalik per grafem.
+    let mut hasil: String = "";
+    if arah.clone() == "rtl" {
+        let mut j: usize = run_teks.len();
+        while j > 0 {
+            j = j - 1;
+            if run_kelas[j] == kelas_rtl() {
+                hasil.push_str(balik_grafem(
+                    run_teks[j].clone()));
+            } else {
+                hasil.push_str(run_teks[j].clone());
+            }
+        }
+    } else {
+        let mut j: usize = 0;
+        while j < run_teks.len() {
+            if run_kelas[j] == kelas_rtl() {
+                hasil.push_str(balik_grafem(
+                    run_teks[j].clone()));
+            } else {
+                hasil.push_str(run_teks[j].clone());
+            }
+            j = j + 1;
+        }
+    }
+    return hasil;
+}
+
+// --- Ligatur Latin ----------------------------------------------------
+
+/// Ganti urutan ff/fi/fl/ffi/ffl/st menjadi ligatur
+/// U+FB00..U+FB06 (yang terpanjang dulu).
+pub fn bentuk_ligatur(s: String) -> String {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c0: char = cs[i];
+        let c1: char = if i + 1 < cs.len() { cs[i + 1] }
+            else { ' ' };
+        let c2: char = if i + 2 < cs.len() { cs[i + 2] }
+            else { ' ' };
+        if c0 == 'f' && c1 == 'f' && c2 == 'i' {
+            hasil.push_str(grafem::dari_kode_poin(0xFB03));
+            i = i + 3;
+        } else if c0 == 'f' && c1 == 'f' && c2 == 'l' {
+            hasil.push_str(grafem::dari_kode_poin(0xFB04));
+            i = i + 3;
+        } else if c0 == 'f' && c1 == 'f' {
+            hasil.push_str(grafem::dari_kode_poin(0xFB00));
+            i = i + 2;
+        } else if c0 == 'f' && c1 == 'i' {
+            hasil.push_str(grafem::dari_kode_poin(0xFB01));
+            i = i + 2;
+        } else if c0 == 'f' && c1 == 'l' {
+            hasil.push_str(grafem::dari_kode_poin(0xFB02));
+            i = i + 2;
+        } else if c0 == 's' && c1 == 't' {
+            hasil.push_str(grafem::dari_kode_poin(0xFB06));
+            i = i + 2;
+        } else {
+            hasil.push_str(to_string(c0));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+// --- Bentuk huruf Arab ------------------------------------------------
+
+// Jenis penyambungan: 0 tidak menyambung, 1 menyambung ke
+// sebelumnya saja (kanan), 2 menyambung dua arah,
+// 3 transparan (tanda gabung).
+fn sambung(cp: i64) -> i64 {
+    if di(cp, 0x064B, 0x0652) || cp == 0x0670 {
+        return 3;
+    }
+    if cp == 0x0640 {
+        return 2;
+    }
+    // Dua arah: yeh-hamza, beh, teh, theh, jeem, hah, khah,
+    // seen, sheen, sad, dad, tah, zah, ain, ghain, feh, qaf,
+    // kaf, lam, meem, noon, heh, yeh.
+    if cp == 0x0626 || di(cp, 0x0628, 0x062E)
+            || di(cp, 0x0633, 0x063A) || di(cp, 0x0641, 0x0647)
+            || cp == 0x064A {
+        return 2;
+    }
+    // Ke sebelumnya saja: alef + varian, waw-hamza, teh
+    // marbuta, dal, thal, reh, zain, waw, alef maksura.
+    if di(cp, 0x0622, 0x0625) || cp == 0x0627 || cp == 0x0629
+            || di(cp, 0x062F, 0x0632) || cp == 0x0648
+            || cp == 0x0649 {
+        return 1;
+    }
+    return 0;
+}
+
+// Bentuk presentasi (terpisah, akhir, awal, tengah) untuk
+// huruf subset; 0 bila di luar subset. Untuk huruf
+// satu-arah, awal = terpisah dan tengah = akhir.
+fn bentuk_huruf(cp: i64, posisi: i64) -> i64 {
+    // posisi: 0 terpisah, 1 akhir, 2 awal, 3 tengah.
+    let mut dasar: i64 = 0;
+    let mut dua_arah: bool = false;
+    if cp == 0x0622 { dasar = 0xFE81; }
+    else if cp == 0x0623 { dasar = 0xFE83; }
+    else if cp == 0x0624 { dasar = 0xFE85; }
+    else if cp == 0x0625 { dasar = 0xFE87; }
+    else if cp == 0x0626 { dasar = 0xFE89; dua_arah = true; }
+    else if cp == 0x0627 { dasar = 0xFE8D; }
+    else if cp == 0x0628 { dasar = 0xFE8F; dua_arah = true; }
+    else if cp == 0x0629 { dasar = 0xFE93; }
+    else if cp == 0x062A { dasar = 0xFE95; dua_arah = true; }
+    else if cp == 0x062B { dasar = 0xFE99; dua_arah = true; }
+    else if cp == 0x062C { dasar = 0xFE9D; dua_arah = true; }
+    else if cp == 0x062D { dasar = 0xFEA1; dua_arah = true; }
+    else if cp == 0x062E { dasar = 0xFEA5; dua_arah = true; }
+    else if cp == 0x062F { dasar = 0xFEA9; }
+    else if cp == 0x0630 { dasar = 0xFEAB; }
+    else if cp == 0x0631 { dasar = 0xFEAD; }
+    else if cp == 0x0632 { dasar = 0xFEAF; }
+    else if cp == 0x0633 { dasar = 0xFEB1; dua_arah = true; }
+    else if cp == 0x0634 { dasar = 0xFEB5; dua_arah = true; }
+    else if cp == 0x0635 { dasar = 0xFEB9; dua_arah = true; }
+    else if cp == 0x0636 { dasar = 0xFEBD; dua_arah = true; }
+    else if cp == 0x0637 { dasar = 0xFEC1; dua_arah = true; }
+    else if cp == 0x0638 { dasar = 0xFEC5; dua_arah = true; }
+    else if cp == 0x0639 { dasar = 0xFEC9; dua_arah = true; }
+    else if cp == 0x063A { dasar = 0xFECD; dua_arah = true; }
+    else if cp == 0x0641 { dasar = 0xFED1; dua_arah = true; }
+    else if cp == 0x0642 { dasar = 0xFED5; dua_arah = true; }
+    else if cp == 0x0643 { dasar = 0xFED9; dua_arah = true; }
+    else if cp == 0x0644 { dasar = 0xFEDD; dua_arah = true; }
+    else if cp == 0x0645 { dasar = 0xFEE1; dua_arah = true; }
+    else if cp == 0x0646 { dasar = 0xFEE5; dua_arah = true; }
+    else if cp == 0x0647 { dasar = 0xFEE9; dua_arah = true; }
+    else if cp == 0x0648 { dasar = 0xFEED; }
+    else if cp == 0x0649 { dasar = 0xFEEF; }
+    else if cp == 0x064A { dasar = 0xFEF1; dua_arah = true; }
+    if dasar == 0 {
+        return 0;
+    }
+    if dua_arah {
+        return dasar + posisi;
+    }
+    if posisi == 1 || posisi == 3 {
+        return dasar + 1;
+    }
+    return dasar;
+}
+
+// Ligatur lam-alef: 0 bila bukan pasangan lam+alef.
+fn ligatur_lam_alef(alef: i64, menyambung_sebelum: bool)
+        -> i64 {
+    let mut dasar: i64 = 0;
+    if alef == 0x0622 { dasar = 0xFEF5; }
+    else if alef == 0x0623 { dasar = 0xFEF7; }
+    else if alef == 0x0625 { dasar = 0xFEF9; }
+    else if alef == 0x0627 { dasar = 0xFEFB; }
+    if dasar == 0 {
+        return 0;
+    }
+    if menyambung_sebelum {
+        return dasar + 1;
+    }
+    return dasar;
+}
+
+/// Pilih bentuk presentasi huruf Arab subset menurut
+/// tetangga penyambungnya (urutan logis dipertahankan;
+/// gabungkan dengan urutan_visual() untuk tampilan).
+pub fn bentuk_arab(s: String) -> String {
+    let kode: Vec<i64> = grafem::kode_poin(&s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < kode.len() {
+        let cp: i64 = kode[i];
+        if sambung(cp) == 0 || cp == 0x0640 {
+            hasil.push_str(grafem::dari_kode_poin(cp));
+            i = i + 1;
+            continue;
+        }
+        // Menyambung ke huruf sebelumnya yang bukan
+        // transparan dan menyambung ke depan (dua arah)?
+        let mut sebelum: bool = false;
+        let mut j: usize = i;
+        while j > 0 {
+            j = j - 1;
+            let lain: i64 = kode[j];
+            if sambung(lain) != 3 {
+                sebelum = sambung(lain) == 2;
+                j = 0;
+            }
+        }
+        // Ligatur lam-alef (tanda gabung di antara keduanya
+        // membatalkan ligatur pada subset ini).
+        if cp == 0x0644 && i + 1 < kode.len() {
+            let lig: i64 = ligatur_lam_alef(kode[i + 1],
+                sebelum);
+            if lig != 0 {
+                hasil.push_str(grafem::dari_kode_poin(lig));
+                i = i + 2;
+                continue;
+            }
+        }
+        // Menyambung ke huruf berikutnya yang bukan
+        // transparan dan menerima sambungan?
+        let mut sesudah: bool = false;
+        if sambung(cp) == 2 {
+            let mut k: usize = i + 1;
+            while k < kode.len() {
+                let lain: i64 = kode[k];
+                if sambung(lain) == 3 {
+                    k = k + 1;
+                } else {
+                    sesudah = sambung(lain) == 1
+                        || sambung(lain) == 2;
+                    k = kode.len();
+                }
+            }
+        }
+        let mut posisi: i64 = 0;
+        if sebelum && sesudah {
+            posisi = 3;
+        } else if sebelum {
+            posisi = 1;
+        } else if sesudah {
+            posisi = 2;
+        }
+        let bentuk: i64 = bentuk_huruf(cp, posisi);
+        if bentuk == 0 {
+            hasil.push_str(grafem::dari_kode_poin(cp));
+        } else {
+            hasil.push_str(grafem::dari_kode_poin(bentuk));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+/// Shaping subset lengkap: ligatur Latin + bentuk Arab.
+/// Urutan tetap logis; pakai urutan_visual() sesudahnya
+/// bila renderer menggambar kiri-ke-kanan apa adanya.
+pub fn bentuk(s: String) -> String {
+    return bentuk_arab(bentuk_ligatur(s));
+}
+
+/// Bentuk lalu urutan visual: siap gambar kiri-ke-kanan
+/// oleh renderer sederhana.
+pub fn bentuk_visual(s: String) -> String {
+    return urutan_visual(bentuk(s));
+}
+
+// --- Lebar tampilan ---------------------------------------------------
+
+fn lebar_kode(cp: i64) -> i64 {
+    if cp < 32 || di(cp, 0x7F, 0x9F) {
+        return 0;
+    }
+    // Gabung, ZWJ/ZWNJ, variasi, tanda Arab/Ibrani.
+    if di(cp, 0x0300, 0x036F) || di(cp, 0x0591, 0x05BD)
+            || di(cp, 0x064B, 0x065F) || cp == 0x0670
+            || di(cp, 0x20D0, 0x20F0) || cp == 0x200C
+            || cp == 0x200D || di(cp, 0xFE00, 0xFE0F)
+            || di(cp, 0xFE20, 0xFE2F) {
+        return 0;
+    }
+    // Asia Timur lebar/penuh + emoji umum.
+    if di(cp, 0x1100, 0x115F) || di(cp, 0x2E80, 0x303E)
+            || di(cp, 0x3041, 0x33FF) || di(cp, 0x3400, 0x4DBF)
+            || di(cp, 0x4E00, 0x9FFF) || di(cp, 0xA000, 0xA4CF)
+            || di(cp, 0xAC00, 0xD7A3) || di(cp, 0xF900, 0xFAFF)
+            || di(cp, 0xFE30, 0xFE6F) || di(cp, 0xFF00, 0xFF60)
+            || di(cp, 0xFFE0, 0xFFE6)
+            || di(cp, 0x1F300, 0x1F64F)
+            || di(cp, 0x1F680, 0x1F6FF)
+            || di(cp, 0x1F900, 0x1F9FF)
+            || di(cp, 0x20000, 0x2FFFD)
+            || di(cp, 0x30000, 0x3FFFD) {
+        return 2;
+    }
+    return 1;
+}
+
+/// Lebar tampilan satu grafem dalam satuan sel (0/1/2).
+/// Klaster emoji ZWJ dihitung 2, bendera 2.
+pub fn lebar_grafem(g: String) -> i64 {
+    let kode: Vec<i64> = grafem::kode_poin(&g);
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < kode.len() {
+        let cp: i64 = kode[i];
+        // Regional indicator: pasangan bendera = 2 total.
+        if di(cp, 0x1F1E6, 0x1F1FF) {
+            if total == 0 {
+                total = 2;
+            }
+        } else {
+            let w: i64 = lebar_kode(cp);
+            if w > total {
+                total = w;
+            }
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+/// Total lebar tampilan teks dalam satuan sel.
+pub fn satuan_lebar(s: String) -> i64 {
+    let semua: Vec<String> = grafem::daftar(&s);
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < semua.len() {
+        if semua[i].clone() == "\t" {
+            total = total + 4;
+        } else if semua[i].clone() != "\n" {
+            total = total + lebar_grafem(semua[i].clone());
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+/// Potong teks agar muat maks satuan sel; bila terpotong,
+/// diakhiri elipsis "…" (1 satuan). Tidak memotong grafem.
+pub fn potong_lebar(s: String, maks: i64) -> String {
+    if maks <= 0 {
+        return "";
+    }
+    if satuan_lebar(s.clone()) <= maks {
+        return s;
+    }
+    let semua: Vec<String> = grafem::daftar(&s);
+    let mut hasil: String = "";
+    let mut lebar: i64 = 0;
+    let mut i: usize = 0;
+    while i < semua.len() {
+        let w: i64 = lebar_grafem(semua[i].clone());
+        if lebar + w > maks - 1 {
+            break;
+        }
+        hasil.push_str(semua[i].clone());
+        lebar = lebar + w;
+        i = i + 1;
+    }
+    hasil.push_str("…");
+    return hasil;
+}
+
+/// Bungkus teks menjadi baris-baris selebar maks satuan
+/// sel, memecah pada spasi; kata yang lebih panjang dari
+/// satu baris dipecah per grafem. Baris baru eksplisit
+/// dipertahankan sebagai pemisah paragraf.
+pub fn bungkus(s: String, maks: i64) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    if maks < 1 {
+        hasil.push(s);
+        return hasil;
+    }
+    let paragraf: Vec<String> = split(s, "\n");
+    let mut p: usize = 0;
+    while p < paragraf.len() {
+        let kata: Vec<String> = split(paragraf[p].clone(), " ");
+        let mut baris: String = "";
+        let mut k: usize = 0;
+        while k < kata.len() {
+            let w: String = kata[k].clone();
+            if w.clone() != "" {
+                if satuan_lebar(w.clone()) > maks {
+                    // Kata kepanjangan: tutup baris kini,
+                    // lalu pecah kata per grafem.
+                    if baris.clone() != "" {
+                        hasil.push(baris.clone());
+                        baris = "";
+                    }
+                    let semua: Vec<String> = grafem::daftar(&w);
+                    let mut potong: String = "";
+                    let mut lebar: i64 = 0;
+                    let mut i: usize = 0;
+                    while i < semua.len() {
+                        let gw: i64 =
+                            lebar_grafem(semua[i].clone());
+                        if lebar + gw > maks
+                                && potong.clone() != "" {
+                            hasil.push(potong.clone());
+                            potong = "";
+                            lebar = 0;
+                        }
+                        potong.push_str(semua[i].clone());
+                        lebar = lebar + gw;
+                        i = i + 1;
+                    }
+                    baris = potong;
+                } else if baris.clone() == "" {
+                    baris = w.clone();
+                } else if satuan_lebar(baris.clone()) + 1
+                        + satuan_lebar(w.clone()) <= maks {
+                    baris.push_str(" ");
+                    baris.push_str(w.clone());
+                } else {
+                    hasil.push(baris.clone());
+                    baris = w.clone();
+                }
+            }
+            k = k + 1;
+        }
+        hasil.push(baris);
+        p = p + 1;
+    }
+    return hasil;
+}
+
+// --- Komposisi IME ----------------------------------------------------
+
+/// Buffer praedit IME: teks yang sedang disusun pengguna
+/// sebelum di-commit ke isian.
+pub struct KomposisiIme {
+    pub praedit: String,
+    pub aktif: bool
+}
+
+/// Komposisi kosong/tidak aktif.
+pub fn ime_baru() -> KomposisiIme {
+    return KomposisiIme { praedit: "", aktif: false };
+}
+
+/// Perbarui teks praedit (kejadian TEXTEDITING platform);
+/// teks kosong mengakhiri komposisi tanpa commit.
+pub fn ime_perbarui(ime: &mut KomposisiIme, teks: String) {
+    ime.praedit = teks.clone();
+    ime.aktif = teks != "";
+}
+
+/// Selesai: kembalikan teks commit dan kosongkan buffer.
+/// Bila tidak sedang menyusun, kembalikan "".
+pub fn ime_selesai(ime: &mut KomposisiIme) -> String {
+    let hasil: String = ime.praedit.clone();
+    ime.praedit = "";
+    ime.aktif = false;
+    return hasil;
+}
+
+/// Batalkan komposisi; praedit dibuang.
+pub fn ime_batal(ime: &mut KomposisiIme) {
+    ime.praedit = "";
+    ime.aktif = false;
+}

@@ -4,6 +4,20 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — batch fase-belum VM 2026-12-22 malam
+
+### Ditambah
+
+- 20 fase belum -> selesai sebagian (12 spesifikasi+suite
+  30/30, 23/89 fuzz+korpus, 51 dzeckup, 52 completion/man,
+  54 REPL, 58/60/61/63 GUI, 67/69 mobile web, 75 RISC-V,
+  76 musl/Alpine, 77 BSD, 84 tanda paket/SBOM, 88 audit
+  7 temuan diperbaiki, 93 SECURITY, 97 docs Inggris,
+  98 CONTRIBUTING). Tes: cli-lanjut 44/44, spesifikasi
+  30/30, tanda-fuzz-audit 58/58, target-baru 17/17,
+  gui-mobile 81/81. Status 100 fase: 89 selesai
+  sebagian, 5 belum (44/59/65/78/99), 6 butuh perangkat.
+
 ## [Belum dirilis] — integrasi akhir empat batch sesudah 2.2.0
 
 ### Ditambah

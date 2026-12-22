@@ -1,0 +1,539 @@
+// tools/tanda_paket.dzeck — CLI tanda tangan paket, SBOM,
+// dan provenance DZECK (fase 84), di atas
+// stdlib::tanda_paket.
+//
+// Pakai:
+//     tanda_paket buat-kunci <berkas-kunci>
+//         Buat kunci HMAC acak 32 byte (64 digit hex) dari
+//         getrandom, chmod 600, menolak menimpa berkas ada.
+//         Kunci ini rahasia bersama penerbit/pemverifikasi
+//         (HMAC simetris, bukan kunci publik — lihat batas
+//         jujur di stdlib/tanda_paket.dzeck).
+//     tanda_paket sbom <dir-paket> [berkas-keluar]
+//         Cetak/tulis SBOM CycloneDX subset paket.
+//     tanda_paket tandatangani <dir-paket> <berkas-kunci>
+//             [dir-keluar]
+//         Tulis <nama>-<versi>.sbom.json,
+//         <nama>-<versi>.provenance.json, dan
+//         <nama>-<versi>.tanda.json ke dir-keluar (bawaan ".").
+//     tanda_paket verifikasi <dir-paket> <berkas-kunci>
+//             <berkas-tanda>
+//         Verifikasi amplop terhadap berkas paket sekarang;
+//         keluar 1 dengan pesan Indonesia bila ada yang rusak
+//         (berkas/SBOM/provenance/tanda/kunci/identitas).
+//         Bila berkas .sbom.json/.provenance.json di samping
+//         berkas tanda ada, isinya wajib sama persis dengan
+//         yang di dalam amplop.
+//
+// Dir paket sama seperti pkg publish: dzeck.toml + README.md
+// opsional + src/*.dzeck datar. Checksum payload dihitung
+// atas payload kanonik yang sama dengan pkg/registry
+// (pemilik huruf kecil, deskripsi dibersihkan dari |/newline,
+// dependensi terurut), jadi amplop dari tool ini cocok
+// dengan paket yang diterbitkan pkg dari dir yang sama.
+
+use stdlib::auth;
+use stdlib::json;
+use stdlib::sha256;
+use stdlib::tanda_paket;
+
+struct Paket {
+    pemilik: String,
+    nama: String,
+    versi: String,
+    deskripsi: String,
+    dependensi: Vec<String>,
+    paths: Vec<String>,
+    isi: Vec<String>,
+    ada: bool
+}
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn cari(s: &String, pola: String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        let mut cocok: bool = true;
+        let mut j: usize = 0;
+        while j < ps.len() {
+            if i + j >= cs.len() || cs[i + j] != ps[j] {
+                cocok = false;
+            }
+            j = j + 1;
+        }
+        if cocok && ps.len() > 0 {
+            return n;
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn berakhir(s: &String, akhiran: String) -> bool {
+    let n: i64 = jumlah_karakter(s);
+    let m: i64 = jumlah_karakter(&akhiran);
+    if m > n {
+        return false;
+    }
+    return potong(s, n - m, n) == akhiran;
+}
+
+fn tanpa_garis_akhir(s: String) -> String {
+    let mut hasil: String = s;
+    while jumlah_karakter(&hasil) > 1 && berakhir(&hasil, "/") {
+        hasil = potong(&hasil, 0, jumlah_karakter(&hasil) - 1);
+    }
+    return hasil;
+}
+
+// Path masuk perintah shell (ls/mkdir/chmod): tolak karakter
+// shell, pola yang sama dengan tools/pkg.dzeck dir_aman.
+fn path_aman(path: &String) -> bool {
+    let cs: Vec<char> = chars(path.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '\'' || c == '"' || c == ';' || c == '&'
+            || c == '|' || c == '$' || c == '`' || c == '\\'
+            || c == ' ' || c == '\n' || c == '(' || c == ')'
+            || c == '<' || c == '>' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn nilai_kutip(baris: &String) -> String {
+    let awal: i64 = cari(baris, "\"");
+    if awal < 0 {
+        return "";
+    }
+    let sisa: String = potong(baris, awal + 1,
+        jumlah_karakter(baris));
+    let akhir: i64 = cari(&sisa, "\"");
+    if akhir < 0 {
+        return "";
+    }
+    return potong(&sisa, 0, akhir);
+}
+
+fn ganti_semua(s: String, dari: String, ke: String) -> String {
+    let mut hasil: String = "";
+    let mut sisa: String = s;
+    loop {
+        let pos: i64 = cari(&sisa, dari.clone());
+        if pos < 0 {
+            hasil.push_str(sisa);
+            return hasil;
+        }
+        hasil.push_str(potong(&sisa, 0, pos));
+        hasil.push_str(ke.clone());
+        sisa = potong(&sisa, pos + jumlah_karakter(&dari),
+            jumlah_karakter(&sisa));
+    }
+    return hasil;
+}
+
+// Sama dengan bersih_kolom registry: deskripsi kanonik.
+fn bersih_deskripsi(s: String) -> String {
+    let mut hasil: String = ganti_semua(s, "|", "/");
+    hasil = ganti_semua(hasil, "\n", " ");
+    hasil = ganti_semua(hasil, "\r", " ");
+    return trim(hasil);
+}
+
+fn baca_paket(dir: String) -> Paket {
+    let kosong: Paket = Paket { pemilik: "", nama: "",
+        versi: "", deskripsi: "", dependensi: Vec::new(),
+        paths: Vec::new(), isi: Vec::new(), ada: false };
+    let toml_opt: Option<String> = read_file(
+        dir.clone() + "/dzeck.toml");
+    if toml_opt.is_none() {
+        return kosong;
+    }
+    let toml: String = toml_opt.unwrap_or("");
+    let mut pemilik: String = "";
+    let mut nama: String = "";
+    let mut versi: String = "";
+    let mut deskripsi: String = "";
+    let mut dependensi: Vec<String> = Vec::new();
+    let mut bagian: String = "";
+    let baris: Vec<String> = split(toml.clone(), "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with("[") {
+            bagian = t.clone();
+        } else if bagian == "[paket]"
+            && t.starts_with("pemilik") {
+            pemilik = nilai_kutip(&t);
+        } else if bagian == "[paket]" && t.starts_with("nama") {
+            nama = nilai_kutip(&t);
+        } else if bagian == "[paket]"
+            && t.starts_with("versi") {
+            versi = nilai_kutip(&t);
+        } else if bagian == "[paket]"
+            && t.starts_with("deskripsi") {
+            deskripsi = nilai_kutip(&t);
+        } else if bagian == "[dependensi]"
+            && t.contains("=") {
+            let sama: i64 = cari(&t, "=");
+            let kunci: String = trim(potong(&t, 0, sama));
+            let syarat: String = nilai_kutip(&t);
+            if kunci != "" && syarat != "" {
+                dependensi.push(kunci + " " + syarat);
+            }
+        }
+        i = i + 1;
+    }
+    // Urutkan dependensi menurut teksnya (kanonik).
+    let mut a: usize = 0;
+    while a < dependensi.len() {
+        let mut b: usize = 0;
+        let mut bi: i64 = 0;
+        while b + 1 < dependensi.len() - a {
+            if dependensi[b] > dependensi[b + 1] {
+                let tukar: String = dependensi[b].clone();
+                dependensi.set(bi, dependensi[b + 1].clone());
+                dependensi.set(bi + 1, tukar);
+            }
+            b = b + 1;
+            bi = bi + 1;
+        }
+        a = a + 1;
+    }
+    let mut paths: Vec<String> = Vec::new();
+    let mut isi: Vec<String> = Vec::new();
+    paths.push("dzeck.toml");
+    isi.push(toml);
+    if file_exists(dir.clone() + "/README.md") {
+        paths.push("README.md");
+        isi.push(read_file(dir.clone() + "/README.md")
+            .unwrap_or(""));
+    }
+    let daftar_src: String = run_command(
+        "ls " + dir.clone() + "/src");
+    let nama_src: Vec<String> = split(daftar_src, "\n");
+    let mut s: usize = 0;
+    while s < nama_src.len() {
+        let berkas_src: String = trim(nama_src[s].clone());
+        if berkas_src != "" && berakhir(&berkas_src, ".dzeck") {
+            let path: String = "src/" + berkas_src.clone();
+            paths.push(path.clone());
+            isi.push(read_file(dir.clone() + "/" + path)
+                .unwrap_or(""));
+        }
+        s = s + 1;
+    }
+    return Paket { pemilik: lower(trim(pemilik)), nama: nama,
+        versi: versi, deskripsi: bersih_deskripsi(deskripsi),
+        dependensi: dependensi, paths: paths, isi: isi,
+        ada: true };
+}
+
+// Payload kanonik pkg/registry untuk checksum.
+fn checksum_paket(p: &Paket) -> String {
+    let mut dependensi: json::Json = json::array_kosong();
+    let mut d: usize = 0;
+    while d < p.dependensi.len() {
+        let kolom: Vec<String> = split(
+            p.dependensi[d].clone(), " ");
+        let mut satu: json::Json = json::objek_kosong();
+        satu = json::tambah_field(satu, "paket",
+            json::dari_teks(kolom[0].clone()));
+        let mut syarat: String = "";
+        if kolom.len() > 1 {
+            syarat = kolom[1].clone();
+        }
+        satu = json::tambah_field(satu, "syarat",
+            json::dari_teks(syarat));
+        dependensi = json::tambah_array(dependensi, satu);
+        d = d + 1;
+    }
+    let mut berkas: json::Json = json::array_kosong();
+    let mut n: usize = 0;
+    while n < p.paths.len() {
+        let mut item: json::Json = json::objek_kosong();
+        item = json::tambah_field(item, "path",
+            json::dari_teks(p.paths[n].clone()));
+        item = json::tambah_field(item, "isi",
+            json::dari_teks(p.isi[n].clone()));
+        berkas = json::tambah_array(berkas, item);
+        n = n + 1;
+    }
+    let mut payload: json::Json = json::objek_kosong();
+    payload = json::tambah_field(payload, "pemilik",
+        json::dari_teks(p.pemilik.clone()));
+    payload = json::tambah_field(payload, "nama",
+        json::dari_teks(p.nama.clone()));
+    payload = json::tambah_field(payload, "versi",
+        json::dari_teks(p.versi.clone()));
+    payload = json::tambah_field(payload, "deskripsi",
+        json::dari_teks(p.deskripsi.clone()));
+    payload = json::tambah_field(payload, "dependensi",
+        dependensi);
+    payload = json::tambah_field(payload, "berkas", berkas);
+    return sha256::hex(json::stringify(payload));
+}
+
+fn paket_atau_gagal(dir_mentah: String) -> Paket {
+    let dir: String = tanpa_garis_akhir(dir_mentah);
+    if !path_aman(&dir) {
+        println("error: path dir paket mengandung karakter "
+            + "tidak aman: " + dir);
+        exit(1);
+    }
+    let p: Paket = baca_paket(dir.clone());
+    if !p.ada {
+        println("error: " + dir + "/dzeck.toml tidak ditemukan");
+        exit(1);
+    }
+    if p.nama.clone() == "" || p.versi.clone() == "" {
+        println("error: dzeck.toml wajib memuat nama dan versi");
+        exit(1);
+    }
+    return p;
+}
+
+fn baca_kunci(path: String) -> String {
+    if !path_aman(&path) {
+        println("error: path berkas kunci mengandung karakter "
+            + "tidak aman: " + path);
+        exit(1);
+    }
+    let isi_opt: Option<String> = read_file(path.clone());
+    if isi_opt.is_none() {
+        println("error: berkas kunci tidak ditemukan: " + path);
+        exit(1);
+    }
+    let kunci: String = trim(isi_opt.unwrap_or(""));
+    let galat: String = tanda_paket::galat_kunci(&kunci);
+    if galat.clone() != "" {
+        println("error: " + galat);
+        exit(1);
+    }
+    return kunci;
+}
+
+fn cmd_buat_kunci(path: String) {
+    if !path_aman(&path) {
+        println("error: path berkas kunci mengandung karakter "
+            + "tidak aman: " + path);
+        exit(1);
+    }
+    if file_exists(path.clone()) {
+        println("error: berkas kunci sudah ada, tidak ditimpa: "
+            + path);
+        exit(1);
+    }
+    let kunci: String = auth::token_acak(32);
+    if kunci.clone() == "" {
+        println("error: getrandom gagal membuat kunci acak");
+        exit(1);
+    }
+    if !write_file(path.clone(), kunci.clone() + "\n") {
+        println("error: gagal menulis berkas kunci: " + path);
+        exit(1);
+    }
+    run_command("chmod 600 " + path.clone());
+    println("OK: kunci tanda paket dibuat di " + path
+        + " (kunci_id " + tanda_paket::kunci_id(kunci)
+        + "); jaga seperti kata sandi, jangan masuk repo");
+}
+
+fn cmd_sbom(dir: String, keluar: String) {
+    let p: Paket = paket_atau_gagal(dir);
+    let teks: String = tanda_paket::sbom(p.pemilik.clone(),
+        p.nama.clone(), p.versi.clone(), p.paths.clone(),
+        p.isi.clone(), p.dependensi.clone());
+    if keluar.clone() == "" {
+        println(teks);
+        return;
+    }
+    if !path_aman(&keluar) {
+        println("error: path keluaran tidak aman: " + keluar);
+        exit(1);
+    }
+    if !write_file(keluar.clone(), teks + "\n") {
+        println("error: gagal menulis SBOM: " + keluar);
+        exit(1);
+    }
+    println("OK: SBOM " + p.nama + " " + p.versi
+        + " ditulis ke " + keluar);
+}
+
+fn sumber_paket(p: &Paket) -> String {
+    let mut lengkap: String = p.nama.clone();
+    if p.pemilik.clone() != "" {
+        lengkap = p.pemilik.clone() + "/" + p.nama.clone();
+    }
+    return "paket:" + lengkap + "@" + p.versi.clone();
+}
+
+fn cmd_tandatangani(dir: String, path_kunci: String,
+        dir_keluar_mentah: String) {
+    let p: Paket = paket_atau_gagal(dir);
+    let kunci: String = baca_kunci(path_kunci);
+    let dir_keluar: String = tanpa_garis_akhir(dir_keluar_mentah);
+    if !path_aman(&dir_keluar) {
+        println("error: path dir keluaran tidak aman: "
+            + dir_keluar);
+        exit(1);
+    }
+    run_command("mkdir -p " + dir_keluar.clone());
+    let checksum: String = checksum_paket(&p);
+    let amplop: String = tanda_paket::tandatangani(kunci,
+        p.pemilik.clone(), p.nama.clone(), p.versi.clone(),
+        checksum, p.paths.clone(), p.isi.clone(),
+        p.dependensi.clone(), "tanda_paket-dzeck",
+        sumber_paket(&p));
+    if amplop.clone() == "" {
+        println("error: gagal menandatangani paket");
+        exit(1);
+    }
+    let data: json::Json = json::parse(&amplop);
+    let awalan: String = dir_keluar + "/" + p.nama.clone()
+        + "-" + p.versi.clone();
+    let sbom_teks: String = json::sebagai_teks(
+        json::field(&data, "sbom"));
+    let prov_teks: String = json::sebagai_teks(
+        json::field(&data, "provenance"));
+    if !write_file(awalan.clone() + ".sbom.json",
+            sbom_teks + "\n")
+        || !write_file(awalan.clone() + ".provenance.json",
+            prov_teks + "\n")
+        || !write_file(awalan.clone() + ".tanda.json",
+            amplop + "\n") {
+        println("error: gagal menulis hasil tanda tangan ke "
+            + awalan);
+        exit(1);
+    }
+    println("OK: " + p.nama + " " + p.versi
+        + " ditandatangani: " + awalan + ".tanda.json"
+        + " (+ .sbom.json, .provenance.json)");
+}
+
+fn cmd_verifikasi(dir: String, path_kunci: String,
+        path_tanda: String) {
+    let p: Paket = paket_atau_gagal(dir);
+    let kunci: String = baca_kunci(path_kunci);
+    if !path_aman(&path_tanda) {
+        println("error: path berkas tanda tidak aman: "
+            + path_tanda);
+        exit(1);
+    }
+    let amplop_opt: Option<String> = read_file(path_tanda.clone());
+    if amplop_opt.is_none() {
+        println("error: berkas tanda tidak ditemukan: "
+            + path_tanda);
+        exit(1);
+    }
+    let amplop: String = trim(amplop_opt.unwrap_or(""));
+    let hasil: tanda_paket::Hasil = tanda_paket::verifikasi(
+        kunci, p.pemilik.clone(), p.nama.clone(),
+        p.versi.clone(), checksum_paket(&p), p.paths.clone(),
+        p.isi.clone(), p.dependensi.clone(), amplop.clone());
+    if !hasil.sah {
+        println("error: verifikasi tanda paket gagal: "
+            + hasil.galat);
+        exit(1);
+    }
+    // Berkas SBOM/provenance pendamping (bila ada) wajib sama
+    // persis dengan isi amplop yang sudah terverifikasi.
+    let data: json::Json = json::parse(&amplop);
+    let mut awalan: String = path_tanda.clone();
+    if berakhir(&awalan, ".tanda.json") {
+        awalan = potong(&awalan, 0,
+            jumlah_karakter(&awalan) - 11);
+    }
+    let sbom_path: String = awalan.clone() + ".sbom.json";
+    if file_exists(sbom_path.clone()) {
+        let isi: String = trim(read_file(sbom_path.clone())
+            .unwrap_or(""));
+        if isi != json::sebagai_teks(json::field(&data, "sbom")) {
+            println("error: verifikasi tanda paket gagal: "
+                + "berkas SBOM pendamping tidak sama dengan "
+                + "SBOM di amplop: " + sbom_path);
+            exit(1);
+        }
+    }
+    let prov_path: String = awalan + ".provenance.json";
+    if file_exists(prov_path.clone()) {
+        let isi: String = trim(read_file(prov_path.clone())
+            .unwrap_or(""));
+        if isi != json::sebagai_teks(
+                json::field(&data, "provenance")) {
+            println("error: verifikasi tanda paket gagal: "
+                + "berkas provenance pendamping tidak sama "
+                + "dengan provenance di amplop: " + prov_path);
+            exit(1);
+        }
+    }
+    println("OK: tanda paket " + p.nama + " " + p.versi
+        + " sah (SBOM + provenance cocok dengan berkas)");
+}
+
+fn pakai() {
+    println("pakai: tanda_paket buat-kunci <berkas-kunci>");
+    println("       tanda_paket sbom <dir-paket> [berkas-keluar]");
+    println("       tanda_paket tandatangani <dir-paket> "
+        + "<berkas-kunci> [dir-keluar]");
+    println("       tanda_paket verifikasi <dir-paket> "
+        + "<berkas-kunci> <berkas-tanda>");
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() > 2 && a[1] == "buat-kunci" {
+        cmd_buat_kunci(a[2].clone());
+    } else if a.len() > 2 && a[1] == "sbom" {
+        let mut keluar: String = "";
+        if a.len() > 3 {
+            keluar = a[3].clone();
+        }
+        cmd_sbom(a[2].clone(), keluar);
+    } else if a.len() > 3 && a[1] == "tandatangani" {
+        let mut dir_keluar: String = ".";
+        if a.len() > 4 {
+            dir_keluar = a[4].clone();
+        }
+        cmd_tandatangani(a[2].clone(), a[3].clone(), dir_keluar);
+    } else if a.len() > 4 && a[1] == "verifikasi" {
+        cmd_verifikasi(a[2].clone(), a[3].clone(), a[4].clone());
+    } else {
+        pakai();
+        exit(2);
+    }
+}

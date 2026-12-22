@@ -78,10 +78,25 @@
 // tetapi responsnya hilang di jalan, percobaan berikutnya
 // bisa ditolak 409 semver walaupun paket sudah terbit;
 // periksa dengan pkg view sebelum menaikkan versi.
+//
+// Tanda tangan paket + SBOM/provenance (fase 84,
+// stdlib::tanda_paket): publish menandatangani bila env
+// DZECK_KUNCI_TANDA menunjuk berkas kunci HMAC (>= 32
+// karakter, buat dengan tools/tanda_paket buat-kunci);
+// amplop tanda_paket ikut payload dan disimpan registry.
+// Install memverifikasi amplop sebelum menulis berkas bila
+// env DZECK_KUNCI_VERIFIKASI menunjuk berkas kunci yang
+// sama; env DZECK_WAJIB_TANDA=1 mewajibkan amplop + kunci
+// (tanpa keduanya install ditolak). Amplop ada tetapi kunci
+// verifikasi tidak diatur = peringatan, bukan verifikasi.
+// Checksum payload selalu wajib ada dan cocok (registry
+// yang menghilangkan checksum ditolak), dan checksum yang
+// berbeda dari dzeck.lock untuk versi yang sama ditolak.
 
 use stdlib::http;
 use stdlib::json;
 use stdlib::sha256;
+use stdlib::tanda_paket;
 
 // --- Util teks --------------------------------------------------------
 
@@ -1630,6 +1645,67 @@ fn cmd_deprecate(lengkap: String, versi: String,
     println("OK: " + lengkap.clone() + " " + versi.clone() + " deprecated");
 }
 
+// --- tanda tangan paket (fase 84) -------------------------------------------
+
+fn hex_valid(s: &String, panjang: i64) -> bool {
+    if jumlah_karakter(s) != panjang {
+        return false;
+    }
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ganti_semua_pkg(s: String, dari: String,
+        ke: String) -> String {
+    let mut hasil: String = "";
+    let mut sisa: String = s;
+    loop {
+        let pos: i64 = cari(&sisa, dari.clone());
+        if pos < 0 {
+            hasil.push_str(sisa);
+            return hasil;
+        }
+        hasil.push_str(potong(&sisa, 0, pos));
+        hasil.push_str(ke.clone());
+        sisa = potong(&sisa, pos + jumlah_karakter(&dari),
+            jumlah_karakter(&sisa));
+    }
+    return hasil;
+}
+
+// Sama dengan bersih_kolom registry agar checksum yang
+// ditandatangani sama dengan checksum registry.
+fn bersih_deskripsi_pkg(s: String) -> String {
+    let mut hasil: String = ganti_semua_pkg(s, "|", "/");
+    hasil = ganti_semua_pkg(hasil, "\n", " ");
+    hasil = ganti_semua_pkg(hasil, "\r", " ");
+    return trim(hasil);
+}
+
+fn baca_kunci_tanda(path: String) -> String {
+    let isi_opt: Option<String> = read_file(path.clone());
+    if isi_opt.is_none() {
+        println("error: berkas kunci tanda tidak ditemukan: "
+            + path);
+        exit(1);
+    }
+    let kunci: String = trim(isi_opt.unwrap_or(""));
+    let galat: String = tanda_paket::galat_kunci(&kunci);
+    if galat.clone() != "" {
+        println("error: " + galat);
+        exit(1);
+    }
+    return kunci;
+}
+
 // --- publish -----------------------------------------------------------------
 
 fn tambah_berkas(daftar: json::Json, path: String,
@@ -1689,13 +1765,20 @@ fn cmd_publish(dir_mentah: String, url_mentah: String) {
         exit(1);
     }
     let mut berkas: json::Json = json::array_kosong();
+    let mut tanda_paths: Vec<String> = Vec::new();
+    let mut tanda_isi: Vec<String> = Vec::new();
     let toml: String = read_file(dir.clone() + "/dzeck.toml")
         .unwrap_or("");
-    berkas = tambah_berkas(berkas, "dzeck.toml", toml);
+    berkas = tambah_berkas(berkas, "dzeck.toml", toml.clone());
+    tanda_paths.push("dzeck.toml");
+    tanda_isi.push(toml);
     if file_exists(dir.clone() + "/README.md") {
         let readme: String = read_file(dir.clone() + "/README.md")
             .unwrap_or("");
-        berkas = tambah_berkas(berkas, "README.md", readme);
+        berkas = tambah_berkas(berkas, "README.md",
+            readme.clone());
+        tanda_paths.push("README.md");
+        tanda_isi.push(readme);
     }
     let daftar_src: String = run_command("ls " + dir.clone() + "/src");
     let nama_src: Vec<String> = split(daftar_src, "\n");
@@ -1716,22 +1799,29 @@ fn cmd_publish(dir_mentah: String, url_mentah: String) {
                 println("error: gagal membaca " + dir + "/" + path);
                 exit(1);
             }
-            berkas = tambah_berkas(berkas, path, isi_opt.unwrap_or(""));
+            let isi_src: String = isi_opt.unwrap_or("");
+            berkas = tambah_berkas(berkas, path.clone(),
+                isi_src.clone());
+            tanda_paths.push(path);
+            tanda_isi.push(isi_src);
             jumlah_src = jumlah_src + 1;
         }
         i = i + 1;
     }
     let mut dependensi: json::Json = json::array_kosong();
+    let mut tanda_dep: Vec<String> = Vec::new();
     let mut d: usize = 0;
     while d < info.dependensi.len() {
         let kolom: Vec<String> = split(info.dependensi[d].clone(),
             "|");
         if kolom.len() >= 2 {
+            tanda_dep.push(trim(kolom[0].clone()) + " "
+                + trim(kolom[1].clone()));
             let mut satu: json::Json = json::objek_kosong();
             satu = json::tambah_field(satu, "paket",
-                json::dari_teks(kolom[0].clone()));
+                json::dari_teks(trim(kolom[0].clone())));
             satu = json::tambah_field(satu, "syarat",
-                json::dari_teks(kolom[1].clone()));
+                json::dari_teks(trim(kolom[1].clone())));
             dependensi = json::tambah_array(dependensi, satu);
         }
         d = d + 1;
@@ -1745,8 +1835,51 @@ fn cmd_publish(dir_mentah: String, url_mentah: String) {
         json::dari_teks(info.versi.clone()));
     payload = json::tambah_field(payload, "deskripsi",
         json::dari_teks(info.deskripsi.clone()));
-    payload = json::tambah_field(payload, "dependensi", dependensi);
-    payload = json::tambah_field(payload, "berkas", berkas);
+    payload = json::tambah_field(payload, "dependensi",
+        dependensi.clone());
+    payload = json::tambah_field(payload, "berkas",
+        berkas.clone());
+    // Fase 84: tandatangani bila DZECK_KUNCI_TANDA diatur.
+    // Checksum yang ditandatangani adalah checksum payload
+    // kanonik registry (pemilik huruf kecil, deskripsi
+    // dibersihkan), sama dengan yang dihitung registry.
+    let path_kunci_tanda: String = trim(env_var(
+        "DZECK_KUNCI_TANDA").unwrap_or(""));
+    if path_kunci_tanda.clone() != "" {
+        let kunci_tanda: String = baca_kunci_tanda(
+            path_kunci_tanda);
+        let mut kanonik: json::Json = json::objek_kosong();
+        kanonik = json::tambah_field(kanonik, "pemilik",
+            json::dari_teks(lower(trim(info.pemilik.clone()))));
+        kanonik = json::tambah_field(kanonik, "nama",
+            json::dari_teks(info.nama.clone()));
+        kanonik = json::tambah_field(kanonik, "versi",
+            json::dari_teks(info.versi.clone()));
+        kanonik = json::tambah_field(kanonik, "deskripsi",
+            json::dari_teks(bersih_deskripsi_pkg(
+                info.deskripsi.clone())));
+        kanonik = json::tambah_field(kanonik, "dependensi",
+            dependensi);
+        kanonik = json::tambah_field(kanonik, "berkas", berkas);
+        let checksum_tanda: String = sha256::hex(
+            json::stringify(kanonik));
+        let amplop: String = tanda_paket::tandatangani(
+            kunci_tanda, lower(trim(info.pemilik.clone())),
+            info.nama.clone(), info.versi.clone(),
+            checksum_tanda, tanda_paths, tanda_isi, tanda_dep,
+            "pkg-dzeck", "registry:" + url.clone() + "/"
+                + nama_lengkap(info.pemilik.clone(),
+                    info.nama.clone()) + "@"
+                + info.versi.clone());
+        if amplop.clone() == "" {
+            println("error: gagal menandatangani paket");
+            exit(1);
+        }
+        payload = json::tambah_field(payload, "tanda_paket",
+            json::dari_teks(amplop));
+        println("OK: paket ditandatangani (SBOM + provenance "
+            + "di amplop tanda_paket)");
+    }
     let body: String = json::stringify(payload);
     let respons: String = http_auth(url.clone() + "/publish",
         "POST", body, token);
@@ -1852,17 +1985,44 @@ fn install_satu(pemilik: String, nama: String, versi: String,
             + lengkap.clone() + " " + versi.clone());
         exit(1);
     }
+    // Checksum WAJIB ada dan cocok: registry/proksi yang
+    // menghilangkan checksum tidak boleh menurunkan
+    // verifikasi jadi tanpa pemeriksaan (audit fase 88).
     let checksum: String = json::sebagai_teks(
         json::field(&data, "checksum"));
-    if checksum != "" {
-        let hitung: String = sha256::hex(payload_kanonik(&data));
-        if hitung != checksum {
-            println("error: checksum payload " + lengkap.clone() + " "
-                + versi.clone() + " tidak cocok (registry: " + checksum
-                + ", dihitung: " + hitung
-                + "); payload rusak/diubah, install ditolak");
+    if !hex_valid(&checksum, 64) {
+        println("error: payload registry tanpa checksum "
+            + "SHA-256 yang sah untuk " + lengkap.clone() + " "
+            + versi.clone() + "; install ditolak");
+        exit(1);
+    }
+    let hitung: String = sha256::hex(payload_kanonik(&data));
+    if hitung != checksum {
+        println("error: checksum payload " + lengkap.clone() + " "
+            + versi.clone() + " tidak cocok (registry: " + checksum
+            + ", dihitung: " + hitung
+            + "); payload rusak/diubah, install ditolak");
+        exit(1);
+    }
+    // Versi yang sama di dzeck.lock dengan checksum lain
+    // berarti payload berubah sejak terkunci: tolak.
+    let lock_awal: Vec<String> = baca_lock();
+    let mut la: usize = 0;
+    while la < lock_awal.len() {
+        let kolom_lock: Vec<String> = split(
+            lock_awal[la].clone(), "|");
+        if kolom_lock.len() >= 3 && kolom_lock[0] == lengkap
+            && kolom_lock[1] == versi
+            && kolom_lock[2].clone() != ""
+            && kolom_lock[2] != checksum {
+            println("error: checksum " + lengkap.clone() + " "
+                + versi.clone() + " berbeda dari dzeck.lock "
+                + "(lock: " + kolom_lock[2].clone()
+                + ", registry: " + checksum.clone()
+                + "); payload berubah, install ditolak");
             exit(1);
         }
+        la = la + 1;
     }
     if json::sebagai_bool(json::field(&data, "deprecated")) {
         println("peringatan: " + lengkap.clone() + " " + versi
@@ -1877,6 +2037,8 @@ fn install_satu(pemilik: String, nama: String, versi: String,
     }
     let mut ada_toml: bool = false;
     let mut ada_lib: bool = false;
+    let mut tanda_paths: Vec<String> = Vec::new();
+    let mut tanda_isi: Vec<String> = Vec::new();
     let mut n: i64 = 0;
     while n < jumlah {
         let item: json::Json = json::indeks(&berkas, n);
@@ -1887,6 +2049,20 @@ fn install_satu(pemilik: String, nama: String, versi: String,
                 + path_berkas + "'");
             exit(1);
         }
+        // Path ganda membuat isi akhir bergantung urutan
+        // tulis dan SBOM ambigu: tolak (audit fase 88).
+        let mut q: usize = 0;
+        while q < tanda_paths.len() {
+            if tanda_paths[q] == path_berkas {
+                println("error: path berkas payload ganda: '"
+                    + path_berkas + "'; install ditolak");
+                exit(1);
+            }
+            q = q + 1;
+        }
+        tanda_paths.push(path_berkas.clone());
+        tanda_isi.push(json::sebagai_teks(
+            json::field(&item, "isi")));
         if path_berkas == "dzeck.toml" { ada_toml = true; }
         if path_berkas == "src/lib.dzeck" { ada_lib = true; }
         n = n + 1;
@@ -1895,6 +2071,70 @@ fn install_satu(pemilik: String, nama: String, versi: String,
         println("error: payload wajib berisi dzeck.toml dan "
             + "src/lib.dzeck");
         exit(1);
+    }
+    // Fase 84: verifikasi tanda tangan + SBOM/provenance
+    // sebelum menulis berkas apa pun.
+    let amplop_tanda: String = json::sebagai_teks(
+        json::field(&data, "tanda_paket"));
+    let path_kunci_verif: String = trim(env_var(
+        "DZECK_KUNCI_VERIFIKASI").unwrap_or(""));
+    let wajib_tanda: bool = trim(env_var(
+        "DZECK_WAJIB_TANDA").unwrap_or("")) == "1";
+    if wajib_tanda && amplop_tanda.clone() == "" {
+        println("error: " + lengkap.clone() + " " + versi.clone()
+            + " tanpa tanda tangan paket dan "
+            + "DZECK_WAJIB_TANDA=1; install ditolak");
+        exit(1);
+    }
+    if wajib_tanda && path_kunci_verif.clone() == "" {
+        println("error: DZECK_WAJIB_TANDA=1 tetapi "
+            + "DZECK_KUNCI_VERIFIKASI belum diatur; "
+            + "install ditolak");
+        exit(1);
+    }
+    if path_kunci_verif.clone() != "" {
+        if amplop_tanda.clone() == "" {
+            println("error: " + lengkap.clone() + " "
+                + versi.clone() + " tanpa tanda tangan paket; "
+                + "install ditolak karena "
+                + "DZECK_KUNCI_VERIFIKASI diatur");
+            exit(1);
+        }
+        let mut tanda_dep: Vec<String> = Vec::new();
+        let dep_tanda: json::Json = json::field(&data,
+            "dependensi");
+        let mut dt: i64 = 0;
+        while dt < json::panjang(&dep_tanda) {
+            let satu_dep: json::Json = json::indeks(
+                &dep_tanda, dt);
+            tanda_dep.push(json::sebagai_teks(json::field(
+                &satu_dep, "paket")) + " "
+                + json::sebagai_teks(json::field(&satu_dep,
+                    "syarat")));
+            dt = dt + 1;
+        }
+        let kunci_verif: String = baca_kunci_tanda(
+            path_kunci_verif);
+        let hasil_tanda: tanda_paket::Hasil =
+            tanda_paket::verifikasi(kunci_verif,
+                pemilik.clone(), nama.clone(), versi.clone(),
+                checksum.clone(), tanda_paths, tanda_isi,
+                tanda_dep, amplop_tanda);
+        if !hasil_tanda.sah {
+            println("error: tanda tangan paket "
+                + lengkap.clone() + " " + versi.clone()
+                + " tidak sah: " + hasil_tanda.galat
+                + "; install ditolak");
+            exit(1);
+        }
+        println("OK: tanda tangan + SBOM/provenance "
+            + lengkap.clone() + " " + versi.clone()
+            + " terverifikasi");
+    } else if amplop_tanda.clone() != "" {
+        println("peringatan: " + lengkap.clone() + " "
+            + versi.clone() + " bertanda tangan tetapi "
+            + "DZECK_KUNCI_VERIFIKASI belum diatur; tanda "
+            + "tidak diverifikasi");
     }
     // Tabrakan nama modul dengan pemilik lain di lock.
     let lock_lama: Vec<String> = baca_lock();

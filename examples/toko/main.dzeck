@@ -28,6 +28,18 @@
 //   GET  /checkout            form nama/alamat/telepon
 //   POST /checkout            simpan pesanan, kurangi stok,
 //                             kosongkan keranjang, konfirmasi
+//   GET  /mobile              toko mobile (fase 67+69):
+//                             grid kartu responsif, nav bawah
+//   GET  /mobile/produk/[id]  detail produk mobile
+//   POST /mobile/keranjang/tambah | /mobile/keranjang/hapus
+//   GET  /mobile/keranjang    keranjang mobile
+//   GET|POST /mobile/checkout checkout mobile
+//
+// Rute /mobile adalah antarmuka sentuh (stdlib::mobile)
+// di atas backend yang sama persis: basis data, session,
+// dan fungsi proses_tambah/proses_hapus/proses_checkout
+// yang sama dengan rute desktop — keranjang yang diisi
+// dari mobile terlihat di desktop dan sebaliknya.
 //
 // Keranjang melekat pada session persisten (cookie "sesi",
 // token 256-bit stdlib::session): bertahan sesudah server
@@ -52,6 +64,7 @@ use stdlib::web;
 use stdlib::db;
 use stdlib::json;
 use stdlib::sha256;
+use stdlib::mobile;
 
 fn env_atau(nama: String, bawaan: String) -> String {
     let nilai: Option<String> = env_var(nama);
@@ -369,19 +382,44 @@ fn api_produk(ctx: kerangka::Konteks) -> String {
     return kerangka::json(200, json::stringify(bungkus));
 }
 
-fn tambah_keranjang(ctx: kerangka::Konteks) -> String {
+// Hasil aksi keranjang/checkout yang dipakai bersama
+// antarmuka desktop dan mobile: kode HTTP, pesan galat
+// (bila gagal), cookie session baru (bila dibuat), dan
+// rincian pesanan untuk halaman konfirmasi.
+struct HasilAksi {
+    kode: i64,
+    pesan: String,
+    cookie: String,
+    pesanan_id: i64,
+    total: i64,
+    nama: String,
+    alamat: String,
+    telepon: String,
+    tabel: String
+}
+
+fn hasil_galat(kode: i64, pesan: String) -> HasilAksi {
+    return HasilAksi {
+        kode: kode, pesan: pesan, cookie: "",
+        pesanan_id: 0, total: 0, nama: "", alamat: "",
+        telepon: "", tabel: ""
+    };
+}
+
+fn proses_tambah(ctx: kerangka::Konteks) -> HasilAksi {
     let id: i64 = parse_i64(kerangka::form(&ctx, "id"))
         .unwrap_or(0 - 1);
     let jumlah: i64 = parse_i64(kerangka::form(&ctx, "jumlah"))
         .unwrap_or(0);
     if jumlah < 1 {
-        return galat(400,
+        return hasil_galat(400,
             "400 — jumlah harus bilangan bulat minimal 1");
     }
     let b: db::Db = basis();
     let baris: String = baris_produk(&b, id);
     if baris == "" {
-        return galat(400, "400 — produk tidak ditemukan");
+        return hasil_galat(400,
+            "400 — produk tidak ditemukan");
     }
     let kolom: Vec<String> = split(baris, "|");
     let stok: i64 = parse_i64(kolom[3].clone()).unwrap_or(0);
@@ -394,7 +432,8 @@ fn tambah_keranjang(ctx: kerangka::Konteks) -> String {
         token = session::buat(db_path(), "pengunjung",
             ttl_sesi());
         if token.clone() == "" {
-            return galat(500, "500 — gagal membuat session");
+            return hasil_galat(500,
+                "500 — gagal membuat session");
         }
         cookie_baru = session::cookie(token.clone(),
             ttl_sesi(), false);
@@ -405,7 +444,7 @@ fn tambah_keranjang(ctx: kerangka::Konteks) -> String {
         + db::kutip(&kunci) + " AND produk_id = "
         + to_string(id) + ";")).unwrap_or(0);
     if sudah + jumlah > stok {
-        return galat(400,
+        return hasil_galat(400,
             "400 — jumlah melebihi stok yang tersedia");
     }
     db::jalankan(&b,
@@ -414,13 +453,23 @@ fn tambah_keranjang(ctx: kerangka::Konteks) -> String {
         + to_string(id) + ", " + to_string(jumlah) + ") "
         + "ON CONFLICT(sesi_hash, produk_id) DO UPDATE SET "
         + "jumlah = jumlah + excluded.jumlah;");
-    return alih_ke("/keranjang", cookie_baru);
+    let mut hasil: HasilAksi = hasil_galat(302, "");
+    hasil.cookie = cookie_baru;
+    return hasil;
 }
 
-fn hapus_keranjang(ctx: kerangka::Konteks) -> String {
+fn tambah_keranjang(ctx: kerangka::Konteks) -> String {
+    let hasil: HasilAksi = proses_tambah(ctx);
+    if hasil.kode != 302 {
+        return galat(hasil.kode, hasil.pesan.clone());
+    }
+    return alih_ke("/keranjang", hasil.cookie.clone());
+}
+
+fn proses_hapus(ctx: kerangka::Konteks) -> HasilAksi {
     let token: String = token_sah(&ctx);
     if token.clone() == "" {
-        return alih_ke("/keranjang", "");
+        return hasil_galat(302, "");
     }
     let id: i64 = parse_i64(kerangka::form(&ctx, "id"))
         .unwrap_or(0 - 1);
@@ -430,6 +479,11 @@ fn hapus_keranjang(ctx: kerangka::Konteks) -> String {
         "DELETE FROM keranjang WHERE sesi_hash = "
         + db::kutip(&kunci)
         + " AND produk_id = " + to_string(id) + ";");
+    return hasil_galat(302, "");
+}
+
+fn hapus_keranjang(ctx: kerangka::Konteks) -> String {
+    proses_hapus(ctx);
     return alih_ke("/keranjang", "");
 }
 
@@ -546,7 +600,7 @@ fn teks_bersih(s: String) -> bool {
         && !s.contains("\n") && !s.contains("\r");
 }
 
-fn buat_pesanan(ctx: kerangka::Konteks) -> String {
+fn proses_checkout(ctx: kerangka::Konteks) -> HasilAksi {
     let nama: String = trim(kerangka::form(&ctx, "nama"));
     let alamat: String = trim(kerangka::form(&ctx, "alamat"));
     let telepon: String =
@@ -554,14 +608,15 @@ fn buat_pesanan(ctx: kerangka::Konteks) -> String {
     if !teks_bersih(nama.clone())
             || !teks_bersih(alamat.clone())
             || !teks_bersih(telepon.clone()) {
-        return galat(400, "400 — nama, alamat, dan telepon "
+        return hasil_galat(400,
+            "400 — nama, alamat, dan telepon "
             + "wajib diisi (tanpa | atau baris baru)");
     }
     let token: String = token_sah(&ctx);
     let b: db::Db = basis();
     let item: Vec<String> = baris_keranjang(&b, token.clone());
     if item.len() == 0 {
-        return galat(400,
+        return hasil_galat(400,
             "400 — keranjang kosong, belum bisa checkout");
     }
     // Stok bisa berubah sejak item masuk keranjang; periksa
@@ -578,9 +633,10 @@ fn buat_pesanan(ctx: kerangka::Konteks) -> String {
             0
         };
         if parse_i64(kolom[3].clone()).unwrap_or(0) > stok {
-            return galat(400, "400 — stok "
+            let pesan: String = "400 — stok "
                 + kolom[1].clone()
-                + " tidak lagi mencukupi");
+                + " tidak lagi mencukupi";
+            return hasil_galat(400, pesan);
         }
         i = i + 1;
     }
@@ -612,17 +668,276 @@ fn buat_pesanan(ctx: kerangka::Konteks) -> String {
     db::jalankan(&b,
         "DELETE FROM keranjang WHERE sesi_hash = "
         + db::kutip(&kunci) + ";");
+    let mut hasil: HasilAksi = hasil_galat(200, "");
+    hasil.pesanan_id = pesanan_id;
+    hasil.total = total;
+    hasil.nama = nama;
+    hasil.alamat = alamat;
+    hasil.telepon = telepon;
+    hasil.tabel = tabel_keranjang(&item, false);
+    return hasil;
+}
+
+fn buat_pesanan(ctx: kerangka::Konteks) -> String {
+    let hasil: HasilAksi = proses_checkout(ctx);
+    if hasil.kode != 200 {
+        return galat(hasil.kode, hasil.pesan.clone());
+    }
     let isi: String = "<h1>Pesanan berhasil</h1>"
-        + "<p>Pesanan #" + to_string(pesanan_id)
-        + " untuk " + kerangka::escape_html(nama)
+        + "<p>Pesanan #" + to_string(hasil.pesanan_id)
+        + " untuk " + kerangka::escape_html(hasil.nama.clone())
         + " tercatat dengan status <strong>baru</strong>.</p>"
-        + tabel_keranjang(&item, false)
+        + hasil.tabel.clone()
         + "<p>Alamat kirim: "
-        + kerangka::escape_html(alamat) + " · Telepon: "
-        + kerangka::escape_html(telepon) + "</p>"
+        + kerangka::escape_html(hasil.alamat.clone())
+        + " · Telepon: "
+        + kerangka::escape_html(hasil.telepon.clone())
+        + "</p>"
         + "<p><a href=\"/\">Belanja lagi</a></p>";
     return kerangka::html(200, halaman("Pesanan berhasil",
         isi));
+}
+
+// --- Antarmuka mobile (fase 67+69) ---------------------------
+// Halaman sentuh stdlib::mobile di atas backend yang sama:
+// basis(), session cookie "sesi", dan proses_tambah/
+// proses_hapus/proses_checkout yang sama dengan desktop.
+
+fn nav_mobile() -> Vec<String> {
+    return ["Beranda|/mobile",
+        "Keranjang|/mobile/keranjang",
+        "Checkout|/mobile/checkout"];
+}
+
+fn halaman_mobile(judul: String, isi: String,
+        aktif: String) -> String {
+    return kerangka::html(200, mobile::halaman(judul,
+        "Toko DZECK", isi, aktif, nav_mobile()));
+}
+
+fn galat_mobile(status: i64, pesan: String) -> String {
+    let isi: String = "<h1 class=\"galat\">"
+        + kerangka::escape_html(pesan) + "</h1>"
+        + mobile::tombol_tautan("Kembali ke beranda mobile",
+            "/mobile", true);
+    return kerangka::html(status, mobile::halaman("Galat",
+        "Toko DZECK", isi, "/mobile", nav_mobile()));
+}
+
+fn alih_mobile(lokasi: String, cookie_baru: String)
+        -> String {
+    let mut header: Vec<String> = Vec::new();
+    header.push("Location: " + lokasi.clone());
+    if cookie_baru.clone() != "" {
+        header.push("Set-Cookie: " + cookie_baru);
+    }
+    let isi: String = "<h1>Mengalihkan</h1><p>"
+        + mobile::tombol_tautan("Lanjut", lokasi.clone(),
+            true) + "</p>";
+    return web::respon(302, "text/html; charset=utf-8",
+        mobile::halaman("Mengalihkan", "Toko DZECK", isi,
+            "/mobile", nav_mobile()),
+        header);
+}
+
+fn jumlah_keranjang(item: &Vec<String>) -> i64 {
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < item.len() {
+        let kolom: Vec<String> = split(item[i].clone(), "|");
+        if kolom.len() >= 4 {
+            total = total
+                + parse_i64(kolom[3].clone()).unwrap_or(0);
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn form_tambah_mobile(id: String, stok: i64) -> String {
+    let id_isian: String = "jumlah-" + id.clone();
+    return "<form method=\"post\" "
+        + "action=\"/mobile/keranjang/tambah\">"
+        + "<input type=\"hidden\" name=\"id\" value=\""
+        + id + "\">"
+        + mobile::pemilih_jumlah(id_isian, "jumlah", 1, stok)
+        + mobile::tombol_kirim("Tambah ke keranjang", true)
+        + "</form>";
+}
+
+fn beranda_mobile(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let item: Vec<String> =
+        baris_keranjang(&b, token_sah(&ctx));
+    let mut isi: String = "<h1>Toko DZECK</h1>"
+        + "<p>Belanja dari ponsel, backend yang sama "
+        + "dengan desktop. "
+        + mobile::lencana("Isi keranjang",
+            jumlah_keranjang(&item))
+        + "</p><div class=\"grid\">";
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga", "stok", "deskripsi"])
+        .urut("id", "ASC")
+        .jalankan();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> =
+                split(trim(baris[i].clone()), "|");
+            if kolom.len() >= 5 {
+                let href: String =
+                    "/mobile/produk/" + kolom[0].clone();
+                let stok: i64 =
+                    parse_i64(kolom[3].clone()).unwrap_or(0);
+                let badan: String = "<p>"
+                    + kerangka::escape_html(kolom[4].clone())
+                    + "</p><p class=\"harga\">"
+                    + rupiah(parse_i64(kolom[2].clone())
+                        .unwrap_or(0))
+                    + "</p><p>Stok: " + kolom[3].clone()
+                    + "</p>"
+                    + form_tambah_mobile(kolom[0].clone(),
+                        stok);
+                isi.push_str(mobile::kartu(kolom[1].clone(),
+                    href, badan));
+            }
+        }
+        i = i + 1;
+    }
+    isi.push_str("</div>");
+    return halaman_mobile("Beranda", isi, "/mobile");
+}
+
+fn detail_mobile(ctx: kerangka::Konteks) -> String {
+    let id: i64 = parse_i64(kerangka::param(&ctx, "id"))
+        .unwrap_or(0 - 1);
+    let b: db::Db = basis();
+    let baris: String = baris_produk(&b, id);
+    if baris == "" {
+        return galat_mobile(404,
+            "404 — produk tidak ditemukan");
+    }
+    let kolom: Vec<String> = split(baris, "|");
+    let stok: i64 = parse_i64(kolom[3].clone()).unwrap_or(0);
+    let isi: String = "<h1>"
+        + kerangka::escape_html(kolom[1].clone())
+        + "</h1><p>"
+        + kerangka::escape_html(kolom[4].clone())
+        + "</p><p class=\"harga\">"
+        + rupiah(parse_i64(kolom[2].clone()).unwrap_or(0))
+        + "</p><p>Stok: " + kolom[3].clone() + "</p>"
+        + form_tambah_mobile(kolom[0].clone(), stok)
+        + mobile::tombol_tautan("Kembali ke beranda",
+            "/mobile", false);
+    return halaman_mobile(kolom[1].clone(), isi, "/mobile");
+}
+
+fn tambah_mobile(ctx: kerangka::Konteks) -> String {
+    let hasil: HasilAksi = proses_tambah(ctx);
+    if hasil.kode != 302 {
+        return galat_mobile(hasil.kode, hasil.pesan.clone());
+    }
+    return alih_mobile("/mobile/keranjang",
+        hasil.cookie.clone());
+}
+
+fn hapus_mobile(ctx: kerangka::Konteks) -> String {
+    proses_hapus(ctx);
+    return alih_mobile("/mobile/keranjang", "");
+}
+
+fn keranjang_mobile(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let item: Vec<String> =
+        baris_keranjang(&b, token_sah(&ctx));
+    if item.len() == 0 {
+        let isi: String = "<h1>Keranjang</h1>"
+            + "<p>Keranjang kosong.</p>"
+            + mobile::tombol_tautan("Lihat produk",
+                "/mobile", true);
+        return halaman_mobile("Keranjang", isi,
+            "/mobile/keranjang");
+    }
+    let mut isi: String = "<h1>Keranjang</h1>"
+        + "<div class=\"grid\">";
+    let mut i: usize = 0;
+    while i < item.len() {
+        let kolom: Vec<String> = split(item[i].clone(), "|");
+        if kolom.len() >= 4 {
+            let harga: i64 =
+                parse_i64(kolom[2].clone()).unwrap_or(0);
+            let jumlah: i64 =
+                parse_i64(kolom[3].clone()).unwrap_or(0);
+            let badan: String = "<p>" + rupiah(harga)
+                + " × " + to_string(jumlah) + " = <strong>"
+                + rupiah(harga * jumlah) + "</strong></p>"
+                + "<form method=\"post\" "
+                + "action=\"/mobile/keranjang/hapus\">"
+                + "<input type=\"hidden\" name=\"id\" value=\""
+                + kolom[0].clone() + "\">"
+                + mobile::tombol_kirim("Hapus", false)
+                + "</form>";
+            isi.push_str(mobile::kartu(kolom[1].clone(), "",
+                badan));
+        }
+        i = i + 1;
+    }
+    isi.push_str("</div><p><strong>Total: "
+        + rupiah(total_keranjang(&item)) + "</strong></p>");
+    isi.push_str(mobile::tombol_tautan("Lanjut ke checkout",
+        "/mobile/checkout", true));
+    return halaman_mobile("Keranjang", isi,
+        "/mobile/keranjang");
+}
+
+fn checkout_mobile(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let item: Vec<String> =
+        baris_keranjang(&b, token_sah(&ctx));
+    if item.len() == 0 {
+        let isi: String = "<h1>Checkout</h1>"
+            + "<p>Keranjang kosong, belum bisa checkout.</p>"
+            + mobile::tombol_tautan("Lihat produk",
+                "/mobile", true);
+        return halaman_mobile("Checkout", isi,
+            "/mobile/checkout");
+    }
+    let isi: String = "<h1>Checkout</h1>"
+        + tabel_keranjang(&item, false)
+        + "<form method=\"post\" "
+        + "action=\"/mobile/checkout\">"
+        + mobile::isian("nama", "Nama", "text", "nama",
+            "", "name", "")
+        + mobile::isian("alamat", "Alamat", "text",
+            "alamat", "", "street-address", "")
+        + mobile::isian("telepon", "Telepon", "tel",
+            "telepon", "", "tel", "tel")
+        + mobile::tombol_kirim("Buat pesanan", true)
+        + "</form>";
+    return halaman_mobile("Checkout", isi,
+        "/mobile/checkout");
+}
+
+fn buat_pesanan_mobile(ctx: kerangka::Konteks) -> String {
+    let hasil: HasilAksi = proses_checkout(ctx);
+    if hasil.kode != 200 {
+        return galat_mobile(hasil.kode, hasil.pesan.clone());
+    }
+    let isi: String = "<h1>Pesanan berhasil</h1>"
+        + "<p>Pesanan #" + to_string(hasil.pesanan_id)
+        + " untuk " + kerangka::escape_html(hasil.nama.clone())
+        + " tercatat dengan status <strong>baru</strong>.</p>"
+        + hasil.tabel.clone()
+        + "<p>Alamat kirim: "
+        + kerangka::escape_html(hasil.alamat.clone())
+        + " · Telepon: "
+        + kerangka::escape_html(hasil.telepon.clone())
+        + "</p>"
+        + mobile::tombol_tautan("Belanja lagi", "/mobile",
+            true);
+    return halaman_mobile("Pesanan berhasil", isi,
+        "/mobile/checkout");
 }
 
 fn handler(request: String) -> String {
@@ -639,6 +954,13 @@ fn handler(request: String) -> String {
     app.get("/api/keranjang", api_keranjang);
     app.get("/checkout", form_checkout);
     app.post("/checkout", buat_pesanan);
+    app.get("/mobile", beranda_mobile);
+    app.get("/mobile/produk/[id]", detail_mobile);
+    app.post("/mobile/keranjang/tambah", tambah_mobile);
+    app.get("/mobile/keranjang", keranjang_mobile);
+    app.post("/mobile/keranjang/hapus", hapus_mobile);
+    app.get("/mobile/checkout", checkout_mobile);
+    app.post("/mobile/checkout", buat_pesanan_mobile);
     let respons: String = app.tangani(request);
     mutex_unlock();
     return respons;

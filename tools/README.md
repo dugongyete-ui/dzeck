@@ -67,6 +67,17 @@ sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
   Server registry `examples/registry.dzeck` (akun/token hash,
   namespace, semver wajib naik, homepage, docs). Panduan:
   `docs/EKOSISTEM.md`, tes `scripts/ekosistem-test.sh`.
+- `tanda_paket.dzeck` — CLI tanda tangan paket/SBOM/
+  provenance (fase 84): `buat-kunci <berkas>` (acak
+  getrandom, chmod 600, menolak menimpa), `sbom <dir-paket>
+  [keluar]`, `tandatangani <dir-paket> <kunci> [dir-keluar]`
+  menulis `.sbom.json`+`.provenance.json`+`.tanda.json`,
+  `verifikasi <dir-paket> <kunci> <berkas-tanda>` keluar 1
+  bila berkas/SBOM/provenance/tanda diubah. `pkg publish`
+  ikut menandatangani bila env `DZECK_KUNCI_TANDA` diatur;
+  `pkg install` memverifikasi bila `DZECK_KUNCI_VERIFIKASI`
+  diatur dan mewajibkannya dengan `DZECK_WAJIB_TANDA=1`.
+  Tes `scripts/tanda-fuzz-audit-test.sh`.
 - `doc.dzeck` — dokumentasi HTML dari `///` + item `pub`:
   `doc <dir-paket|berkas.dzeck> [keluaran.html]`.
 - `indeks_dok.dzeck` — indeks pencarian dokumentasi:
@@ -108,6 +119,32 @@ sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
   dilewati (dilaporkan jumlahnya); fungsi yang keluar lewat
   `exit()`/panic tidak tercatat; bukan sampling CPU/memori
   dan tanpa flamegraph.
+
+- `dzeckup.dzeck` — manajer versi (fase 51): `dzeckup
+  pasang|perbarui <versi> --dari <dir|tarball.tar.gz>
+  [--sha256 <hash>] [--tanpa-aktif] [--timpa]`,
+  `rollback`, `pakai <versi>`, `daftar`, `aktif`,
+  `hapus <versi>`. Offline dari sumber lokal; tarball wajib
+  hash + ditolak path absolut/`..`/symlink, hash bibit
+  bootstrap diverifikasi, staging lalu tukar utuh, shim
+  `bin/` mengikuti versi aktif di `DZECKUP_HOME` (bawaan
+  `~/.local/dzeckup`). Panduan `docs/CLI_LANJUT.md`, tes
+  `scripts/cli-lanjut-test.sh`.
+- `lengkap.dzeck` — shell completion + man page (fase 52):
+  `lengkap bash|zsh|fish`, `lengkap pasang <shell>
+  [--tujuan <dir>]`, `lengkap man [nama]`,
+  `lengkap pasang-man [--tujuan <dir>]`. Completion
+  dzeck/dzeckc/dzeckup (versi terpasang dinamis)/
+  dzeck-repl/lengkap/tools lain; man page Indonesia
+  dzeck/dzeckup/dzeck-repl/lengkap(1). Teks tertanam per
+  baris (literal raksasa membuat compiler sangat lambat).
+- `repl.dzeck` — REPL interaktif (fase 54), binary
+  `dzeck-repl`: ekspresi `=> nilai`, pernyataan/deklarasi
+  bertahan antar entri, multiline prompt `...>`, riwayat
+  berkas + editor baris terminal (panah/Tab/Ctrl-C/D),
+  perintah `:bantuan/:keluar/:riwayat/:reset/:tampil/
+  :simpan/:versi`, mode `-e`. Tiap entri mengompilasi ulang
+  sesi lewat rantai DZECK; entri gagal dibatalkan.
 
 Cache inkremental rantai ada di `scripts/rantai-dzeck.sh`:
 kunci SHA-256 atas isi sumber, modul transitif

@@ -1,0 +1,466 @@
+// stdlib/tanda_paket.dzeck — tanda tangan paket + SBOM +
+// provenance murni DZECK (fase 84).
+//
+//     use stdlib::tanda_paket;
+//     let amplop: String = tanda_paket::tandatangani(
+//         kunci, "alice", "hitung", "1.0.0", checksum_payload,
+//         paths, isi_berkas, dependensi,
+//         "pkg-dzeck", "registry:alice/hitung@1.0.0");
+//     let hasil: tanda_paket::Hasil = tanda_paket::verifikasi(
+//         kunci, "alice", "hitung", "1.0.0", checksum_payload,
+//         paths, isi_berkas, dependensi, amplop);
+//     if !hasil.sah { println(hasil.galat); }
+//
+// Yang ditandatangani adalah pesan kanonik berawalan panjang
+// (panjang:isi untuk tiap medan, jadi tidak ada ambiguitas
+// batas medan) yang memuat identitas paket, checksum payload
+// kanonik registry, SHA-256 SBOM, dan SHA-256 provenance.
+// SBOM berbentuk subset CycloneDX 1.5 (bomFormat/specVersion,
+// metadata.component, components berkas+dependensi dengan
+// hashes SHA-256, dependencies) dan provenance berbentuk
+// subset in-toto/SLSA v1 (subject+digest, predicateType,
+// buildDefinition, runDetails.builder). Keduanya
+// deterministik: tanpa cap waktu, berkas diurutkan menurut
+// path, jadi verifikasi membangun ulang keduanya dari berkas
+// yang diterima dan membandingkan persis — mengubah satu
+// byte berkas, SBOM, provenance, identitas, atau checksum
+// membuat verifikasi gagal.
+//
+// Batas jujur: tanda tangannya HMAC-SHA256 (simetris), BUKAN
+// Ed25519/GPG. Siapa pun yang memegang kunci bisa membuat
+// tanda tangan, jadi kunci adalah rahasia penerbit yang juga
+// harus dibagikan ke pemverifikasi tepercaya lewat jalur
+// aman; kunci_id di amplop hanyalah sidik SHA-256 kunci
+// (16 digit hex pertama) untuk mengenali kunci mana, bukan
+// kunci publik. Ini membuktikan keutuhan + asal dari pemegang
+// kunci bersama, bukan non-repudiasi publik. Kunci wajib
+// minimal 32 karakter; buat dengan auth::token_acak(32)
+// (lihat tools/tanda_paket.dzeck buat-kunci) dan jangan
+// pernah menulisnya di kode/repo. String DZECK berakhir NUL:
+// kunci/isi terpotong di NUL pertama (paket registry memang
+// teks saja).
+
+use stdlib::auth;
+use stdlib::json;
+use stdlib::sha256;
+
+/// Hasil verifikasi tanda paket. sah=false selalu disertai
+/// galat berbahasa Indonesia yang menyebut medan yang rusak.
+pub struct Hasil {
+    pub sah: bool,
+    pub galat: String
+}
+
+fn gagal(pesan: String) -> Hasil {
+    return Hasil { sah: false, galat: pesan };
+}
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Perbandingan leksikografis teks: -1/0/1.
+fn banding_teks(a: &String, b: &String) -> i64 {
+    let ca: Vec<char> = chars(a.clone());
+    let cb: Vec<char> = chars(b.clone());
+    let mut i: usize = 0;
+    while i < ca.len() && i < cb.len() {
+        if ca[i] < cb[i] { return 0 - 1; }
+        if ca[i] > cb[i] { return 1; }
+        i = i + 1;
+    }
+    if ca.len() < cb.len() { return 0 - 1; }
+    if ca.len() > cb.len() { return 1; }
+    return 0;
+}
+
+// Indeks berkas terurut menurut path (bubble sort indeks;
+// daftar asal tidak berubah). Path ganda dipertahankan apa
+// adanya di sini — penolakan path ganda adalah tugas
+// registry/pkg, dan verifikasi tetap gagal bila isinya beda.
+fn urutan_path(paths: &Vec<String>) -> Vec<i64> {
+    let mut urut: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < paths.len() {
+        urut.push(n);
+        n = n + 1;
+        i = i + 1;
+    }
+    let mut a: usize = 0;
+    while a < urut.len() {
+        let mut b: usize = 0;
+        let mut bi: i64 = 0;
+        while b + 1 < urut.len() - a {
+            if banding_teks(&paths[urut[b]], &paths[urut[b + 1]]) > 0 {
+                let tukar: i64 = urut[b];
+                urut.set(bi, urut[b + 1]);
+                urut.set(bi + 1, tukar);
+            }
+            b = b + 1;
+            bi = bi + 1;
+        }
+        a = a + 1;
+    }
+    return urut;
+}
+
+fn nama_lengkap(pemilik: String, nama: String) -> String {
+    if pemilik.clone() == "" {
+        return nama;
+    }
+    return pemilik + "/" + nama;
+}
+
+/// Sidik kunci untuk amplop: 16 digit hex pertama
+/// SHA-256(kunci). Bukan rahasia, bukan kunci publik.
+pub fn kunci_id(kunci: String) -> String {
+    let sidik: String = sha256::hex(kunci);
+    let cs: Vec<char> = chars(sidik);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() && i < 16 {
+        hasil.push_str(to_string(cs[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+/// Galat kelayakan kunci tanda; "" bila layak (>= 32 karakter).
+pub fn galat_kunci(kunci: &String) -> String {
+    if jumlah_karakter(kunci) < 32 {
+        return "kunci tanda paket minimal 32 karakter";
+    }
+    return "";
+}
+
+fn komponen_berkas(path: String, isi: String) -> json::Json {
+    let mut hash: json::Json = json::objek_kosong();
+    hash = json::tambah_field(hash, "alg",
+        json::dari_teks("SHA-256"));
+    hash = json::tambah_field(hash, "content",
+        json::dari_teks(sha256::hex(isi)));
+    let mut hashes: json::Json = json::array_kosong();
+    hashes = json::tambah_array(hashes, hash);
+    let mut item: json::Json = json::objek_kosong();
+    item = json::tambah_field(item, "type",
+        json::dari_teks("file"));
+    item = json::tambah_field(item, "name",
+        json::dari_teks(path.clone()));
+    item = json::tambah_field(item, "bom-ref",
+        json::dari_teks("berkas:" + path));
+    item = json::tambah_field(item, "hashes", hashes);
+    return item;
+}
+
+/// SBOM subset CycloneDX 1.5 sebagai teks JSON deterministik.
+/// dependensi berisi entri "pemilik/nama syarat" (syarat boleh
+/// kosong); berkas diurutkan menurut path.
+pub fn sbom(pemilik: String, nama: String, versi: String,
+        paths: Vec<String>, isi: Vec<String>,
+        dependensi: Vec<String>) -> String {
+    let lengkap: String = nama_lengkap(pemilik.clone(),
+        nama.clone());
+    let mut komponen: json::Json = json::array_kosong();
+    let urut: Vec<i64> = urutan_path(&paths);
+    let mut refs: json::Json = json::array_kosong();
+    let mut i: usize = 0;
+    while i < urut.len() {
+        let idx: i64 = urut[i];
+        let mut isi_satu: String = "";
+        let mut jumlah_isi: i64 = 0;
+        let mut q: usize = 0;
+        while q < isi.len() {
+            jumlah_isi = jumlah_isi + 1;
+            q = q + 1;
+        }
+        if idx >= 0 && idx < jumlah_isi {
+            isi_satu = isi[idx].clone();
+        }
+        komponen = json::tambah_array(komponen,
+            komponen_berkas(paths[idx].clone(), isi_satu));
+        refs = json::tambah_array(refs,
+            json::dari_teks("berkas:" + paths[idx].clone()));
+        i = i + 1;
+    }
+    let mut d: usize = 0;
+    while d < dependensi.len() {
+        let bagian: Vec<String> = split(dependensi[d].clone(), " ");
+        let mut item: json::Json = json::objek_kosong();
+        item = json::tambah_field(item, "type",
+            json::dari_teks("library"));
+        item = json::tambah_field(item, "name",
+            json::dari_teks(bagian[0].clone()));
+        item = json::tambah_field(item, "bom-ref",
+            json::dari_teks("dependensi:" + bagian[0].clone()));
+        item = json::tambah_field(item, "purl",
+            json::dari_teks("pkg:dzeck/" + bagian[0].clone()));
+        if bagian.len() > 1 && bagian[1].clone() != "" {
+            let mut prop: json::Json = json::objek_kosong();
+            prop = json::tambah_field(prop, "name",
+                json::dari_teks("dzeck:syarat"));
+            prop = json::tambah_field(prop, "value",
+                json::dari_teks(bagian[1].clone()));
+            let mut props: json::Json = json::array_kosong();
+            props = json::tambah_array(props, prop);
+            item = json::tambah_field(item, "properties", props);
+        }
+        komponen = json::tambah_array(komponen, item);
+        refs = json::tambah_array(refs,
+            json::dari_teks("dependensi:" + bagian[0].clone()));
+        d = d + 1;
+    }
+    let mut utama: json::Json = json::objek_kosong();
+    utama = json::tambah_field(utama, "type",
+        json::dari_teks("library"));
+    utama = json::tambah_field(utama, "name",
+        json::dari_teks(lengkap.clone()));
+    utama = json::tambah_field(utama, "version",
+        json::dari_teks(versi.clone()));
+    utama = json::tambah_field(utama, "bom-ref",
+        json::dari_teks("paket:" + lengkap.clone() + "@"
+            + versi.clone()));
+    utama = json::tambah_field(utama, "purl",
+        json::dari_teks("pkg:dzeck/" + lengkap.clone() + "@"
+            + versi.clone()));
+    let mut alat: json::Json = json::objek_kosong();
+    alat = json::tambah_field(alat, "vendor",
+        json::dari_teks("DZECK"));
+    alat = json::tambah_field(alat, "name",
+        json::dari_teks("tanda_paket"));
+    let mut alat_daftar: json::Json = json::array_kosong();
+    alat_daftar = json::tambah_array(alat_daftar, alat);
+    let mut meta: json::Json = json::objek_kosong();
+    meta = json::tambah_field(meta, "tools", alat_daftar);
+    meta = json::tambah_field(meta, "component", utama);
+    let mut relasi: json::Json = json::objek_kosong();
+    relasi = json::tambah_field(relasi, "ref",
+        json::dari_teks("paket:" + lengkap + "@" + versi));
+    relasi = json::tambah_field(relasi, "dependsOn", refs);
+    let mut relasi_daftar: json::Json = json::array_kosong();
+    relasi_daftar = json::tambah_array(relasi_daftar, relasi);
+    let mut akar: json::Json = json::objek_kosong();
+    akar = json::tambah_field(akar, "bomFormat",
+        json::dari_teks("CycloneDX"));
+    akar = json::tambah_field(akar, "specVersion",
+        json::dari_teks("1.5"));
+    akar = json::tambah_field(akar, "version",
+        json::dari_bulat(1));
+    akar = json::tambah_field(akar, "metadata", meta);
+    akar = json::tambah_field(akar, "components", komponen);
+    akar = json::tambah_field(akar, "dependencies",
+        relasi_daftar);
+    return json::stringify(akar);
+}
+
+/// Provenance subset in-toto/SLSA v1 sebagai teks JSON
+/// deterministik. pembangun = id pembangun (mis. "pkg-dzeck"),
+/// sumber = asal yang diklaim penerbit (mis. URL registry +
+/// identitas paket); keduanya ikut ditandatangani, tetapi
+/// kebenarannya adalah klaim penerbit, bukan bukti mandiri.
+pub fn provenance(pemilik: String, nama: String, versi: String,
+        checksum_payload: String, sbom_teks: String,
+        pembangun: String, sumber: String) -> String {
+    let lengkap: String = nama_lengkap(pemilik, nama);
+    let mut digest: json::Json = json::objek_kosong();
+    digest = json::tambah_field(digest, "sha256",
+        json::dari_teks(checksum_payload.clone()));
+    let mut subjek_satu: json::Json = json::objek_kosong();
+    subjek_satu = json::tambah_field(subjek_satu, "name",
+        json::dari_teks(lengkap.clone() + "@" + versi.clone()));
+    subjek_satu = json::tambah_field(subjek_satu, "digest",
+        digest);
+    let mut subjek: json::Json = json::array_kosong();
+    subjek = json::tambah_array(subjek, subjek_satu);
+    let mut param: json::Json = json::objek_kosong();
+    param = json::tambah_field(param, "sumber",
+        json::dari_teks(sumber));
+    param = json::tambah_field(param, "sbom_sha256",
+        json::dari_teks(sha256::hex(sbom_teks)));
+    let mut definisi: json::Json = json::objek_kosong();
+    definisi = json::tambah_field(definisi, "buildType",
+        json::dari_teks("https://dzeck.invalid/build/paket/v1"));
+    definisi = json::tambah_field(definisi, "externalParameters",
+        param);
+    let mut pembangun_obj: json::Json = json::objek_kosong();
+    pembangun_obj = json::tambah_field(pembangun_obj, "id",
+        json::dari_teks(pembangun));
+    let mut jalan: json::Json = json::objek_kosong();
+    jalan = json::tambah_field(jalan, "builder", pembangun_obj);
+    let mut predikat: json::Json = json::objek_kosong();
+    predikat = json::tambah_field(predikat, "buildDefinition",
+        definisi);
+    predikat = json::tambah_field(predikat, "runDetails", jalan);
+    let mut akar: json::Json = json::objek_kosong();
+    akar = json::tambah_field(akar, "_type",
+        json::dari_teks("https://in-toto.io/Statement/v1"));
+    akar = json::tambah_field(akar, "subject", subjek);
+    akar = json::tambah_field(akar, "predicateType",
+        json::dari_teks("https://slsa.dev/provenance/v1"));
+    akar = json::tambah_field(akar, "predicate", predikat);
+    return json::stringify(akar);
+}
+
+fn medan(hasil: String, nilai: String) -> String {
+    return hasil + to_string(jumlah_karakter(&nilai)) + ":"
+        + nilai + "\n";
+}
+
+/// Pesan kanonik yang ditandatangani (berawalan panjang per
+/// medan). Publik agar pemverifikasi lain bisa membangunnya.
+pub fn pesan_kanonik(pemilik: String, nama: String,
+        versi: String, checksum_payload: String,
+        sbom_teks: String, provenance_teks: String) -> String {
+    let mut hasil: String = "dzeck-tanda-paket/1\n";
+    hasil = medan(hasil, pemilik);
+    hasil = medan(hasil, nama);
+    hasil = medan(hasil, versi);
+    hasil = medan(hasil, checksum_payload);
+    hasil = medan(hasil, sha256::hex(sbom_teks));
+    hasil = medan(hasil, sha256::hex(provenance_teks));
+    return hasil;
+}
+
+/// Tandatangani paket; kembalikan amplop JSON teks berisi
+/// format/algoritma/kunci_id/identitas/checksum/pembangun/
+/// sumber/sbom/provenance (sebagai teks JSON persis) +
+/// hash keduanya + tanda HMAC-SHA256 hex. "" bila kunci
+/// tidak layak (periksa galat_kunci() untuk alasannya).
+pub fn tandatangani(kunci: String, pemilik: String,
+        nama: String, versi: String, checksum_payload: String,
+        paths: Vec<String>, isi: Vec<String>,
+        dependensi: Vec<String>, pembangun: String,
+        sumber: String) -> String {
+    if galat_kunci(&kunci) != "" {
+        return "";
+    }
+    let sbom_teks: String = sbom(pemilik.clone(), nama.clone(),
+        versi.clone(), paths, isi, dependensi);
+    let prov_teks: String = provenance(pemilik.clone(),
+        nama.clone(), versi.clone(), checksum_payload.clone(),
+        sbom_teks.clone(), pembangun.clone(), sumber.clone());
+    let pesan: String = pesan_kanonik(pemilik.clone(),
+        nama.clone(), versi.clone(), checksum_payload.clone(),
+        sbom_teks.clone(), prov_teks.clone());
+    let mut amplop: json::Json = json::objek_kosong();
+    amplop = json::tambah_field(amplop, "format",
+        json::dari_teks("dzeck-tanda-paket/1"));
+    amplop = json::tambah_field(amplop, "algoritma",
+        json::dari_teks("HMAC-SHA256"));
+    amplop = json::tambah_field(amplop, "kunci_id",
+        json::dari_teks(kunci_id(kunci.clone())));
+    amplop = json::tambah_field(amplop, "pemilik",
+        json::dari_teks(pemilik));
+    amplop = json::tambah_field(amplop, "nama",
+        json::dari_teks(nama));
+    amplop = json::tambah_field(amplop, "versi",
+        json::dari_teks(versi));
+    amplop = json::tambah_field(amplop, "checksum",
+        json::dari_teks(checksum_payload));
+    amplop = json::tambah_field(amplop, "pembangun",
+        json::dari_teks(pembangun));
+    amplop = json::tambah_field(amplop, "sumber",
+        json::dari_teks(sumber));
+    amplop = json::tambah_field(amplop, "sbom",
+        json::dari_teks(sbom_teks.clone()));
+    amplop = json::tambah_field(amplop, "sbom_sha256",
+        json::dari_teks(sha256::hex(sbom_teks)));
+    amplop = json::tambah_field(amplop, "provenance",
+        json::dari_teks(prov_teks.clone()));
+    amplop = json::tambah_field(amplop, "provenance_sha256",
+        json::dari_teks(sha256::hex(prov_teks)));
+    amplop = json::tambah_field(amplop, "tanda",
+        json::dari_teks(auth::hmac_sha256_hex(kunci, pesan)));
+    return json::stringify(amplop);
+}
+
+fn teks_field(data: &json::Json, kunci: String) -> String {
+    return json::sebagai_teks(json::field(data, kunci));
+}
+
+/// Verifikasi amplop terhadap identitas + checksum + berkas
+/// yang benar-benar diterima. Gagal (sah=false) bila: kunci
+/// tidak layak/salah, amplop bukan JSON/objek, format atau
+/// algoritma lain, identitas/checksum tidak cocok dengan
+/// yang diminta, SBOM/provenance tidak sama persis dengan
+/// yang dibangun ulang dari berkas, hash medan tidak cocok,
+/// atau tanda HMAC tidak cocok (dibandingkan waktu-konstan).
+pub fn verifikasi(kunci: String, pemilik: String, nama: String,
+        versi: String, checksum_payload: String,
+        paths: Vec<String>, isi: Vec<String>,
+        dependensi: Vec<String>, amplop_teks: String) -> Hasil {
+    let galat: String = galat_kunci(&kunci);
+    if galat.clone() != "" {
+        return gagal(galat);
+    }
+    if !json::valid(&amplop_teks) {
+        return gagal("amplop tanda paket bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&amplop_teks);
+    if json::jenis(&data) != "objek" {
+        return gagal("amplop tanda paket wajib objek JSON");
+    }
+    if teks_field(&data, "format") != "dzeck-tanda-paket/1" {
+        return gagal("format tanda paket tidak dikenal: "
+            + teks_field(&data, "format"));
+    }
+    if teks_field(&data, "algoritma") != "HMAC-SHA256" {
+        return gagal("algoritma tanda paket tidak didukung: "
+            + teks_field(&data, "algoritma"));
+    }
+    if teks_field(&data, "kunci_id") != kunci_id(kunci.clone()) {
+        return gagal("kunci verifikasi tidak cocok dengan "
+            + "kunci_id amplop tanda paket");
+    }
+    if teks_field(&data, "pemilik") != pemilik
+        || teks_field(&data, "nama") != nama
+        || teks_field(&data, "versi") != versi {
+        return gagal("identitas amplop tanda paket tidak cocok "
+            + "dengan paket yang diminta");
+    }
+    if teks_field(&data, "checksum") != checksum_payload {
+        return gagal("checksum amplop tanda paket tidak cocok "
+            + "dengan checksum payload");
+    }
+    let sbom_amplop: String = teks_field(&data, "sbom");
+    let sbom_bangun: String = sbom(pemilik.clone(), nama.clone(),
+        versi.clone(), paths, isi, dependensi);
+    if sbom_amplop.clone() != sbom_bangun {
+        return gagal("SBOM tidak cocok dengan berkas paket "
+            + "(berkas atau SBOM diubah)");
+    }
+    if teks_field(&data, "sbom_sha256")
+        != sha256::hex(sbom_amplop.clone()) {
+        return gagal("sbom_sha256 amplop tidak cocok dengan SBOM");
+    }
+    let prov_amplop: String = teks_field(&data, "provenance");
+    let prov_bangun: String = provenance(pemilik.clone(),
+        nama.clone(), versi.clone(), checksum_payload.clone(),
+        sbom_amplop.clone(), teks_field(&data, "pembangun"),
+        teks_field(&data, "sumber"));
+    if prov_amplop.clone() != prov_bangun {
+        return gagal("provenance tidak cocok dengan identitas/"
+            + "checksum/SBOM paket (provenance diubah)");
+    }
+    if teks_field(&data, "provenance_sha256")
+        != sha256::hex(prov_amplop.clone()) {
+        return gagal("provenance_sha256 amplop tidak cocok "
+            + "dengan provenance");
+    }
+    let pesan: String = pesan_kanonik(pemilik, nama, versi,
+        checksum_payload, sbom_amplop, prov_amplop);
+    let tanda_harap: String = auth::hmac_sha256_hex(kunci, pesan);
+    let tanda_amplop: String = teks_field(&data, "tanda");
+    if !auth::sama_konstan(&tanda_amplop, &tanda_harap) {
+        return gagal("tanda tangan paket tidak sah "
+            + "(tanda atau isi paket diubah)");
+    }
+    return Hasil { sah: true, galat: "" };
+}
