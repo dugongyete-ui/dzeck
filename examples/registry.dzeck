@@ -5,6 +5,8 @@
 // db/sha256/dok + SQLite.
 //
 // Jalankan:  ./registry [port]       (bawaan 18090)
+// Port: argumen CLI > env PORT (diisi platform deploy seperti
+// RunxBuild) > 18090. http_serve bind 0.0.0.0 (semua antarmuka).
 // Basis data: env DZECK_REGISTRY_DB, bawaan registry.db.
 //
 //   GET  /                       halaman HTML (Accept: text/html
@@ -1634,8 +1636,22 @@ fn handler(request: String) -> String {
 fn main() {
     let argumen: Vec<String> = args();
     let mut port: i64 = 18090;
+    // Platform deploy (RunxBuild/Render/dll.) mengisi env PORT;
+    // argumen CLI tetap menang supaya tes lokal tidak berubah.
+    let dari_env: Option<String> = env_var("PORT");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            port = parse_i64(isi).unwrap_or(0);
+        }
+    }
     if argumen.len() > 1 {
-        port = parse_i64(argumen[1].clone()).unwrap_or(18090);
+        port = parse_i64(argumen[1].clone()).unwrap_or(0);
+    }
+    if port < 1 || port > 65535 {
+        println("error: port tidak valid (argumen atau env PORT); "
+            + "harus 1..65535");
+        exit(1);
     }
     let b: db::Db = basis();
     db::migrasi(&b, [
@@ -1659,7 +1675,7 @@ fn main() {
         "ALTER TABLE akun ADD COLUMN sumber TEXT NOT NULL "
         + "DEFAULT 'lokal';"
     ]);
-    println("Registry DZECK v2 di http://127.0.0.1:"
+    println("Registry DZECK v2 di http://0.0.0.0:"
         + to_string(port));
     http_serve(port, handler);
 }
