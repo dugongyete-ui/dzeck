@@ -162,11 +162,9 @@ cat >"$TMP/buruk_struct.dzeck" <<'EOF'
 struct Titik { x: String, y: i64 }
 fn main() { println(1); }
 EOF
-printf 'fn main() { let s: String = "halo"; println(s); }\n' \
-    >"$TMP/buruk_string.dzeck"
 printf 'fn main() { println(1.5); }\n' >"$TMP/buruk_float.dzeck"
 tolak_ok=0
-for berkas in buruk_struct buruk_string buruk_float; do
+for berkas in buruk_struct buruk_float; do
     rm -f "$TMP/buruk.out"
     if "$TMP/target" wasm "$TMP/$berkas.dzeck" "$TMP/buruk.out" \
             >"$TMP/tolak.log" 2>&1; then
@@ -176,7 +174,64 @@ for berkas in buruk_struct buruk_string buruk_float; do
         tolak_ok=1
     fi
 done
-catat "target menolak field struct String/String sebagai nilai/float (exit non-nol, tanpa keluaran)" $tolak_ok
+catat "target menolak field struct String/float (exit non-nol, tanpa keluaran)" $tolak_ok
+
+# --- 4b. Wasm String/Vec sebagai nilai --------------------------------
+printf 'halo wasm\n4\nDZECK42\n1\ntotal=210\n60\n5\n' \
+    >"$TMP/sv.diharapkan"
+if "$TMP/target" wasm examples/target_wasm_string.dzeck \
+        "$TMP/sv.wasm" >"$TMP/target.log" 2>&1 \
+    && node "$TMP/run_wasm.js" "$TMP/sv.wasm" \
+        >"$TMP/sv.out" 2>"$TMP/node.log" \
+    && cmp -s "$TMP/sv.diharapkan" "$TMP/sv.out"; then
+    catat "wasm String/Vec contoh jalan di Node: gabung/push_str/to_string/Vec push/pop" 0
+else
+    catat "wasm String/Vec contoh jalan di Node" 1
+    cat "$TMP/target.log" "$TMP/node.log" "$TMP/sv.out" 2>/dev/null
+fi
+cat >"$TMP/sv_stress.dzeck" <<'EOF'
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    for k in 0..10 { v.push(k * k); }
+    println(v.len());
+    println(v[9]);
+    v[1] = 99;
+    v[2] += 1;
+    println(v[1] + v[2]);
+    println(v.pop());
+    let s: String = to_string(0 - 12345);
+    println(s);
+    println(s.len());
+    if s != "x" && s == to_string(0 - 12345) {
+        println(1);
+    }
+    let mut kosong: String = String::new();
+    if kosong.is_empty() { println(1); }
+    kosong.push_str("isi");
+    println(kosong);
+}
+EOF
+printf '10\n81\n104\n81\n-12345\n6\n1\n1\nisi\n' \
+    >"$TMP/sv_stress.diharapkan"
+if "$TMP/target" wasm "$TMP/sv_stress.dzeck" "$TMP/sv_stress.wasm" \
+        >"$TMP/target.log" 2>&1 \
+    && node "$TMP/run_wasm.js" "$TMP/sv_stress.wasm" \
+        >"$TMP/sv_stress.out" 2>"$TMP/node.log" \
+    && cmp -s "$TMP/sv_stress.diharapkan" "$TMP/sv_stress.out"; then
+    catat "wasm String/Vec stress (tumbuh Vec, indeks dinamis, to_string negatif, is_empty) jalan di Node" 0
+else
+    catat "wasm String/Vec stress jalan di Node" 1
+    cat "$TMP/target.log" "$TMP/node.log" "$TMP/sv_stress.out" 2>/dev/null
+fi
+# String/Vec ditolak di mode selain wasm + parameter String.
+tolak_ok=0
+"$TMP/target" arm64 examples/target_wasm_string.dzeck \
+    "$TMP/buruk.out" >"$TMP/tolak.log" 2>&1 && tolak_ok=1
+printf 'fn f(s: String) -> i64 { return 1; }\nfn main() { println(1); }\n' \
+    >"$TMP/buruk_param.dzeck"
+"$TMP/target" wasm "$TMP/buruk_param.dzeck" "$TMP/buruk.out" \
+    >"$TMP/tolak.log" 2>&1 && tolak_ok=1
+catat "target menolak String/Vec di arm64 + parameter String di wasm" $tolak_ok
 
 # --- 5. arm64/windows/macos: terakit clang, diperiksa file ------------
 if "$TMP/target" arm64 examples/target_wasm_arm.dzeck "$TMP/program_arm64.s" \
@@ -280,10 +335,14 @@ catat "frontend js examples/frontend/halo.js -> DZECK -> jalan: 42/0/1/2" $?
 printf '81\n' >"$TMP/c.diharapkan"
 uji_frontend c examples/frontend/halo.c c "$TMP/c.diharapkan"
 catat "frontend c examples/frontend/halo.c -> DZECK -> jalan: 81" $?
+printf '610\n45\nhalo lua\n1\n' >"$TMP/lua.diharapkan"
+uji_frontend lua examples/frontend/fib.lua lua "$TMP/lua.diharapkan"
+catat "frontend lua examples/frontend/fib.lua -> DZECK -> jalan: 610/45/halo lua/1" $?
 
 printf 'import os\nprint(1)\n' >"$TMP/buruk.py"
 printf 'class A {}\n' >"$TMP/buruk.js"
 printf 'struct T { int x; };\nint main() { return 0; }\n' >"$TMP/buruk.c"
+printf 'local t = {1, 2}\nprint(t)\n' >"$TMP/buruk.lua"
 tolak_ok=0
 "$TMP/frontend" python "$TMP/buruk.py" "$TMP/buruk.dzeck" \
     >"$TMP/tolak.log" 2>&1 && tolak_ok=1
@@ -291,7 +350,9 @@ tolak_ok=0
     >"$TMP/tolak.log" 2>&1 && tolak_ok=1
 "$TMP/frontend" c "$TMP/buruk.c" "$TMP/buruk.dzeck" \
     >"$TMP/tolak.log" 2>&1 && tolak_ok=1
-catat "frontend menolak import Python/class JS/struct C (exit non-nol)" $tolak_ok
+"$TMP/frontend" lua "$TMP/buruk.lua" "$TMP/buruk.dzeck" \
+    >"$TMP/tolak.log" 2>&1 && tolak_ok=1
+catat "frontend menolak import Python/class JS/struct C/tabel Lua (exit non-nol)" $tolak_ok
 
 # --- 8. Bindgen: header C -> extern -----------------------------------
 cat >"$TMP/tambah.h" <<'EOF'

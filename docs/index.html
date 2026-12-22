@@ -40,6 +40,8 @@ Compiler native, ownership, closure, async, server HTTP, dan database bawaan.</p
 <li><a href="TUTORIAL.md">Tutorial</a></li>
 <li><a href="TUTORIAL_KERANGKA.md">Kerangka Web</a></li>
 <li><a href="SITUS.md">Komponen, i18n, Pencarian</a></li>
+<li><a href="TERMUX.md">Termux</a></li>
+<li><a href="KEAMANAN.md">Keamanan</a></li>
 <li><a href="PRODUKSI.md">Produksi</a></li>
 <li><a href="ROADMAP.md">Roadmap</a></li>
 </ul></nav>
@@ -85,49 +87,119 @@ fn main() {
 <footer>DZECK 2.1.0 dirilis 2026-12-22; Batch A-F menuju 2.2.0 belum dirilis (dist/ masih 2.1.0) · Lisensi MIT · Dibuat oleh dzeck</footer>
 </div><script>
 // Pencarian dokumentasi sisi klien: indeks dibangkitkan dari
-// docs/*.md oleh tools/indeks_dok.dzeck (stdlib::cari_dok)
-// ke indeks-cari.json; peringkat sederhana judul > isi.
+// semua docs/*.md oleh tools/indeks_dok.dzeck (stdlib::cari_dok)
+// ke indeks-cari.json. Peringkat meniru stdlib::cari_dok:
+// judul > isi, awalan kata (kueri >= 3 huruf) setengah nilai,
+// frasa persis multi-kata bonus besar, kata henti id/en
+// diabaikan kecuali kueri hanya berisi kata henti, urutan
+// deterministik (skor menurun, lalu judul menaik). Tanpa
+// hasil: saran kata mirip (awalan/jarak sunting 1). Kueri
+// hidup di ?q= agar hasil bisa dibagikan/ditandai.
 (function () {
   var indeks = null;
+  var HENTI = {};
+  ('yang dan di ke dari untuk dengan adalah ini itu atau ' +
+   'pada dalam tidak ada akan juga sudah bisa the a an and ' +
+   'or of to in is for on with').split(' ')
+    .forEach(function (k) { HENTI[k] = 1; });
   function token(s) {
     return s.toLowerCase().split(/[^a-z0-9_]+/).filter(Boolean);
   }
+  function kataKueri(q) {
+    var semua = token(q);
+    var isi = semua.filter(function (k) { return !HENTI[k]; });
+    return isi.length ? isi : semua;
+  }
+  // Kemunculan persis + awalan kata; nilai awalan setengah.
+  function skorKata(teks, k, bobot) {
+    var skor = 0, pos = 0, n = 0;
+    while (n < 5 && (pos = teks.indexOf(k, pos)) >= 0) {
+      var sebelum = pos === 0 ? ' ' : teks[pos - 1];
+      var sesudah = teks[pos + k.length] || ' ';
+      var awalKata = !/[a-z0-9_]/.test(sebelum);
+      var kataUtuh = awalKata && !/[a-z0-9_]/.test(sesudah);
+      if (kataUtuh) skor += bobot;
+      else if (awalKata && k.length >= 3) skor += bobot / 2;
+      n += 1; pos += k.length;
+    }
+    return skor;
+  }
   function cari(q) {
-    var kata = token(q);
+    var kata = kataKueri(q);
+    if (!kata.length) return [];
+    var frasa = kata.join(' ');
     var hasil = [];
     indeks.forEach(function (dok) {
       var judul = dok.judul.toLowerCase();
       var isi = dok.isi.toLowerCase();
       var skor = 0;
       kata.forEach(function (k) {
-        if (judul.indexOf(k) >= 0) skor += 5;
-        var pos = 0, n = 0;
-        while (n < 5 && (pos = isi.indexOf(k, pos)) >= 0) {
-          skor += 1; n += 1; pos += k.length;
-        }
+        skor += skorKata(judul, k, 5);
+        skor += skorKata(isi, k, 1);
       });
+      if (kata.length > 1) {
+        if (judul.indexOf(frasa) >= 0) skor += 20;
+        if (isi.indexOf(frasa) >= 0) skor += 10;
+      }
       if (skor > 0) {
-        var awal = Math.max(0, isi.indexOf(kata[0]) - 40);
+        var pos = isi.indexOf(kata[0]);
+        var awal = Math.max(0, (pos < 0 ? 0 : pos) - 40);
         hasil.push({skor: skor, dok: dok,
           cuplikan: dok.isi.slice(awal, awal + 140)});
       }
     });
-    hasil.sort(function (a, b) { return b.skor - a.skor; });
+    hasil.sort(function (a, b) {
+      return b.skor - a.skor
+        || a.dok.judul.localeCompare(b.dok.judul);
+    });
     return hasil.slice(0, 10);
+  }
+  function jarakSatu(a, b) {
+    if (Math.abs(a.length - b.length) > 1) return false;
+    var i = 0, j = 0, beda = 0;
+    while (i < a.length && j < b.length) {
+      if (a[i] === b[j]) { i += 1; j += 1; }
+      else {
+        beda += 1;
+        if (beda > 1) return false;
+        if (a.length > b.length) i += 1;
+        else if (b.length > a.length) j += 1;
+        else { i += 1; j += 1; }
+      }
+    }
+    return beda + (a.length - i) + (b.length - j) <= 1;
+  }
+  function saran(q) {
+    var kata = kataKueri(q);
+    if (!kata.length) return [];
+    var target = kata[0], temu = {};
+    indeks.forEach(function (dok) {
+      token(dok.judul + ' ' + dok.isi).forEach(function (w) {
+        if (w.length >= 3 && w !== target
+            && (w.indexOf(target) === 0
+                || target.indexOf(w) === 0
+                || jarakSatu(w, target))) temu[w] = 1;
+      });
+    });
+    return Object.keys(temu).sort().slice(0, 5);
   }
   function tampil(q) {
     var daftar = document.getElementById('hasil-cari');
     daftar.textContent = '';
+    if (!q.trim()) return;
     if (!indeks) {
-      var li = document.createElement('li');
-      li.textContent = 'Indeks pencarian belum termuat.';
-      daftar.append(li);
+      var muat = document.createElement('li');
+      muat.textContent = 'Indeks pencarian belum termuat.';
+      daftar.append(muat);
       return;
     }
     var hasil = cari(q);
     if (!hasil.length) {
       var kosong = document.createElement('li');
-      kosong.textContent = 'Tidak ada hasil untuk "' + q + '".';
+      var mirip = saran(q);
+      kosong.textContent = 'Tidak ada hasil untuk "' + q + '".'
+        + (mirip.length
+           ? ' Maksud Anda: ' + mirip.join(', ') + '?' : '');
       daftar.append(kosong);
       return;
     }
@@ -137,19 +209,37 @@ fn main() {
       a.href = h.dok.url;
       a.textContent = h.dok.judul;
       var p = document.createElement('p');
-      p.textContent = h.cuplikan + '…';
+      p.textContent = h.cuplikan + '\u2026';
       li.append(a, p);
       daftar.append(li);
     });
   }
+  var kotak = document.getElementById('cari-q');
+  var tunda = null;
+  function dariKotak() {
+    var q = kotak.value;
+    var url = new URL(window.location.href);
+    if (q.trim()) url.searchParams.set('q', q);
+    else url.searchParams.delete('q');
+    window.history.replaceState(null, '', url);
+    tampil(q);
+  }
   fetch('indeks-cari.json').then(function (r) { return r.json(); })
-    .then(function (data) { indeks = data; })
+    .then(function (data) {
+      indeks = data;
+      var awal = new URLSearchParams(window.location.search).get('q');
+      if (awal) { kotak.value = awal; tampil(awal); }
+    })
     .catch(function () { indeks = []; });
   document.getElementById('form-cari')
     .addEventListener('submit', function (e) {
       e.preventDefault();
-      tampil(document.getElementById('cari-q').value);
+      dariKotak();
     });
+  kotak.addEventListener('input', function () {
+    window.clearTimeout(tunda);
+    tunda = window.setTimeout(dariKotak, 200);
+  });
 })();
 </script>
 </body></html>

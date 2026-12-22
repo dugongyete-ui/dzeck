@@ -30,9 +30,16 @@
 # pada repo GitHub dugongyete-ui/dzeck. Langkah berikutnya
 # yang benar: buat kunci GPG rilis, tandatangani InRelease,
 # terbitkan kunci publiknya, lalu buang [trusted=yes].
+# Persiapannya sudah ada: packaging/termux/apt-tandatangani.sh
+# (tandatangani bila DZECK_APT_GPG_KEY diisi; panduan membuat
+# kunci di docs/KEAMANAN.md) dan apt-verifikasi.sh (rantai
+# hash + tanda tangan). Skrip ini memanggil penandatanganan
+# otomatis bila DZECK_APT_GPG_KEY diisi; tanpa itu tanda
+# tangan lama DIBUANG agar tidak basi/tidak cocok Release baru.
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-REPO="$ROOT/docs/apt/termux"
+# DZECK_APT_REPO: tujuan lain (tes di salinan /tmp).
+REPO="${DZECK_APT_REPO:-$ROOT/docs/apt/termux}"
 POOL_REL="pool/main/d/dzeck"
 BIN_REL="dists/stable/main/binary-aarch64"
 
@@ -96,7 +103,11 @@ TANGGAL="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S UTC')"
     echo "Codename: stable"
     echo "Architectures: aarch64"
     echo "Components: main"
-    echo "Description: Repo apt DZECK untuk Termux aarch64 (belum bertanda tangan GPG; sumber memakai trusted=yes)"
+    if [ -n "${DZECK_APT_GPG_KEY:-}" ]; then
+        echo "Description: Repo apt DZECK untuk Termux aarch64 (bertanda tangan GPG; pakai signed-by, bukan trusted=yes)"
+    else
+        echo "Description: Repo apt DZECK untuk Termux aarch64 (belum bertanda tangan GPG; sumber memakai trusted=yes)"
+    fi
     echo "Date: $TANGGAL"
     for algo in MD5Sum SHA1 SHA256; do
         echo "$algo:"
@@ -112,6 +123,22 @@ TANGGAL="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S UTC')"
     done
 } > "$RELEASE.tmp"
 mv "$RELEASE.tmp" "$RELEASE"
+
+# Tanda tangan: Release baru membatalkan tanda tangan lama.
+# Dengan kunci rilis (DZECK_APT_GPG_KEY) tandatangani ulang
+# sekarang; tanpa kunci, buang InRelease/Release.gpg lama
+# supaya repo tidak menyajikan tanda tangan yang tidak cocok
+# (apt akan menolaknya dan terlihat seperti serangan).
+if [ -n "${DZECK_APT_GPG_KEY:-}" ]; then
+    DZECK_APT_REPO="$REPO" sh "$ROOT/packaging/termux/apt-tandatangani.sh"
+else
+    rm -f "$REPO/dists/stable/InRelease" "$REPO/dists/stable/Release.gpg" \
+        "$REPO/dzeck-archive-keyring.gpg" "$REPO/dzeck-archive-keyring.asc"
+    echo "PERINGATAN: belum bertanda tangan GPG (DZECK_APT_GPG_KEY" >&2
+    echo "  kosong); sumber pengguna masih [trusted=yes]." >&2
+    echo "  Panduan: docs/KEAMANAN.md" >&2
+fi
+DZECK_APT_REPO="$REPO" sh "$ROOT/packaging/termux/apt-verifikasi.sh"
 
 echo "OK: repo apt Termux di $REPO"
 echo "  $BIN_REL/Packages (+.gz)"

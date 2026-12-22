@@ -1,0 +1,5 @@
+[paket]
+pemilik = "contoh"
+nama = "hitung-uang"
+versi = "1.0.0"
+deskripsi = "Format rupiah dan hitung uang sederhana"

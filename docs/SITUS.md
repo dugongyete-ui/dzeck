@@ -151,16 +151,32 @@ dimuat `docs/index.html` untuk pencarian sisi klien (form
 `role="search"` + hasil `aria-live`):
 
 ```sh
-# bangun alatnya sekali lewat rantai DZECK, lalu:
-indeks_dok buat docs/indeks-cari.json docs/*.md
+# bangun alatnya sekali lewat rantai DZECK, lalu DARI DALAM
+# docs/ agar url entri relatif terhadap docs/index.html
+# ("TERMUX.md", bukan "docs/TERMUX.md" yang tautannya rusak):
+(cd docs && indeks_dok buat indeks-cari.json *.md)
 indeks_dok cari "template komponen" docs/*.md
 ```
 
 Daftar berkas diberikan pemanggil (glob shell) karena bahasa
 belum punya builtin daftar direktori. Bangkitkan ulang indeks
-setiap dokumentasi berubah; `scripts/situs-test.sh` memeriksa
-indeks yang ter-commit masih memuat halaman-halaman utama dan
+setiap dokumentasi berubah — indeks mencakup **semua**
+`docs/*.md` (32 halaman per 2026-12-22, termasuk `MEDIA`,
+`MULAI`, `TERMUX`, `TERMUX_ARM64`, `KEAMANAN` yang sebelumnya
+tertinggal); `scripts/audit-keamanan.sh` gagal bila ada
+dokumen yang hilang dari indeks, dan `scripts/situs-test.sh`
+memeriksa indeks yang ter-commit memuat halaman utama dan
 JSON-nya sah.
+
+Pencarian sisi klien di `docs/index.html` meniru peringkat
+`stdlib::cari_dok`: judul > isi, awalan kata (kueri ≥ 3
+huruf) setengah nilai, bonus frasa persis multi-kata, kata
+henti Indonesia/Inggris diabaikan, urutan deterministik
+(skor menurun lalu judul menaik), saran kata mirip
+(awalan/jarak sunting 1) bila tidak ada hasil, hasil
+langsung saat mengetik, dan kueri tersimpan di `?q=` agar
+bisa dibagikan. Batasnya sama: tanpa stemming morfologi
+Indonesia.
 
 ## Contoh lengkap: blog + toko + chat
 

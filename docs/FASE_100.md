@@ -27,13 +27,16 @@ paralel 2026-12-22 sesudah 2.2.0 (bahasa makro/overload/
 atribut 31/31 termasuk regresi negasi uner f64, media2
 WAV/PDF/JPEG/grafem 78/78, jaringan DNS/WS-klien/kolam
 HTTP/ORM 75/75, situs komponen/i18n/cari/blog-ecommerce-
-chat 38/38), dihitung ulang dari tabel di bawah dengan
+chat 38/38) dan bukti perangkat Termux asli fase 64,
+dihitung ulang dari tabel di bawah dengan
 grep baris `| <no> | ... | <status> |`:
-68 selesai sebagian, 25 belum,
-7 butuh perangkat (total 100). Belum ada fase yang
+69 selesai sebagian, 25 belum,
+6 butuh perangkat (total 100). Belum ada fase yang
 selesai penuh. Kenaikan dari 66/27/7 pada integrasi
 2.2.0 berasal dari batch bahasa (fase 9 makro dan 11
-operator overload: belum -> selesai sebagian); batch
+operator overload: belum -> selesai sebagian) dan bukti
+perangkat asli Termux (fase 64: butuh perangkat ->
+selesai sebagian); batch
 media2/jaringan/situs memperdalam fase yang sudah
 selesai sebagian (35/25, 32/33/40/42, 41/96) tanpa
 mengubah statusnya.
@@ -140,7 +143,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 
 | No | Fase konkret | Bukti selesai | Status |
 |----|--------------|---------------|--------|
-| 64 | Termux ARM64: rantai DZECK jalan di perangkat Android asli | Paket nyata `dist/dzeck_2.2.0_aarch64.deb` (24.012 byte) berisi binary ARM64 statis hasil target DZECK: dzeck-halo/website/ular/jalankan (interpreter subset) + dzeck-termux, `scripts/termux-test.sh` 16/16 simulasi instruksi+curl; sisa: bukti jalan di Termux/CPU ARM asli dan compiler penuh ARM64 | butuh perangkat |
+| 64 | Termux ARM64: rantai DZECK jalan di perangkat Android asli | Paket nyata `dist/dzeck_2.2.0_aarch64.deb` (24.012 byte) berisi binary ARM64 statis hasil target DZECK: dzeck-halo/website/ular/jalankan (interpreter subset) + dzeck-termux, `scripts/termux-test.sh` 16/16 simulasi instruksi+curl; **terbukti di perangkat Termux asli pengguna 2026-12-22: `pkg install dzeck` 2.2.0 berhasil dan `dzeck-halo` mengeluarkan `fib(20) = 6765`**; sisa: compiler penuh ARM64, bukti perangkat untuk dzeck-website/ular/jalankan, dan perluasan subset interpreter (String nilai/Vec/struct/enum/modul) | selesai sebagian |
 | 65 | Android: APK contoh DZECK terbangun (NDK) | APK terpasang dan jalan | belum |
 | 66 | iOS: aplikasi contoh DZECK di perangkat/simulator Apple | Jalan di iOS asli | butuh perangkat |
 | 67 | UI mobile: sentuh, layout responsif, navigasi | Contoh UI mobile teruji | belum |
@@ -299,6 +302,14 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
   `SHA256SUMS` diperbarui; hitungan dihitung ulang dari
   tabel: 68 selesai sebagian, 25 belum, 7 butuh
   perangkat. Belum push/CI saat catatan ini ditulis.
+- Bukti perangkat Termux asli (2026-12-22): pengguna
+  memasang DZECK 2.2.0 dengan `pkg install dzeck` di
+  perangkat Android aarch64 miliknya dan `dzeck-halo`
+  mengeluarkan `fib(20) = 6765`; fase **64** naik dari
+  *butuh perangkat* menjadi *selesai sebagian* (sisa:
+  compiler penuh ARM64 dan bukti perangkat untuk
+  website/ular/interpreter). Hitungan menjadi 69 selesai
+  sebagian, 25 belum, 6 butuh perangkat.
 - Fase berstatus *butuh perangkat* tidak boleh dinaikkan
   statusnya hanya dengan mock/simulasi; buktinya harus dari
   OS/perangkat/akun asli.

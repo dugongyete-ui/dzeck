@@ -1,0 +1,36 @@
+// Contoh String + Vec<i64> khusus target wasm DZECK.
+//
+//   target wasm examples/target_wasm_string.dzeck program.wasm
+//   node run_wasm.js program.wasm
+//
+// (run_wasm.js: host env.print_i64/print_str/print_newline,
+// lihat scripts/target-test.sh.) Mode arm64/windows/macos/
+// *-exe menolak String/Vec sebagai nilai dengan pesan jelas;
+// subsetnya didokumentasikan di kepala tools/target.dzeck.
+
+fn main() {
+    let s: String = "halo";
+    let t: String = s + " " + "wasm";
+    println(t);
+    println(s.len());
+    let mut u: String = String::new();
+    u.push_str("DZ");
+    u += "ECK";
+    u.push_str(to_string(42));
+    println(u);
+    if t == "halo wasm" { println(1); } else { println(0); }
+
+    let mut v: Vec<i64> = [10, 20, 30];
+    v.push(40);
+    v.push(50);
+    v.push(60);
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    while i < v.len() {
+        total += v[i];
+        i += 1;
+    }
+    println("total=" + to_string(total));
+    println(v.pop());
+    println(v.len());
+}

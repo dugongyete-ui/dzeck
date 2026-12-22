@@ -381,6 +381,17 @@ fn unit_redis(argv: Vec<String>) {
     println("r.del=" + to_string(klien.del(hapus).nilai));
     println("r.exists=" + to_string(
         klien.exists("kunci").nilai));
+    let set_nx: redis::Balasan =
+        klien.perintah(["SET", "nx", "satu", "NX"]);
+    let set_nx2: redis::Balasan =
+        klien.perintah(["SET", "nx", "dua", "NX"]);
+    println("r.set_nx=" + set_nx.teks.clone() + ":"
+        + set_nx2.jenis.clone() + ":"
+        + klien.get("nx").nilai.clone());
+    println("r.type=" + klien.perintah(["TYPE", "antre"])
+        .teks.clone());
+    println("r.incrby=" + to_string(
+        klien.perintah(["INCRBY", "hitung", "10"]).bulat));
     klien.tutup();
     let url: redis::HasilKonfig = redis::urai_url(
         "redis://ani:sandi%40x@db.contoh.id:6380/3");
@@ -427,7 +438,7 @@ fn unit_postgres(argv: Vec<String>) {
         + hasil.nilai(1, 1) + "," + hasil.nilai(1, 2));
     println("p.tag=" + hasil.tag.clone());
     let mut param: Vec<String> = Vec::new();
-    param.push("7");
+    param.push("1");
     let berparam: postgres::Hasil = klien.kueri_param(
         "SELECT id, nama, catatan FROM pengguna WHERE id = $1",
         param);
@@ -445,6 +456,27 @@ fn unit_postgres(argv: Vec<String>) {
     let sisip: postgres::Hasil = klien.kueri(
         "INSERT INTO pengguna (nama) VALUES ('Citra')");
     println("p.insert_tag=" + sisip.tag.clone());
+    // Mock stateful: sisipan sungguhan terbaca lagi,
+    // UPDATE/COUNT/transaksi rollback bekerja.
+    let sesudah_sisip: postgres::Hasil = klien.kueri(
+        "SELECT nama FROM pengguna WHERE nama = 'Citra'");
+    println("p.sisip_terbaca=" + sesudah_sisip.nilai(0, 0)
+        + ":" + sesudah_sisip.tag.clone());
+    klien.kueri("UPDATE pengguna SET catatan = 'aktif' "
+        + "WHERE nama = 'Citra'");
+    let hitung: postgres::Hasil = klien.kueri(
+        "SELECT COUNT(*) FROM pengguna "
+        + "WHERE catatan IS NOT NULL");
+    println("p.count_aktif=" + hitung.nilai(0, 0));
+    klien.kueri("BEGIN");
+    klien.kueri("DELETE FROM pengguna WHERE id = 1");
+    let dalam_tx: postgres::Hasil = klien.kueri(
+        "SELECT COUNT(*) FROM pengguna");
+    klien.kueri("ROLLBACK");
+    let sesudah_tx: postgres::Hasil = klien.kueri(
+        "SELECT COUNT(*) FROM pengguna");
+    println("p.tx=" + dalam_tx.nilai(0, 0) + "->"
+        + sesudah_tx.nilai(0, 0));
     let galat: postgres::Hasil = klien.kueri(
         "SELECT * FROM tidak_ada");
     println("p.galat=" + galat.sqlstate.clone() + ":"
@@ -489,7 +521,7 @@ fn unit_mysql(argv: Vec<String>) {
         + "," + bt(hasil.ada_nilai(0, 2)) + ";"
         + hasil.nilai(1, 1) + "," + hasil.nilai(1, 2));
     let mut param: Vec<String> = Vec::new();
-    param.push("7");
+    param.push("1");
     let berparam: mysql::Hasil = klien.kueri_param(
         "SELECT id, nama, catatan FROM pengguna WHERE id = ?",
         param);
@@ -503,6 +535,15 @@ fn unit_mysql(argv: Vec<String>) {
         "INSERT INTO pengguna (nama) VALUES ('Citra')");
     println("m.insert=" + to_string(sisip.terpengaruh)
         + ":" + to_string(sisip.id_sisip_terakhir));
+    let sesudah_sisip: mysql::Hasil = klien.kueri(
+        "SELECT nama FROM pengguna WHERE id = 3");
+    println("m.sisip_terbaca=" + sesudah_sisip.nilai(0, 0));
+    klien.kueri("UPDATE pengguna SET catatan = 'aktif' "
+        + "WHERE nama = 'Citra'");
+    let hitung: mysql::Hasil = klien.kueri(
+        "SELECT COUNT(*) FROM pengguna "
+        + "WHERE catatan IS NOT NULL");
+    println("m.count_aktif=" + hitung.nilai(0, 0));
     let galat: mysql::Hasil = klien.kueri(
         "SELECT * FROM tidak_ada");
     println("m.galat=" + to_string(galat.kode_galat) + ":"
@@ -674,6 +715,12 @@ ada "$R" "r.ttl_ada=true"
 catat "redis: EXPIRE/TTL" $?
 ada "$R" "r.del=1"
 catat "redis: DEL" $?
+ada "$R" "r.set_nx=OK:null:satu"
+catat "redis: SET NX kedua ditolak, nilai lama utuh" $?
+ada "$R" "r.type=list"
+catat "redis: TYPE" $?
+ada "$R" "r.incrby=13"
+catat "redis: INCRBY" $?
 ada "$R" "r.url=ani/sandi@x/db.contoh.id:6380/3"
 catat "redis: urai URL percent-decode" $?
 berisi "$R" "rediss:// (TLS) belum didukung"
@@ -706,15 +753,21 @@ ada "$P" "p.tipe=23,25"
 catat "postgres: OID tipe kolom" $?
 ada "$P" "p.tag=SELECT 2"
 catat "postgres: tag CommandComplete" $?
-ada "$P" "p.param=7,Ani:SELECT 1"
+ada "$P" "p.param=1,Ani:SELECT 1"
 catat "postgres: kueri berparameter extended protocol" $?
 ada "$P" "p.param_null=false:[]"
 catat "postgres: parameter NULL" $?
 ada "$P" "p.insert_tag=INSERT 0 1"
 catat "postgres: tag INSERT" $?
+ada "$P" "p.sisip_terbaca=Citra:SELECT 1"
+catat "postgres: mock stateful sisipan terbaca lagi" $?
+ada "$P" "p.count_aktif=2"
+catat "postgres: mock UPDATE + COUNT + WHERE IS NOT NULL" $?
+ada "$P" "p.tx=2->3"
+catat "postgres: mock BEGIN/DELETE/ROLLBACK" $?
 berisi "$P" "p.galat=42P01:PostgreSQL menolak kueri"
 catat "postgres: ErrorResponse + SQLSTATE" $?
-ada "$P" "p.sesudah_galat=halo"
+ada "$P" "p.sesudah_galat=1"
 catat "postgres: koneksi bisa dipakai sesudah galat" $?
 ada "$P" "p.md5=900150983cd24fb0d6963f7d28e17f72"
 catat "postgres: MD5 vektor baku" $?
@@ -746,12 +799,16 @@ ada "$M" "m.ping=[]"
 catat "mysql: COM_PING" $?
 ada "$M" "m.kolom=id,nama,catatan"
 catat "mysql: definisi kolom" $?
-ada "$M" "m.param=7,Ani"
+ada "$M" "m.param=1,Ani"
 catat "mysql: kueri berparameter ? sisi klien" $?
 berisi "$M" "parameter '?' pada SQL lebih banyak"
 catat "mysql: jumlah parameter salah ditolak" $?
-ada "$M" "m.insert=1:42"
-catat "mysql: OK packet terpengaruh + id sisip" $?
+ada "$M" "m.insert=1:3"
+catat "mysql: OK packet terpengaruh + id sisip otomatis" $?
+ada "$M" "m.sisip_terbaca=Citra"
+catat "mysql: mock stateful sisipan terbaca lagi" $?
+ada "$M" "m.count_aktif=2"
+catat "mysql: mock UPDATE + COUNT + WHERE IS NOT NULL" $?
 berisi "$M" "m.galat=1146:42S02:MySQL menolak kueri"
 catat "mysql: ERR packet kode + SQLSTATE" $?
 ada "$M" "m.init_db=[]"

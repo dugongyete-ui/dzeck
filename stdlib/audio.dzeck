@@ -1,0 +1,537 @@
+// stdlib/audio.dzeck — sintesis + pemutaran audio DZECK.
+//
+//     use stdlib::audio;
+//     use stdlib::wav;
+//     fn main() {
+//         // Melodi sederhana 120 BPM, gelombang segitiga.
+//         let lagu: wav::Audio = audio::melodi(44100, 1,
+//             audio::segitiga(), 120.0,
+//             "C4:1 E4:1 G4:1 C5:2 R:1 G4:1", 0.5);
+//         wav::buat_ke_berkas("lagu.wav", &lagu);
+//         let hasil: audio::HasilPutar = audio::putar(&lagu);
+//         if !hasil.berhasil { println(hasil.galat); }
+//     }
+//
+// Sintesis murni DZECK di atas stdlib::wav (PCM16):
+// gelombang sinus/kotak/segitiga/gergaji/derau (derau
+// deterministik dari benih tetap, jadi tes stabil),
+// amplop serang/lepas anti-klik, notasi melodi nama nada
+// ("C4", "F#3", "Db5", "R" = istirahat, ":ketuk" opsional),
+// campur/gabung/normalisasi/gema.
+//
+// Pemutaran lewat SDL2 audio (SDL_OpenAudioDevice +
+// SDL_QueueAudio) yang dimuat dlopen saat runtime seperti
+// stdlib::sdl: tanpa libSDL2, putar() mengembalikan galat
+// Indonesia dan program tetap jalan. putar() memblokir
+// sampai antrean habis (atau batas durasi+3 detik).
+// Headless: SDL_AUDIODRIVER=dummy. Format apa pun dari
+// wav::Audio (PCM 8/16/24/32, float) dikonversi ke PCM16
+// saat diputar; laju/kanal dipertahankan apa adanya
+// (SDL yang me-resample bila perangkat berbeda).
+//
+// Batas jujur: satu perangkat keluaran bawaan, tanpa
+// pilihan perangkat/capture/efek realtime, antrean utuh
+// sekali muat (bukan streaming callback), semua sampel
+// di memori.
+
+use stdlib::wav;
+
+extern "C" {
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+    fn dlclose(handle: *mut i64) -> i32;
+    // Tanda tangan sama persis dengan stdlib::sdl/wav
+    // supaya bisa diimpor bersama.
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn imaxabs(x: i64) -> fn(i64, i64, i64, i64, i64) -> i64;
+    fn labs(p: *mut i64) -> i64;
+    fn llabs(x: i64) -> *mut i64;
+    fn llrint(x: f64) -> i64;
+    fn sin(x: f64) -> f64;
+}
+
+// Jenis gelombang untuk sintesis()/melodi().
+pub fn sinus() -> i64 { return 0; }
+pub fn kotak() -> i64 { return 1; }
+pub fn segitiga() -> i64 { return 2; }
+pub fn gergaji() -> i64 { return 3; }
+pub fn derau() -> i64 { return 4; }
+
+fn ke_f64(n: i64) -> f64 {
+    return parse_f64(to_string(n)).unwrap_or(0.0);
+}
+
+fn jepit_amp(a: f64) -> f64 {
+    if a < 0.0 { return 0.0; }
+    if a > 1.0 { return 1.0; }
+    return a;
+}
+
+// Nilai gelombang -1..1 pada fase (dalam putaran, 0..1
+// berulang). benih dipakai derau (diubah di tempat).
+fn nilai_gelombang(jenis: i64, fase: f64,
+        benih: &mut i64) -> f64 {
+    let mut f: f64 = fase;
+    while f >= 1.0 { f = f - 1.0; }
+    while f < 0.0 { f = f + 1.0; }
+    if jenis == kotak() {
+        if f < 0.5 { return 1.0; }
+        return 0.0 - 1.0;
+    }
+    if jenis == segitiga() {
+        if f < 0.25 { return f * 4.0; }
+        if f < 0.75 { return 2.0 - f * 4.0; }
+        return f * 4.0 - 4.0;
+    }
+    if jenis == gergaji() {
+        return f * 2.0 - 1.0;
+    }
+    if jenis == derau() {
+        // LCG deterministik; hasil -1..1.
+        *benih = (*benih * 6364136223846793005
+            + 1442695040888963407) % 2147483647;
+        if *benih < 0 { *benih = 0 - *benih; }
+        return ke_f64(*benih % 20001) / 10000.0 - 1.0;
+    }
+    return sin(6.283185307179586 * f);
+}
+
+// Sintesis satu nada PCM16 dengan amplop serang/lepas
+// (detik; dijepit 0..durasi). Parameter tidak sah ->
+// audio kosong PCM16 (wav::buat menolaknya dengan galat).
+pub fn sintesis_amplop(laju: i64, kanal: i64, jenis: i64,
+        frekuensi: f64, durasi_detik: f64, amplitudo: f64,
+        serang_detik: f64, lepas_detik: f64) -> wav::Audio {
+    let mut sampel: Vec<i64> = Vec::new();
+    if laju <= 0 || kanal <= 0 || durasi_detik <= 0.0 {
+        return wav::buat_pcm(laju, kanal, 16, &sampel);
+    }
+    let amp: f64 = jepit_amp(amplitudo);
+    let frame: i64 = llrint(ke_f64(laju) * durasi_detik);
+    let mut serang: i64 = llrint(ke_f64(laju) * serang_detik);
+    let mut lepas: i64 = llrint(ke_f64(laju) * lepas_detik);
+    if serang < 0 { serang = 0; }
+    if lepas < 0 { lepas = 0; }
+    if serang > frame { serang = frame; }
+    if lepas > frame { lepas = frame; }
+    let mut benih: i64 = 123456789;
+    let mut f: i64 = 0;
+    while f < frame {
+        let mut amplop: f64 = 1.0;
+        if serang > 0 && f < serang {
+            amplop = ke_f64(f) / ke_f64(serang);
+        }
+        if lepas > 0 && f >= frame - lepas {
+            let sisa: f64 = ke_f64(frame - f) / ke_f64(lepas);
+            if sisa < amplop { amplop = sisa; }
+        }
+        let fase: f64 = frekuensi * ke_f64(f) / ke_f64(laju);
+        let v: i64 = llrint(
+            nilai_gelombang(jenis, fase, &mut benih)
+            * amp * amplop * 32767.0);
+        let mut k: i64 = 0;
+        while k < kanal {
+            sampel.push(v);
+            k = k + 1;
+        }
+        f = f + 1;
+    }
+    return wav::buat_pcm(laju, kanal, 16, &sampel);
+}
+
+// Sintesis satu nada, amplop anti-klik 5 ms di kedua ujung.
+pub fn sintesis(laju: i64, kanal: i64, jenis: i64,
+        frekuensi: f64, durasi_detik: f64,
+        amplitudo: f64) -> wav::Audio {
+    return sintesis_amplop(laju, kanal, jenis, frekuensi,
+        durasi_detik, amplitudo, 0.005, 0.005);
+}
+
+// Frekuensi nada MIDI (69 = A4 = 440 Hz).
+pub fn nada_midi(midi: i64) -> f64 {
+    return 440.0 * pow_f64(2.0, ke_f64(midi - 69) / 12.0);
+}
+
+// Frekuensi nama nada "C4"/"F#3"/"Db5"; "R"/"-"/"" = 0
+// (istirahat); nama tidak dikenal = 0 juga.
+pub fn frekuensi_nada(nama: String) -> f64 {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() == 0 {
+        return 0.0;
+    }
+    let dasar: String = "C D EF G A B";
+    let dcs: Vec<char> = chars(dasar);
+    let mut semi: i64 = 0 - 1;
+    let mut i: usize = 0;
+    while i < dcs.len() {
+        if dcs[i] == cs[0] {
+            semi = parse_i64(to_string(i)).unwrap_or(0);
+        }
+        i = i + 1;
+    }
+    if semi < 0 {
+        return 0.0;
+    }
+    let mut pos: i64 = 1;
+    if cs.len() > 1 && cs[1] == '#' {
+        semi = semi + 1;
+        pos = 2;
+    } else if cs.len() > 1 && cs[1] == 'b' {
+        semi = semi - 1;
+        pos = 2;
+    }
+    let mut oktaf: i64 = 4;
+    if parse_i64(to_string(pos)).unwrap_or(0)
+            < parse_i64(to_string(cs.len())).unwrap_or(0) {
+        // Sisa harus angka oktaf (boleh negatif, mis. C-1).
+        let mut sisa: String = "";
+        let mut j: i64 = pos;
+        while j < parse_i64(to_string(cs.len()))
+                .unwrap_or(0) {
+            sisa.push_str(to_string(cs[j]));
+            j = j + 1;
+        }
+        let hasil: Option<i64> = parse_i64(sisa);
+        if hasil.is_none() {
+            return 0.0;
+        }
+        oktaf = hasil.unwrap_or(4);
+    }
+    return nada_midi((oktaf + 1) * 12 + semi);
+}
+
+// Melodi dari notasi token spasi: "C4:1 E4:0.5 R:1 G4:2"
+// (angka sesudah ':' = ketuk, bawaan 1; tempo ketuk/menit).
+// Token tidak dikenal diperlakukan istirahat seketuknya.
+pub fn melodi(laju: i64, kanal: i64, jenis: i64,
+        tempo_bpm: f64, notasi: String,
+        amplitudo: f64) -> wav::Audio {
+    let mut sampel: Vec<i64> = Vec::new();
+    if laju <= 0 || kanal <= 0 || tempo_bpm <= 0.0 {
+        return wav::buat_pcm(laju, kanal, 16, &sampel);
+    }
+    let detik_per_ketuk: f64 = 60.0 / tempo_bpm;
+    let token: Vec<String> = split(notasi.clone(), " ");
+    let mut t: usize = 0;
+    while t < token.len() {
+        let tok: String = token[t].clone();
+        t = t + 1;
+        if tok == "" {
+            continue;
+        }
+        let bagian: Vec<String> = split(tok.clone(), ":");
+        let nama: String = bagian[0].clone();
+        let mut ketuk: f64 = 1.0;
+        if bagian.len() > 1 {
+            ketuk = parse_f64(bagian[1].clone())
+                .unwrap_or(1.0);
+        }
+        if ketuk <= 0.0 {
+            continue;
+        }
+        let frek: f64 = frekuensi_nada(nama);
+        let nada: wav::Audio = sintesis(laju, kanal, jenis,
+            frek, ketuk * detik_per_ketuk,
+            if frek == 0.0 { 0.0 } else { amplitudo });
+        let mut i: i64 = 0;
+        let n: i64 = nada.jumlah_frame() * kanal;
+        while i < n {
+            sampel.push(nada.sampel[i]);
+            i = i + 1;
+        }
+    }
+    return wav::buat_pcm(laju, kanal, 16, &sampel);
+}
+
+fn ke_pcm16(audio: &wav::Audio, gain: f64,
+        sampel: &mut Vec<i64>) {
+    let frame: i64 = audio.jumlah_frame();
+    let mut f: i64 = 0;
+    while f < frame {
+        let mut k: i64 = 0;
+        while k < audio.kanal {
+            let mut v: f64 = audio.nilai_pecahan(f, k) * gain;
+            if v > 1.0 { v = 1.0; }
+            if v < 0.0 - 1.0 { v = 0.0 - 1.0; }
+            sampel.push(llrint(v * 32767.0));
+            k = k + 1;
+        }
+        f = f + 1;
+    }
+}
+
+// Gabung dua audio berurutan (laju/kanal harus sama;
+// beda -> audio kosong). Hasil PCM16.
+pub fn gabung(a: &wav::Audio, b: &wav::Audio) -> wav::Audio {
+    let mut sampel: Vec<i64> = Vec::new();
+    if a.laju != b.laju || a.kanal != b.kanal
+            || a.laju <= 0 || a.kanal <= 0 {
+        return wav::buat_pcm(a.laju, a.kanal, 16, &sampel);
+    }
+    ke_pcm16(a, 1.0, &mut sampel);
+    ke_pcm16(b, 1.0, &mut sampel);
+    return wav::buat_pcm(a.laju, a.kanal, 16, &sampel);
+}
+
+// Campur dua audio bersamaan dengan gain masing-masing
+// (yang lebih pendek dianggap hening sesudahnya).
+// Laju/kanal beda -> audio kosong. Hasil PCM16, dijepit.
+pub fn campur(a: &wav::Audio, b: &wav::Audio,
+        gain_a: f64, gain_b: f64) -> wav::Audio {
+    let mut sampel: Vec<i64> = Vec::new();
+    if a.laju != b.laju || a.kanal != b.kanal
+            || a.laju <= 0 || a.kanal <= 0 {
+        return wav::buat_pcm(a.laju, a.kanal, 16, &sampel);
+    }
+    let mut frame: i64 = a.jumlah_frame();
+    if b.jumlah_frame() > frame {
+        frame = b.jumlah_frame();
+    }
+    let mut f: i64 = 0;
+    while f < frame {
+        let mut k: i64 = 0;
+        while k < a.kanal {
+            let mut v: f64 = a.nilai_pecahan(f, k) * gain_a
+                + b.nilai_pecahan(f, k) * gain_b;
+            if v > 1.0 { v = 1.0; }
+            if v < 0.0 - 1.0 { v = 0.0 - 1.0; }
+            sampel.push(llrint(v * 32767.0));
+            k = k + 1;
+        }
+        f = f + 1;
+    }
+    return wav::buat_pcm(a.laju, a.kanal, 16, &sampel);
+}
+
+// Skala audio supaya puncak = target (0..1). Audio hening
+// dikembalikan apa adanya (PCM16).
+pub fn normalisasi(audio: &wav::Audio,
+        target: f64) -> wav::Audio {
+    let puncak: f64 = audio.puncak();
+    let mut sampel: Vec<i64> = Vec::new();
+    if puncak <= 0.0 || target <= 0.0 {
+        ke_pcm16(audio, 1.0, &mut sampel);
+    } else {
+        ke_pcm16(audio, jepit_amp(target) / puncak,
+            &mut sampel);
+    }
+    return wav::buat_pcm(audio.laju, audio.kanal, 16,
+        &sampel);
+}
+
+// Gema sederhana: keluaran diperpanjang tunda_ms, tiap
+// sampel ditambah umpan_balik * sampel tertunda (umpan
+// balik dijepit -0.95..0.95 supaya tidak meledak).
+pub fn gema(audio: &wav::Audio, tunda_ms: i64,
+        umpan_balik: f64, campuran: f64) -> wav::Audio {
+    let mut sampel: Vec<i64> = Vec::new();
+    if audio.laju <= 0 || audio.kanal <= 0 || tunda_ms <= 0 {
+        ke_pcm16(audio, 1.0, &mut sampel);
+        return wav::buat_pcm(audio.laju, audio.kanal, 16,
+            &sampel);
+    }
+    let mut fb: f64 = umpan_balik;
+    if fb > 0.95 { fb = 0.95; }
+    if fb < 0.0 - 0.95 { fb = 0.0 - 0.95; }
+    let tunda_frame: i64 = audio.laju * tunda_ms / 1000;
+    let total: i64 = audio.jumlah_frame() + tunda_frame * 4;
+    let mut keluar: Vec<f64> = Vec::new();
+    let mut f: i64 = 0;
+    while f < total {
+        let mut k: i64 = 0;
+        while k < audio.kanal {
+            let kering: f64 = audio.nilai_pecahan(f, k);
+            let mut basah: f64 = 0.0;
+            if f >= tunda_frame {
+                basah = keluar[(f - tunda_frame)
+                    * audio.kanal + k];
+            }
+            keluar.push(kering + fb * basah);
+            let mut v: f64 = kering * (1.0 - campuran)
+                + keluar[f * audio.kanal + k] * campuran;
+            if v > 1.0 { v = 1.0; }
+            if v < 0.0 - 1.0 { v = 0.0 - 1.0; }
+            sampel.push(llrint(v * 32767.0));
+            k = k + 1;
+        }
+        f = f + 1;
+    }
+    return wav::buat_pcm(audio.laju, audio.kanal, 16,
+        &sampel);
+}
+
+// --- Pemutaran SDL2 -----------------------------------------------------
+
+pub struct HasilPutar {
+    pub berhasil: bool,
+    pub galat: String,
+    // Byte PCM16 yang diantrekan ke perangkat.
+    pub byte: i64,
+    // Durasi audio dalam milidetik.
+    pub ms: i64
+}
+
+fn muat_sdl() -> *mut i64 {
+    let p: *mut i64 = dlopen("libSDL2-2.0.so.0", 258);
+    if p != null {
+        return p;
+    }
+    return dlopen("libSDL2.so", 258);
+}
+
+// true bila libSDL2 bisa dimuat (perangkat audio sendiri
+// baru terbukti saat putar() membuka perangkat).
+pub fn tersedia() -> bool {
+    let p: *mut i64 = muat_sdl();
+    if p == null {
+        return false;
+    }
+    dlclose(p);
+    return true;
+}
+
+fn gagal_putar(pesan: String) -> HasilPutar {
+    return HasilPutar {
+        berhasil: false, galat: pesan, byte: 0, ms: 0
+    };
+}
+
+// Kemas sampel PCM16 audio menjadi kata i64 little-endian
+// (4 sampel per kata) untuk SDL_QueueAudio. Murni.
+pub fn kemas_pcm16(audio: &wav::Audio) -> Vec<i64> {
+    let mut sampel: Vec<i64> = Vec::new();
+    ke_pcm16(audio, 1.0, &mut sampel);
+    let mut kata: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    let n: i64 = audio.jumlah_frame() * audio.kanal;
+    while i < n {
+        let mut w: i64 = 0;
+        let mut geser: i64 = 1;
+        let mut j: i64 = 0;
+        while j < 4 && i + j < n {
+            let mut v: i64 = sampel[i + j] % 65536;
+            if v < 0 { v = v + 65536; }
+            w = w + v * geser;
+            geser = geser * 65536;
+            j = j + 1;
+        }
+        kata.push(w);
+        i = i + 4;
+    }
+    if kata.len() == 0 {
+        kata.push(0);
+    }
+    return kata;
+}
+
+// Putar audio ke perangkat keluaran bawaan, memblokir
+// sampai selesai. Tanpa SDL/perangkat -> galat jelas.
+pub fn putar(audio: &wav::Audio) -> HasilPutar {
+    if audio.laju <= 0 || audio.kanal <= 0
+            || audio.jumlah_frame() <= 0 {
+        return gagal_putar(
+            "audio kosong/tidak sah untuk diputar");
+    }
+    if audio.kanal > 8 {
+        return gagal_putar(
+            "kanal audio lebih dari 8 belum didukung putar()");
+    }
+    let pustaka: *mut i64 = muat_sdl();
+    if pustaka == null {
+        return gagal_putar(
+            "libSDL2 tidak ditemukan "
+            + "(libSDL2-2.0.so.0/libSDL2.so); "
+            + "pasang SDL2 untuk memutar audio");
+    }
+    let mut env_init: Vec<i64> =
+        [dlsym(pustaka, "SDL_InitSubSystem"), 0];
+    let mut env_buka: Vec<i64> =
+        [dlsym(pustaka, "SDL_OpenAudioDevice"), 0];
+    let mut env_antre: Vec<i64> =
+        [dlsym(pustaka, "SDL_QueueAudio"), 0];
+    let mut env_jeda: Vec<i64> =
+        [dlsym(pustaka, "SDL_PauseAudioDevice"), 0];
+    let mut env_ukuran: Vec<i64> =
+        [dlsym(pustaka, "SDL_GetQueuedAudioSize"), 0];
+    let mut env_tutup: Vec<i64> =
+        [dlsym(pustaka, "SDL_CloseAudioDevice"), 0];
+    let mut env_keluar: Vec<i64> =
+        [dlsym(pustaka, "SDL_QuitSubSystem"), 0];
+    if env_init[0] == 0 || env_buka[0] == 0
+            || env_antre[0] == 0 || env_jeda[0] == 0
+            || env_ukuran[0] == 0 || env_tutup[0] == 0 {
+        return gagal_putar(
+            "simbol audio SDL2 tidak lengkap di libSDL2");
+    }
+    let init: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_init[0], null, 0);
+    let buka: fn(i64, i64, i64, i64, i64) -> i64 =
+        imaxabs(labs(&mut env_buka[0]));
+    let antre: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_antre[0], null, 0);
+    let jeda: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_jeda[0], null, 0);
+    let ukuran: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_ukuran[0], null, 0);
+    let tutup_dev: fn(i64, i64, i64, i64) -> i64 =
+        memcpy(&mut env_tutup[0], null, 0);
+    // SDL_INIT_AUDIO = 0x00000010.
+    if init(16, 0, 0, 0) != 0 {
+        return gagal_putar(
+            "SDL_InitSubSystem(audio) gagal; periksa "
+            + "perangkat audio/SDL_AUDIODRIVER");
+    }
+    // SDL_AudioSpec: freq i32, format u16 (AUDIO_S16LSB
+    // 0x8010), channels u8, silence u8, samples u16,
+    // padding u16, size u32, callback ptr, userdata ptr.
+    let kata0: i64 = audio.laju + 32784 * 4294967296
+        + audio.kanal * 281474976710656;
+    let mut spec: Vec<i64> = [kata0, 1024, 0, 0];
+    let dev: i64 = buka(0, 0, labs(&mut spec[0]), 0, 0);
+    if dev == 0 {
+        if env_keluar[0] != 0 {
+            let keluar: fn(i64, i64, i64, i64) -> i64 =
+                memcpy(&mut env_keluar[0], null, 0);
+            keluar(16, 0, 0, 0);
+        }
+        return gagal_putar(
+            "SDL_OpenAudioDevice gagal; tidak ada perangkat "
+            + "keluaran audio yang bisa dibuka");
+    }
+    let mut data: Vec<i64> = kemas_pcm16(audio);
+    let byte: i64 = audio.jumlah_frame() * audio.kanal * 2;
+    let ms: i64 = audio.jumlah_frame() * 1000 / audio.laju;
+    let kode_antre: i64 = antre(dev, labs(&mut data[0]),
+        byte, 0);
+    if kode_antre != 0 {
+        tutup_dev(dev, 0, 0, 0);
+        return gagal_putar("SDL_QueueAudio gagal");
+    }
+    jeda(dev, 0, 0, 0);
+    // Tunggu antrean habis, batas durasi + 3 detik supaya
+    // perangkat macet tidak menggantung program selamanya.
+    let mulai: i64 = time_ms();
+    while ukuran(dev, 0, 0, 0) > 0
+            && time_ms() - mulai < ms + 3000 {
+        sleep_ms(10);
+    }
+    tutup_dev(dev, 0, 0, 0);
+    if env_keluar[0] != 0 {
+        let keluar: fn(i64, i64, i64, i64) -> i64 =
+            memcpy(&mut env_keluar[0], null, 0);
+        keluar(16, 0, 0, 0);
+    }
+    return HasilPutar {
+        berhasil: true, galat: "", byte: byte, ms: ms
+    };
+}
+
+// Baca berkas WAV lalu putar. Galat baca diteruskan.
+pub fn putar_berkas(jalur: String) -> HasilPutar {
+    let hasil: wav::HasilAudio = wav::baca_berkas(jalur);
+    if hasil.galat != "" {
+        return gagal_putar(hasil.galat.clone());
+    }
+    return putar(&hasil.audio);
+}

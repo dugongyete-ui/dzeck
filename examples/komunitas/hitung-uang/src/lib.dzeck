@@ -1,0 +1,55 @@
+// Paket komunitas contoh "hitung-uang": format rupiah
+// dan hitung uang sederhana. Titik masuk paket registry
+// DZECK adalah src/lib.dzeck; komentar /// di atas item
+// pub menjadi dokumentasi paket (lihat docs/EKOSISTEM.md).
+
+/// Format bilangan bulat sebagai rupiah berkelompok
+/// ribuan: 1234567 -> "Rp1.234.567", negatif -> "-Rp500".
+pub fn format_rupiah(n: i64) -> String {
+    let mut sisa: i64 = n;
+    let mut tanda: String = "";
+    if sisa < 0 {
+        tanda = "-";
+        sisa = 0 - sisa;
+    }
+    if sisa == 0 {
+        return tanda.clone() + "Rp0";
+    }
+    let mut grup: Vec<String> = Vec::new();
+    while sisa > 0 {
+        let mut bagian: String = to_string(sisa % 1000);
+        sisa = sisa / 1000;
+        if sisa > 0 {
+            while bagian.len() < 3 {
+                bagian = "0" + bagian.clone();
+            }
+        }
+        grup.push(bagian.clone());
+    }
+    let mut hasil: String = tanda.clone() + "Rp";
+    let jumlah: i64 =
+        parse_i64(to_string(grup.len())).unwrap_or(0);
+    let mut i: i64 = 0;
+    while i < jumlah {
+        if i > 0 {
+            hasil.push_str(".");
+        }
+        hasil.push_str(grup[jumlah - 1 - i].clone());
+        i = i + 1;
+    }
+    return hasil;
+}
+
+/// Total harga sesudah diskon persen (0..100, dibulatkan
+/// ke bawah). Persen di luar rentang dijepit.
+pub fn harga_diskon(harga: i64, persen: i64) -> i64 {
+    let mut p: i64 = persen;
+    if p < 0 { p = 0; }
+    if p > 100 { p = 100; }
+    return harga - harga * p / 100;
+}
+
+/// Kembalian dari uang dibayar; negatif bila kurang.
+pub fn kembalian(dibayar: i64, total: i64) -> i64 {
+    return dibayar - total;
+}

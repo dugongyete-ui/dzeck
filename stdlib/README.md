@@ -486,22 +486,44 @@ menyebut jalur-jalur itu.
   (renderer perangkat lunak `SDL_RENDERER_SOFTWARE`,
   jalan di driver dummy headless), `atur_warna`,
   `bersihkan`, `kotak`/`kotak_garis`/`garis`/`titik`
-  berwarna, `tampilkan`, `kejadian_berikutnya()` ->
+  berwarna, `tampilkan`, teks font bitmap 5x7 bawaan
+  `teks/teks_tengah/teks_latar` + `lebar_teks/
+  tinggi_teks/pola_huruf` (63 glyph A-Z/0-9/tanda baca,
+  huruf kecil jadi huruf besar, unicode jadi `?`,
+  multiline/tab), `kejadian_berikutnya()` ->
   `Kejadian { jenis, tombol, x, y }` (keluar, tombol
   turun/naik dengan keysym `tombol_q/escape/atas/...`,
   gerak/klik/lepas mouse), `tunda`, `tutup` idempoten
   (+ `SDL_Quit`). Parser murni `kemas_rect`,
   `urai_versi`, `urai_kejadian`. SDL absen/gagal:
   `galat` Indonesia berisi `SDL_GetError`, fungsi lain
-  false/tidak-ada. Belum tekstur/font/audio/GPU;
+  false/tidak-ada. Belum tekstur gambar/SDL_ttf/GPU;
   satu jendela per proses praktisnya.
+- `audio.dzeck` — sintesis + pemutaran di atas `wav`:
+  gelombang `sinus/kotak/segitiga/gergaji/derau`
+  (derau LCG deterministik), `sintesis[_amplop]`
+  PCM16 amplop anti-klik, `nada_midi/frekuensi_nada`
+  (`"C4"`, `"F#3"`, istirahat `R`), `melodi` notasi
+  token (`"C4:1 E4:0.5 R:1"`), `gabung/campur/
+  normalisasi/gema`, dan pemutaran SDL2 runtime
+  `tersedia/putar/putar_berkas` -> `HasilPutar`
+  (perangkat keluaran bawaan, antrean utuh; tanpa
+  SDL/perangkat galat Indonesia, program tetap jalan;
+  headless `SDL_AUDIODRIVER=dummy`). Belum: pilihan
+  perangkat, capture, streaming callback, efek
+  realtime. Contoh `examples/gui_audio.dzeck` +
+  template `templates/gui-audio/`; tes
+  `sh scripts/gui-audio-test.sh`.
 
 Contoh GUI/game: `examples/ular.dzeck` (game ular TUI:
 interaktif panah/WASD/q, `--demo` deterministik,
 `--uji` logika murni) dan `examples/jendela_sdl.dzeck`
 (jendela SDL interaktif, `--demo` 30 bingkai headless
 `SDL_VIDEODRIVER=dummy`), tesnya
-`sh scripts/tui-test.sh`.
+`sh scripts/tui-test.sh`, dan `examples/gui_audio.dzeck`
+(HUD teks SDL + melodi sintesis diputar/ditulis WAV,
+`--demo`/`--uji`/`--tulis-wav`), tesnya
+`sh scripts/gui-audio-test.sh`.
 Contoh data/biner lengkap: `examples/data_biner.dzeck`
 (bytes+base64+peta+xml+yaml, menulis `data_biner.bin`),
 tesnya `sh scripts/data-biner-test.sh`.

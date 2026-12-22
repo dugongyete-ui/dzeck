@@ -33,8 +33,10 @@
 // Renderer yang diminta adalah SDL_RENDERER_SOFTWARE:
 // cukup untuk gambar 2D dasar dan jalan juga di driver
 // video "dummy" (SDL_VIDEODRIVER=dummy, tanpa layar),
-// yang dipakai tes headless. Belum ada tekstur, font,
-// audio, atau akselerasi GPU — itu lapisan berikutnya.
+// yang dipakai tes headless. Teks memakai font bitmap 5x7
+// bawaan di bawah (teks/teks_tengah/teks_latar, tanpa
+// SDL_ttf); audio ada di stdlib::audio. Belum ada tekstur
+// gambar/akselerasi GPU — itu lapisan berikutnya.
 //
 // Handle jendela/renderer disimpan sebagai i64 (alamat);
 // jangan diubah tangan. tutup() idempoten dan memanggil
@@ -640,4 +642,228 @@ pub fn kejadian_berikutnya() -> Kejadian {
         i = i + 1;
     }
     return urai_kejadian(&byte);
+}
+
+// --- Teks bitmap 5x7 (tanpa SDL_ttf) ---------------------------
+// Font piksel bawaan murni DZECK: huruf A-Z (huruf kecil
+// digambar sebagai huruf besar), angka, dan tanda baca umum.
+// Karakter lain (termasuk unicode) digambar sebagai "?".
+// skala = ukuran satu piksel font dalam piksel layar (1..16,
+// dijepit). Lebar satu karakter 6*skala termasuk jarak,
+// tinggi baris 8*skala; teks() mendukung baris baru.
+
+// Pola 7 baris satu karakter; tiap baris bitmask 5 bit
+// (bit 16 = piksel kiri). Murni, untuk tes/ukur.
+pub fn pola_huruf(c: char) -> Vec<i64> {
+    let mut k: char = c;
+    let kecil: String = "abcdefghijklmnopqrstuvwxyz";
+    let besar: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let kcs: Vec<char> = chars(kecil);
+    let bcs: Vec<char> = chars(besar);
+    let mut i: usize = 0;
+    while i < kcs.len() {
+        if kcs[i] == c { k = bcs[i]; }
+        i = i + 1;
+    }
+    if k == 'A' { return [14, 17, 17, 31, 17, 17, 17]; }
+    else if k == 'B' { return [30, 17, 17, 30, 17, 17, 30]; }
+    else if k == 'C' { return [15, 16, 16, 16, 16, 16, 15]; }
+    else if k == 'D' { return [30, 17, 17, 17, 17, 17, 30]; }
+    else if k == 'E' { return [31, 16, 16, 30, 16, 16, 31]; }
+    else if k == 'F' { return [31, 16, 16, 30, 16, 16, 16]; }
+    else if k == 'G' { return [15, 16, 16, 19, 17, 17, 15]; }
+    else if k == 'H' { return [17, 17, 17, 31, 17, 17, 17]; }
+    else if k == 'I' { return [14, 4, 4, 4, 4, 4, 14]; }
+    else if k == 'J' { return [7, 1, 1, 1, 1, 17, 14]; }
+    else if k == 'K' { return [17, 18, 20, 24, 20, 18, 17]; }
+    else if k == 'L' { return [16, 16, 16, 16, 16, 16, 31]; }
+    else if k == 'M' { return [17, 27, 21, 21, 17, 17, 17]; }
+    else if k == 'N' { return [17, 25, 21, 19, 17, 17, 17]; }
+    else if k == 'O' { return [14, 17, 17, 17, 17, 17, 14]; }
+    else if k == 'P' { return [30, 17, 17, 30, 16, 16, 16]; }
+    else if k == 'Q' { return [14, 17, 17, 17, 21, 18, 13]; }
+    else if k == 'R' { return [30, 17, 17, 30, 20, 18, 17]; }
+    else if k == 'S' { return [15, 16, 16, 14, 1, 1, 30]; }
+    else if k == 'T' { return [31, 4, 4, 4, 4, 4, 4]; }
+    else if k == 'U' { return [17, 17, 17, 17, 17, 17, 14]; }
+    else if k == 'V' { return [17, 17, 17, 17, 17, 10, 4]; }
+    else if k == 'W' { return [17, 17, 17, 21, 21, 27, 17]; }
+    else if k == 'X' { return [17, 10, 4, 4, 4, 10, 17]; }
+    else if k == 'Y' { return [17, 17, 10, 4, 4, 4, 4]; }
+    else if k == 'Z' { return [31, 1, 2, 4, 8, 16, 31]; }
+    else if k == '0' { return [14, 19, 21, 25, 17, 17, 14]; }
+    else if k == '1' { return [4, 12, 20, 4, 4, 4, 31]; }
+    else if k == '2' { return [14, 17, 1, 2, 4, 8, 31]; }
+    else if k == '3' { return [31, 2, 4, 2, 1, 17, 14]; }
+    else if k == '4' { return [2, 6, 10, 18, 31, 2, 2]; }
+    else if k == '5' { return [31, 16, 30, 1, 1, 17, 14]; }
+    else if k == '6' { return [4, 8, 16, 30, 17, 17, 14]; }
+    else if k == '7' { return [31, 1, 2, 4, 8, 8, 8]; }
+    else if k == '8' { return [14, 17, 17, 14, 17, 17, 14]; }
+    else if k == '9' { return [14, 17, 17, 15, 1, 2, 4]; }
+    else if k == ' ' { return [0, 0, 0, 0, 0, 0, 0]; }
+    else if k == '.' { return [0, 0, 0, 0, 0, 0, 4]; }
+    else if k == ',' { return [0, 0, 0, 0, 0, 4, 8]; }
+    else if k == '!' { return [4, 4, 4, 4, 4, 0, 4]; }
+    else if k == '?' { return [14, 17, 1, 2, 4, 0, 4]; }
+    else if k == ':' { return [0, 4, 0, 0, 0, 4, 0]; }
+    else if k == ';' { return [0, 4, 0, 0, 0, 4, 8]; }
+    else if k == '-' { return [0, 0, 0, 31, 0, 0, 0]; }
+    else if k == '+' { return [0, 4, 4, 31, 4, 4, 0]; }
+    else if k == '/' { return [1, 1, 2, 4, 8, 16, 16]; }
+    else if k == '\\' { return [16, 16, 8, 4, 2, 1, 1]; }
+    else if k == '(' { return [2, 4, 8, 8, 8, 4, 2]; }
+    else if k == ')' { return [8, 4, 2, 2, 2, 4, 8]; }
+    else if k == '[' { return [7, 4, 4, 4, 4, 4, 7]; }
+    else if k == ']' { return [28, 4, 4, 4, 4, 4, 28]; }
+    else if k == '\'' { return [4, 4, 8, 0, 0, 0, 0]; }
+    else if k == '"' { return [10, 10, 10, 0, 0, 0, 0]; }
+    else if k == '%' { return [25, 26, 2, 4, 8, 19, 19]; }
+    else if k == '=' { return [0, 0, 31, 0, 31, 0, 0]; }
+    else if k == '<' { return [2, 4, 8, 16, 8, 4, 2]; }
+    else if k == '>' { return [8, 4, 2, 1, 2, 4, 8]; }
+    else if k == '*' { return [0, 10, 4, 31, 4, 10, 0]; }
+    else if k == '_' { return [0, 0, 0, 0, 0, 0, 31]; }
+    else if k == '#' { return [10, 10, 31, 10, 31, 10, 10]; }
+    else if k == '@' { return [14, 17, 23, 21, 23, 16, 15]; }
+    else if k == '&' { return [12, 18, 20, 8, 21, 18, 13]; }
+    else if k == '|' { return [4, 4, 4, 4, 4, 4, 4]; }
+    return pola_huruf('?');
+}
+
+fn jepit_skala(skala: i64) -> i64 {
+    if skala < 1 { return 1; }
+    if skala > 16 { return 16; }
+    return skala;
+}
+
+// Lebar piksel teks satu baris terpanjang pada skala ini
+// (0 untuk teks kosong). Murni.
+pub fn lebar_teks(s: &String, skala: i64) -> i64 {
+    let sk: i64 = jepit_skala(skala);
+    let cs: Vec<char> = chars(s.clone());
+    let mut kini: i64 = 0;
+    let mut maks: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\n' {
+            if kini > maks { maks = kini; }
+            kini = 0;
+        } else if cs[i] == '\t' {
+            kini = kini + 4;
+        } else {
+            kini = kini + 1;
+        }
+        i = i + 1;
+    }
+    if kini > maks { maks = kini; }
+    if maks == 0 { return 0; }
+    return maks * 6 * sk - sk;
+}
+
+// Tinggi piksel satu baris teks (7*skala). Murni.
+pub fn tinggi_teks(skala: i64) -> i64 {
+    return 7 * jepit_skala(skala);
+}
+
+// Gambar teks bitmap di (x, y) warna r/g/b. Baris baru
+// turun 8*skala, tab = 4 karakter. Piksel sebaris yang
+// berurutan digabung jadi satu kotak. false bila renderer
+// tidak ada / satu pun kotak gagal.
+pub fn teks(j: &Jendela, x: i64, y: i64, s: String,
+        skala: i64, r: i64, g: i64, b: i64) -> bool {
+    if j.renderer == 0 {
+        return false;
+    }
+    let sk: i64 = jepit_skala(skala);
+    let cs: Vec<char> = chars(s.clone());
+    let mut ok: bool = true;
+    let mut cx: i64 = x;
+    let mut cy: i64 = y;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        i = i + 1;
+        if c == '\n' {
+            cx = x;
+            cy = cy + 8 * sk;
+            continue;
+        }
+        if c == '\t' {
+            cx = cx + 24 * sk;
+            continue;
+        }
+        if c == '\r' {
+            continue;
+        }
+        let pola: Vec<i64> = pola_huruf(c);
+        let mut baris: i64 = 0;
+        while baris < 7 {
+            let bit: i64 = pola[baris];
+            let mut kolom: i64 = 0;
+            while kolom < 5 {
+                // bit kolom: 16,8,4,2,1.
+                let mut pembagi: i64 = 16;
+                let mut k2: i64 = 0;
+                while k2 < kolom {
+                    pembagi = pembagi / 2;
+                    k2 = k2 + 1;
+                }
+                if (bit / pembagi) % 2 == 1 {
+                    // Gabung run piksel menyala berurutan.
+                    let mulai: i64 = kolom;
+                    while kolom < 5 {
+                        let mut p2: i64 = 16;
+                        let mut k3: i64 = 0;
+                        while k3 < kolom {
+                            p2 = p2 / 2;
+                            k3 = k3 + 1;
+                        }
+                        if (bit / p2) % 2 == 0 {
+                            break;
+                        }
+                        kolom = kolom + 1;
+                    }
+                    if !kotak(j, cx + mulai * sk,
+                            cy + baris * sk,
+                            (kolom - mulai) * sk, sk,
+                            r, g, b) {
+                        ok = false;
+                    }
+                } else {
+                    kolom = kolom + 1;
+                }
+            }
+            baris = baris + 1;
+        }
+        cx = cx + 6 * sk;
+    }
+    return ok;
+}
+
+// Teks rata tengah mendatar di jendela pada y.
+pub fn teks_tengah(j: &Jendela, y: i64, s: String,
+        skala: i64, r: i64, g: i64, b: i64) -> bool {
+    let x: i64 = (j.lebar - lebar_teks(&s, skala)) / 2;
+    return teks(j, x, y, s, skala, r, g, b);
+}
+
+// Teks dengan latar persegi (padding 2*skala) — untuk HUD/
+// label tombol. Warna teks r/g/b, latar lr/lg/lb.
+pub fn teks_latar(j: &Jendela, x: i64, y: i64, s: String,
+        skala: i64, r: i64, g: i64, b: i64,
+        lr: i64, lg: i64, lb: i64) -> bool {
+    let sk: i64 = jepit_skala(skala);
+    let mut baris: i64 = 1;
+    let cs: Vec<char> = chars(s.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\n' { baris = baris + 1; }
+        i = i + 1;
+    }
+    let mut ok: bool = kotak(j, x - 2 * sk, y - 2 * sk,
+        lebar_teks(&s, skala) + 4 * sk,
+        baris * 8 * sk + 3 * sk, lr, lg, lb);
+    ok = teks(j, x, y, s, skala, r, g, b) && ok;
+    return ok;
 }

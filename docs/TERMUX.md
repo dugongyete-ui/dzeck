@@ -13,12 +13,23 @@ sudo/root.
 > x86-64). Paket ini berisi program subset ARM64 yang
 > sudah menjadi binary — halo, website sederhana, game
 > ular TUI, dan interpreter subset DZECK — bukan alat
-> untuk mengompilasi program DZECK penuh di HP. Binary
-> belum dijalankan di perangkat Termux asli oleh
-> pengembang; buktinya struktur ELF aarch64 + simulasi
-> instruksi/syscall di mesin x86-64
-> (`scripts/termux-test.sh`). Laporkan hasilmu bila
-> mencobanya di perangkat asli.
+> untuk mengompilasi program DZECK penuh di HP. Selain
+> struktur ELF aarch64 + simulasi instruksi/syscall di
+> mesin x86-64 (`scripts/termux-test.sh`), paket ini
+> sudah terbukti di perangkat Termux asli pengguna
+> (lihat "Bukti perangkat asli" di bawah); bukti itu
+> mencakup pemasangan paket dan `dzeck-halo`, belum
+> `dzeck-website`/`dzeck-ular`/`dzeck-jalankan` di
+> perangkat.
+
+## Bukti perangkat asli
+
+Pada 2026-12-22, di perangkat Termux (Android aarch64)
+asli milik pengguna, `pkg install dzeck` versi 2.2.0
+berhasil terpasang dan `dzeck-halo` berjalan dengan
+keluaran `fib(20) = 6765`. Ini bukti nyata jalur
+pemasangan paket aarch64 + eksekusi binary ARM64 hasil
+target DZECK di perangkat, bukan hanya simulasi.
 
 ## Pasang seperti python: `pkg install dzeck`
 

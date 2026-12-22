@@ -47,6 +47,18 @@
 // - print/println satu argumen: i64 atau literal String ASCII
 //   (maks 240 byte untuk wasm) langsung di argumennya; bool/char
 //   ditolak di print agar tidak tercetak sebagai angka;
+// - KHUSUS wasm: String dan Vec<i64> sebagai nilai variabel
+//   lokal. String: let s: String = "halo"; (anotasi boleh
+//   dihilangkan bila init literal/gabungan), gabung s + "!" /
+//   s + t, s += "...", s.push_str("..."), s.len(), s == t /
+//   s != t, print/println(s), to_string(i64), String::new().
+//   Vec: let mut v: Vec<i64> = [1, 2, 3]; atau Vec::new(),
+//   v.push(x), v.pop() (trap bila kosong), v.len(),
+//   v.is_empty(), v[i] baca/tulis indeks dinamis (trap di
+//   luar batas), v[i] += 1. Representasi heap bump di memori
+//   linear (16 halaman, tanpa free; lihat wasm_string_* di
+//   bawah). Parameter/kembalian String/Vec, Vec<String>,
+//   indeks String, dan mode selain wasm ditolak jelas;
 // - struct sederhana lokal: deklarasi tingkat atas
 //   `struct Nama { f: i64, ... }` (field integer saja, maks 16),
 //   literal `Nama { f: expr, ... }` (semua field tepat sekali,
@@ -82,8 +94,10 @@
 //   mengembalikan termios asal. Nama builtin dicadangkan.
 // Di luar subset ditolak pesan Indonesia + nomor baris, exit
 // non-nol, tanpa berkas keluaran: enum/impl/extern/mod,
-// generik, closure, Vec/Map/String sebagai nilai, float, metode
-// selain a.len(), indeks dinamis di mode selain arm64-exe,
+// generik, closure, Map, String/Vec di mode selain wasm atau
+// sebagai parameter/kembalian, float, metode selain
+// len/push/pop/push_str/is_empty, indeks dinamis array tetap
+// di mode selain arm64-exe,
 // builtin Termux di mode selain arm64-exe, tuple,
 // variabel/fungsi tak dikenal, jumlah argumen salah,
 // break/continue di luar perulangan.
@@ -124,6 +138,11 @@ fn k_index() -> i64 { return 21; }
 fn k_structlit() -> i64 { return 22; }
 fn k_arraylit() -> i64 { return 23; }
 fn k_len() -> i64 { return 24; }
+fn k_push() -> i64 { return 25; }
+fn k_pop() -> i64 { return 26; }
+fn k_pushstr() -> i64 { return 27; }
+fn k_vecnew() -> i64 { return 28; }
+fn k_isempty() -> i64 { return 29; }
 fn k_arg() -> i64 { return 30; }
 fn k_seq() -> i64 { return 31; }
 
@@ -625,6 +644,14 @@ fn urai_tipe(p: &mut Par) -> String {
         hasil = hasil + "<";
         let mut dalam: i64 = 1;
         while dalam > 0 && tok_jenis(p) != 0 {
+            if tok(p) == ">=" && dalam == 1 {
+                // Vec<i64>= tanpa spasi: tutup generik,
+                // token kini menjadi '=' untuk pemanggil.
+                hasil = hasil + ">";
+                p.tok_teks[p.pos] = "=".clone();
+                dalam = 0;
+                break;
+            }
             if tok(p) == "<" {
                 dalam = dalam + 1;
             } else if tok(p) == ">" {
@@ -864,10 +891,32 @@ fn urai_panggil(p: &mut Par) -> i64 {
                 harap(p, ")".clone());
                 node = buat_node(p, k_len(), 0 - 1, 0 - 1, 0 - 1,
                     0 - 1, dasar);
+            } else if anggota == "is_empty" && tok(p) == "(" {
+                maju(p);
+                harap(p, ")".clone());
+                node = buat_node(p, k_isempty(), 0 - 1, 0 - 1,
+                    0 - 1, 0 - 1, dasar);
+            } else if anggota == "pop" && tok(p) == "(" {
+                maju(p);
+                harap(p, ")".clone());
+                node = buat_node(p, k_pop(), 0 - 1, 0 - 1, 0 - 1,
+                    0 - 1, dasar);
+            } else if (anggota == "push" || anggota == "push_str")
+                    && tok(p) == "(" {
+                maju(p);
+                let arg_expr: i64 = urai_expr(p, false);
+                harap(p, ")".clone());
+                let jenis_metode: i64 = if anggota == "push" {
+                    k_push()
+                } else {
+                    k_pushstr()
+                };
+                node = buat_node(p, jenis_metode, arg_expr, 0 - 1,
+                    0 - 1, 0 - 1, dasar);
             } else if tok(p) == "(" {
                 gagal_baris(tok_baris(p), "metode '." + anggota.clone()
                     + "()' belum didukung target subset (hanya "
-                    + "a.len() array tetap)");
+                    + "len/push/pop/push_str/is_empty)");
             } else {
                 node = buat_node(p, k_field(), 0 - 1, 0 - 1, 0 - 1,
                     0 - 1, dasar + "." + anggota);
@@ -885,6 +934,36 @@ fn urai_panggil(p: &mut Par) -> i64 {
             node = buat_node(p, k_index(), indeks, 0 - 1, 0 - 1,
                 0 - 1, dasar);
         } else if tok(p) == "::" {
+            // Vec::new() / String::new() / String::from(expr)
+            // khusus wasm; jalur modul lain tetap ditolak.
+            if p.node_jenis[node] == k_var()
+                    && (p.node_teks[node] == "Vec"
+                    || p.node_teks[node] == "String") {
+                let dasar: String = p.node_teks[node].clone();
+                maju(p);
+                let anggota: String = harap_ident(p,
+                    "metode".clone());
+                if anggota == "new" && tok(p) == "(" {
+                    maju(p);
+                    harap(p, ")".clone());
+                    node = buat_node(p, k_vecnew(), 0 - 1, 0 - 1,
+                        0 - 1, 0 - 1, dasar);
+                    continue;
+                }
+                if dasar == "String" && anggota == "from"
+                        && tok(p) == "(" {
+                    maju(p);
+                    let arg_expr: i64 = urai_expr(p, false);
+                    harap(p, ")".clone());
+                    node = buat_node(p, k_vecnew(), arg_expr,
+                        0 - 1, 0 - 1, 0 - 1, dasar);
+                    continue;
+                }
+                gagal_baris(tok_baris(p), dasar.clone() + "::"
+                    + anggota.clone()
+                    + " belum didukung target subset (hanya "
+                    + "Vec::new/String::new/String::from)");
+            }
             gagal_baris(tok_baris(p),
                 "jalur modul '::' belum didukung target subset");
         } else if tok(p) == "?" {
@@ -1076,9 +1155,16 @@ fn urai_pernyataan(p: &mut Par) -> HasilPernyataan {
         cocok(p, "mut".clone());
         let nama: String = harap_ident(p, "variabel".clone());
         let mut anotasi: String = "";
+        // Kode anotasi String/Vec wasm di node_b let:
+        // 0 = lain, 1 = String, 2 = Vec<i64>.
+        let mut kode_anotasi: i64 = 0;
         if cocok(p, ":".clone()) {
             anotasi = urai_tipe(p);
-            if !tipe_i64_subset(anotasi.clone())
+            if anotasi == "String" {
+                kode_anotasi = 1;
+            } else if anotasi == "Vec<i64>" {
+                kode_anotasi = 2;
+            } else if !tipe_i64_subset(anotasi.clone())
                     && cari_struct(p, anotasi.clone()) < 0
                     && !anotasi.starts_with("[") {
                 cek_tipe_subset(p, anotasi.clone(),
@@ -1109,15 +1195,27 @@ fn urai_pernyataan(p: &mut Par) -> HasilPernyataan {
                     "literal struct/array tidak cocok dengan tipe "
                     + "integer variabel '" + nama + "'");
             }
+            if kode_anotasi == 2 && jenis_init != k_arraylit()
+                    && jenis_init != k_vecnew() {
+                gagal_baris(tok_baris(p), "init variabel Vec '"
+                    + nama + "' harus literal [..] atau "
+                    + "Vec::new() di target subset");
+            }
+            if kode_anotasi == 1 && jenis_init == k_arraylit() {
+                gagal_baris(tok_baris(p),
+                    "literal array tidak cocok dengan tipe "
+                    + "String variabel '" + nama + "'");
+            }
         }
         if anotasi != "" && init < 0
-                && !tipe_i64_subset(anotasi.clone()) {
+                && !tipe_i64_subset(anotasi.clone())
+                && kode_anotasi == 0 {
             gagal_baris(tok_baris(p), "variabel struct/array '"
                 + nama + "' wajib init literal di target subset");
         }
         harap(p, ";".clone());
-        let node: i64 = buat_node(p, k_let(), init, 0 - 1, 0 - 1, 0 - 1,
-            nama);
+        let node: i64 = buat_node(p, k_let(), init, kode_anotasi,
+            0 - 1, 0 - 1, nama);
         return HasilPernyataan { node: node, ekor: 0 };
     }
     if t == "return" {
@@ -1421,7 +1519,9 @@ fn kumpulkan_string(p: &Par, node: i64, keluar: &mut Vec<String>) {
             || jenis == k_loop() || jenis == k_for()
             || jenis == k_exprstmt() || jenis == k_arg()
             || jenis == k_seq() || jenis == k_index()
-            || jenis == k_structlit() || jenis == k_arraylit() {
+            || jenis == k_structlit() || jenis == k_arraylit()
+            || jenis == k_push() || jenis == k_pushstr()
+            || jenis == k_vecnew() {
         kumpulkan_string(p, p.node_a[node], keluar);
     }
     if jenis == k_bin() || jenis == k_if() || jenis == k_block()
@@ -1441,7 +1541,7 @@ fn kumpulkan_string(p: &Par, node: i64, keluar: &mut Vec<String>) {
 // untuk literal struct/array tetap.
 fn ukuran_let(p: &Par, node_let: i64) -> i64 {
     let init: i64 = p.node_a[node_let];
-    if init < 0 {
+    if init < 0 || p.node_b[node_let] == 2 {
         return 1;
     }
     if p.node_jenis[init] == k_arraylit() {
@@ -1479,7 +1579,9 @@ fn hitung_slot(p: &Par, node: i64) -> i64 {
             || jenis == k_loop() || jenis == k_for()
             || jenis == k_exprstmt() || jenis == k_arg()
             || jenis == k_seq() || jenis == k_index()
-            || jenis == k_structlit() || jenis == k_arraylit() {
+            || jenis == k_structlit() || jenis == k_arraylit()
+            || jenis == k_push() || jenis == k_pushstr()
+            || jenis == k_vecnew() {
         total = total + hitung_slot(p, p.node_a[node]);
     }
     if jenis == k_bin() || jenis == k_if() || jenis == k_block()
@@ -1676,6 +1778,466 @@ fn wasm_local(g: &mut Gen, op: i64, slot: i64) {
     leb_u(g, slot);
 }
 
+// --- wasm String/Vec (khusus mode 0) ----------------------------
+// Representasi di memori linear wasm, nilai slot i64 = alamat:
+// - String: [panjang i32][byte...]
+// - Vec<i64>: [panjang i64][kapasitas i64][elemen i64...]
+// Alokator bump: global 0 = penunjuk heap i32 (mulai 65536,
+// sesudah segmen data literal; memori 16 halaman), global
+// 1..12 = scratch i64 untuk urutan codegen di bawah. Scratch
+// tidak pernah hidup melewati evaluasi ekspresi pengguna
+// (operand dievaluasi dulu ke tumpukan, baru disimpan ke
+// scratch), jadi panggilan fungsi bersarang aman. Alokasi
+// tidak pernah dibebaskan (bocor sampai program selesai);
+// heap penuh -> trap memori wasm. String/Vec hanya variabel
+// lokal target wasm: parameter/kembalian/field struct dan
+// mode lain ditolak jelas.
+
+fn w_global(g: &mut Gen, op: i64, idx: i64) {
+    wb(g, op);
+    leb_u(g, idx);
+}
+
+fn w_i32_konst(g: &mut Gen, nilai: i64) {
+    wb(g, 65);
+    leb_s(g, nilai);
+}
+
+// Muat scratch idx sebagai alamat i32.
+fn w_alamat(g: &mut Gen, idx: i64) {
+    w_global(g, 35, idx);
+    wb(g, 167);
+}
+
+// Alokasi n byte (konstan, dibulatkan ke 8): hasil alamat
+// i64 di tumpukan.
+fn wasm_alloc_konst(g: &mut Gen, n: i64) {
+    let ukuran: i64 = (n + 7) / 8 * 8;
+    w_global(g, 35, 0);
+    w_global(g, 35, 0);
+    w_i32_konst(g, ukuran);
+    wb(g, 106);
+    w_global(g, 36, 0);
+    wb(g, 173);
+}
+
+// Alokasi ukuran i64 di tumpukan: hasil alamat i64.
+// Memakai scratch 12.
+fn wasm_alloc_dinamis(g: &mut Gen) {
+    w_global(g, 36, 12);
+    w_global(g, 35, 0);
+    w_global(g, 35, 0);
+    w_global(g, 35, 12);
+    wb(g, 167);
+    wb(g, 106);
+    w_global(g, 36, 0);
+    wb(g, 173);
+}
+
+// Salin len byte dari alamat src ke dst; keempatnya indeks
+// scratch (idx scratch dipakai sebagai penghitung, mulai 0
+// diatur pemanggil).
+fn wasm_salin_byte(g: &mut Gen, src: i64, dst: i64,
+        len: i64, idx: i64) {
+    wb(g, 2);
+    wb(g, 64);
+    wb(g, 3);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    g.wasm_label.push(0);
+    w_global(g, 35, idx);
+    w_global(g, 35, len);
+    wb(g, 83);
+    wb(g, 69);
+    wb(g, 13);
+    leb_u(g, 1);
+    w_alamat(g, dst);
+    w_global(g, 35, idx);
+    wb(g, 167);
+    wb(g, 106);
+    w_alamat(g, src);
+    w_global(g, 35, idx);
+    wb(g, 167);
+    wb(g, 106);
+    wb(g, 45);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    wb(g, 58);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    w_global(g, 35, idx);
+    wasm_konst(g, 1);
+    wb(g, 124);
+    w_global(g, 36, idx);
+    wb(g, 12);
+    leb_u(g, 0);
+    g.wasm_label.pop();
+    g.wasm_label.pop();
+    wb(g, 11);
+    wb(g, 11);
+}
+
+// Simpan i32 nilai konstan di alamat scratch ptr + offset.
+fn wasm_simpan_i32_konst(g: &mut Gen, ptr: i64, offset: i64,
+        nilai: i64) {
+    w_alamat(g, ptr);
+    if offset != 0 {
+        w_i32_konst(g, offset);
+        wb(g, 106);
+    }
+    w_i32_konst(g, nilai);
+    wb(g, 54);
+    leb_u(g, 0);
+    leb_u(g, 0);
+}
+
+// Simpan i64 nilai konstan di alamat scratch ptr + offset.
+fn wasm_simpan_i64_konst(g: &mut Gen, ptr: i64, offset: i64,
+        nilai: i64) {
+    w_alamat(g, ptr);
+    if offset != 0 {
+        w_i32_konst(g, offset);
+        wb(g, 106);
+    }
+    wasm_konst(g, nilai);
+    wb(g, 55);
+    leb_u(g, 0);
+    leb_u(g, 0);
+}
+
+// Panjang String di scratch ptr -> scratch tujuan (i64).
+fn wasm_panjang_string(g: &mut Gen, ptr: i64, tujuan: i64) {
+    w_alamat(g, ptr);
+    wb(g, 40);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    wb(g, 173);
+    w_global(g, 36, tujuan);
+}
+
+// Literal String sebagai nilai: salin dari segmen data ke
+// heap. Hasil alamat i64 di tumpukan.
+fn wasm_string_literal(g: &mut Gen, s: String) {
+    let idx: i64 = indeks_string(g, s.clone());
+    let len: i64 = ulen(chars(s.clone()).len());
+    wasm_alloc_konst(g, 4 + len);
+    w_global(g, 36, 1);
+    wasm_simpan_i32_konst(g, 1, 0, len);
+    wasm_konst(g, 1024 + idx * 256);
+    w_global(g, 36, 2);
+    w_global(g, 35, 1);
+    wasm_konst(g, 4);
+    wb(g, 124);
+    w_global(g, 36, 3);
+    wasm_konst(g, len);
+    w_global(g, 36, 4);
+    wasm_konst(g, 0);
+    w_global(g, 36, 5);
+    wasm_salin_byte(g, 2, 3, 4, 5);
+    w_global(g, 35, 1);
+}
+
+// String kosong baru di tumpukan.
+fn wasm_string_kosong(g: &mut Gen) {
+    wasm_alloc_konst(g, 8);
+    w_global(g, 36, 1);
+    wasm_simpan_i32_konst(g, 1, 0, 0);
+    w_global(g, 35, 1);
+}
+
+// Gabung dua String di tumpukan (kiri, kanan) -> alamat baru.
+fn wasm_string_gabung(g: &mut Gen) {
+    w_global(g, 36, 2);
+    w_global(g, 36, 1);
+    wasm_panjang_string(g, 1, 3);
+    wasm_panjang_string(g, 2, 4);
+    wasm_konst(g, 4);
+    w_global(g, 35, 3);
+    wb(g, 124);
+    w_global(g, 35, 4);
+    wb(g, 124);
+    wasm_alloc_dinamis(g);
+    w_global(g, 36, 5);
+    // Simpan panjang total.
+    w_alamat(g, 5);
+    w_global(g, 35, 3);
+    w_global(g, 35, 4);
+    wb(g, 124);
+    wb(g, 167);
+    wb(g, 54);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    // Salin kiri ke dst+4.
+    w_global(g, 35, 1);
+    wasm_konst(g, 4);
+    wb(g, 124);
+    w_global(g, 36, 6);
+    w_global(g, 35, 5);
+    wasm_konst(g, 4);
+    wb(g, 124);
+    w_global(g, 36, 7);
+    wasm_konst(g, 0);
+    w_global(g, 36, 8);
+    wasm_salin_byte(g, 6, 7, 3, 8);
+    // Salin kanan ke dst+4+len_kiri.
+    w_global(g, 35, 2);
+    wasm_konst(g, 4);
+    wb(g, 124);
+    w_global(g, 36, 6);
+    w_global(g, 35, 5);
+    wasm_konst(g, 4);
+    wb(g, 124);
+    w_global(g, 35, 3);
+    wb(g, 124);
+    w_global(g, 36, 7);
+    wasm_konst(g, 0);
+    w_global(g, 36, 8);
+    wasm_salin_byte(g, 6, 7, 4, 8);
+    w_global(g, 35, 5);
+}
+
+// Banding dua String di tumpukan -> i64 1/0 (sama persis).
+fn wasm_string_sama(g: &mut Gen) {
+    w_global(g, 36, 2);
+    w_global(g, 36, 1);
+    wasm_panjang_string(g, 1, 3);
+    wasm_panjang_string(g, 2, 4);
+    wasm_konst(g, 1);
+    w_global(g, 36, 5);
+    // Beda panjang -> 0.
+    wb(g, 2);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    w_global(g, 35, 3);
+    w_global(g, 35, 4);
+    wb(g, 81);
+    wb(g, 13);
+    leb_u(g, 0);
+    wasm_konst(g, 0);
+    w_global(g, 36, 5);
+    g.wasm_label.pop();
+    wb(g, 11);
+    // Byte per byte.
+    wasm_konst(g, 0);
+    w_global(g, 36, 6);
+    wb(g, 2);
+    wb(g, 64);
+    wb(g, 3);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    g.wasm_label.push(0);
+    w_global(g, 35, 6);
+    w_global(g, 35, 3);
+    wb(g, 83);
+    wb(g, 69);
+    wb(g, 13);
+    leb_u(g, 1);
+    w_alamat(g, 1);
+    w_i32_konst(g, 4);
+    wb(g, 106);
+    w_global(g, 35, 6);
+    wb(g, 167);
+    wb(g, 106);
+    wb(g, 45);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    w_alamat(g, 2);
+    w_i32_konst(g, 4);
+    wb(g, 106);
+    w_global(g, 35, 6);
+    wb(g, 167);
+    wb(g, 106);
+    wb(g, 45);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    wb(g, 71);
+    wb(g, 4);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    wasm_konst(g, 0);
+    w_global(g, 36, 5);
+    g.wasm_label.pop();
+    wb(g, 11);
+    w_global(g, 35, 6);
+    wasm_konst(g, 1);
+    wb(g, 124);
+    w_global(g, 36, 6);
+    wb(g, 12);
+    leb_u(g, 0);
+    g.wasm_label.pop();
+    g.wasm_label.pop();
+    wb(g, 11);
+    wb(g, 11);
+    w_global(g, 35, 5);
+}
+
+// to_string(i64 di tumpukan) -> alamat String baru.
+fn wasm_to_string(g: &mut Gen) {
+    w_global(g, 36, 1);
+    wasm_alloc_konst(g, 40);
+    w_global(g, 36, 2);
+    // Posisi tulis mundur mulai buffer+4+24.
+    w_global(g, 35, 2);
+    wasm_konst(g, 28);
+    wb(g, 124);
+    w_global(g, 36, 3);
+    wasm_konst(g, 0);
+    w_global(g, 36, 5);
+    // Magnitudo tak bertanda di scratch 4 (INT_MIN aman).
+    w_global(g, 35, 1);
+    w_global(g, 36, 4);
+    wb(g, 2);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    w_global(g, 35, 1);
+    wasm_konst(g, 0);
+    wb(g, 83);
+    wb(g, 69);
+    wb(g, 13);
+    leb_u(g, 0);
+    wasm_konst(g, 1);
+    w_global(g, 36, 5);
+    wasm_konst(g, 0);
+    w_global(g, 35, 1);
+    wb(g, 125);
+    w_global(g, 36, 4);
+    g.wasm_label.pop();
+    wb(g, 11);
+    // Nol khusus.
+    wb(g, 2);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    w_global(g, 35, 4);
+    wb(g, 80);
+    wb(g, 69);
+    wb(g, 13);
+    leb_u(g, 0);
+    w_global(g, 35, 3);
+    wasm_konst(g, 1);
+    wb(g, 125);
+    w_global(g, 36, 3);
+    w_alamat(g, 3);
+    w_i32_konst(g, 48);
+    wb(g, 58);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    g.wasm_label.pop();
+    wb(g, 11);
+    // Digit mundur: while mag != 0.
+    wb(g, 2);
+    wb(g, 64);
+    wb(g, 3);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    g.wasm_label.push(0);
+    w_global(g, 35, 4);
+    wb(g, 80);
+    wb(g, 13);
+    leb_u(g, 1);
+    w_global(g, 35, 3);
+    wasm_konst(g, 1);
+    wb(g, 125);
+    w_global(g, 36, 3);
+    w_alamat(g, 3);
+    w_global(g, 35, 4);
+    wasm_konst(g, 10);
+    wb(g, 130);
+    wb(g, 167);
+    w_i32_konst(g, 48);
+    wb(g, 106);
+    wb(g, 58);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    w_global(g, 35, 4);
+    wasm_konst(g, 10);
+    wb(g, 128);
+    w_global(g, 36, 4);
+    wb(g, 12);
+    leb_u(g, 0);
+    g.wasm_label.pop();
+    g.wasm_label.pop();
+    wb(g, 11);
+    wb(g, 11);
+    // Tanda minus.
+    wb(g, 2);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    w_global(g, 35, 5);
+    wb(g, 80);
+    wb(g, 13);
+    leb_u(g, 0);
+    w_global(g, 35, 3);
+    wasm_konst(g, 1);
+    wb(g, 125);
+    w_global(g, 36, 3);
+    w_alamat(g, 3);
+    w_i32_konst(g, 45);
+    wb(g, 58);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    g.wasm_label.pop();
+    wb(g, 11);
+    // Panjang = (buffer+28) - pos; buat String hasil.
+    w_global(g, 35, 2);
+    wasm_konst(g, 28);
+    wb(g, 124);
+    w_global(g, 35, 3);
+    wb(g, 125);
+    w_global(g, 36, 6);
+    wasm_konst(g, 4);
+    w_global(g, 35, 6);
+    wb(g, 124);
+    wasm_alloc_dinamis(g);
+    w_global(g, 36, 7);
+    w_alamat(g, 7);
+    w_global(g, 35, 6);
+    wb(g, 167);
+    wb(g, 54);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    w_global(g, 35, 7);
+    wasm_konst(g, 4);
+    wb(g, 124);
+    w_global(g, 36, 8);
+    wasm_konst(g, 0);
+    w_global(g, 36, 9);
+    wasm_salin_byte(g, 3, 8, 6, 9);
+    w_global(g, 35, 7);
+}
+
+// Vec kosong (kapasitas 4) di tumpukan.
+fn wasm_vec_kosong(g: &mut Gen) {
+    wasm_alloc_konst(g, 48);
+    w_global(g, 36, 1);
+    wasm_simpan_i64_konst(g, 1, 0, 0);
+    wasm_simpan_i64_konst(g, 1, 8, 4);
+    w_global(g, 35, 1);
+}
+
+// Trap bila indeks scratch idx di luar 0..panjang Vec
+// scratch ptr.
+fn wasm_vec_cek_batas(g: &mut Gen, ptr: i64, idx: i64) {
+    wb(g, 2);
+    wb(g, 64);
+    g.wasm_label.push(0);
+    w_global(g, 35, idx);
+    wasm_konst(g, 0);
+    wb(g, 83);
+    w_global(g, 35, idx);
+    w_alamat(g, ptr);
+    wb(g, 41);
+    leb_u(g, 0);
+    leb_u(g, 0);
+    wb(g, 89);
+    wb(g, 114);
+    wb(g, 69);
+    wb(g, 13);
+    leb_u(g, 0);
+    wb(g, 0);
+    g.wasm_label.pop();
+    wb(g, 11);
+}
+
 // --- nilai nol / buang / simpan / muat per mode ---
 
 fn gen_nol(g: &mut Gen) {
@@ -1810,6 +2372,9 @@ fn gen_x86_panggil(p: &Par, g: &mut Gen, simbol: String,
 
 fn adalah_bool_expr(p: &Par, g: &Gen, node: i64) -> bool {
     let jenis: i64 = p.node_jenis[node];
+    if jenis == k_isempty() {
+        return true;
+    }
     if jenis == k_bool() {
         return true;
     }
@@ -1849,6 +2414,87 @@ fn adalah_char_expr(p: &Par, g: &Gen, node: i64) -> bool {
     return false;
 }
 
+// Ekspresi bertipe String (wasm): literal, variabel String,
+// gabungan '+', to_string(..), String::new/from.
+fn adalah_string_expr(p: &Par, g: &Gen, node: i64) -> bool {
+    let jenis: i64 = p.node_jenis[node];
+    if jenis == k_str() {
+        return true;
+    }
+    if jenis == k_var() {
+        return tipe_scope(g, p.node_teks[node].clone())
+            == "String";
+    }
+    if jenis == k_bin() && p.node_teks[node] == "+" {
+        return adalah_string_expr(p, g, p.node_a[node])
+            || adalah_string_expr(p, g, p.node_b[node]);
+    }
+    if jenis == k_call() && p.node_teks[node] == "to_string" {
+        return true;
+    }
+    if jenis == k_vecnew() && p.node_teks[node] == "String" {
+        return true;
+    }
+    return false;
+}
+
+// Ekspresi bertipe Vec<i64> (wasm): variabel Vec, Vec::new,
+// literal array (hanya sah sebagai init/penugasan Vec).
+fn adalah_vec_expr(p: &Par, g: &Gen, node: i64) -> bool {
+    let jenis: i64 = p.node_jenis[node];
+    if jenis == k_var() {
+        return tipe_scope(g, p.node_teks[node].clone())
+            == "Vec";
+    }
+    if jenis == k_vecnew() && p.node_teks[node] == "Vec" {
+        return true;
+    }
+    return jenis == k_arraylit();
+}
+
+fn cek_mode_wasm_string(g: &Gen, apa: String) {
+    if g.mode != 0 {
+        gagal(apa + " hanya didukung target wasm, "
+            + "bukan mode ini");
+    }
+}
+
+// Vec baru dari literal array: alamat di tumpukan. Penunjuk
+// disimpan di scratch 11 selama elemen dievaluasi (helper
+// lain memakai scratch 1..9 dan 12).
+fn gen_vec_arraylit(p: &Par, g: &mut Gen, node: i64) {
+    let jumlah: i64 = p.node_b[node];
+    let mut kapasitas: i64 = jumlah;
+    if kapasitas < 4 {
+        kapasitas = 4;
+    }
+    wasm_alloc_konst(g, 16 + kapasitas * 8);
+    w_global(g, 36, 11);
+    wasm_simpan_i64_konst(g, 11, 0, jumlah);
+    wasm_simpan_i64_konst(g, 11, 8, kapasitas);
+    let mut kini: i64 = p.node_a[node];
+    let mut i: i64 = 0;
+    while kini >= 0 {
+        let elemen: i64 = p.node_a[kini];
+        if adalah_string_expr(p, g, elemen)
+                || adalah_vec_expr(p, g, elemen) {
+            gagal("elemen Vec<i64> target wasm harus i64");
+        }
+        gen_expr(p, g, elemen);
+        w_global(g, 36, 1);
+        w_alamat(g, 11);
+        w_i32_konst(g, 16 + i * 8);
+        wb(g, 106);
+        w_global(g, 35, 1);
+        wb(g, 55);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        kini = p.node_b[kini];
+        i = i + 1;
+    }
+    w_global(g, 35, 11);
+}
+
 // print/println: sebagai_nilai menolak (void).
 fn gen_print(p: &Par, g: &mut Gen, node: i64, nama: String,
         sebagai_nilai: bool) {
@@ -1868,6 +2514,30 @@ fn gen_print(p: &Par, g: &mut Gen, node: i64, nama: String,
             + "angka");
     }
     let newline: bool = nama == "println";
+    if adalah_string_expr(p, g, arg)
+            && p.node_jenis[arg] != k_str() {
+        cek_mode_wasm_string(g, "print/println String".clone());
+        gen_expr(p, g, arg);
+        w_global(g, 36, 1);
+        w_alamat(g, 1);
+        w_i32_konst(g, 4);
+        wb(g, 106);
+        w_alamat(g, 1);
+        wb(g, 40);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        wb(g, 16);
+        leb_u(g, 1);
+        if newline {
+            wb(g, 16);
+            leb_u(g, 2);
+        }
+        return;
+    }
+    if adalah_vec_expr(p, g, arg) {
+        gagal("print/println Vec belum didukung target subset; "
+            + "cetak elemennya satu per satu");
+    }
     if g.mode >= 4 {
         gen_print_native(p, g, arg, newline);
         return;
@@ -1951,6 +2621,20 @@ fn gen_panggil(p: &Par, g: &mut Gen, node: i64,
         gen_print(p, g, node, nama.clone(), sebagai_nilai);
         return;
     }
+    if nama == "to_string" {
+        cek_mode_wasm_string(g, "to_string".clone());
+        let argumen_ts: Vec<i64> = daftar_argumen(p, node);
+        if argumen_ts.len() != 1 {
+            gagal("to_string target wasm hanya satu argumen i64");
+        }
+        if adalah_string_expr(p, g, argumen_ts[0])
+                || adalah_vec_expr(p, g, argumen_ts[0]) {
+            gagal("to_string target wasm hanya menerima i64");
+        }
+        gen_expr(p, g, argumen_ts[0]);
+        wasm_to_string(g);
+        return;
+    }
     let butuh_builtin: i64 = jumlah_arg_builtin(nama.clone());
     if butuh_builtin >= 0 {
         if g.mode != 6 {
@@ -2014,6 +2698,15 @@ fn gen_panggil(p: &Par, g: &mut Gen, node: i64,
         gagal("fungsi void '" + nama.clone()
             + "' dipakai sebagai nilai di target subset");
     }
+    let mut cek_arg: i64 = 0;
+    while cek_arg < ulen(argumen.len()) {
+        if adalah_string_expr(p, g, argumen[cek_arg])
+                || adalah_vec_expr(p, g, argumen[cek_arg]) {
+            gagal("parameter String/Vec belum didukung target "
+                + "subset; String/Vec hanya variabel lokal wasm");
+        }
+        cek_arg = cek_arg + 1;
+    }
     if g.mode >= 4 {
         gen_panggil_native(p, g, nama.clone(), &argumen);
         return;
@@ -2064,8 +2757,9 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
         return;
     }
     if jenis == k_str() {
-        gagal("String target subset hanya literal langsung sebagai "
-            + "argumen print/println");
+        cek_mode_wasm_string(g, "String sebagai nilai".clone());
+        wasm_string_literal(g, p.node_teks[node].clone());
+        return;
     }
     if jenis == k_var() {
         let tipe: String = tipe_scope(g, p.node_teks[node].clone());
@@ -2097,13 +2791,62 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
         gen_muat(g, slot);
         return;
     }
-    if jenis == k_index() || jenis == k_len() {
+    if jenis == k_index() || jenis == k_len()
+            || jenis == k_isempty() {
         let dasar: String = p.node_teks[node].clone();
         let tipe: String = tipe_scope(g, dasar.clone());
+        if tipe == "String" || tipe == "Vec" {
+            cek_mode_wasm_string(g,
+                "String/Vec sebagai nilai".clone());
+            let slot: i64 = cari_slot(g, dasar.clone());
+            if jenis == k_len() || jenis == k_isempty() {
+                gen_muat(g, slot);
+                w_global(g, 36, 1);
+                if tipe == "String" {
+                    wasm_panjang_string(g, 1, 2);
+                    w_global(g, 35, 2);
+                } else {
+                    w_alamat(g, 1);
+                    wb(g, 41);
+                    leb_u(g, 0);
+                    leb_u(g, 0);
+                }
+                if jenis == k_isempty() {
+                    wb(g, 80);
+                    wb(g, 173);
+                }
+                return;
+            }
+            if tipe == "String" {
+                gagal("indeks String belum didukung target "
+                    + "wasm; pakai len()/gabung/push_str");
+            }
+            gen_expr(p, g, p.node_a[node]);
+            w_global(g, 36, 2);
+            gen_muat(g, slot);
+            w_global(g, 36, 1);
+            wasm_vec_cek_batas(g, 1, 2);
+            w_alamat(g, 1);
+            w_i32_konst(g, 16);
+            wb(g, 106);
+            w_global(g, 35, 2);
+            wb(g, 167);
+            w_i32_konst(g, 8);
+            wb(g, 108);
+            wb(g, 106);
+            wb(g, 41);
+            leb_u(g, 0);
+            leb_u(g, 0);
+            return;
+        }
+        if jenis == k_isempty() {
+            gagal("is_empty() target subset hanya untuk "
+                + "String/Vec wasm");
+        }
         if !tipe.starts_with("array:") {
             gagal("'" + dasar.clone()
-                + "' bukan variabel array tetap lokal di target "
-                + "subset");
+                + "' bukan variabel array tetap/Vec lokal di "
+                + "target subset");
         }
         let ukuran: i64 = angka_setelah(tipe.clone(), 6);
         if jenis == k_len() {
@@ -2134,6 +2877,207 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
         gen_muat(g, slot);
         return;
     }
+    if jenis == k_vecnew() {
+        cek_mode_wasm_string(g, "Vec/String::new".clone());
+        if p.node_teks[node] == "Vec" {
+            wasm_vec_kosong(g);
+            return;
+        }
+        if p.node_a[node] < 0 {
+            wasm_string_kosong(g);
+            return;
+        }
+        if !adalah_string_expr(p, g, p.node_a[node]) {
+            gagal("String::from target wasm hanya menerima "
+                + "String");
+        }
+        gen_expr(p, g, p.node_a[node]);
+        return;
+    }
+    if jenis == k_push() || jenis == k_pop()
+            || jenis == k_pushstr() {
+        cek_mode_wasm_string(g, "metode String/Vec".clone());
+        let dasar: String = p.node_teks[node].clone();
+        let tipe: String = tipe_scope(g, dasar.clone());
+        let slot: i64 = cari_slot(g, dasar.clone());
+        if jenis == k_pushstr() {
+            if tipe != "String" {
+                gagal("push_str() hanya untuk variabel String "
+                    + "wasm: '" + dasar.clone() + "'");
+            }
+            if !adalah_string_expr(p, g, p.node_a[node]) {
+                gagal("push_str() target wasm hanya menerima "
+                    + "String");
+            }
+            gen_muat(g, slot);
+            gen_expr(p, g, p.node_a[node]);
+            wasm_string_gabung(g);
+            gen_simpan_tee(g, slot);
+            return;
+        }
+        if tipe != "Vec" {
+            gagal("push()/pop() hanya untuk variabel Vec wasm: '"
+                + dasar.clone() + "'");
+        }
+        if jenis == k_pop() {
+            gen_muat(g, slot);
+            w_global(g, 36, 1);
+            // Trap bila kosong.
+            wb(g, 2);
+            wb(g, 64);
+            g.wasm_label.push(0);
+            w_alamat(g, 1);
+            wb(g, 41);
+            leb_u(g, 0);
+            leb_u(g, 0);
+            wb(g, 80);
+            wb(g, 69);
+            wb(g, 13);
+            leb_u(g, 0);
+            wb(g, 0);
+            g.wasm_label.pop();
+            wb(g, 11);
+            // len_baru = len - 1 (scratch 2), simpan.
+            w_alamat(g, 1);
+            wb(g, 41);
+            leb_u(g, 0);
+            leb_u(g, 0);
+            wasm_konst(g, 1);
+            wb(g, 125);
+            w_global(g, 36, 2);
+            w_alamat(g, 1);
+            w_global(g, 35, 2);
+            wb(g, 55);
+            leb_u(g, 0);
+            leb_u(g, 0);
+            w_alamat(g, 1);
+            w_i32_konst(g, 16);
+            wb(g, 106);
+            w_global(g, 35, 2);
+            wb(g, 167);
+            w_i32_konst(g, 8);
+            wb(g, 108);
+            wb(g, 106);
+            wb(g, 41);
+            leb_u(g, 0);
+            leb_u(g, 0);
+            return;
+        }
+        // push: nilai scratch 1, penunjuk Vec scratch 2.
+        if adalah_string_expr(p, g, p.node_a[node])
+                || adalah_vec_expr(p, g, p.node_a[node]) {
+            gagal("elemen Vec<i64> target wasm harus i64");
+        }
+        gen_expr(p, g, p.node_a[node]);
+        w_global(g, 36, 1);
+        gen_muat(g, slot);
+        w_global(g, 36, 2);
+        // Tumbuh bila len == kapasitas.
+        wb(g, 2);
+        wb(g, 64);
+        g.wasm_label.push(0);
+        w_alamat(g, 2);
+        wb(g, 41);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        w_alamat(g, 2);
+        w_i32_konst(g, 8);
+        wb(g, 106);
+        wb(g, 41);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        wb(g, 83);
+        wb(g, 69);
+        wb(g, 13);
+        leb_u(g, 0);
+        // kapasitas_baru = kapasitas * 2 (scratch 3).
+        w_alamat(g, 2);
+        w_i32_konst(g, 8);
+        wb(g, 106);
+        wb(g, 41);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        wasm_konst(g, 2);
+        wb(g, 126);
+        w_global(g, 36, 3);
+        wasm_konst(g, 16);
+        w_global(g, 35, 3);
+        wasm_konst(g, 8);
+        wb(g, 126);
+        wb(g, 124);
+        wasm_alloc_dinamis(g);
+        w_global(g, 36, 4);
+        // Salin panjang + kapasitas baru.
+        w_alamat(g, 4);
+        w_alamat(g, 2);
+        wb(g, 41);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        wb(g, 55);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        w_alamat(g, 4);
+        w_i32_konst(g, 8);
+        wb(g, 106);
+        w_global(g, 35, 3);
+        wb(g, 55);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        // Salin elemen lama (byte).
+        w_global(g, 35, 2);
+        wasm_konst(g, 16);
+        wb(g, 124);
+        w_global(g, 36, 5);
+        w_global(g, 35, 4);
+        wasm_konst(g, 16);
+        wb(g, 124);
+        w_global(g, 36, 6);
+        w_alamat(g, 2);
+        wb(g, 41);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        wasm_konst(g, 8);
+        wb(g, 126);
+        w_global(g, 36, 7);
+        wasm_konst(g, 0);
+        w_global(g, 36, 8);
+        wasm_salin_byte(g, 5, 6, 7, 8);
+        w_global(g, 35, 4);
+        gen_simpan_tee(g, slot);
+        gen_buang(g);
+        w_global(g, 35, 4);
+        w_global(g, 36, 2);
+        g.wasm_label.pop();
+        wb(g, 11);
+        // Simpan elemen di ptr+16+len*8, lalu len += 1.
+        w_alamat(g, 2);
+        w_i32_konst(g, 16);
+        wb(g, 106);
+        w_alamat(g, 2);
+        wb(g, 41);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        wb(g, 167);
+        w_i32_konst(g, 8);
+        wb(g, 108);
+        wb(g, 106);
+        w_global(g, 35, 1);
+        wb(g, 55);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        w_alamat(g, 2);
+        w_alamat(g, 2);
+        wb(g, 41);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        wasm_konst(g, 1);
+        wb(g, 124);
+        wb(g, 55);
+        leb_u(g, 0);
+        leb_u(g, 0);
+        wasm_konst(g, 0);
+        return;
+    }
     if jenis == k_structlit() || jenis == k_arraylit() {
         gagal("literal struct/array target subset hanya sebagai "
             + "init let lokal");
@@ -2141,6 +3085,65 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
     if jenis == k_assign() {
         let nama: String = p.node_teks[node].clone();
         let indeks: i64 = p.node_b[node];
+        let tipe_tujuan: String = tipe_scope(g, nama.clone());
+        if indeks != 0 - 1 && tipe_tujuan == "Vec" {
+            cek_mode_wasm_string(g, "Vec sebagai nilai".clone());
+            if adalah_string_expr(p, g, p.node_a[node])
+                    || adalah_vec_expr(p, g, p.node_a[node]) {
+                gagal("elemen Vec<i64> target wasm harus i64");
+            }
+            gen_expr(p, g, p.node_a[node]);
+            w_global(g, 36, 1);
+            if indeks == 0 - 2 {
+                gen_expr(p, g, p.node_c[node]);
+            } else {
+                wasm_konst(g, indeks);
+            }
+            w_global(g, 36, 2);
+            gen_muat(g, cari_slot(g, nama.clone()));
+            w_global(g, 36, 3);
+            wasm_vec_cek_batas(g, 3, 2);
+            w_alamat(g, 3);
+            w_i32_konst(g, 16);
+            wb(g, 106);
+            w_global(g, 35, 2);
+            wb(g, 167);
+            w_i32_konst(g, 8);
+            wb(g, 108);
+            wb(g, 106);
+            w_global(g, 35, 1);
+            wb(g, 55);
+            leb_u(g, 0);
+            leb_u(g, 0);
+            w_global(g, 35, 1);
+            return;
+        }
+        if indeks != 0 - 1 && tipe_tujuan == "String" {
+            gagal("indeks String belum didukung target wasm");
+        }
+        if indeks == 0 - 1
+                && (tipe_tujuan == "String"
+                || tipe_tujuan == "Vec") {
+            cek_mode_wasm_string(g,
+                "String/Vec sebagai nilai".clone());
+            if tipe_tujuan == "String"
+                    && !adalah_string_expr(p, g, p.node_a[node]) {
+                gagal("penugasan ke variabel String wasm harus "
+                    + "String: '" + nama.clone() + "'");
+            }
+            if tipe_tujuan == "Vec"
+                    && !adalah_vec_expr(p, g, p.node_a[node]) {
+                gagal("penugasan ke variabel Vec wasm harus "
+                    + "Vec/literal array: '" + nama.clone() + "'");
+            }
+            if p.node_jenis[p.node_a[node]] == k_arraylit() {
+                gen_vec_arraylit(p, g, p.node_a[node]);
+            } else {
+                gen_expr(p, g, p.node_a[node]);
+            }
+            gen_simpan_tee(g, cari_slot(g, nama.clone()));
+            return;
+        }
         if indeks == 0 - 2 {
             if g.mode != 6 {
                 gagal("indeks array dinamis hanya didukung "
@@ -2237,6 +3240,41 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
         if op == "&&" || op == "||" {
             gen_hubungsingkat(p, g, node, op.clone());
             return;
+        }
+        let kiri_string: bool = adalah_string_expr(p, g,
+            p.node_a[node]);
+        let kanan_string: bool = adalah_string_expr(p, g,
+            p.node_b[node]);
+        if kiri_string || kanan_string {
+            cek_mode_wasm_string(g,
+                "String sebagai nilai".clone());
+            if !kiri_string || !kanan_string {
+                gagal("operator '" + op.clone()
+                    + "' String wasm hanya dengan String "
+                    + "(pakai to_string untuk i64)");
+            }
+            if op != "+" && op != "==" && op != "!=" {
+                gagal("operator '" + op.clone()
+                    + "' String wasm belum didukung "
+                    + "(hanya +, ==, !=)");
+            }
+            gen_expr(p, g, p.node_a[node]);
+            gen_expr(p, g, p.node_b[node]);
+            if op == "+" {
+                wasm_string_gabung(g);
+            } else {
+                wasm_string_sama(g);
+                if op == "!=" {
+                    wb(g, 80);
+                    wb(g, 173);
+                }
+            }
+            return;
+        }
+        if adalah_vec_expr(p, g, p.node_a[node])
+                || adalah_vec_expr(p, g, p.node_b[node]) {
+            gagal("operator '" + op.clone()
+                + "' Vec belum didukung target subset");
         }
         if g.mode >= 4 {
             gen_bin_native(p, g, node, op.clone());
@@ -2629,6 +3667,55 @@ fn gen_let_majemuk(p: &Par, g: &mut Gen, node: i64) {
 fn gen_pernyataan(p: &Par, g: &mut Gen, node: i64) {
     let jenis: i64 = p.node_jenis[node];
     if jenis == k_let() {
+        let kode_anotasi: i64 = p.node_b[node];
+        let init_node: i64 = p.node_a[node];
+        let mut tipe_majemuk: String = "";
+        if kode_anotasi == 1 {
+            tipe_majemuk = "String";
+        } else if kode_anotasi == 2 {
+            tipe_majemuk = "Vec";
+        } else if init_node >= 0
+                && adalah_string_expr(p, g, init_node) {
+            tipe_majemuk = "String";
+        } else if init_node >= 0
+                && p.node_jenis[init_node] == k_vecnew()
+                && p.node_teks[init_node] == "Vec" {
+            tipe_majemuk = "Vec";
+        }
+        if tipe_majemuk != "" {
+            cek_mode_wasm_string(g,
+                "String/Vec sebagai nilai".clone());
+            if init_node >= 0
+                    && p.node_jenis[init_node] == k_arraylit() {
+                gen_vec_arraylit(p, g, init_node);
+            } else if init_node >= 0 {
+                if tipe_majemuk == "String"
+                        && !adalah_string_expr(p, g, init_node) {
+                    gagal("init variabel String wasm harus "
+                        + "String: '"
+                        + p.node_teks[node].clone() + "'");
+                }
+                if tipe_majemuk == "Vec"
+                        && !adalah_vec_expr(p, g, init_node) {
+                    gagal("init variabel Vec wasm harus "
+                        + "Vec/literal array: '"
+                        + p.node_teks[node].clone() + "'");
+                }
+                gen_expr(p, g, init_node);
+            } else if tipe_majemuk == "String" {
+                wasm_string_kosong(g);
+            } else {
+                wasm_vec_kosong(g);
+            }
+            let slot_majemuk: i64 = g.next_slot;
+            g.next_slot = g.next_slot + 1;
+            gen_simpan_tee(g, slot_majemuk);
+            gen_buang(g);
+            g.scope_nama.push(p.node_teks[node].clone());
+            g.scope_slot.push(slot_majemuk);
+            g.scope_tipe.push(tipe_majemuk.clone());
+            return;
+        }
         if p.node_a[node] >= 0
                 && (p.node_jenis[p.node_a[node]] == k_structlit()
                     || p.node_jenis[p.node_a[node]] == k_arraylit()) {
@@ -2665,6 +3752,12 @@ fn gen_pernyataan(p: &Par, g: &mut Gen, node: i64) {
         if p.node_a[node] >= 0 {
             if g.ret == 0 {
                 gagal("return bernilai di fungsi void target subset");
+            }
+            if adalah_string_expr(p, g, p.node_a[node])
+                    || adalah_vec_expr(p, g, p.node_a[node]) {
+                gagal("kembalian String/Vec belum didukung "
+                    + "target subset; String/Vec hanya variabel "
+                    + "lokal wasm");
             }
             gen_expr(p, g, p.node_a[node]);
         } else {
@@ -2886,6 +3979,14 @@ fn gen_siap_fungsi(p: &Par, g: &mut Gen, idx: i64) {
         i = i + 1;
     }
     g.next_slot = jumlah;
+    if g.ret == 1 {
+        let ekor: i64 = p.node_b[p.fn_badan[idx]];
+        if ekor >= 0 && (adalah_string_expr(p, g, ekor)
+                || adalah_vec_expr(p, g, ekor)) {
+            gagal("kembalian String/Vec belum didukung target "
+                + "subset; String/Vec hanya variabel lokal wasm");
+        }
+    }
 }
 
 fn total_slot(p: &Par, idx: i64) -> i64 {
@@ -4918,12 +6019,37 @@ fn emisi_wasm(p: &Par, g: &mut Gen) -> Vec<i64> {
     }
     wasm_section(g, 3, &funcs);
 
-    // Memory section: 1 halaman.
+    // Memory section: 16 halaman (1 MiB); segmen data literal
+    // di bawah 65536, heap String/Vec mulai 65536.
     let mut memory: Vec<i64> = Vec::new();
     memory.push(1);
     memory.push(0);
-    memory.push(1);
+    memory.push(16);
     wasm_section(g, 5, &memory);
+
+    // Global section: global 0 = penunjuk heap i32 mut
+    // (65536), global 1..12 = scratch i64 mut untuk codegen
+    // String/Vec.
+    let mut globals: Vec<i64> = Vec::new();
+    globals.push(13);
+    globals.push(127);
+    globals.push(1);
+    globals.push(65);
+    // leb signed 65536.
+    globals.push(128);
+    globals.push(128);
+    globals.push(4);
+    globals.push(11);
+    let mut gi: i64 = 0;
+    while gi < 12 {
+        globals.push(126);
+        globals.push(1);
+        globals.push(66);
+        globals.push(0);
+        globals.push(11);
+        gi = gi + 1;
+    }
+    wasm_section(g, 6, &globals);
 
     // Export section.
     let mut exports: Vec<i64> = Vec::new();

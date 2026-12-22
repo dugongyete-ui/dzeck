@@ -1,0 +1,138 @@
+// Template GUI + AUDIO DZECK — jendela SDL2 dengan teks
+// HUD (font bitmap bawaan, tanpa berkas font) dan bunyi
+// sintesis, siap disalin dan diubah jadi aplikasi Anda.
+//
+//   ./gui-audio            main: spasi = skor + bunyi,
+//                          q/Esc keluar
+//   ./gui-audio --demo     demo headless (gambar HUD +
+//                          putar melodi pendek, lalu keluar)
+//   ./gui-audio --uji      uji logika, exit non-nol bila
+//                          gagal (tanpa SDL)
+//   ./gui-audio --bantuan  bantuan
+//
+// Syarat jendela/suara: libSDL2 terpasang (Ubuntu/Debian:
+// sudo apt install libsdl2-2.0-0). Tanpa SDL2, mode main
+// dan --demo berhenti dengan pesan galat; --uji tetap
+// jalan.
+//
+// Bangun (dari akar repo DZECK, lihat README.md):
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   DZECK_STDLIB=$PWD/stdlib \
+//       sh scripts/rantai-dzeck.sh templates/gui-audio/main.dzeck gui-audio
+//
+// Yang diubah: judul/label di gambar(), melodi di
+// melodi_saya() (notasi "C4:1 E4:0.5 R:1"), aturan skor
+// di main loop. Contoh lebih lengkap:
+// examples/gui_audio.dzeck.
+
+use stdlib::audio;
+use stdlib::sdl;
+use stdlib::wav;
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn melodi_saya() -> wav::Audio {
+    return audio::melodi(22050, 1, audio::segitiga(),
+        240.0, "C4:1 E4:1 G4:1", 0.5);
+}
+
+fn gambar(j: &sdl::Jendela, skor: i64) -> bool {
+    let mut ok: bool = sdl::atur_warna(j, 18, 24, 40);
+    ok = sdl::bersihkan(j) && ok;
+    ok = sdl::teks_tengah(j, 32, "APLIKASI SAYA", 3,
+        255, 255, 255) && ok;
+    let label: String = "SKOR " + to_string(skor);
+    ok = sdl::teks_latar(j, 32, 96, label.clone(), 2,
+        255, 255, 255, 40, 70, 120) && ok;
+    ok = sdl::teks(j, 32, 150, "SPASI = SKOR + BUNYI\n"
+        + "Q = KELUAR", 2, 170, 200, 235) && ok;
+    ok = sdl::tampilkan(j) && ok;
+    return ok;
+}
+
+fn gagal(pesan: String) {
+    let baris: String = "gui-audio: " + pesan + "\n";
+    write(2, baris.clone(), baris.len());
+    exit(1);
+}
+
+fn uji() {
+    let judul: String = "SKOR";
+    let lagu: wav::Audio = melodi_saya();
+    let mut ok: bool = sdl::lebar_teks(&judul, 2) == 46;
+    ok = ok && lagu.jumlah_frame() > 10000;
+    ok = ok && lagu.puncak() > 0.4;
+    println("uji.ok=" + to_string(ok));
+    if !ok {
+        exit(1);
+    }
+}
+
+fn demo() {
+    let mut j: sdl::Jendela =
+        sdl::buka("Aplikasi Saya", 480, 320);
+    if j.galat != "" {
+        gagal(j.galat.clone());
+    }
+    let gambar_ok: bool = gambar(&j, 30);
+    let lagu: wav::Audio = melodi_saya();
+    let hasil: audio::HasilPutar = audio::putar(&lagu);
+    sdl::tutup(&mut j);
+    println("demo.gambar=" + to_string(gambar_ok));
+    println("demo.putar=" + to_string(hasil.berhasil));
+    if !gambar_ok || !hasil.berhasil {
+        exit(1);
+    }
+    println("demo.ok=true");
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    if argumen.len() > 1 {
+        let mode: String = argumen[1].clone();
+        if mode == "--uji" {
+            uji();
+            return;
+        }
+        if mode == "--demo" {
+            demo();
+            return;
+        }
+        if mode == "--bantuan" || mode == "-h" {
+            println("gui-audio [--demo|--uji|--bantuan]");
+            return;
+        }
+        gagal("argumen tidak dikenal: " + mode.clone());
+    }
+    let mut j: sdl::Jendela =
+        sdl::buka("Aplikasi Saya", 480, 320);
+    if j.galat != "" {
+        gagal(j.galat.clone());
+    }
+    let nada: wav::Audio = audio::sintesis(22050, 1,
+        audio::sinus(), 660.0, 0.15, 0.5);
+    let mut skor: i64 = 0;
+    let mut jalan: bool = true;
+    while jalan {
+        gambar(&j, skor);
+        let ev: sdl::Kejadian = sdl::kejadian_berikutnya();
+        if ev.jenis == sdl::kejadian_keluar() {
+            jalan = false;
+        } else if ev.jenis
+                == sdl::kejadian_tombol_turun() {
+            if ev.tombol == sdl::tombol_q()
+                    || ev.tombol == sdl::tombol_escape() {
+                jalan = false;
+            } else if ev.tombol == sdl::tombol_spasi() {
+                skor = skor + 10;
+                audio::putar(&nada);
+            }
+        }
+        sdl::tunda(16);
+    }
+    sdl::tutup(&mut j);
+}

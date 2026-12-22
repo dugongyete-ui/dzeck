@@ -4,3 +4,12 @@ showcase-catatan.txt
 out.s
 *.o
 /dist
+# Rahasia tidak pernah masuk repo (audit: scripts/audit-keamanan.sh).
+# Kunci GPG rilis tinggal di keyring pemilik di luar repo;
+# hanya kunci publik dzeck-archive-keyring.gpg/.asc yang ter-commit.
+.env
+.env.*
+*.key
+*.pem
+*.p12
+id_rsa*

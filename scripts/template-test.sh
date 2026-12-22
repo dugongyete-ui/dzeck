@@ -2,7 +2,8 @@
 # Tes template siap pakai DZECK (templates/): website, blog,
 # toko dibangun rantai DZECK tanpa cc lalu dibuktikan jalan
 # lokal lewat curl (halaman, API JSON, form+CSRF, keranjang
-# cookie); game-ular dan game-2d dibuktikan lewat --uji dan
+# cookie); game-ular, game-2d, dan gui-audio dibuktikan
+# lewat --uji dan
 # --demo (game-2d headless SDL_VIDEODRIVER=dummy; bila
 # libSDL2 tidak ada, jalur logika-saja yang dicatat jujur).
 # Juga dibuktikan template yang disalin keluar repo tetap
@@ -71,7 +72,7 @@ token_csrf() {
 }
 
 # --- 0. Berkas template + panduan ada --------------------------------
-for t in website blog toko game-ular game-2d; do
+for t in website blog toko game-ular game-2d gui-audio; do
     if [ -f "templates/$t/main.dzeck" ] \
         && [ -f "templates/$t/README.md" ] \
         && grep -q "rantai-dzeck.sh" "templates/$t/README.md"; then
@@ -89,7 +90,7 @@ else
 fi
 
 # --- 1. Semua template terbangun rantai DZECK -------------------------
-for t in website blog toko game-ular game-2d; do
+for t in website blog toko game-ular game-2d gui-audio; do
     if bangun "templates/$t/main.dzeck" "$TMP/$t" \
             >"$TMP/$t.build.log" 2>&1; then
         catat "bangun: templates/$t" 0
@@ -235,6 +236,27 @@ else
         && grep -q "^demo: bingkai=240 .* gambar-ok=false " \
             "$TMP/2d-demo.txt"
     catat "game-2d: --demo tanpa libSDL2 (logika saja, jujur)" $?
+fi
+
+# --- 6b. GUI+audio: --uji + --demo headless -----------------------------
+"$TMP/gui-audio" --uji >"$TMP/ga-uji.txt" 2>&1
+KODE=$?
+[ "$KODE" -eq 0 ] && grep -qx "uji.ok=true" "$TMP/ga-uji.txt"
+catat "gui-audio: --uji logika hijau" $?
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+    timeout 60 "$TMP/gui-audio" --demo >"$TMP/ga-demo.txt" 2>&1
+KODE=$?
+cat "$TMP/ga-demo.txt"
+if [ "$KODE" -eq 0 ]; then
+    grep -qx "demo.ok=true" "$TMP/ga-demo.txt" \
+        && grep -qx "demo.gambar=true" "$TMP/ga-demo.txt" \
+        && grep -qx "demo.putar=true" "$TMP/ga-demo.txt"
+    catat "gui-audio: --demo headless gambar teks + putar" $?
+else
+    # Tanpa libSDL2 --demo memang harus gagal jelas;
+    # bukti logika ada di --uji di atas.
+    grep -q "gui-audio:" "$TMP/ga-demo.txt"
+    catat "gui-audio: --demo tanpa libSDL2 galat jelas (jujur)" $?
 fi
 
 # --- 7. Salin keluar repo tetap bisa dibangun ---------------------------
