@@ -1,0 +1,655 @@
+// tools/buat.dzeck — CLI `dzeck`, pengalaman seperti
+// `npx create-next-app` untuk DZECK, ditulis dalam DZECK.
+//
+//   dzeck new <nama> [template]   buat proyek dari template
+//   dzeck buat <nama> [template]  (alias Indonesia)
+//   dzeck dev [dir] [port]        preview + bangun ulang otomatis
+//   dzeck bangun [dir] [keluaran] kompilasi jadi satu executable
+//   dzeck jalankan [dir] [port]   bangun lalu jalankan
+//   dzeck template                daftar template
+//
+// Template: website (bawaan, website umum bersih), blog,
+// toko, booking,
+// game-ular (alias game), game-2d, gui-audio.
+//
+// Contoh persis seperti create-next-app:
+//   dzeck new situs-saya
+//   cd situs-saya
+//   dzeck dev
+//   # Preview: http://localhost:3000
+//
+// `dzeck dev` untuk proyek satu berkas (semua template):
+// membangun main.dzeck lewat rantai DZECK, menjalankan server,
+// mencetak Preview URL, memantau main.dzeck; berubah ->
+// bangun ulang + restart server (refresh browser). Proyek
+// routing berkas (ada folder app/) didelegasikan ke
+// `kerangka dev`, yang hot reload browser-nya otomatis
+// (lihat docs/PREVIEW.md). Template game: dev membangun
+// lalu menjalankan gamenya di terminal.
+//
+// Template dicari dari env DZECK_TEMPLATES, ./templates,
+// <dir executable>/../templates (layout install.sh:
+// bin/dzeck + templates/), lalu ~/.local/dzeck/templates.
+// Rantai compiler dicari seperti tools lain: env
+// DZECKC_DZECK/ASM_DZECK/LINK_DZECK, bootstrap/ relatif cwd,
+// folder executable, terakhir nama di PATH.
+
+extern "C" {
+    fn fflush(aliran: *mut i64) -> i32;
+    fn signal(nomor: i32, penangan: fn(i64) -> i64) -> i64;
+    fn syscall(nomor: i64, a: i64, b: i64) -> i64;
+    fn setenv(nama: String, nilai: String, timpa: i32) -> i32;
+    fn getenv(nama: String) -> *mut i64;
+    fn strdup(s: *mut i64) -> String;
+    fn _exit(kode: i32) -> i64;
+    fn system(perintah: String) -> i32;
+}
+
+fn cetak(pesan: String) {
+    println(pesan);
+    fflush(null);
+}
+
+// Ctrl-C / SIGTERM: bunuh server anak dev, lalu keluar.
+fn penangan_sinyal(sig: i64) -> i64 {
+    let p: *mut i64 = getenv("DZECK_DEV_PID");
+    if p != null {
+        let pid: i64 = parse_i64(strdup(p)).unwrap_or(0);
+        if pid > 0 {
+            syscall(62, pid, 15); // SYS_kill(pid, SIGTERM)
+        }
+    }
+    _exit(0);
+    return sig;
+}
+
+fn ke_i64(n: usize) -> i64 {
+    return parse_i64(to_string(n)).unwrap_or(0);
+}
+
+fn kutip(s: String) -> String {
+    let mut hasil: String = "'";
+    let cs: Vec<char> = chars(s);
+    let mut i: i64 = 0;
+    while i < ke_i64(cs.len()) {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+fn dir_dari(path: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut i: i64 = ke_i64(cs.len());
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            let mut hasil: String = "";
+            let mut j: i64 = 0;
+            while j < i {
+                hasil.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            if hasil == "" {
+                return "/";
+            }
+            return hasil;
+        }
+    }
+    return "";
+}
+
+fn nama_dari(path: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut i: i64 = ke_i64(cs.len());
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            let mut hasil: String = "";
+            let mut j: i64 = i + 1;
+            while j < ke_i64(cs.len()) {
+                hasil.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            return hasil;
+        }
+    }
+    return path;
+}
+
+// Jalankan perintah shell, kembalikan [keluaran, kode_exit].
+fn jalan(perintah: String) -> Vec<String> {
+    let tmp: String = trim(run_command("mktemp -d"));
+    let log: String = tmp.clone() + "/keluaran.log";
+    let kode: String = tmp.clone() + "/kode.txt";
+    run_command(perintah + " > " + kutip(log.clone())
+        + " 2>&1; echo $? > " + kutip(kode.clone()));
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(read_file(log).unwrap_or(""));
+    hasil.push(trim(read_file(kode).unwrap_or("-1")));
+    run_command("rm -rf " + kutip(tmp));
+    return hasil;
+}
+
+fn cari_alat(env_nama: String, nama: String,
+    dir_exe: String) -> String {
+    let dari_env: Option<String> = env_var(env_nama);
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    if file_exists("bootstrap/" + nama.clone()) {
+        return "bootstrap/" + nama;
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/../bootstrap/"
+        + nama.clone()) {
+        return dir_exe + "/../bootstrap/" + nama;
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/" + nama.clone()) {
+        return dir_exe + "/" + nama;
+    }
+    return nama;
+}
+
+fn awalan_stdlib(dir_exe: String, dzeckc: String) -> String {
+    let dari_env: Option<String> = env_var("DZECK_STDLIB");
+    if dari_env.is_some() && dari_env.unwrap_or("") != "" {
+        return "";
+    }
+    let dir_dzeckc: String = dir_dari(dzeckc);
+    let kandidat: Vec<String> = [
+        "stdlib",
+        dir_dzeckc.clone() + "/../stdlib",
+        dir_exe.clone() + "/../stdlib",
+        dir_exe.clone() + "/stdlib"
+    ];
+    let mut i: i64 = 0;
+    while i < ke_i64(kandidat.len()) {
+        if file_exists(kandidat[i].clone() + "/kerangka.dzeck") {
+            return "DZECK_STDLIB=" + kutip(kandidat[i].clone())
+                + " ";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Kompilasi satu berkas .dzeck jadi executable. "" = beres.
+fn kompilasi(masukan: String, keluaran: String,
+    dir_exe: String) -> String {
+    let dzeckc: String = cari_alat("DZECKC_DZECK",
+        "dzeckc-dzeck", dir_exe.clone());
+    let asm: String = cari_alat("ASM_DZECK", "asm-dzeck",
+        dir_exe.clone());
+    let link: String = cari_alat("LINK_DZECK", "link-dzeck",
+        dir_exe.clone());
+    let awalan: String = awalan_stdlib(dir_exe.clone(), dzeckc.clone());
+    let tmp: String = trim(run_command("mktemp -d"));
+    let tahap1: Vec<String> = jalan(awalan + kutip(dzeckc)
+        + " " + kutip(masukan) + " "
+        + kutip(tmp.clone() + "/program.s"));
+    if tahap1[1] != "0" {
+        run_command("rm -rf " + kutip(tmp));
+        return "kompilasi GAGAL (dzeckc-dzeck exit "
+            + tahap1[1].clone() + "):\n" + tahap1[0].clone();
+    }
+    let tahap2: Vec<String> = jalan(kutip(asm) + " "
+        + kutip(tmp.clone() + "/program.s") + " "
+        + kutip(tmp.clone() + "/program.o"));
+    if tahap2[1] != "0" {
+        run_command("rm -rf " + kutip(tmp));
+        return "rakit GAGAL (asm-dzeck exit " + tahap2[1].clone()
+            + "):\n" + tahap2[0].clone();
+    }
+    let tahap3: Vec<String> = jalan(kutip(link) + " "
+        + kutip(tmp.clone() + "/program.o") + " "
+        + kutip(keluaran.clone()));
+    run_command("rm -rf " + kutip(tmp));
+    if tahap3[1] != "0" {
+        return "taut GAGAL (link-dzeck exit " + tahap3[1].clone()
+            + "):\n" + tahap3[0].clone();
+    }
+    run_command("chmod +x " + kutip(keluaran));
+    return "";
+}
+
+fn cari_templates(dir_exe: String) -> String {
+    let dari_env: Option<String> = env_var("DZECK_TEMPLATES");
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != ""
+            && file_exists(v.clone() + "/website/main.dzeck") {
+            return v;
+        }
+    }
+    let rumah: String = env_var("HOME").unwrap_or("");
+    let kandidat: Vec<String> = [
+        "templates",
+        dir_exe.clone() + "/../templates",
+        dir_exe.clone() + "/templates",
+        rumah + "/.local/dzeck/templates"
+    ];
+    let mut i: i64 = 0;
+    while i < ke_i64(kandidat.len()) {
+        if file_exists(kandidat[i].clone()
+            + "/website/main.dzeck") {
+            return kandidat[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn template_resmi(nama: String) -> String {
+    if nama == "website" || nama == "web" {
+        return "website";
+    }
+    if nama == "blog" || nama == "toko" || nama == "booking" {
+        return nama;
+    }
+    if nama == "game" || nama == "game-ular" {
+        return "game-ular";
+    }
+    if nama == "game-2d" || nama == "gui-audio" {
+        return nama;
+    }
+    return "";
+}
+
+fn adalah_game(template: String) -> bool {
+    return template == "game-ular" || template == "game-2d"
+        || template == "gui-audio";
+}
+
+fn nama_valid(nama: String) -> bool {
+    let cs: Vec<char> = chars(nama);
+    if cs.len() == 0 || cs.len() > 64 {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < ke_i64(cs.len()) {
+        let c: char = cs[i];
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_';
+        if !ok {
+            return false;
+        }
+        if i == 0 && (c == '-' || (c >= '0' && c <= '9')) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn daftar_template() {
+    cetak("Template DZECK (dzeck new <nama> [template]):");
+    cetak("  website    halaman + API JSON + form CSRF (bawaan)");
+    cetak("  blog       daftar artikel + detail + API JSON");
+    cetak("  toko       produk + keranjang cookie + total");
+    cetak("  booking    SaaS mini reservasi SQLite + API admin");
+    cetak("  game-ular  game ular terminal (alias: game)");
+    cetak("  game-2d    paddle + bola + skor, jendela SDL2");
+    cetak("  gui-audio  jendela SDL2 + HUD + bunyi sintesis");
+}
+
+fn cmd_new(nama: String, template_mentah: String,
+    dir_exe: String) {
+    let template: String = template_resmi(template_mentah.clone());
+    if template == "" {
+        cetak("error: template '" + template_mentah
+            + "' tidak dikenal");
+        daftar_template();
+        exit(1);
+    }
+    if !nama_valid(nama.clone()) {
+        cetak("error: nama proyek '" + nama
+            + "' tidak valid; pakai huruf/angka/-/_ ,"
+            + " diawali huruf (mis. situs-saya)");
+        exit(1);
+    }
+    if file_exists(nama.clone())
+        || file_exists(nama.clone() + "/main.dzeck") {
+        cetak("error: '" + nama + "' sudah ada; pilih nama lain"
+            + " atau hapus foldernya dulu");
+        exit(1);
+    }
+    let templates: String = cari_templates(dir_exe.clone());
+    if templates == "" {
+        cetak("error: folder templates tidak ditemukan;"
+            + " pasang DZECK (sh install.sh) atau set"
+            + " DZECK_TEMPLATES=<folder templates>");
+        exit(1);
+    }
+    let sumber: String = templates + "/" + template.clone();
+    if !file_exists(sumber.clone() + "/main.dzeck") {
+        cetak("error: template " + template
+            + " tidak ada di " + sumber);
+        exit(1);
+    }
+    let salin: Vec<String> = jalan("cp -r " + kutip(sumber)
+        + " " + kutip(nama.clone()));
+    if salin[1] != "0"
+        || !file_exists(nama.clone() + "/main.dzeck") {
+        cetak("error: gagal menyalin template: "
+            + trim(salin[0].clone()));
+        exit(1);
+    }
+    let toml: String = "# Proyek DZECK — dibuat oleh dzeck new\n"
+        + "[proyek]\n"
+        + "nama = \"" + nama.clone() + "\"\n"
+        + "template = \"" + template.clone() + "\"\n"
+        + "port = 3000\n";
+    write_file(nama.clone() + "/dzeck.toml", toml);
+    write_file(nama.clone() + "/.gitignore",
+        nama.clone() + "\n.dzeck-program\n*.db\n");
+    cetak("OK: proyek '" + nama.clone() + "' dibuat dari"
+        + " template " + template.clone());
+    cetak("");
+    cetak("Langkah berikutnya:");
+    cetak("  cd " + nama.clone());
+    if adalah_game(template) {
+        cetak("  dzeck dev        # bangun + jalankan game");
+    } else {
+        cetak("  dzeck dev        # Preview: http://localhost:3000");
+    }
+    cetak("  dzeck bangun     # executable produksi ./" + nama);
+}
+
+// Template proyek dari dzeck.toml ("" bila tidak ada).
+fn template_proyek(dir: String) -> String {
+    let isi: String = read_file(dir + "/dzeck.toml")
+        .unwrap_or("");
+    let baris: Vec<String> = split(isi, "\n");
+    let mut i: i64 = 0;
+    while i < ke_i64(baris.len()) {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with("template") && t.contains("\"") {
+            let bagian: Vec<String> = split(t, "\"");
+            if bagian.len() > 1 {
+                return bagian[1].clone();
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn cari_kerangka(dir_exe: String) -> String {
+    let dari_env: Option<String> = env_var("DZECK_KERANGKA");
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/kerangka") {
+        return dir_exe + "/kerangka";
+    }
+    if file_exists("./kerangka") {
+        return "./kerangka";
+    }
+    return "";
+}
+
+// Bangun proyek dir jadi keluaran. "" = beres.
+fn bangun_proyek(dir: String, keluaran: String,
+    dir_exe: String) -> String {
+    if file_exists(dir.clone() + "/app/index.dzeck") {
+        let kerangka: String = cari_kerangka(dir_exe.clone());
+        if kerangka == "" {
+            return "proyek routing berkas (app/) butuh alat"
+                + " kerangka; pasang DZECK (sh install.sh)"
+                + " atau set DZECK_KERANGKA=<binary kerangka>";
+        }
+        let hasil: Vec<String> = jalan(kutip(kerangka)
+            + " bangun " + kutip(dir) + " " + kutip(keluaran));
+        if hasil[1] != "0" {
+            return "kerangka bangun GAGAL:\n" + hasil[0].clone();
+        }
+        return "";
+    }
+    if !file_exists(dir.clone() + "/main.dzeck") {
+        return "main.dzeck tidak ditemukan di " + dir
+            + "; jalankan di folder proyek atau beri dir-nya:"
+            + " dzeck dev <dir> [port]";
+    }
+    return kompilasi(dir + "/main.dzeck", keluaran, dir_exe.clone());
+}
+
+fn cmd_bangun(dir: String, keluaran_mentah: String,
+    dir_exe: String) {
+    let mut keluaran: String = keluaran_mentah;
+    if keluaran == "" {
+        let mut nama: String = nama_dari(dir.clone());
+        if nama == "." || nama == "" {
+            nama = nama_dari(trim(run_command("pwd")));
+        }
+        keluaran = dir.clone() + "/" + nama;
+    }
+    let galat: String = bangun_proyek(dir, keluaran.clone(),
+        dir_exe);
+    if galat != "" {
+        cetak("error: " + galat);
+        exit(1);
+    }
+    cetak("OK: executable '" + keluaran + "' dihasilkan");
+}
+
+fn cmd_jalankan(dir: String, port: String, dir_exe: String) {
+    let binary: String = dir.clone() + "/.dzeck-program";
+    let galat: String = bangun_proyek(dir.clone(),
+        binary.clone(), dir_exe.clone());
+    if galat != "" {
+        cetak("error: " + galat);
+        exit(1);
+    }
+    if adalah_game(template_proyek(dir.clone())) {
+        exit(system("cd " + kutip(dir) + " && ./.dzeck-program"));
+    }
+    cetak("Preview: http://localhost:" + port.clone());
+    exit(system("cd " + kutip(dir)
+        + " && ./.dzeck-program " + port));
+}
+
+fn tanda_berkas(path: String) -> String {
+    return trim(run_command("stat -c '%y-%s' "
+        + kutip(path) + " 2>/dev/null || echo hilang"));
+}
+
+fn cmd_dev(dir: String, port: String, dir_exe: String) {
+    // Proyek routing berkas: kerangka dev (hot reload browser).
+    if file_exists(dir.clone() + "/app/index.dzeck") {
+        let kerangka: String = cari_kerangka(dir_exe.clone());
+        if kerangka == "" {
+            cetak("error: proyek app/ butuh alat kerangka;"
+                + " pasang DZECK (sh install.sh)");
+            exit(1);
+        }
+        exit(system(kutip(kerangka) + " dev " + kutip(dir)
+            + " " + port));
+    }
+    if !file_exists(dir.clone() + "/main.dzeck") {
+        cetak("error: main.dzeck tidak ditemukan di " + dir
+            + "; buat proyek dulu: dzeck new <nama> [template]");
+        exit(1);
+    }
+    let binary: String = dir.clone() + "/.dzeck-program";
+    // Game: bangun + jalankan di terminal (tanpa Preview).
+    if adalah_game(template_proyek(dir.clone())) {
+        let galat_game: String = bangun_proyek(dir.clone(),
+            binary.clone(), dir_exe.clone());
+        if galat_game != "" {
+            cetak("error: " + galat_game);
+            exit(1);
+        }
+        cetak("[dev] game dibangun; menjalankan (Ctrl-C berhenti)");
+        exit(system("cd " + kutip(dir) + " && ./.dzeck-program"));
+    }
+    signal(2, penangan_sinyal);  // SIGINT
+    signal(15, penangan_sinyal); // SIGTERM
+    let mut tanda: String = tanda_berkas(
+        dir.clone() + "/main.dzeck");
+    cetak("[dev] membangun " + dir.clone() + " ...");
+    let galat: String = bangun_proyek(dir.clone(),
+        binary.clone(), dir_exe.clone());
+    if galat != "" {
+        cetak("error: " + galat);
+        exit(1);
+    }
+    let mut pid: i64 = parse_i64(trim(run_command(
+        "cd " + kutip(dir.clone())
+        + " && DZECK_DEV=1 ./.dzeck-program " + port.clone()
+        + " > .dzeck-dev.log 2>&1 & echo $!"))).unwrap_or(0);
+    setenv("DZECK_DEV_PID", to_string(pid), 1);
+    sleep_ms(300);
+    cetak("Preview: http://localhost:" + port.clone());
+    cetak("[dev] server jalan (pid " + to_string(pid)
+        + "); ubah main.dzeck untuk bangun ulang otomatis,"
+        + " Ctrl-C berhenti");
+    while true {
+        sleep_ms(500);
+        let tanda_baru: String = tanda_berkas(
+            dir.clone() + "/main.dzeck");
+        if tanda_baru != tanda {
+            tanda = tanda_baru;
+            cetak("[dev] perubahan terdeteksi; bangun ulang ...");
+            let binary_baru: String = dir.clone()
+                + "/.dzeck-program-baru";
+            let galat2: String = bangun_proyek(dir.clone(),
+                binary_baru.clone(), dir_exe.clone());
+            if galat2 != "" {
+                cetak("[dev] bangun ulang GAGAL; server lama"
+                    + " tetap jalan:\n" + galat2);
+            } else {
+                if pid > 0 {
+                    run_command("kill " + to_string(pid)
+                        + " 2>/dev/null");
+                    sleep_ms(200);
+                }
+                run_command("mv -f " + kutip(binary_baru)
+                    + " " + kutip(binary.clone()));
+                pid = parse_i64(trim(run_command(
+                    "cd " + kutip(dir.clone())
+                    + " && DZECK_DEV=1 ./.dzeck-program "
+                    + port.clone()
+                    + " > .dzeck-dev.log 2>&1 & echo $!")))
+                    .unwrap_or(0);
+                setenv("DZECK_DEV_PID", to_string(pid), 1);
+                sleep_ms(300);
+                cetak("[dev] hot reload selesai; refresh browser");
+                cetak("Preview: http://localhost:" + port.clone());
+            }
+        }
+    }
+}
+
+fn bantuan() {
+    cetak("dzeck — buat dan jalankan proyek DZECK");
+    cetak("");
+    cetak("pakai:");
+    cetak("  dzeck new <nama> [template]   buat proyek baru");
+    cetak("  dzeck dev [dir] [port]        preview (bawaan port 3000)");
+    cetak("  dzeck bangun [dir] [keluaran] executable produksi");
+    cetak("  dzeck jalankan [dir] [port]   bangun + jalankan");
+    cetak("  dzeck template                daftar template");
+    cetak("  dzeck --help | --version");
+    cetak("");
+    cetak("contoh (seperti npx create-next-app):");
+    cetak("  dzeck new situs-saya");
+    cetak("  cd situs-saya");
+    cetak("  dzeck dev");
+    cetak("  # Preview: http://localhost:3000");
+}
+
+// Argumen dev/bangun/jalankan: [dir] [port] fleksibel —
+// argumen angka saja berarti port, dir bawaan ".".
+fn dir_dan_port(a: Vec<String>) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(".");
+    hasil.push("3000");
+    let mut i: i64 = 2;
+    while i < ke_i64(a.len()) {
+        let arg: String = a[i].clone();
+        if parse_i64(arg.clone()).is_some()
+            && ke_i64(chars(arg.clone()).len()) > 0
+            && !file_exists(arg.clone() + "/main.dzeck") {
+            hasil[1] = arg;
+        } else {
+            hasil[0] = arg;
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    let dir_exe: String = dir_dari(a[0].clone());
+    if a.len() < 2 {
+        bantuan();
+        exit(2);
+    }
+    let perintah: String = a[1].clone();
+    if perintah == "--help" || perintah == "-h"
+        || perintah == "bantuan" {
+        bantuan();
+    } else if perintah == "--version" || perintah == "versi" {
+        cetak("dzeck 2.2.0");
+    } else if perintah == "template" || perintah == "templates"
+        || perintah == "daftar" {
+        daftar_template();
+    } else if perintah == "new" || perintah == "buat" {
+        if a.len() < 3 {
+            cetak("pakai: dzeck new <nama> [template]");
+            daftar_template();
+            exit(2);
+        }
+        let mut template: String = "website";
+        let mut i: i64 = 3;
+        while i < ke_i64(a.len()) {
+            if (a[i] == "--template" || a[i] == "-t")
+                && i + 1 < ke_i64(a.len()) {
+                template = a[i + 1].clone();
+                i = i + 1;
+            } else {
+                template = a[i].clone();
+            }
+            i = i + 1;
+        }
+        cmd_new(a[2].clone(), template, dir_exe.clone());
+    } else if perintah == "dev" {
+        let dp: Vec<String> = dir_dan_port(a);
+        cmd_dev(dp[0].clone(), dp[1].clone(), dir_exe.clone());
+    } else if perintah == "bangun" || perintah == "build" {
+        let mut dir: String = ".";
+        let mut keluaran: String = "";
+        if a.len() > 2 {
+            dir = a[2].clone();
+        }
+        if a.len() > 3 {
+            keluaran = a[3].clone();
+        }
+        cmd_bangun(dir, keluaran, dir_exe.clone());
+    } else if perintah == "jalankan" || perintah == "run"
+        || perintah == "start" {
+        let dp: Vec<String> = dir_dan_port(a);
+        cmd_jalankan(dp[0].clone(), dp[1].clone(), dir_exe.clone());
+    } else {
+        cetak("error: perintah '" + perintah + "' tidak dikenal");
+        bantuan();
+        exit(2);
+    }
+}

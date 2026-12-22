@@ -34,6 +34,9 @@ if HOME="$TMP/home1" sh install.sh >"$TMP/install1.log" 2>&1 \
         && [ -x "$TMP/home1/.local/dzeck/bin/pkg" ] \
         && [ -x "$TMP/home1/.local/dzeck/bin/doc" ] \
         && [ -x "$TMP/home1/.local/dzeck/bin/fmt" ] \
+        && [ -x "$TMP/home1/.local/dzeck/bin/dzeck" ] \
+        && [ -x "$TMP/home1/.local/dzeck/bin/kerangka" ] \
+        && [ -f "$TMP/home1/.local/dzeck/templates/website/main.dzeck" ] \
         && [ -f "$TMP/home1/.local/dzeck/examples/toko/main.dzeck" ] \
         && grep -q "SHA-256 bibit bootstrap/dzeckc-dzeck cocok" \
             "$TMP/install1.log" \
@@ -63,6 +66,20 @@ else
     tail -n 5 "$TMP/hello.log"
 fi
 
+# CLI dzeck hasil install: new dari nol + bangun (tanpa env repo).
+mkdir -p "$TMP/kerja-new"
+if (cd "$TMP/kerja-new" \
+        && "$TMP/home1/.local/dzeck/bin/dzeck" new situs-saya \
+        && "$TMP/home1/.local/dzeck/bin/dzeck" bangun situs-saya) \
+        >"$TMP/new-install.log" 2>&1 \
+        && [ -x "$TMP/kerja-new/situs-saya/situs-saya" ] \
+        && grep -q "dzeck dev" "$TMP/new-install.log"; then
+    catat "installer lokal: dzeck new website + bangun dari nol" 0
+else
+    catat "installer lokal: dzeck new website + bangun dari nol" 1
+    tail -n 10 "$TMP/new-install.log"
+fi
+
 # --- 2. Mode pipa stdin (simulasi curl|sh) -----------------------
 # $0 menjadi nama shell, jadi installer tidak boleh mengira
 # direktori kerja sebagai checkout; sumber diberi eksplisit.
@@ -79,7 +96,7 @@ fi
 
 # --- 3. Tarball lokal + hash benar -------------------------------
 mkdir -p "$TMP/paket/dzeck-uji"
-(cd "$AKAR" && tar cf - bootstrap stdlib tools examples \
+(cd "$AKAR" && tar cf - bootstrap stdlib tools examples templates \
     scripts/rantai-dzeck.sh install.sh) \
     | (cd "$TMP/paket/dzeck-uji" && tar xf -)
 tar czf "$TMP/dzeck-uji.tar.gz" -C "$TMP/paket" dzeck-uji

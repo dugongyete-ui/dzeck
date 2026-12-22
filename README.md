@@ -405,6 +405,32 @@ mutex, belum verifikasi email/pencabutan token tanpa
 pengganti (rate limit + reset token kini ada), paket
 lama tanpa namespace masih bisa terbit tanpa token.
 
+## Buat proyek seperti create-next-app
+
+Sesudah DZECK terpasang (`sh install.sh` dari repo/tarball,
+memasang perintah `dzeck` + `dzeckc` ke `~/.local/dzeck/bin`),
+tidak perlu clone repo lagi untuk mulai — persis pola
+`npx create-next-app`:
+
+```sh
+dzeck new situs-saya          # website umum bersih (bawaan)
+# pilihan lain: dzeck new blog-saya blog | toko | booking | game-ular | game-2d | gui-audio
+cd situs-saya
+dzeck dev                     # Preview: http://localhost:3000
+dzeck bangun                  # executable produksi ./situs-saya
+dzeck template                # daftar template
+```
+
+`dzeck dev` membangun `main.dzeck`, menjalankan server,
+mencetak Preview URL, dan membangun ulang + me-restart
+server tiap `main.dzeck` berubah (refresh browser; proyek
+routing berkas `app/` didelegasikan ke `kerangka dev` yang
+hot reload browser-nya otomatis). Panduan awam:
+[docs/MULAI.md](docs/MULAI.md); template:
+[templates/README.md](templates/README.md); bukti:
+`sh scripts/buat-test.sh` (7/7) + `scripts/installer-test.sh`
+(9/9, termasuk `dzeck new` hasil install dari nol).
+
 ## Online publik
 
 Sudah hidup dan terverifikasi pada 2026-12-22:

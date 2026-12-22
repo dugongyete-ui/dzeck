@@ -4,6 +4,21 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — dzeck new/dev seperti create-next-app
+
+### Ditambah
+
+- `tools/buat.dzeck` CLI `dzeck`: `dzeck new <nama>
+  [template]` menyalin template (website umum bawaan/
+  blog/toko/
+  booking/game-ular/game-2d/gui-audio) + dzeck.toml,
+  `dzeck dev` Preview http://localhost:3000 + bangun ulang
+  otomatis saat main.dzeck berubah (proyek app/ ke
+  kerangka dev), `dzeck bangun/jalankan/template`.
+  Installer memasang
+  `bin/dzeck` + `bin/kerangka` dari sumber .dzeck.
+  Tes buat 7/7, installer 9/9.
+
 ## [Belum dirilis] — batch fase-belum VM 2026-12-22 malam
 
 ### Ditambah

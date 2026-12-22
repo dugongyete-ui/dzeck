@@ -29,8 +29,13 @@ PATH di `~/.profile`/`~/.bashrc`. Buka terminal baru, lalu
 buktikan:
 
 ```sh
-dzeckc ~/.local/dzeck/examples/hello.dzeck -o /tmp/hello && /tmp/hello
+dzeck --help
+dzeck template
 ```
+
+Installer memasang dua perintah: `dzeck` (buat/dev/bangun
+proyek, seperti `npx create-next-app`) dan `dzeckc`
+(compiler satu berkas).
 
 Belum punya repo? Unduh tarball rilis dari GitHub
 (`dugongyete-ui/dzeck`, Releases), ekstrak, lalu
@@ -49,20 +54,28 @@ SDL2 — Ubuntu/Debian:
 sudo apt install libsdl2-2.0-0
 ```
 
-## 2. Website pertama (template website)
+## 2. Website pertama (dzeck new + dzeck dev)
 
-Dari akar repo DZECK:
+Persis seperti `npx create-next-app` — tidak perlu clone
+repo, template disalin dari instalasi DZECK:
 
 ```sh
-cp -r templates/website ~/website-saya
-cd ~/website-saya
-dzeckc main.dzeck -o website
-./website 8080
+dzeck new website-saya website
+cd website-saya
+dzeck dev
+# Preview: http://localhost:3000
 ```
 
-Buka http://127.0.0.1:8080/ di browser: ada halaman
-beranda, halaman `/tentang`, API di `/api/halo`, dan form
-sapaan. Berhenti dengan Ctrl+C di terminal server.
+Buka URL Preview di browser: ada halaman beranda, halaman
+`/tentang`, API di `/api/halo`, dan form sapaan. Ubah
+`main.dzeck` lalu simpan — server dibangun ulang dan
+di-restart otomatis (refresh browser). Berhenti dengan
+Ctrl+C. Port lain: `dzeck dev 8080`. Produksi:
+`dzeck bangun` menghasilkan executable `./website-saya`.
+
+Template lain tinggal diganti namanya: `blog`, `toko`,
+`booking`, `game-ular`, `game-2d`, `gui-audio`
+(lihat `dzeck template`).
 
 Belum memasang DZECK? Bangun dari repo tanpa install —
 dari akar repo:
@@ -77,18 +90,17 @@ DZECK_STDLIB=$PWD/stdlib \
 ```
 
 Ubah website Anda: buka `main.dzeck`, ganti teks di fungsi
-`beranda()`, bangun ulang (`dzeckc main.dzeck -o website`),
-jalankan lagi. Tiap fungsi adalah satu halaman/rute;
+`beranda()`, simpan — `dzeck dev` membangun ulang sendiri. Tiap fungsi adalah satu halaman/rute;
 daftarkan rute baru di `handler()` paling bawah. Penjelasan
 lengkap: `templates/website/README.md`.
 
 Template web lain, cara yang sama persis:
 
-- `templates/blog/` — blog: daftar artikel + halaman detail
-  per artikel + API JSON. Tulis artikel di fungsi
-  `artikel()`.
-- `templates/toko/` — toko: produk + keranjang belanja +
-  total harga + API JSON. Isi produk di fungsi `produk()`.
+- `dzeck new blog-saya blog` — blog: daftar artikel +
+  halaman detail per artikel + API JSON.
+- `dzeck new toko-saya toko` — toko: produk + keranjang
+  belanja + total harga + API JSON.
+- `dzeck template` — daftar semua template.
 
 ## 3. Game pertama (template game-ular dan game-2d)
 

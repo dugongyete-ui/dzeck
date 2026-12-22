@@ -272,16 +272,23 @@ else
 fi
 EOF
 chmod +x "$STAGE/bin/dzeckc"
-cp "$STAGE/bin/dzeckc" "$STAGE/bin/dzeck"
 
 # Bangun tools dari sumber .dzeck dengan rantai yang baru.
-for alat in pkg doc fmt; do
+for alat in pkg doc fmt kerangka; do
     DZECK_STDLIB="$STAGE/stdlib" \
         "$STAGE/bin/dzeckc" "$STAGE/tools/$alat.dzeck" \
         -o "$STAGE/bin/$alat" >/dev/null
     chmod +x "$STAGE/bin/$alat"
     echo "OK: tools/$alat.dzeck dibangun -> bin/$alat"
 done
+
+# CLI dzeck (dzeck new/dev/bangun, seperti create-next-app)
+# dibangun dari tools/buat.dzeck oleh rantai itu sendiri.
+DZECK_STDLIB="$STAGE/stdlib" \
+    "$STAGE/bin/dzeckc" "$STAGE/tools/buat.dzeck" \
+    -o "$STAGE/bin/dzeck" >/dev/null
+chmod +x "$STAGE/bin/dzeck"
+echo "OK: tools/buat.dzeck dibangun -> bin/dzeck (dzeck new/dev)"
 
 # Uji asap sebelum menukar instalasi lama: hello harus jalan.
 "$STAGE/bin/dzeckc" "$STAGE/examples/hello.dzeck" \
@@ -336,8 +343,11 @@ fi
 
 echo "Untuk shell ini jalankan (atau buka terminal baru):"
 echo "  $BARIS_PATH"
-echo "Coba:"
-echo "  dzeckc $TUJUAN/examples/hello.dzeck -o /tmp/hello && /tmp/hello"
+echo "Coba (seperti npx create-next-app):"
+echo "  dzeck new situs-saya"
+echo "  cd situs-saya && dzeck dev   # Preview: http://localhost:3000"
+echo "  dzeck new situs-saya website"
+echo "  dzeck template              # daftar semua template"
 if [ -f "$TUJUAN/examples/toko/main.dzeck" ]; then
     echo "  dzeckc $TUJUAN/examples/toko/main.dzeck -o /tmp/toko && /tmp/toko 18080"
     echo "  # lalu buka http://127.0.0.1:18080/"

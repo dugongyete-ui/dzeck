@@ -1,8 +1,19 @@
 # Template DZECK siap pakai
 
-Salin satu folder, ubah isinya, bangun, jalankan. Semua
-template 100% kode DZECK, dibangun rantai DZECK tanpa cc,
-dan dibuktikan jalan oleh `scripts/template-test.sh`.
+Cara tercepat (seperti `npx create-next-app`, sesudah
+`sh install.sh` memasang perintah `dzeck`):
+
+```sh
+dzeck new situs-saya
+cd situs-saya
+dzeck dev        # Preview: http://localhost:3000
+dzeck bangun     # executable produksi
+```
+
+Atau salin satu folder manual, ubah isinya, bangun,
+jalankan. Semua template 100% kode DZECK, dibangun rantai
+DZECK tanpa cc, dan dibuktikan jalan oleh
+`scripts/template-test.sh` + `scripts/buat-test.sh`.
 
 | Template | Isi | Jalankan |
 |---|---|---|

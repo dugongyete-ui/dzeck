@@ -10,6 +10,13 @@ LINK_DZECK=bootstrap/link-dzeck \
 sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
 ```
 
+- `buat.dzeck` — CLI `dzeck` seperti create-next-app:
+  `dzeck new <nama> [template]` (website umum bawaan/blog/toko/
+  booking/game-ular/game-2d/gui-audio), `dzeck dev [dir]
+  [port]` Preview http://localhost:3000 + bangun ulang
+  otomatis, `dzeck bangun`, `dzeck jalankan`,
+  `dzeck template`. Dipasang installer sebagai `bin/dzeck`.
+  Tes `scripts/buat-test.sh` 7/7.
 - `fmt.dzeck` — formatter penuh token-aware: indentasi
   4 spasi per tingkat kurung (termasuk baris lanjutan dan
   rantai metode), spasi operator biner/koma/titik dua,
