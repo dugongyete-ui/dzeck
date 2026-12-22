@@ -3,12 +3,28 @@
 // Protokol: header Content-Length + JSON, seperti LSP biasa.
 // Metode yang ditangani:
 //     initialize                 -> balas capabilities
-//     textDocument/didOpen       -> kirim publishDiagnostics
-//     textDocument/didChange     -> kirim publishDiagnostics
+//     textDocument/didOpen       -> simpan dokumen, publishDiagnostics
+//     textDocument/didChange     -> simpan dokumen, publishDiagnostics
+//     textDocument/didClose      -> kosongkan dokumen + diagnostik
+//     textDocument/definition    -> lokasi deklarasi simbol
+//     textDocument/references    -> semua kemunculan simbol
+//     textDocument/rename        -> WorkspaceEdit ganti nama simbol
+//     textDocument/hover         -> tanda tangan / tipe dari anotasi
 //     shutdown                   -> balas result null
 //     exit                       -> berhenti
 // Diagnostik sederhana: kurung {} () [] tidak seimbang dan kata
 // kunci salah ketik yang umum. Teks bersih -> diagnostics kosong.
+//
+// Simbol yang dikenali dalam satu berkas terbuka: fn (termasuk
+// metode impl dan extern), parameter, let, const, for, struct,
+// dan enum. References/rename berbasis nama dengan ruang fungsi
+// sederhana (let/parameter hanya di fungsinya, bayangan let/
+// parameter lain dihormati), bukan analisis tipe atau scope
+// penuh: binding pola match dan parameter closure belum jadi
+// simbol, dan simbol berkas/modul lain tidak dicari. Hover
+// menampilkan tanda tangan fn atau tipe dari anotasi let/
+// parameter/const; let tanpa anotasi hanya menampilkan namanya.
+// Posisi dihitung per karakter, bukan satuan UTF-16.
 //
 // Catatan jujur: stdin dibaca byte demi byte lewat getchar
 // (FFI C) karena badan JSON tidak diakhiri newline. Isi teks
@@ -29,13 +45,7 @@ fn kirim(json: String) {
 }
 
 fn ke_i64(n: usize) -> i64 {
-    let mut hasil: i64 = 0;
-    let mut i: usize = 0;
-    while i < n {
-        hasil = hasil + 1;
-        i = i + 1;
-    }
-    return hasil;
+    return parse_i64(to_string(n)).unwrap_or(0);
 }
 
 // Ambil angka sesudah "Content-Length:" pada satu baris header.
@@ -351,8 +361,982 @@ fn pesan_diagnostik(uri: &String, teks: &String) -> String {
         + "\",\"diagnostics\":[" + daftar + "]}}";
 }
 
+// ---------- simbol dokumen ----------
+// Untuk definition/references/rename/hover. Dokumen yang dibuka
+// disimpan apa adanya (sesudah buka_escape) lalu ditokenisasi
+// ulang pada tiap permintaan; berkasnya kecil, jadi sederhana
+// dan selalu sesuai isi terakhir didOpen/didChange.
+
+struct Token {
+    teks: String,
+    baris: i64,
+    kolom: i64,
+    akhir: i64,
+    kata: bool
+}
+
+struct Ruang {
+    awal: i64,
+    akhir: i64
+}
+
+struct Simbol {
+    nama: String,
+    jenis: String,
+    tanda: String,
+    baris: i64,
+    kolom: i64,
+    akhir: i64,
+    idx: i64,
+    ruang: i64,
+    mulai: i64
+}
+
+struct Kemunculan {
+    nama: String,
+    baris: i64,
+    kolom: i64,
+    akhir: i64,
+    idx: i64,
+    ruang: i64,
+    titik: bool,
+    titik_dua: bool,
+    panggil: bool
+}
+
+struct Analisis {
+    tokens: Vec<Token>,
+    ruangs: Vec<Ruang>,
+    simbols: Vec<Simbol>,
+    kemunculan: Vec<Kemunculan>
+}
+
+// Buka escape JSON dari json_get menjadi teks dokumen biasa.
+// \uXXXX diganti '?' (posisi sesudahnya bisa bergeser satu).
+fn buka_escape(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let n: i64 = ke_i64(cs.len());
+    let mut hasil: String = "";
+    let mut i: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        if c == '\\' && i + 1 < n {
+            let d: char = cs[i + 1];
+            if d == 'n' {
+                hasil.push_str("\n");
+                i = i + 2;
+            } else if d == 't' {
+                hasil.push_str("\t");
+                i = i + 2;
+            } else if d == 'r' {
+                hasil.push_str("\r");
+                i = i + 2;
+            } else if d == 'b' || d == 'f' {
+                hasil.push_str(" ");
+                i = i + 2;
+            } else if d == 'u' {
+                i = i + 2;
+                let mut j: i64 = 0;
+                while j < 4 && i < n {
+                    i = i + 1;
+                    j = j + 1;
+                }
+                hasil.push_str("?");
+            } else {
+                hasil.push_str(to_string(d));
+                i = i + 2;
+            }
+        } else {
+            hasil.push_str(to_string(c));
+            i = i + 1;
+        }
+    }
+    return hasil;
+}
+
+fn kata_kunci(kata: &String) -> bool {
+    let k: String = kata.clone();
+    return k == "fn" || k == "let" || k == "mut" || k == "const"
+        || k == "if" || k == "else" || k == "while" || k == "loop"
+        || k == "for" || k == "in" || k == "break" || k == "continue"
+        || k == "return" || k == "true" || k == "false" || k == "as"
+        || k == "async" || k == "await" || k == "crate" || k == "dyn"
+        || k == "enum" || k == "impl" || k == "match" || k == "mod"
+        || k == "move" || k == "pub" || k == "ref" || k == "self"
+        || k == "Self" || k == "struct" || k == "super"
+        || k == "trait" || k == "type" || k == "union"
+        || k == "unsafe" || k == "use" || k == "where"
+        || k == "extern";
+}
+
+fn nama_valid(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    if !huruf_kata(cs[0], true) {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < cs.len() {
+        if !huruf_kata(cs[i], false) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return !kata_kunci(nama);
+}
+
+// Tokenisasi teks dokumen: kata (pengenal/kata kunci), angka, dan
+// tanda baca. String, literal char, dan komentar dilewati supaya
+// nama di dalamnya tidak jadi kemunculan simbol.
+fn tokenisasi(teks: &String) -> Vec<Token> {
+    let mut hasil: Vec<Token> = Vec::new();
+    let cs: Vec<char> = chars(teks.clone());
+    let n: i64 = ke_i64(cs.len());
+    let mut i: i64 = 0;
+    let mut baris: i64 = 0;
+    let mut kolom: i64 = 0;
+    while i < n {
+        let c: char = cs[i];
+        if c == '\n' {
+            baris = baris + 1;
+            kolom = 0;
+            i = i + 1;
+            continue;
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            kolom = kolom + 1;
+            i = i + 1;
+            continue;
+        }
+        if c == '/' && i + 1 < n && cs[i + 1] == '/' {
+            while i < n && cs[i] != '\n' {
+                i = i + 1;
+                kolom = kolom + 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < n && cs[i + 1] == '*' {
+            i = i + 2;
+            kolom = kolom + 2;
+            while i < n {
+                if cs[i] == '*' && i + 1 < n && cs[i + 1] == '/' {
+                    i = i + 2;
+                    kolom = kolom + 2;
+                    break;
+                }
+                if cs[i] == '\n' {
+                    baris = baris + 1;
+                    kolom = 0;
+                    i = i + 1;
+                } else {
+                    kolom = kolom + 1;
+                    i = i + 1;
+                }
+            }
+            continue;
+        }
+        if c == '"' {
+            i = i + 1;
+            kolom = kolom + 1;
+            while i < n && cs[i] != '\n' {
+                if cs[i] == '\\' && i + 1 < n {
+                    i = i + 2;
+                    kolom = kolom + 2;
+                    continue;
+                }
+                let tutup: bool = cs[i] == '"';
+                i = i + 1;
+                kolom = kolom + 1;
+                if tutup {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\'' && i + 2 < n && cs[i + 2] == '\''
+                && cs[i + 1] != '\n' {
+            i = i + 3;
+            kolom = kolom + 3;
+            continue;
+        }
+        if c == '\'' && i + 3 < n && cs[i + 1] == '\\'
+                && cs[i + 3] == '\'' {
+            i = i + 4;
+            kolom = kolom + 4;
+            continue;
+        }
+        if huruf_kata(c, true) {
+            let awal_kata: i64 = kolom;
+            let mut kata: String = "";
+            while i < n && huruf_kata(cs[i], false) {
+                kata.push_str(to_string(cs[i]));
+                i = i + 1;
+                kolom = kolom + 1;
+            }
+            hasil.push(Token { teks: kata, baris: baris,
+                kolom: awal_kata, akhir: kolom, kata: true });
+            continue;
+        }
+        if c >= '0' && c <= '9' {
+            let awal_angka: i64 = kolom;
+            let mut angka: String = "";
+            while i < n && (huruf_kata(cs[i], false)
+                    || (cs[i] == '.' && i + 1 < n
+                        && cs[i + 1] >= '0' && cs[i + 1] <= '9')) {
+                angka.push_str(to_string(cs[i]));
+                i = i + 1;
+                kolom = kolom + 1;
+            }
+            hasil.push(Token { teks: angka, baris: baris,
+                kolom: awal_angka, akhir: kolom, kata: false });
+            continue;
+        }
+        let mut tanda: String = to_string(c);
+        let mut lebar: i64 = 1;
+        if i + 1 < n {
+            let d: char = cs[i + 1];
+            if (c == '-' && d == '>') || (c == ':' && d == ':')
+                    || (c == '=' && d == '>') || (c == '.' && d == '.') {
+                tanda.push_str(to_string(d));
+                lebar = 2;
+            }
+        }
+        hasil.push(Token { teks: tanda, baris: baris, kolom: kolom,
+            akhir: kolom + lebar, kata: false });
+        i = i + lebar;
+        kolom = kolom + lebar;
+    }
+    return hasil;
+}
+
+// Indeks token penutup pasangan kurung di buka, atau -1.
+fn pasangan_kurung(tokens: &Vec<Token>, buka: i64, buka_teks: String,
+        tutup_teks: String) -> i64 {
+    let n: i64 = ke_i64(tokens.len());
+    let mut dalam: i64 = 0;
+    let mut j: i64 = buka;
+    while j < n {
+        let t: String = tokens[j].teks.clone();
+        if t == buka_teks {
+            dalam = dalam + 1;
+        } else if t == tutup_teks {
+            dalam = dalam - 1;
+            if dalam == 0 {
+                return j;
+            }
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+// Gabung token [awal, akhir) jadi teks terbaca, mis.
+// "fn tambah(a: i64, b: i64) -> i64" atau "Vec<String>".
+fn gabung_token(tokens: &Vec<Token>, awal: i64, akhir: i64) -> String {
+    let mut hasil: String = "";
+    let mut prev: String = "";
+    let mut i: i64 = awal;
+    while i < akhir {
+        let t: String = tokens[i].teks.clone();
+        if i > awal {
+            let mut spasi: bool = true;
+            if t == "(" || t == ")" || t == "," || t == ";"
+                    || t == "[" || t == "]" || t == "<" || t == ">"
+                    || t == "::" || t == "." || t == ":" {
+                spasi = false;
+            }
+            if prev == "(" || prev == "[" || prev == "<"
+                    || prev == "::" || prev == "." || prev == "&"
+                    || prev == "*" {
+                spasi = false;
+            }
+            if spasi {
+                hasil.push_str(" ");
+            }
+        }
+        hasil.push_str(t.clone());
+        prev = t;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Akhir anotasi tipe mulai token awal: berhenti sebelum '=' ';'
+// atau ',' tingkat terluar (koma di dalam Vec<..>/fn(..) lewat).
+fn akhir_tipe(tokens: &Vec<Token>, awal: i64) -> i64 {
+    let n: i64 = ke_i64(tokens.len());
+    let mut dalam: i64 = 0;
+    let mut sudut: i64 = 0;
+    let mut j: i64 = awal;
+    while j < n {
+        let t: String = tokens[j].teks.clone();
+        if t == "(" || t == "[" || t == "{" {
+            dalam = dalam + 1;
+        } else if t == ")" || t == "]" || t == "}" {
+            if dalam == 0 {
+                return j;
+            }
+            dalam = dalam - 1;
+        } else if t == "<" {
+            sudut = sudut + 1;
+        } else if t == ">" {
+            if sudut > 0 {
+                sudut = sudut - 1;
+            }
+        } else if dalam == 0 && sudut == 0
+                && (t == "=" || t == ";" || t == ",") {
+            return j;
+        }
+        j = j + 1;
+    }
+    return n;
+}
+
+// Akhir tanda tangan fn mulai token 'fn': token '{' badan atau
+// ';' deklarasi extern/trait pada tingkat terluar.
+fn akhir_tanda_tangan(tokens: &Vec<Token>, awal: i64) -> i64 {
+    let n: i64 = ke_i64(tokens.len());
+    let mut dalam: i64 = 0;
+    let mut j: i64 = awal;
+    while j < n {
+        let t: String = tokens[j].teks.clone();
+        if t == "(" {
+            dalam = dalam + 1;
+        } else if t == ")" {
+            dalam = dalam - 1;
+        } else if dalam == 0 && (t == "{" || t == ";") {
+            return j;
+        }
+        j = j + 1;
+    }
+    return n;
+}
+
+// Ruang tiap fn berbadan: dari token 'fn' sampai '}' penutupnya,
+// supaya parameter dan let di dalamnya terikat ke fungsi itu.
+fn cari_ruang(tokens: &Vec<Token>) -> Vec<Ruang> {
+    let mut hasil: Vec<Ruang> = Vec::new();
+    let n: i64 = ke_i64(tokens.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if tokens[i].teks == "fn" && i + 1 < n && tokens[i + 1].kata
+                && !kata_kunci(&tokens[i + 1].teks) {
+            let e: i64 = akhir_tanda_tangan(tokens, i);
+            if e < n && tokens[e].teks == "{" {
+                let tutup: i64 = pasangan_kurung(tokens, e, "{", "}");
+                if tutup >= 0 {
+                    hasil.push(Ruang { awal: i, akhir: tutup });
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Ruang terkecil yang memuat token idx, atau -1 (tingkat berkas).
+fn ruang_dari(ruangs: &Vec<Ruang>, idx: i64) -> i64 {
+    let n: i64 = ke_i64(ruangs.len());
+    let mut terbaik: i64 = -1;
+    let mut rentang: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        if idx >= ruangs[i].awal && idx <= ruangs[i].akhir {
+            let r: i64 = ruangs[i].akhir - ruangs[i].awal;
+            if terbaik < 0 || r < rentang {
+                terbaik = i;
+                rentang = r;
+            }
+        }
+        i = i + 1;
+    }
+    return terbaik;
+}
+
+// Catatan: hasil buat_simbol wajib diikat ke variabel dulu
+// sebelum simbols.push(...). Panggilan delapan argumen langsung
+// di dalam push(...) terbukti merusak argumen ketujuh dan
+// kedelapan (idx/ruang) pada compiler saat ini; diikat dulu
+// hasilnya benar.
+fn buat_simbol(nama: String, jenis: String, tanda: String,
+        baris: i64, kolom: i64, akhir: i64, idx: i64,
+        ruang: i64) -> Simbol {
+    // mulai = token tempat simbol mulai berlaku; bawaan token
+    // deklarasinya, untuk let/for digeser pemanggil (lihat
+    // akhir_pernyataan/awal_badan_for) supaya ruas kanan
+    // `let x = x + 1` tetap terikat x luar.
+    return Simbol { nama: nama, jenis: jenis, tanda: tanda,
+        baris: baris, kolom: kolom, akhir: akhir, idx: idx,
+        ruang: ruang, mulai: idx };
+}
+
+// Parameter di antara kurung buka/tutup fn jadi simbol param
+// bertipe dari anotasinya; self dan _ dilewati.
+fn tambah_parameter(tokens: &Vec<Token>, buka: i64, tutup: i64,
+        ruang: i64, simbols: &mut Vec<Simbol>) {
+    let mut seg_awal: i64 = buka + 1;
+    let mut dalam: i64 = 0;
+    let mut sudut: i64 = 0;
+    let mut j: i64 = buka + 1;
+    while j <= tutup {
+        let pisah: bool = j == tutup
+            || (tokens[j].teks == "," && dalam == 0 && sudut == 0);
+        if pisah {
+            // Satu segmen parameter [seg_awal, j): nama sebelum
+            // ':' tingkat terluar, tipe sesudahnya.
+            let mut titik_dua: i64 = -1;
+            let mut dalam2: i64 = 0;
+            let mut k: i64 = seg_awal;
+            while k < j {
+                let tk: String = tokens[k].teks.clone();
+                if tk == "(" || tk == "[" || tk == "{" {
+                    dalam2 = dalam2 + 1;
+                } else if tk == ")" || tk == "]" || tk == "}" {
+                    dalam2 = dalam2 - 1;
+                } else if tk == ":" && dalam2 == 0 && titik_dua < 0 {
+                    titik_dua = k;
+                }
+                k = k + 1;
+            }
+            if titik_dua > seg_awal {
+                let nama_idx: i64 = titik_dua - 1;
+                let nama: String = tokens[nama_idx].teks.clone();
+                if tokens[nama_idx].kata && !kata_kunci(&nama)
+                        && nama != "_" {
+                    let tipe: String = gabung_token(tokens,
+                        titik_dua + 1, j);
+                    let simbol_baru: Simbol = buat_simbol(
+                        nama.clone(), "param", nama + ": " + tipe,
+                        tokens[nama_idx].baris, tokens[nama_idx].kolom,
+                        tokens[nama_idx].akhir, nama_idx, ruang);
+                    simbols.push(simbol_baru);
+                }
+            }
+            seg_awal = j + 1;
+        } else {
+            let t: String = tokens[j].teks.clone();
+            if t == "(" || t == "[" || t == "{" {
+                dalam = dalam + 1;
+            } else if t == ")" || t == "]" || t == "}" {
+                dalam = dalam - 1;
+            } else if t == "<" {
+                sudut = sudut + 1;
+            } else if t == ">" && sudut > 0 {
+                sudut = sudut - 1;
+            }
+        }
+        j = j + 1;
+    }
+}
+
+// Token ';' penutup pernyataan let/const mulai token awal, pada
+// tingkat kurung terluar; simbolnya berlaku sesudah itu.
+fn akhir_pernyataan(tokens: &Vec<Token>, awal: i64) -> i64 {
+    let n: i64 = ke_i64(tokens.len());
+    let mut dalam: i64 = 0;
+    let mut j: i64 = awal;
+    while j < n {
+        let t: String = tokens[j].teks.clone();
+        if t == "(" || t == "[" || t == "{" {
+            dalam = dalam + 1;
+        } else if t == ")" || t == "]" || t == "}" {
+            if dalam == 0 {
+                return j;
+            }
+            dalam = dalam - 1;
+        } else if t == ";" && dalam == 0 {
+            return j;
+        }
+        j = j + 1;
+    }
+    return n;
+}
+
+// Token '{' badan for mulai token awal; variabelnya berlaku di
+// badan, bukan di ekspresi yang diiterasi.
+fn awal_badan_for(tokens: &Vec<Token>, awal: i64) -> i64 {
+    let n: i64 = ke_i64(tokens.len());
+    let mut dalam: i64 = 0;
+    let mut j: i64 = awal;
+    while j < n {
+        let t: String = tokens[j].teks.clone();
+        if t == "(" || t == "[" {
+            dalam = dalam + 1;
+        } else if t == ")" || t == "]" {
+            dalam = dalam - 1;
+        } else if t == "{" && dalam == 0 {
+            return j;
+        } else if t == ";" && dalam == 0 {
+            return j;
+        }
+        j = j + 1;
+    }
+    return n;
+}
+
+fn kumpulkan_simbol(tokens: &Vec<Token>,
+        ruangs: &Vec<Ruang>) -> Vec<Simbol> {
+    let mut simbols: Vec<Simbol> = Vec::new();
+    let n: i64 = ke_i64(tokens.len());
+    let mut i: i64 = 0;
+    while i < n {
+        let t: String = tokens[i].teks.clone();
+        if t == "fn" && i + 1 < n && tokens[i + 1].kata
+                && !kata_kunci(&tokens[i + 1].teks) {
+            let e: i64 = akhir_tanda_tangan(tokens, i);
+            let tanda_fn: String = gabung_token(tokens, i, e);
+            let simbol_baru: Simbol = buat_simbol(
+                tokens[i + 1].teks.clone(), "fn", tanda_fn,
+                tokens[i + 1].baris, tokens[i + 1].kolom,
+                tokens[i + 1].akhir, i + 1, -1);
+            simbols.push(simbol_baru);
+            let mut buka: i64 = -1;
+            let mut j: i64 = i + 2;
+            while j < e {
+                if tokens[j].teks == "(" {
+                    buka = j;
+                    break;
+                }
+                j = j + 1;
+            }
+            if buka >= 0 {
+                let tutup: i64 = pasangan_kurung(tokens, buka,
+                    "(", ")");
+                if tutup >= 0 {
+                    let mut ruang_param: i64 = ruang_dari(ruangs, i);
+                    if ruang_param < 0 {
+                        // fn tanpa badan (extern/trait): ruang
+                        // sendiri supaya parameternya tidak
+                        // mengikat pemakaian di tempat lain.
+                        ruang_param = 0 - i - 2;
+                    }
+                    tambah_parameter(tokens, buka, tutup,
+                        ruang_param, &mut simbols);
+                }
+            }
+        } else if t == "let" || t == "const" {
+            let mut j: i64 = i + 1;
+            let mut mutabel: bool = false;
+            if t == "let" && j < n && tokens[j].teks == "mut" {
+                mutabel = true;
+                j = j + 1;
+            }
+            if j < n && tokens[j].kata
+                    && !kata_kunci(&tokens[j].teks) {
+                let mut tanda_let: String = t.clone();
+                if mutabel {
+                    tanda_let.push_str(" mut");
+                }
+                tanda_let.push_str(" ");
+                tanda_let.push_str(tokens[j].teks.clone());
+                if j + 1 < n && tokens[j + 1].teks == ":" {
+                    let e_tipe: i64 = akhir_tipe(tokens, j + 2);
+                    tanda_let.push_str(": ");
+                    tanda_let.push_str(gabung_token(tokens, j + 2,
+                        e_tipe));
+                }
+                let mut simbol_baru: Simbol = buat_simbol(
+                    tokens[j].teks.clone(), t.clone(), tanda_let,
+                    tokens[j].baris, tokens[j].kolom,
+                    tokens[j].akhir, j, ruang_dari(ruangs, i));
+                simbol_baru.mulai = akhir_pernyataan(tokens, i);
+                simbols.push(simbol_baru);
+            }
+        } else if t == "for" && i + 2 < n && tokens[i + 1].kata
+                && !kata_kunci(&tokens[i + 1].teks)
+                && tokens[i + 2].teks == "in" {
+            let mut simbol_baru: Simbol = buat_simbol(
+                tokens[i + 1].teks.clone(), "for",
+                "for " + tokens[i + 1].teks.clone(),
+                tokens[i + 1].baris, tokens[i + 1].kolom,
+                tokens[i + 1].akhir, i + 1, ruang_dari(ruangs, i));
+            simbol_baru.mulai = awal_badan_for(tokens, i);
+            simbols.push(simbol_baru);
+        } else if (t == "struct" || t == "enum") && i + 1 < n
+                && tokens[i + 1].kata
+                && !kata_kunci(&tokens[i + 1].teks) {
+            let mut e_struct: i64 = i + 2;
+            while e_struct < n && tokens[e_struct].teks != "{"
+                    && tokens[e_struct].teks != ";"
+                    && tokens[e_struct].teks != "(" {
+                e_struct = e_struct + 1;
+            }
+            let simbol_baru: Simbol = buat_simbol(
+                tokens[i + 1].teks.clone(), t.clone(),
+                gabung_token(tokens, i, e_struct),
+                tokens[i + 1].baris, tokens[i + 1].kolom,
+                tokens[i + 1].akhir, i + 1, -1);
+            simbols.push(simbol_baru);
+        }
+        i = i + 1;
+    }
+    return simbols;
+}
+
+// Semua kemunculan pengenal di luar string/komentar, dengan
+// konteks tetangganya: sesudah '.' (field/metode), sebelum ':'
+// atau '=>' (field/binding pola), dan sebelum '(' (panggilan).
+fn kumpulkan_kemunculan(tokens: &Vec<Token>,
+        ruangs: &Vec<Ruang>) -> Vec<Kemunculan> {
+    let mut hasil: Vec<Kemunculan> = Vec::new();
+    let n: i64 = ke_i64(tokens.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if tokens[i].kata && !kata_kunci(&tokens[i].teks) {
+            let mut titik: bool = false;
+            if i > 0 && tokens[i - 1].teks == "." {
+                titik = true;
+            }
+            let mut titik_dua: bool = false;
+            let mut panggil: bool = false;
+            if i + 1 < n {
+                if tokens[i + 1].teks == ":"
+                        || tokens[i + 1].teks == "=>" {
+                    titik_dua = true;
+                }
+                if tokens[i + 1].teks == "(" {
+                    panggil = true;
+                }
+            }
+            hasil.push(Kemunculan { nama: tokens[i].teks.clone(),
+                baris: tokens[i].baris, kolom: tokens[i].kolom,
+                akhir: tokens[i].akhir, idx: i,
+                ruang: ruang_dari(ruangs, i), titik: titik,
+                titik_dua: titik_dua, panggil: panggil });
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn jenis_lokal(jenis: &String, ruang: i64) -> bool {
+    let j: String = jenis.clone();
+    if j == "let" || j == "param" || j == "for" {
+        return true;
+    }
+    return j == "const" && ruang >= 0;
+}
+
+// Indeks token kata pada posisi kursor, atau -1. Kolom tepat di
+// akhir kata (kursor sesudah huruf terakhir) ikut terhitung.
+fn kata_pada_posisi(tokens: &Vec<Token>, baris: i64,
+        kolom: i64) -> i64 {
+    let n: i64 = ke_i64(tokens.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if tokens[i].kata && tokens[i].baris == baris
+                && kolom >= tokens[i].kolom
+                && kolom <= tokens[i].akhir {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Deklarasi yang dimaksud pemakaian nama pada token idx_kursor:
+// deklarasi itu sendiri bila kursor di atasnya; selain itu
+// let/parameter/for/const lokal terdekat sebelumnya dalam ruang
+// yang sama (atau tingkat berkas); selain itu fn/struct/enum/
+// const tingkat berkas. -1 bila tidak ada (mis. builtin).
+fn pilih_simbol(simbols: &Vec<Simbol>, nama: &String,
+        idx_kursor: i64, ruang_kursor: i64, baris_kata: i64,
+        kolom_kata: i64) -> i64 {
+    let n: i64 = ke_i64(simbols.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if simbols[i].nama == nama.clone()
+                && simbols[i].baris == baris_kata
+                && simbols[i].kolom == kolom_kata {
+            return i;
+        }
+        i = i + 1;
+    }
+    let mut lokal: i64 = -1;
+    let mut global: i64 = -1;
+    i = 0;
+    while i < n {
+        if simbols[i].nama == nama.clone() {
+            if jenis_lokal(&simbols[i].jenis, simbols[i].ruang) {
+                if simbols[i].mulai < idx_kursor
+                        && (simbols[i].ruang == ruang_kursor
+                            || simbols[i].ruang == -1) {
+                    if lokal < 0
+                            || simbols[i].mulai > simbols[lokal].mulai {
+                        lokal = i;
+                    }
+                }
+            } else if global < 0 {
+                global = i;
+            }
+        }
+        i = i + 1;
+    }
+    if lokal >= 0 {
+        return lokal;
+    }
+    return global;
+}
+
+// Ada deklarasi lokal nama yang sama dalam ruang itu yang mulai
+// berlaku di antara token sesudah dan sebelum (bayangan/
+// shadowing), selain simbol kecuali itu sendiri?
+fn ada_bayangan(simbols: &Vec<Simbol>, nama: &String, ruang: i64,
+        sesudah: i64, sebelum: i64, kecuali: i64) -> bool {
+    let n: i64 = ke_i64(simbols.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if i != kecuali && simbols[i].nama == nama.clone()
+                && jenis_lokal(&simbols[i].jenis, simbols[i].ruang)
+                && simbols[i].ruang == ruang
+                && simbols[i].mulai > sesudah
+                && simbols[i].mulai < sebelum {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn adalah_deklarasi_lain(simbols: &Vec<Simbol>, baris: i64,
+        kolom: i64, target: i64) -> bool {
+    let n: i64 = ke_i64(simbols.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if i != target && simbols[i].baris == baris
+                && simbols[i].kolom == kolom {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Kemunculan yang terikat ke simbol target, urut dokumen.
+// Field (sesudah '.' bukan panggilan, atau sebelum ':') dan
+// deklarasi simbol lain bernama sama tidak ikut; pemakaian yang
+// dibayangi deklarasi lokal lain juga tidak ikut.
+fn daftar_referensi(simbols: &Vec<Simbol>,
+        kemunculan: &Vec<Kemunculan>, target: i64,
+        sertakan_deklarasi: bool) -> Vec<Kemunculan> {
+    let mut hasil: Vec<Kemunculan> = Vec::new();
+    let nama: String = simbols[target].nama.clone();
+    let jenis: String = simbols[target].jenis.clone();
+    let ruang: i64 = simbols[target].ruang;
+    let idx: i64 = simbols[target].idx;
+    let mulai: i64 = simbols[target].mulai;
+    let lokal: bool = jenis_lokal(&jenis, ruang);
+    let n: i64 = ke_i64(kemunculan.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if kemunculan[i].nama == nama.clone() {
+            let sendiri: bool = kemunculan[i].baris
+                    == simbols[target].baris
+                && kemunculan[i].kolom == simbols[target].kolom;
+            let mut ikut: bool = true;
+            if sendiri {
+                ikut = sertakan_deklarasi;
+            } else if kemunculan[i].titik
+                    && !(jenis == "fn" && kemunculan[i].panggil) {
+                ikut = false;
+            } else if kemunculan[i].titik_dua {
+                ikut = false;
+            } else if adalah_deklarasi_lain(simbols,
+                    kemunculan[i].baris, kemunculan[i].kolom, target) {
+                ikut = false;
+            } else if lokal {
+                if ruang >= 0 && kemunculan[i].ruang != ruang {
+                    ikut = false;
+                } else if kemunculan[i].idx < mulai {
+                    ikut = false;
+                } else if ada_bayangan(simbols, &nama, ruang, idx,
+                        kemunculan[i].idx, target) {
+                    ikut = false;
+                }
+            } else if kemunculan[i].ruang >= 0
+                    && ada_bayangan(simbols, &nama,
+                        kemunculan[i].ruang, -1, kemunculan[i].idx,
+                        target) {
+                ikut = false;
+            }
+            if ikut {
+                hasil.push(Kemunculan {
+                    nama: kemunculan[i].nama.clone(),
+                    baris: kemunculan[i].baris,
+                    kolom: kemunculan[i].kolom,
+                    akhir: kemunculan[i].akhir,
+                    idx: kemunculan[i].idx,
+                    ruang: kemunculan[i].ruang,
+                    titik: kemunculan[i].titik,
+                    titik_dua: kemunculan[i].titik_dua,
+                    panggil: kemunculan[i].panggil });
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn analisis(teks: &String) -> Analisis {
+    let tokens: Vec<Token> = tokenisasi(teks);
+    let ruangs: Vec<Ruang> = cari_ruang(&tokens);
+    let simbols: Vec<Simbol> = kumpulkan_simbol(&tokens, &ruangs);
+    let kemunculan: Vec<Kemunculan> = kumpulkan_kemunculan(&tokens,
+        &ruangs);
+    return Analisis { tokens: tokens, ruangs: ruangs,
+        simbols: simbols, kemunculan: kemunculan };
+}
+
+fn json_rentang(baris: i64, kolom: i64, akhir: i64) -> String {
+    return "{\"start\":{\"line\":" + to_string(baris)
+        + ",\"character\":" + to_string(kolom)
+        + "},\"end\":{\"line\":" + to_string(baris)
+        + ",\"character\":" + to_string(akhir) + "}}";
+}
+
+fn json_lokasi(uri: &String, baris: i64, kolom: i64,
+        akhir: i64) -> String {
+    return "{\"uri\":\"" + json_escape(uri.clone())
+        + "\",\"range\":" + json_rentang(baris, kolom, akhir) + "}";
+}
+
+// Simbol target pada posisi kursor dalam analisis a, atau -1.
+fn target_pada(a: &Analisis, baris: i64, kolom: i64) -> i64 {
+    let idx_kata: i64 = kata_pada_posisi(&a.tokens, baris, kolom);
+    if idx_kata < 0 {
+        return -1;
+    }
+    let nama: String = a.tokens[idx_kata].teks.clone();
+    if kata_kunci(&nama) {
+        return -1;
+    }
+    return pilih_simbol(&a.simbols, &nama, idx_kata,
+        ruang_dari(&a.ruangs, idx_kata), a.tokens[idx_kata].baris,
+        a.tokens[idx_kata].kolom);
+}
+
+fn hasil_definition(uri: &String, teks: &String, baris: i64,
+        kolom: i64) -> String {
+    let a: Analisis = analisis(teks);
+    let target: i64 = target_pada(&a, baris, kolom);
+    if target < 0 {
+        return "null";
+    }
+    return json_lokasi(uri, a.simbols[target].baris,
+        a.simbols[target].kolom, a.simbols[target].akhir);
+}
+
+fn hasil_references(uri: &String, teks: &String, baris: i64,
+        kolom: i64, sertakan_deklarasi: bool) -> String {
+    let a: Analisis = analisis(teks);
+    let target: i64 = target_pada(&a, baris, kolom);
+    if target < 0 {
+        return "[]";
+    }
+    let daftar: Vec<Kemunculan> = daftar_referensi(&a.simbols,
+        &a.kemunculan, target, sertakan_deklarasi);
+    let mut hasil: String = "[";
+    let n: i64 = ke_i64(daftar.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            hasil.push_str(",");
+        }
+        hasil.push_str(json_lokasi(uri, daftar[i].baris,
+            daftar[i].kolom, daftar[i].akhir));
+        i = i + 1;
+    }
+    hasil.push_str("]");
+    return hasil;
+}
+
+fn hasil_rename(uri: &String, teks: &String, baris: i64,
+        kolom: i64, nama_baru: &String) -> String {
+    let a: Analisis = analisis(teks);
+    let target: i64 = target_pada(&a, baris, kolom);
+    if target < 0 {
+        return "null";
+    }
+    let daftar: Vec<Kemunculan> = daftar_referensi(&a.simbols,
+        &a.kemunculan, target, true);
+    let mut edits: String = "";
+    let n: i64 = ke_i64(daftar.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            edits.push_str(",");
+        }
+        edits.push_str("{\"range\":");
+        edits.push_str(json_rentang(daftar[i].baris, daftar[i].kolom,
+            daftar[i].akhir));
+        edits.push_str(",\"newText\":\"");
+        edits.push_str(json_escape(nama_baru.clone()));
+        edits.push_str("\"}");
+        i = i + 1;
+    }
+    return "{\"changes\":{\"" + json_escape(uri.clone()) + "\":["
+        + edits + "]}}";
+}
+
+fn hasil_hover(teks: &String, baris: i64, kolom: i64) -> String {
+    let a: Analisis = analisis(teks);
+    let idx_kata: i64 = kata_pada_posisi(&a.tokens, baris, kolom);
+    if idx_kata < 0 {
+        return "null";
+    }
+    let target: i64 = target_pada(&a, baris, kolom);
+    if target < 0 {
+        return "null";
+    }
+    return "{\"contents\":{\"kind\":\"markdown\",\"value\":"
+        + "\"```dzeck\\n" + json_escape(a.simbols[target].tanda.clone())
+        + "\\n```\"},\"range\":"
+        + json_rentang(a.tokens[idx_kata].baris,
+            a.tokens[idx_kata].kolom, a.tokens[idx_kata].akhir)
+        + "}";
+}
+
+// Dokumen terbuka disimpan sejajar: uris[k] berpasangan tekss[k].
+fn cari_dokumen(uris: &mut Vec<String>, uri: &String) -> i64 {
+    let n: i64 = ke_i64(uris.len());
+    let mut i: i64 = 0;
+    while i < n {
+        if uris[i] == uri.clone() {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn simpan_dokumen(uris: &mut Vec<String>, tekss: &mut Vec<String>,
+        uri: String, teks: String) {
+    let idx: i64 = cari_dokumen(uris, &uri);
+    if idx >= 0 {
+        tekss[idx] = teks;
+    } else {
+        uris.push(uri);
+        tekss.push(teks);
+    }
+}
+
+fn kirim_hasil(id: String, hasil: String) {
+    kirim("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":"
+        + hasil + "}");
+}
+
+fn kirim_error(id: String, kode: i64, pesan: String) {
+    kirim("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":"
+        + to_string(kode) + ",\"message\":\""
+        + json_escape(pesan) + "\"}}");
+}
+
 // Tangani satu pesan; false berarti server berhenti (exit).
-fn tangani(isi: String) -> bool {
+// uris/tekss adalah dokumen terbuka yang disimpan main.
+fn tangani(isi: String, uris: &mut Vec<String>,
+        tekss: &mut Vec<String>) -> bool {
     let metode: String = json_get(isi.clone(), "method");
     let mut id: String = json_get(isi.clone(), "id");
     if id == "" {
@@ -360,33 +1344,83 @@ fn tangani(isi: String) -> bool {
     }
     if metode == "initialize" {
         kirim("{\"jsonrpc\":\"2.0\",\"id\":" + id
-            + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},"
+            + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,"
+            + "\"definitionProvider\":true,"
+            + "\"referencesProvider\":true,"
+            + "\"renameProvider\":true,\"hoverProvider\":true},"
             + "\"serverInfo\":{\"name\":\"dzeck-lsp\","
-            + "\"version\":\"0.1.0\"}}}");
+            + "\"version\":\"0.2.0\"}}}");
     } else if metode == "textDocument/didOpen"
             || metode == "textDocument/didChange" {
         let uri: String = json_get(isi.clone(), "uri");
-        let teks: String = json_get(isi, "text");
-        kirim(pesan_diagnostik(&uri, &teks));
+        let teks_escape: String = json_get(isi, "text");
+        simpan_dokumen(uris, tekss, uri.clone(),
+            buka_escape(&teks_escape));
+        kirim(pesan_diagnostik(&uri, &teks_escape));
+    } else if metode == "textDocument/didClose" {
+        let uri: String = json_get(isi, "uri");
+        let kosong: String = "";
+        simpan_dokumen(uris, tekss, uri.clone(), kosong.clone());
+        kirim(pesan_diagnostik(&uri, &kosong));
+    } else if metode == "textDocument/definition"
+            || metode == "textDocument/references"
+            || metode == "textDocument/rename"
+            || metode == "textDocument/hover" {
+        let uri: String = json_get(isi.clone(), "uri");
+        let baris: i64 = parse_i64(json_get(isi.clone(), "line"))
+            .unwrap_or(-1);
+        let kolom: i64 = parse_i64(json_get(isi.clone(), "character"))
+            .unwrap_or(-1);
+        let nama_baru: String = json_get(isi.clone(), "newName");
+        let sertakan: bool = json_get(isi, "includeDeclaration")
+            != "false";
+        if metode == "textDocument/rename"
+                && !nama_valid(&nama_baru) {
+            kirim_error(id.clone(), -32602,
+                "nama baru tidak valid: '" + nama_baru + "'");
+        } else {
+            let idx: i64 = cari_dokumen(uris, &uri);
+            let mut hasil: String = "null";
+            if metode == "textDocument/references" {
+                hasil = "[]";
+            }
+            if idx >= 0 {
+                let teks: String = tekss[idx].clone();
+                if metode == "textDocument/definition" {
+                    hasil = hasil_definition(&uri, &teks, baris,
+                        kolom);
+                } else if metode == "textDocument/references" {
+                    hasil = hasil_references(&uri, &teks, baris,
+                        kolom, sertakan);
+                } else if metode == "textDocument/rename" {
+                    hasil = hasil_rename(&uri, &teks, baris, kolom,
+                        &nama_baru);
+                } else {
+                    hasil = hasil_hover(&teks, baris, kolom);
+                }
+            }
+            kirim_hasil(id.clone(), hasil);
+        }
     } else if metode == "shutdown" {
-        kirim("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}");
+        kirim_hasil(id.clone(), "null");
     } else if metode == "exit" {
         return false;
     } else if id != "null" {
-        kirim("{\"jsonrpc\":\"2.0\",\"id\":" + id
-            + ",\"error\":{\"code\":-32601,\"message\":\"metode tidak "
-            + "dikenal: " + json_escape(metode) + "\"}}");
+        kirim_error(id.clone(), -32601,
+            "metode tidak dikenal: " + metode);
     }
     return true;
 }
 
 fn main() {
+    let mut uris: Vec<String> = Vec::new();
+    let mut tekss: Vec<String> = Vec::new();
     loop {
         let isi: String = baca_pesan();
         if isi == "" {
             break;
         }
-        if !tangani(isi) {
+        if !tangani(isi, &mut uris, &mut tekss) {
             break;
         }
     }

@@ -8,6 +8,15 @@
 //     pkg login <pemilik> <url> [token]  daftar akun registry /
 //                                        simpan token lokal di
 //                                        ~/.dzeck/credentials
+//     pkg login-github <url>             login GitHub device
+//                                        flow; client id dari env
+//                                        DZECK_GITHUB_CLIENT_ID,
+//                                        basis OAuth env
+//                                        DZECK_GITHUB_OAUTH_BASE
+//                                        (bawaan https://github.com),
+//                                        namespace = login GitHub.
+//                                        Panduan pendaftaran OAuth
+//                                        App: docs/OAUTH_GITHUB.md
 //     pkg publish <dir> <url>            terbitkan (namespace
 //                                        wajib token pemilik)
 //     pkg install <pemilik/nama> <syarat> <url>
@@ -47,9 +56,13 @@
 // nama paket saja: dua pemilik dengan nama paket sama tidak bisa
 // dipasang bersamaan (dideteksi dari dzeck.lock).
 //
-// Batas jujur auth: token lokal di ~/.dzeck/credentials (izin
-// berkas mengikuti umask; jaga seperti kata sandi), akun lokal
-// registry, belum OAuth GitHub.
+// Batas jujur auth: token registry lokal di
+// ~/.dzeck/credentials (chmod 600; jaga seperti kata sandi).
+// Login GitHub memakai device flow tanpa client secret dan
+// tanpa scope (profil publik saja); token GitHub hanya diteruskan
+// sekali ke registry untuk ditukar token registry, tidak
+// disimpan pkg. Pakai url registry https:// di produksi agar
+// token GitHub tidak lewat teks polos.
 
 use stdlib::http;
 use stdlib::json;
@@ -1115,6 +1128,324 @@ fn cmd_login(pemilik: String, url_mentah: String, token_arg: String) {
         + path_kredensial());
 }
 
+// --- login-github (device flow) ------------------------------------------
+//
+// Alur: POST <oauth>/login/device/code (client_id dari env
+// DZECK_GITHUB_CLIENT_ID) -> tampilkan user_code +
+// verification_uri -> polling POST <oauth>/login/oauth/
+// access_token sampai pengguna mengotorisasi di browser ->
+// tukar token GitHub ke registry POST /login/github ->
+// simpan token registry seperti login biasa. Basis OAuth env
+// DZECK_GITHUB_OAUTH_BASE, bawaan https://github.com (untuk
+// GitHub Enterprise / mock tes). Tanpa client secret (device
+// flow memang tidak memakainya) dan tanpa scope: token hanya
+// bisa membaca profil publik, cukup untuk GET /user registry.
+// Satu header Accept: application/json cukup lewat
+// http::kirim_dengan_header; respons chunked GitHub didekode
+// sendiri di bawah karena stdlib tidak mendekodenya.
+
+// Indeks karakter pertama pola di s mulai dari posisi dari.
+fn cari_dari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn nilai_hex_digit(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Byte UTF-8 satu karakter (ukuran chunk dalam byte).
+fn byte_karakter(c: char) -> i64 {
+    if c < '\u{80}' { return 1; }
+    if c < '\u{800}' { return 2; }
+    if c < '\u{10000}' { return 3; }
+    return 4;
+}
+
+fn dechunk(body: &String) -> String {
+    let cs: Vec<char> = chars(body.clone());
+    let mut hasil: String = "";
+    let mut pos: i64 = 0;
+    let total: i64 = jumlah_karakter(body);
+    while pos < total {
+        let akhir_baris: i64 = cari_dari(body, "\n", pos);
+        if akhir_baris < 0 {
+            return hasil;
+        }
+        let bagian: Vec<String> = split(
+            trim(potong(body, pos, akhir_baris)), ";");
+        let digit: Vec<char> = chars(trim(bagian[0].clone()));
+        if digit.len() == 0 {
+            return hasil;
+        }
+        let mut ukuran: i64 = 0;
+        let mut d: usize = 0;
+        while d < digit.len() {
+            let nilai: i64 = nilai_hex_digit(digit[d]);
+            if nilai < 0 {
+                return hasil;
+            }
+            ukuran = ukuran * 16 + nilai;
+            d = d + 1;
+        }
+        pos = akhir_baris + 1;
+        if ukuran == 0 {
+            return hasil;
+        }
+        let mut terbaca: i64 = 0;
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < cs.len() && terbaca < ukuran {
+            if n >= pos {
+                hasil.push_str(to_string(cs[i]));
+                terbaca = terbaca + byte_karakter(cs[i]);
+                pos = n + 1;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        if terbaca != ukuran {
+            return hasil;
+        }
+        if pos < total && potong(body, pos, pos + 1) == "\r" {
+            pos = pos + 1;
+        }
+        if pos < total && potong(body, pos, pos + 1) == "\n" {
+            pos = pos + 1;
+        }
+    }
+    return hasil;
+}
+
+// Body respons mentah, didekode bila Transfer-Encoding: chunked.
+fn body_bersih(respons: &String) -> String {
+    let body: String = http::body_dari_respons(respons);
+    let kepala: String = lower(potong(respons, 0,
+        jumlah_karakter(respons) - jumlah_karakter(&body)));
+    if kepala.contains("transfer-encoding:")
+        && kepala.contains("chunked") {
+        return dechunk(&body);
+    }
+    return body;
+}
+
+// POST form ke GitHub OAuth dengan Accept: application/json.
+fn oauth_post(url: String, body_form: String) -> String {
+    return http::kirim_dengan_header(url, "POST", body_form,
+        "application/x-www-form-urlencoded",
+        "Accept: application/json");
+}
+
+fn cmd_login_github(url_mentah: String) {
+    let url: String = tanpa_garis_akhir(url_mentah);
+    if !url_registry_valid(&url) {
+        println("error: url registry harus http:// atau https://: "
+            + url.clone());
+        exit(1);
+    }
+    let client_id: String = trim(env_var(
+        "DZECK_GITHUB_CLIENT_ID").unwrap_or(""));
+    if client_id == "" {
+        println("error: env DZECK_GITHUB_CLIENT_ID belum diisi; "
+            + "daftarkan OAuth App GitHub (aktifkan Device Flow) "
+            + "lalu isi client id-nya, lihat docs/OAUTH_GITHUB.md");
+        exit(1);
+    }
+    let mut oauth_base: String = "https://github.com";
+    let dari_env: String = trim(env_var(
+        "DZECK_GITHUB_OAUTH_BASE").unwrap_or(""));
+    if dari_env != "" {
+        oauth_base = tanpa_garis_akhir(dari_env);
+    }
+    if !url_registry_valid(&oauth_base) {
+        println("error: DZECK_GITHUB_OAUTH_BASE harus http:// "
+            + "atau https://: " + oauth_base.clone());
+        exit(1);
+    }
+
+    // 1. Minta device code.
+    let respons: String = oauth_post(
+        oauth_base.clone() + "/login/device/code",
+        "client_id=" + http::url_encode(client_id.clone()));
+    if respons == "" {
+        println("error: tidak bisa menghubungi GitHub OAuth di "
+            + oauth_base.clone());
+        exit(1);
+    }
+    let status: i64 = http::status_dari_respons(&respons);
+    let body: String = body_bersih(&respons);
+    if status != 200 || !json::valid(&body) {
+        println("error: GitHub OAuth menjawab " + to_string(status)
+            + " untuk device code: " + body);
+        exit(1);
+    }
+    let data: json::Json = json::parse(&body);
+    let device_code: String = json::sebagai_teks(
+        json::field(&data, "device_code"));
+    let user_code: String = json::sebagai_teks(
+        json::field(&data, "user_code"));
+    let verification_uri: String = json::sebagai_teks(
+        json::field(&data, "verification_uri"));
+    let verification_lengkap: String = json::sebagai_teks(
+        json::field(&data, "verification_uri_complete"));
+    let mut expires_in: i64 = json::sebagai_bulat(
+        json::field(&data, "expires_in"));
+    if expires_in <= 0 {
+        expires_in = 900;
+    }
+    let mut interval: i64 = json::sebagai_bulat(
+        json::field(&data, "interval"));
+    if interval <= 0 {
+        interval = 5;
+    }
+    if device_code == "" || user_code == ""
+        || verification_uri == "" {
+        println("error: respons device code GitHub tidak lengkap: "
+            + body);
+        exit(1);
+    }
+    println("Buka " + verification_uri.clone()
+        + " lalu masukkan kode: " + user_code.clone());
+    if verification_lengkap != ""
+        && verification_lengkap != verification_uri {
+        println("Atau buka langsung: " + verification_lengkap);
+    }
+    println("Menunggu otorisasi GitHub (kode berlaku "
+        + to_string(expires_in) + " detik)...");
+
+    // 2. Polling token sampai diotorisasi / kedaluwarsa / ditolak.
+    let batas: i64 = time_ms() + expires_in * 1000;
+    let mut token_github: String = "";
+    while time_ms() < batas {
+        sleep_ms(interval * 1000);
+        let respons_poll: String = oauth_post(
+            oauth_base.clone() + "/login/oauth/access_token",
+            "client_id=" + http::url_encode(client_id.clone())
+            + "&device_code=" + http::url_encode(device_code.clone())
+            + "&grant_type=" + http::url_encode(
+                "urn:ietf:params:oauth:grant-type:device_code"));
+        if respons_poll == "" {
+            println("error: tidak bisa menghubungi GitHub OAuth di "
+                + oauth_base.clone());
+            exit(1);
+        }
+        let body_poll: String = body_bersih(&respons_poll);
+        if !json::valid(&body_poll) {
+            println("error: respons polling GitHub bukan JSON: "
+                + body_poll);
+            exit(1);
+        }
+        let data_poll: json::Json = json::parse(&body_poll);
+        token_github = json::sebagai_teks(
+            json::field(&data_poll, "access_token"));
+        if token_github != "" {
+            break;
+        }
+        let galat: String = json::sebagai_teks(
+            json::field(&data_poll, "error"));
+        if galat == "authorization_pending" {
+            continue;
+        }
+        if galat == "slow_down" {
+            let interval_baru: i64 = json::sebagai_bulat(
+                json::field(&data_poll, "interval"));
+            if interval_baru > interval {
+                interval = interval_baru;
+            } else {
+                interval = interval + 5;
+            }
+            continue;
+        }
+        let keterangan: String = json::sebagai_teks(
+            json::field(&data_poll, "error_description"));
+        println("error: login GitHub gagal (" + galat + ")"
+            + if keterangan != "" { ": " + keterangan } else { "" });
+        exit(1);
+    }
+    if token_github == "" {
+        println("error: device code kedaluwarsa sebelum "
+            + "diotorisasi; jalankan pkg login-github lagi");
+        exit(1);
+    }
+
+    // 3. Tukar token GitHub ke token registry.
+    let mut tukar: json::Json = json::objek_kosong();
+    tukar = json::tambah_field(tukar, "token",
+        json::dari_teks(token_github));
+    let respons_registry: String = http_kirim(
+        url.clone() + "/login/github", json::stringify(tukar));
+    if respons_registry == "" {
+        println("error: tidak bisa menghubungi registry "
+            + url.clone());
+        exit(1);
+    }
+    let status_registry: i64 = http::status_dari_respons(
+        &respons_registry);
+    let body_registry: String = body_bersih(&respons_registry);
+    if status_registry != 200 && status_registry != 201 {
+        println("error: registry menjawab "
+            + to_string(status_registry) + " untuk login GitHub: "
+            + body_registry);
+        exit(1);
+    }
+    if !json::valid(&body_registry) {
+        println("error: respons registry bukan JSON yang sah");
+        exit(1);
+    }
+    let data_registry: json::Json = json::parse(&body_registry);
+    let nama: String = json::sebagai_teks(
+        json::field(&data_registry, "nama"));
+    let token: String = json::sebagai_teks(
+        json::field(&data_registry, "token"));
+    if nama == "" || token == "" {
+        println("error: registry tidak memberi nama/token");
+        exit(1);
+    }
+    simpan_kredensial(nama.clone(), url.clone(), token);
+    println("OK: login GitHub sebagai " + nama.clone() + " di "
+        + url.clone());
+    println("OK: kredensial " + nama.clone() + " disimpan di "
+        + path_kredensial());
+}
+
 fn cmd_search(kata: String, url_mentah: String) {
     let url: String = tanpa_garis_akhir(url_mentah);
     let respons: String = http_ambil(url.clone() + "/cari?q="
@@ -1783,6 +2114,8 @@ fn pakai() {
     println("pakai: pkg new <nama> | pkg add <pemilik/nama> <syarat>"
         + " | pkg list");
     println("       pkg login <pemilik> <url-registry> [token]");
+    println("       pkg login-github <url-registry>   (env "
+        + "DZECK_GITHUB_CLIENT_ID)");
     println("       pkg publish <dir-paket> <url-registry>");
     println("       pkg install <pemilik/nama> <syarat> <url>");
     println("       pkg install <nama> <versi> <url>   (lama)");
@@ -1812,6 +2145,8 @@ fn main() {
             token = a[4].clone();
         }
         cmd_login(a[2].clone(), a[3].clone(), token);
+    } else if a[1] == "login-github" && a.len() > 2 {
+        cmd_login_github(a[2].clone());
     } else if a[1] == "publish" && a.len() > 3 {
         cmd_publish(a[2].clone(), a[3].clone());
     } else if a[1] == "install" && a.len() > 4 {

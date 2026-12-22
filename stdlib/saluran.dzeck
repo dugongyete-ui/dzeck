@@ -1,0 +1,411 @@
+// stdlib/saluran.dzeck — saluran (channel) antar-thread murni
+// DZECK di atas FFI pthread mutex + condition variable sendiri.
+// Mutex global builtin (mutex_lock/mutex_unlock) hanya satu untuk
+// seluruh program dan tidak punya condition variable, jadi tidak
+// cukup untuk channel yang benar-benar memblokir; modul ini
+// memakai pthread_mutex_t/pthread_cond_t per saluran.
+//
+// Pakai dari program lain:
+//     use stdlib::saluran;
+//     fn produsen(arg: i64) -> i64 {
+//         let s: i64 = saluran::paket_saluran(arg);
+//         let id: i64 = saluran::paket_nilai(arg);
+//         saluran::kirim(s, id * 100);
+//         saluran::paket_bebas(arg);
+//         return 1;
+//     }
+//     fn main() {
+//         let s: i64 = saluran::buat(8);
+//         let t: i64 = thread_spawn(produsen,
+//             saluran::paket_buat(s, 7));
+//         println(saluran::terima(s).unwrap_or(0 - 1)); // 700
+//         println(thread_join(t));
+//         saluran::tutup(s);
+//         saluran::bebas(s);
+//     }
+//
+// Handle saluran adalah i64 (alamat blok heap), karena
+// thread_spawn hanya meneruskan satu i64 ke fungsi thread.
+// paket_* membungkus (saluran, nilai i64) dalam satu blok heap
+// supaya thread penerima tahu saluran mana dan siapa dirinya;
+// penerima wajib memanggil paket_bebas tepat sekali.
+//
+// Batas jujur:
+// - Nilai yang lewat hanya i64. String/struct/Vec tidak bisa;
+//   kirim indeks/id lalu ambil datanya dari tempat lain.
+// - buat(kapasitas): kapasitas > 0 = antrean melingkar terbatas
+//   sebesar itu, kirim memblokir selama penuh (backpressure).
+//   kapasitas <= 0 = tidak terbatas, ring awal 16 dan tumbuh
+//   dua kali lipat; kirim tidak pernah memblokir karena penuh,
+//   tetapi memori bisa tumbuh tanpa batas bila produsen jauh
+//   lebih cepat daripada konsumen.
+// - tutup() idempoten: kirim/coba_kirim sesudahnya false
+//   (termasuk pengirim yang sedang terblokir menunggu ruang),
+//   terima tetap menguras sisa antrean lalu mengembalikan None.
+// - bebas() hanya boleh dipanggil sesudah semua thread yang
+//   memakai saluran selesai (join) dan saluran ditutup; bebas
+//   dua kali atau memakai handle sesudah bebas adalah perilaku
+//   tak terdefinisi. Handle 0 berarti buat() gagal alokasi;
+//   semua fungsi aman dipanggil dengan handle 0 (kirim false,
+//   terima None, tutup/bebas tidak melakukan apa-apa).
+// - Ukuran pthread_mutex_t (40 byte) dan pthread_cond_t
+//   (48 byte) adalah ukuran glibc x86-64; modul ini hanya
+//   terbukti di Linux x86-64 glibc, sama seperti bibit
+//   bootstrap. Urutan terima antar-produsen tidak dijamin;
+//   urutan nilai dari satu produsen yang sama dipertahankan.
+
+extern "C" {
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    // wmemcpy/wmemmove mengembalikan argumen pertamanya; dengan
+    // n = 0 tidak ada byte yang disalin. Itu cara modul ini
+    // mengubah *mut i64 <-> i64, karena DZECK tidak punya cast.
+    fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64) -> i64;
+    fn wmemmove(dst: i64, src: i64, n: i64) -> *mut i64;
+    fn pthread_mutex_init(m: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_mutex_lock(m: *mut i64) -> i32;
+    fn pthread_mutex_unlock(m: *mut i64) -> i32;
+    fn pthread_mutex_destroy(m: *mut i64) -> i32;
+    fn pthread_cond_init(c: *mut i64, attr: *mut i64) -> i32;
+    fn pthread_cond_wait(c: *mut i64, m: *mut i64) -> i32;
+    fn pthread_cond_signal(c: *mut i64) -> i32;
+    fn pthread_cond_broadcast(c: *mut i64) -> i32;
+    fn pthread_cond_destroy(c: *mut i64) -> i32;
+}
+
+// Tata letak blok header (byte dari awal blok, semua slot i64):
+//   0   pthread_mutex_t        (40 byte)
+//   40  cond "tidak kosong"    (48 byte)
+//   88  cond "tidak penuh"     (48 byte)
+//   136 alamat ring data (blok heap terpisah, bisa tumbuh)
+//   144 kapasitas ring saat ini
+//   152 kepala (indeks terima berikutnya)
+//   160 ekor (indeks kirim berikutnya)
+//   168 jumlah nilai di antrean
+//   176 tertutup (0/1)
+//   184 terbatas (1) atau tidak terbatas (0)
+// Header 192 byte; ring data dialokasikan terpisah supaya
+// pertumbuhan ring tidak pernah memindahkan mutex/cond yang
+// sedang terkunci.
+
+fn saluran_ptr(alamat: i64) -> *mut i64 {
+    return wmemmove(alamat, 0, 0);
+}
+
+fn saluran_alamat(p: *mut i64) -> i64 {
+    return wmemcpy(p, null, 0);
+}
+
+fn saluran_baca(s: i64, offset: i64) -> i64 {
+    let p: *mut i64 = saluran_ptr(s + offset);
+    return *p;
+}
+
+fn saluran_tulis(s: i64, offset: i64, nilai: i64) {
+    let p: *mut i64 = saluran_ptr(s + offset);
+    *p = nilai;
+}
+
+// Kunci mutex saluran; pemanggil wajib saluran_buka sesudahnya.
+fn saluran_kunci(s: i64) {
+    pthread_mutex_lock(saluran_ptr(s));
+}
+
+fn saluran_buka(s: i64) {
+    pthread_mutex_unlock(saluran_ptr(s));
+}
+
+// Tumbuhkan ring dua kali lipat. Wajib dipanggil dengan mutex
+// terkunci dan hanya untuk saluran tidak terbatas yang penuh.
+// Mengembalikan false bila alokasi gagal (ring lama utuh).
+fn saluran_tumbuh(s: i64) -> bool {
+    let lama_kap: i64 = saluran_baca(s, 144);
+    let baru_kap: i64 = lama_kap * 2;
+    let baru: *mut i64 = calloc(baru_kap, 8);
+    if baru == null {
+        return false;
+    }
+    let baru_alamat: i64 = saluran_alamat(baru);
+    let lama_data: i64 = saluran_baca(s, 136);
+    let kepala: i64 = saluran_baca(s, 152);
+    let jumlah: i64 = saluran_baca(s, 168);
+    let mut i: i64 = 0;
+    while i < jumlah {
+        let dari: i64 = (kepala + i) % lama_kap;
+        saluran_tulis(baru_alamat, i * 8,
+            saluran_baca(lama_data, dari * 8));
+        i = i + 1;
+    }
+    free(saluran_ptr(lama_data));
+    saluran_tulis(s, 136, baru_alamat);
+    saluran_tulis(s, 144, baru_kap);
+    saluran_tulis(s, 152, 0);
+    saluran_tulis(s, 160, jumlah);
+    return true;
+}
+
+// Buat saluran baru. kapasitas > 0: terbatas sebesar itu.
+// kapasitas <= 0: tidak terbatas (tumbuh). Mengembalikan
+// handle i64, atau 0 bila alokasi/inisialisasi gagal.
+pub fn buat(kapasitas: i64) -> i64 {
+    let mut terbatas: i64 = 1;
+    let mut ring: i64 = kapasitas;
+    if kapasitas <= 0 {
+        terbatas = 0;
+        ring = 16;
+    }
+    let header: *mut i64 = calloc(24, 8);
+    if header == null {
+        return 0;
+    }
+    let data: *mut i64 = calloc(ring, 8);
+    if data == null {
+        free(header);
+        return 0;
+    }
+    let s: i64 = saluran_alamat(header);
+    if pthread_mutex_init(header, null) != 0 {
+        free(data);
+        free(header);
+        return 0;
+    }
+    if pthread_cond_init(saluran_ptr(s + 40), null) != 0 {
+        pthread_mutex_destroy(header);
+        free(data);
+        free(header);
+        return 0;
+    }
+    if pthread_cond_init(saluran_ptr(s + 88), null) != 0 {
+        pthread_cond_destroy(saluran_ptr(s + 40));
+        pthread_mutex_destroy(header);
+        free(data);
+        free(header);
+        return 0;
+    }
+    saluran_tulis(s, 136, saluran_alamat(data));
+    saluran_tulis(s, 144, ring);
+    saluran_tulis(s, 152, 0);
+    saluran_tulis(s, 160, 0);
+    saluran_tulis(s, 168, 0);
+    saluran_tulis(s, 176, 0);
+    saluran_tulis(s, 184, terbatas);
+    return s;
+}
+
+// Kirim satu nilai. Memblokir selama antrean terbatas penuh.
+// Mengembalikan false bila saluran sudah ditutup (termasuk
+// ditutup selagi menunggu ruang), handle tidak sah, atau
+// pertumbuhan ring saluran tidak terbatas gagal alokasi.
+pub fn kirim(s: i64, nilai: i64) -> bool {
+    if s == 0 {
+        return false;
+    }
+    saluran_kunci(s);
+    let mut hasil: bool = true;
+    let mut selesai: bool = false;
+    while !selesai {
+        if saluran_baca(s, 176) != 0 {
+            hasil = false;
+            selesai = true;
+        } else if saluran_baca(s, 168) < saluran_baca(s, 144) {
+            let ekor: i64 = saluran_baca(s, 160);
+            saluran_tulis(saluran_baca(s, 136), ekor * 8, nilai);
+            saluran_tulis(s, 160,
+                (ekor + 1) % saluran_baca(s, 144));
+            saluran_tulis(s, 168, saluran_baca(s, 168) + 1);
+            pthread_cond_signal(saluran_ptr(s + 40));
+            selesai = true;
+        } else if saluran_baca(s, 184) == 0 {
+            if !saluran_tumbuh(s) {
+                hasil = false;
+                selesai = true;
+            }
+        } else {
+            pthread_cond_wait(saluran_ptr(s + 88),
+                saluran_ptr(s));
+        }
+    }
+    saluran_buka(s);
+    return hasil;
+}
+
+// Seperti kirim, tetapi tidak pernah memblokir: false bila
+// antrean terbatas sedang penuh atau saluran sudah ditutup.
+pub fn coba_kirim(s: i64, nilai: i64) -> bool {
+    if s == 0 {
+        return false;
+    }
+    saluran_kunci(s);
+    let mut hasil: bool = false;
+    if saluran_baca(s, 176) == 0 {
+        if saluran_baca(s, 168) >= saluran_baca(s, 144)
+            && saluran_baca(s, 184) == 0 {
+            saluran_tumbuh(s);
+        }
+        if saluran_baca(s, 168) < saluran_baca(s, 144) {
+            let ekor: i64 = saluran_baca(s, 160);
+            saluran_tulis(saluran_baca(s, 136), ekor * 8, nilai);
+            saluran_tulis(s, 160,
+                (ekor + 1) % saluran_baca(s, 144));
+            saluran_tulis(s, 168, saluran_baca(s, 168) + 1);
+            pthread_cond_signal(saluran_ptr(s + 40));
+            hasil = true;
+        }
+    }
+    saluran_buka(s);
+    return hasil;
+}
+
+// Terima satu nilai. Memblokir selama antrean kosong dan
+// saluran belum ditutup. Sesudah tutup, sisa antrean tetap
+// dikuras; None berarti antrean kosong dan sudah ditutup
+// (atau handle tidak sah).
+pub fn terima(s: i64) -> Option<i64> {
+    if s == 0 {
+        return Option::None;
+    }
+    saluran_kunci(s);
+    let mut hasil: Option<i64> = Option::None;
+    let mut selesai: bool = false;
+    while !selesai {
+        if saluran_baca(s, 168) > 0 {
+            let kepala: i64 = saluran_baca(s, 152);
+            let nilai: i64 = saluran_baca(
+                saluran_baca(s, 136), kepala * 8);
+            saluran_tulis(s, 152,
+                (kepala + 1) % saluran_baca(s, 144));
+            saluran_tulis(s, 168, saluran_baca(s, 168) - 1);
+            pthread_cond_signal(saluran_ptr(s + 88));
+            hasil = Option::Some(nilai);
+            selesai = true;
+        } else if saluran_baca(s, 176) != 0 {
+            selesai = true;
+        } else {
+            pthread_cond_wait(saluran_ptr(s + 40),
+                saluran_ptr(s));
+        }
+    }
+    saluran_buka(s);
+    return hasil;
+}
+
+// Seperti terima, tetapi tidak pernah memblokir: None bila
+// antrean sedang kosong (saluran bisa saja belum ditutup).
+pub fn coba_terima(s: i64) -> Option<i64> {
+    if s == 0 {
+        return Option::None;
+    }
+    saluran_kunci(s);
+    let mut hasil: Option<i64> = Option::None;
+    if saluran_baca(s, 168) > 0 {
+        let kepala: i64 = saluran_baca(s, 152);
+        let nilai: i64 = saluran_baca(
+            saluran_baca(s, 136), kepala * 8);
+        saluran_tulis(s, 152,
+            (kepala + 1) % saluran_baca(s, 144));
+        saluran_tulis(s, 168, saluran_baca(s, 168) - 1);
+        pthread_cond_signal(saluran_ptr(s + 88));
+        hasil = Option::Some(nilai);
+    }
+    saluran_buka(s);
+    return hasil;
+}
+
+// Tutup saluran. Idempoten. Semua pengirim/penerima yang
+// sedang terblokir dibangunkan: pengirim gagal (false),
+// penerima menguras sisa lalu mendapat None.
+pub fn tutup(s: i64) {
+    if s == 0 {
+        return;
+    }
+    saluran_kunci(s);
+    saluran_tulis(s, 176, 1);
+    pthread_cond_broadcast(saluran_ptr(s + 40));
+    pthread_cond_broadcast(saluran_ptr(s + 88));
+    saluran_buka(s);
+}
+
+// Jumlah nilai yang sedang mengantre saat ini.
+pub fn panjang(s: i64) -> i64 {
+    if s == 0 {
+        return 0;
+    }
+    saluran_kunci(s);
+    let n: i64 = saluran_baca(s, 168);
+    saluran_buka(s);
+    return n;
+}
+
+// Kapasitas ring saat ini. Untuk saluran tidak terbatas
+// angka ini tumbuh mengikuti kebutuhan; itu bukan batas.
+pub fn kapasitas(s: i64) -> i64 {
+    if s == 0 {
+        return 0;
+    }
+    saluran_kunci(s);
+    let n: i64 = saluran_baca(s, 144);
+    saluran_buka(s);
+    return n;
+}
+
+// true bila tutup() sudah dipanggil (atau handle tidak sah).
+pub fn tertutup(s: i64) -> bool {
+    if s == 0 {
+        return true;
+    }
+    saluran_kunci(s);
+    let t: bool = saluran_baca(s, 176) != 0;
+    saluran_buka(s);
+    return t;
+}
+
+// Bebaskan saluran. Hanya sesudah ditutup dan semua thread
+// yang memakainya selesai di-join. Handle 0: tidak apa-apa.
+pub fn bebas(s: i64) {
+    if s == 0 {
+        return;
+    }
+    let data: i64 = saluran_baca(s, 136);
+    pthread_cond_destroy(saluran_ptr(s + 40));
+    pthread_cond_destroy(saluran_ptr(s + 88));
+    pthread_mutex_destroy(saluran_ptr(s));
+    free(saluran_ptr(data));
+    free(saluran_ptr(s));
+}
+
+// --- Paket argumen thread ---------------------------------------
+// thread_spawn hanya meneruskan satu i64, jadi (saluran, nilai)
+// dibungkus dalam blok heap dua slot. Thread penerima membaca
+// paket_saluran/paket_nilai lalu memanggil paket_bebas sekali.
+
+pub fn paket_buat(s: i64, nilai: i64) -> i64 {
+    let p: *mut i64 = calloc(2, 8);
+    if p == null {
+        return 0;
+    }
+    let alamat: i64 = saluran_alamat(p);
+    saluran_tulis(alamat, 0, s);
+    saluran_tulis(alamat, 8, nilai);
+    return alamat;
+}
+
+pub fn paket_saluran(paket: i64) -> i64 {
+    if paket == 0 {
+        return 0;
+    }
+    return saluran_baca(paket, 0);
+}
+
+pub fn paket_nilai(paket: i64) -> i64 {
+    if paket == 0 {
+        return 0;
+    }
+    return saluran_baca(paket, 8);
+}
+
+pub fn paket_bebas(paket: i64) {
+    if paket == 0 {
+        return;
+    }
+    free(saluran_ptr(paket));
+}

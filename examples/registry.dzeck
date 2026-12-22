@@ -15,6 +15,15 @@
 //   POST /akun {"nama":"alice"}  buat akun -> {"token":"..."}
 //                                token hanya ditampilkan sekali;
 //                                yang disimpan hash SHA256-nya
+//   POST /login/github           {"token":"<token GitHub>"}
+//                                verifikasi ke GitHub API
+//                                GET /user, namespace = login
+//                                GitHub (huruf kecil), terbitkan
+//                                token registry seperti /akun.
+//                                Basis API: env
+//                                DZECK_GITHUB_API_BASE, bawaan
+//                                https://api.github.com.
+//                                Panduan: docs/OAUTH_GITHUB.md
 //   GET  /saya                   Authorization: Bearer <token>
 //                                -> {"nama":"alice"} / 401
 //   POST /publish                body payload pkg + header
@@ -38,9 +47,14 @@
 // luar bentuk kanonik; pkg memverifikasi checksum dengan
 // membangun ulang bentuk kanonik dari field-field itu.
 //
-// Batas jujur auth: akun lokal nama+token saja, BELUM OAuth
-// GitHub, belum verifikasi email, belum reset token, belum
-// rate-limit. Siapa pun bisa mendaftarkan nama yang belum
+// Batas jujur auth: akun lokal nama+token dan login GitHub
+// (device flow di pkg, token GitHub diverifikasi di sini lalu
+// ditukar token registry; token GitHub tidak disimpan).
+// Namespace GitHub yang sudah didaftarkan lokal ditolak 409
+// (tidak bisa diambil alih lewat GitHub), login ulang GitHub
+// memutar token registry (token lama langsung tidak sah).
+// Belum verifikasi email, belum reset token lokal, belum
+// rate-limit. Siapa pun bisa mendaftarkan nama lokal yang belum
 // dipakai. Token salah 401, token pemilik lain 403. Paket lama
 // tanpa namespace (pemilik "") masih bisa diterbitkan tanpa
 // token demi kompatibilitas v1 dan TIDAK dimiliki siapa pun;
@@ -56,6 +70,31 @@ use stdlib::dok;
 
 extern "C" {
     fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
+    // Pintu masuk client GitHub di bawah. stdlib::http sudah
+    // mendeklarasikan socket/connect/send/recv/dlopen/dlsym
+    // dsb. dan nama extern yang sama tidak boleh dideklarasikan
+    // ulang di berkas ini (E0203), jadi simbol libc/libssl
+    // diambil saat runtime: dlvsym -> dlsym -> semua simbol.
+    // Fungsi cast di bawah mengembalikan argumen pertamanya
+    // dan dengan panjang 0 tidak menulis apa pun; pola yang
+    // sama dipakai stdlib/http.dzeck untuk OpenSSL.
+    fn dlvsym(handle: *mut i64, nama: String, versi: String) -> i64;
+    fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn wmemmove(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn wmemset(dst: *mut i64, c: i32, n: i64)
+        -> fn(i64, *mut i64, i64, i64) -> i64;
+    fn wcsncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    fn wmempcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(*mut i64, i64, i64, i64) -> i64;
+    fn memfrob(dst: *mut i64, n: i64)
+        -> fn(String, i64, i64, i64) -> i64;
+    fn stpncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn wcpncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(*mut i64, i64, i64, i64) -> String;
 }
 
 fn basis() -> db::Db {
@@ -354,6 +393,607 @@ fn tangani_akun(body: String) -> String {
     ok = json::tambah_field(ok, "catatan", json::dari_teks(
         "simpan token ini; hanya ditampilkan sekali"));
     return http::respon_json(201, json::stringify(ok));
+}
+
+// --- Login GitHub ------------------------------------------------------
+//
+// POST /login/github menerima token akses GitHub dari pkg
+// (device flow), memverifikasinya ke GET /user basis API
+// (env DZECK_GITHUB_API_BASE, bawaan https://api.github.com),
+// lalu menerbitkan token registry untuk namespace = login
+// GitHub huruf kecil. Token GitHub tidak disimpan/dicatat.
+//
+// stdlib::http::kirim_dengan_header hanya menerima SATU header
+// tambahan, padahal GitHub API wajib Authorization DAN
+// User-Agent (tanpa User-Agent GitHub menjawab 403). Karena
+// itu client kecil di bawah ini FFI socket/TLS sendiri di
+// berkas ini (pola dlopen OpenSSL meniru stdlib/http.dzeck,
+// termasuk verifikasi sertifikat + nama host untuk https),
+// tanpa mengubah stdlib/compiler. Respons chunked didekode
+// (GitHub bisa mengirim Transfer-Encoding: chunked).
+
+// Indeks karakter pertama pola di s mulai dari posisi dari;
+// -1 bila tidak ketemu.
+fn gh_cari(s: &String, pola: String, dari: i64) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let ps: Vec<char> = chars(pola);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= dari {
+            let mut cocok: bool = true;
+            let mut j: usize = 0;
+            while j < ps.len() {
+                if i + j >= cs.len() || cs[i + j] != ps[j] {
+                    cocok = false;
+                }
+                j = j + 1;
+            }
+            if cocok {
+                return n;
+            }
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn gh_tanpa_garis_akhir(s: String) -> String {
+    let mut hasil: String = s;
+    while jumlah_karakter(&hasil) > 1 && berakhir(&hasil, "/") {
+        hasil = potong(&hasil, 0, jumlah_karakter(&hasil) - 1);
+    }
+    return hasil;
+}
+
+fn gh_nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Byte UTF-8 satu karakter; ukuran chunk HTTP dalam byte,
+// sedangkan potong()/chars() bekerja per karakter.
+fn gh_byte_karakter(c: char) -> i64 {
+    if c < '\u{80}' { return 1; }
+    if c < '\u{800}' { return 2; }
+    if c < '\u{10000}' { return 3; }
+    return 4;
+}
+
+// Dekode body Transfer-Encoding: chunked. Body rusak
+// mengembalikan hasil parsial (JSON-nya akan ditolak parser).
+fn gh_dechunk(body: &String) -> String {
+    let cs: Vec<char> = chars(body.clone());
+    let mut hasil: String = "";
+    let mut pos: i64 = 0;
+    let total: i64 = jumlah_karakter(body);
+    while pos < total {
+        let mut akhir_baris: i64 = gh_cari(body, "\n", pos);
+        if akhir_baris < 0 {
+            return hasil;
+        }
+        let baris_ukuran: String = trim(potong(body, pos,
+            akhir_baris));
+        let bagian: Vec<String> = split(baris_ukuran, ";");
+        let teks_ukuran: String = trim(bagian[0].clone());
+        let digit: Vec<char> = chars(teks_ukuran.clone());
+        if digit.len() == 0 {
+            return hasil;
+        }
+        let mut ukuran: i64 = 0;
+        let mut d: usize = 0;
+        while d < digit.len() {
+            let nilai: i64 = gh_nilai_hex(digit[d]);
+            if nilai < 0 {
+                return hasil;
+            }
+            ukuran = ukuran * 16 + nilai;
+            d = d + 1;
+        }
+        pos = akhir_baris + 1;
+        if ukuran == 0 {
+            return hasil;
+        }
+        // Ambil tepat `ukuran` byte dari posisi karakter pos.
+        let mut terbaca: i64 = 0;
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < cs.len() && terbaca < ukuran {
+            if n >= pos {
+                hasil.push_str(to_string(cs[i]));
+                terbaca = terbaca + gh_byte_karakter(cs[i]);
+                pos = n + 1;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        if terbaca != ukuran {
+            return hasil;
+        }
+        // Lewati CRLF/LF sesudah data chunk.
+        if pos < total && potong(body, pos, pos + 1) == "\r" {
+            pos = pos + 1;
+        }
+        if pos < total && potong(body, pos, pos + 1) == "\n" {
+            pos = pos + 1;
+        }
+    }
+    return hasil;
+}
+
+struct GhRespons {
+    status: i64,
+    body: String
+}
+
+struct GhUrl {
+    host: String,
+    port: i64,
+    path: String,
+    tls: bool,
+    sah: bool
+}
+
+fn gh_parse_url(url: &String) -> GhUrl {
+    let mut sisa: String = url.clone();
+    let mut tls: bool = false;
+    let mut port_bawaan: i64 = 80;
+    if sisa.starts_with("https://") {
+        sisa = potong(&sisa, 8, jumlah_karakter(&sisa));
+        tls = true;
+        port_bawaan = 443;
+    } else if sisa.starts_with("http://") {
+        sisa = potong(&sisa, 7, jumlah_karakter(&sisa));
+    } else {
+        return GhUrl { host: "", port: 0, path: "", tls: false,
+            sah: false };
+    }
+    let garis: i64 = gh_cari(&sisa, "/", 0);
+    let mut hostport: String = sisa.clone();
+    let mut path: String = "/";
+    if garis >= 0 {
+        hostport = potong(&sisa, 0, garis);
+        path = potong(&sisa, garis, jumlah_karakter(&sisa));
+    }
+    let mut host: String = hostport.clone();
+    let mut port: i64 = port_bawaan;
+    let titik: i64 = gh_cari(&hostport, ":", 0);
+    if titik >= 0 {
+        host = potong(&hostport, 0, titik);
+        port = parse_i64(potong(&hostport, titik + 1,
+            jumlah_karakter(&hostport))).unwrap_or(port_bawaan);
+    }
+    let sah: bool = host != "" && port > 0 && port < 65536;
+    return GhUrl { host: host, port: port, path: path, tls: tls,
+        sah: sah };
+}
+
+// Alamat dlsym libc lewat dlvsym (nama dlsym sendiri sudah
+// dideklarasikan stdlib::http). Versi simbol dicoba berurutan:
+// x86-64 GLIBC_2.2.5, aarch64 GLIBC_2.17, gabungan libdl
+// GLIBC_2.34. 0 bila tidak ketemu.
+fn gh_alamat_dlsym() -> i64 {
+    let versi: Vec<String> = ["GLIBC_2.2.5", "GLIBC_2.17",
+        "GLIBC_2.34"];
+    let mut i: usize = 0;
+    while i < versi.len() {
+        let alamat: i64 = dlvsym(null, "dlsym", versi[i].clone());
+        if alamat != 0 {
+            return alamat;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// GET <url> dengan Authorization: Bearer <token>, User-Agent,
+// dan Accept GitHub. https diverifikasi (CA sistem + nama
+// host) lewat OpenSSL sistem seperti stdlib::https_get.
+// status 0 = gagal sambung/TLS/simbol tidak ada.
+fn gh_get(url: String, token: String) -> GhRespons {
+    let gagal: GhRespons = GhRespons { status: 0, body: "" };
+    let u: GhUrl = gh_parse_url(&url);
+    if !u.sah {
+        return gagal;
+    }
+    let alamat_dlsym: i64 = gh_alamat_dlsym();
+    if alamat_dlsym == 0 {
+        return gagal;
+    }
+    let mut env_dlsym: Vec<i64> = [alamat_dlsym, 0];
+    let dlsym_fn: fn(i64, String, i64, i64) -> i64 =
+        stpncpy(&mut env_dlsym[0], "", 0);
+    let mut env_socket: Vec<i64> = [dlsym_fn(0, "socket", 0, 0), 0];
+    let mut env_connect: Vec<i64> = [dlsym_fn(0, "connect", 0, 0), 0];
+    let mut env_send: Vec<i64> = [dlsym_fn(0, "send", 0, 0), 0];
+    let mut env_recv: Vec<i64> = [dlsym_fn(0, "recv", 0, 0), 0];
+    let mut env_close: Vec<i64> = [dlsym_fn(0, "close", 0, 0), 0];
+    let mut env_ghbn: Vec<i64> = [
+        dlsym_fn(0, "gethostbyname", 0, 0), 0];
+    let mut env_memcpy: Vec<i64> = [dlsym_fn(0, "memcpy", 0, 0), 0];
+    let mut env_strlen: Vec<i64> = [dlsym_fn(0, "strlen", 0, 0), 0];
+    let mut env_strndup: Vec<i64> = [dlsym_fn(0, "strndup", 0, 0), 0];
+    let mut env_dlopen: Vec<i64> = [dlsym_fn(0, "dlopen", 0, 0), 0];
+    if env_socket[0] == 0 || env_connect[0] == 0
+        || env_send[0] == 0 || env_recv[0] == 0
+        || env_close[0] == 0 || env_ghbn[0] == 0
+        || env_memcpy[0] == 0 || env_strlen[0] == 0
+        || env_strndup[0] == 0 || env_dlopen[0] == 0 {
+        return gagal;
+    }
+    let socket_fn: fn(i64, i64, i64, i64) -> i64 =
+        wmemcpy(&mut env_socket[0], null, 0);
+    let connect_fn: fn(i64, *mut i64, i64, i64) -> i64 =
+        wmemset(&mut env_connect[0], 0, 0);
+    let send_fn: fn(i64, String, i64, i64) -> i64 =
+        wmemmove(&mut env_send[0], "", 0);
+    let recv_fn: fn(i64, *mut i64, i64, i64) -> i64 =
+        wmemset(&mut env_recv[0], 0, 0);
+    let close_fn: fn(i64, i64, i64, i64) -> i64 =
+        wmemcpy(&mut env_close[0], null, 0);
+    let ghbn_fn: fn(String, i64, i64, i64) -> i64 =
+        memfrob(&mut env_ghbn[0], 0);
+    let memcpy_fn: fn(*mut i64, i64, i64, i64) -> i64 =
+        wmempcpy(&mut env_memcpy[0], null, 0);
+    let strlen_fn: fn(String, i64, i64, i64) -> i64 =
+        memfrob(&mut env_strlen[0], 0);
+    let strndup_fn: fn(*mut i64, i64, i64, i64) -> String =
+        wcpncpy(&mut env_strndup[0], "", 0);
+    let dlopen_fn: fn(String, i64, i64, i64) -> i64 =
+        memfrob(&mut env_dlopen[0], 0);
+
+    // Sambung TCP (IPv4 lewat gethostbyname, seperti stdlib).
+    let h: i64 = ghbn_fn(u.host.clone(), 0, 0, 0);
+    if h == 0 {
+        return gagal;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy_fn(&mut ent[0], h, 32, 0);
+    let mut daftar: Vec<i64> = [0, 0];
+    memcpy_fn(&mut daftar[0], ent[3], 16, 0);
+    let mut alamat_ip: Vec<i64> = [0];
+    memcpy_fn(&mut alamat_ip[0], daftar[0], 4, 0);
+    let port_be: i64 = (u.port % 256) * 256 + u.port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0];
+    let fd: i64 = socket_fn(2, 1, 0, 0);
+    // socket mengembalikan int; -1 terbaca 4294967295 di i64.
+    if fd < 0 || fd > 1048576 {
+        return gagal;
+    }
+    if connect_fn(fd, &mut alamat[0], 16, 0) != 0 {
+        close_fn(fd, 0, 0, 0);
+        return gagal;
+    }
+
+    // TLS bila https: OpenSSL sistem, verifikasi penuh.
+    let mut ssl: i64 = 0;
+    let mut ctx: i64 = 0;
+    let mut env_ssl_write: Vec<i64> = [0, 0];
+    let mut env_ssl_read: Vec<i64> = [0, 0];
+    let mut env_ssl_shutdown: Vec<i64> = [0, 0];
+    let mut env_ssl_bebas: Vec<i64> = [0, 0];
+    let mut env_ctx_bebas: Vec<i64> = [0, 0];
+    if u.tls {
+        // RTLD_NOW (2) | RTLD_GLOBAL (256).
+        let pustaka: i64 = dlopen_fn("libssl.so.3", 258, 0, 0);
+        if pustaka == 0 {
+            close_fn(fd, 0, 0, 0);
+            return gagal;
+        }
+        let mut env_metode: Vec<i64> = [
+            dlsym_fn(pustaka, "TLS_client_method", 0, 0), 0];
+        let mut env_ctx_baru: Vec<i64> = [
+            dlsym_fn(pustaka, "SSL_CTX_new", 0, 0), 0];
+        let mut env_ca: Vec<i64> = [dlsym_fn(pustaka,
+            "SSL_CTX_set_default_verify_paths", 0, 0), 0];
+        let mut env_ssl_baru: Vec<i64> = [
+            dlsym_fn(pustaka, "SSL_new", 0, 0), 0];
+        let mut env_set_fd: Vec<i64> = [
+            dlsym_fn(pustaka, "SSL_set_fd", 0, 0), 0];
+        let mut env_ctrl: Vec<i64> = [
+            dlsym_fn(pustaka, "SSL_ctrl", 0, 0), 0];
+        let mut env_set_verify: Vec<i64> = [
+            dlsym_fn(pustaka, "SSL_set_verify", 0, 0), 0];
+        let mut env_set_host: Vec<i64> = [
+            dlsym_fn(pustaka, "SSL_set1_host", 0, 0), 0];
+        let mut env_ssl_connect: Vec<i64> = [
+            dlsym_fn(pustaka, "SSL_connect", 0, 0), 0];
+        let mut env_hasil_verify: Vec<i64> = [
+            dlsym_fn(pustaka, "SSL_get_verify_result", 0, 0), 0];
+        env_ssl_write = [dlsym_fn(pustaka, "SSL_write", 0, 0), 0];
+        env_ssl_read = [dlsym_fn(pustaka, "SSL_read", 0, 0), 0];
+        env_ssl_shutdown = [
+            dlsym_fn(pustaka, "SSL_shutdown", 0, 0), 0];
+        env_ssl_bebas = [dlsym_fn(pustaka, "SSL_free", 0, 0), 0];
+        env_ctx_bebas = [dlsym_fn(pustaka, "SSL_CTX_free", 0, 0), 0];
+        if env_metode[0] == 0 || env_ctx_baru[0] == 0
+            || env_ca[0] == 0 || env_ssl_baru[0] == 0
+            || env_set_fd[0] == 0 || env_ctrl[0] == 0
+            || env_set_verify[0] == 0 || env_set_host[0] == 0
+            || env_ssl_connect[0] == 0 || env_hasil_verify[0] == 0
+            || env_ssl_write[0] == 0 || env_ssl_read[0] == 0
+            || env_ssl_shutdown[0] == 0 || env_ssl_bebas[0] == 0
+            || env_ctx_bebas[0] == 0 {
+            close_fn(fd, 0, 0, 0);
+            return gagal;
+        }
+        let tls_metode: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_metode[0], null, 0);
+        let ctx_baru: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_ctx_baru[0], null, 0);
+        let ctx_ca: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_ca[0], null, 0);
+        let ssl_baru: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_ssl_baru[0], null, 0);
+        let ssl_set_fd: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_set_fd[0], null, 0);
+        let ssl_ctrl: fn(i64, i64, i64, String) -> i64 =
+            wcsncpy(&mut env_ctrl[0], "", 0);
+        let ssl_set_verify: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_set_verify[0], null, 0);
+        let ssl_set_host: fn(i64, String, i64, i64) -> i64 =
+            wmemmove(&mut env_set_host[0], "", 0);
+        let ssl_connect: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_ssl_connect[0], null, 0);
+        let ssl_hasil_verify: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_hasil_verify[0], null, 0);
+        ctx = ctx_baru(tls_metode(0, 0, 0, 0), 0, 0, 0);
+        if ctx == 0 {
+            close_fn(fd, 0, 0, 0);
+            return gagal;
+        }
+        ctx_ca(ctx, 0, 0, 0);
+        ssl = ssl_baru(ctx, 0, 0, 0);
+        if ssl == 0 {
+            let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
+                wmemcpy(&mut env_ctx_bebas[0], null, 0);
+            ctx_bebas(ctx, 0, 0, 0);
+            close_fn(fd, 0, 0, 0);
+            return gagal;
+        }
+        ssl_set_fd(ssl, fd, 0, 0);
+        // SNI: SSL_set_tlsext_host_name = SSL_ctrl(ssl, 55, 0, host).
+        ssl_ctrl(ssl, 55, 0, u.host.clone());
+        // SSL_VERIFY_PEER = 1 + pemeriksaan nama host.
+        ssl_set_verify(ssl, 1, 0, 0);
+        ssl_set_host(ssl, u.host.clone(), 0, 0);
+        let mut sambung_ok: bool = ssl_connect(ssl, 0, 0, 0) == 1;
+        if sambung_ok && ssl_hasil_verify(ssl, 0, 0, 0) != 0 {
+            sambung_ok = false;
+        }
+        if !sambung_ok {
+            let ssl_bebas: fn(i64, i64, i64, i64) -> i64 =
+                wmemcpy(&mut env_ssl_bebas[0], null, 0);
+            let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
+                wmemcpy(&mut env_ctx_bebas[0], null, 0);
+            // SSL_free ikut menutup fd.
+            ssl_bebas(ssl, 0, 0, 0);
+            ctx_bebas(ctx, 0, 0, 0);
+            return gagal;
+        }
+    }
+
+    // Request ASCII murni (token sudah divalidasi), jadi
+    // karakter = byte untuk potong() di loop kirim.
+    let mut req: String = "GET " + u.path.clone() + " HTTP/1.1\r\n";
+    req.push_str("Host: " + u.host.clone() + ":"
+        + to_string(u.port) + "\r\n");
+    req.push_str("User-Agent: dzeck-registry\r\n");
+    req.push_str("Accept: application/vnd.github+json\r\n");
+    req.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
+    req.push_str("Authorization: Bearer " + token.clone() + "\r\n");
+    req.push_str("Connection: close\r\n\r\n");
+
+    let ssl_write: fn(i64, String, i64, i64) -> i64 =
+        wmemmove(&mut env_ssl_write[0], "", 0);
+    let ssl_read: fn(i64, *mut i64, i64, i64) -> i64 =
+        wmemset(&mut env_ssl_read[0], 0, 0);
+    let total: i64 = strlen_fn(req.clone(), 0, 0, 0);
+    let mut terkirim: i64 = 0;
+    let mut kirim_gagal: bool = false;
+    while terkirim < total {
+        let sisa: String = potong(&req, terkirim,
+            jumlah_karakter(&req));
+        let mut n: i64 = 0;
+        if u.tls {
+            n = ssl_write(ssl, sisa.clone(),
+                strlen_fn(sisa, 0, 0, 0), 0);
+        } else {
+            n = send_fn(fd, sisa.clone(),
+                strlen_fn(sisa, 0, 0, 0), 0);
+        }
+        // SSL_write mengembalikan int; -1 terbaca besar di i64.
+        if n <= 0 || n > total {
+            kirim_gagal = true;
+            break;
+        }
+        terkirim = terkirim + n;
+    }
+    let mut respons: String = "";
+    if !kirim_gagal {
+        loop {
+            let mut buf: Vec<i64> = Vec::new();
+            let mut i: i64 = 0;
+            while i < 1024 {
+                buf.push(0);
+                i = i + 1;
+            }
+            let mut n: i64 = 0;
+            if u.tls {
+                n = ssl_read(ssl, &mut buf[0], 8192, 0);
+            } else {
+                n = recv_fn(fd, &mut buf[0], 8192, 0);
+            }
+            if n <= 0 || n > 8192 {
+                break;
+            }
+            respons.push_str(strndup_fn(&mut buf[0], n, 0, 0));
+            if strlen_fn(respons.clone(), 0, 0, 0) > 1048576 {
+                break;
+            }
+        }
+    }
+    if u.tls {
+        let ssl_shutdown: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_ssl_shutdown[0], null, 0);
+        let ssl_bebas: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_ssl_bebas[0], null, 0);
+        let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
+            wmemcpy(&mut env_ctx_bebas[0], null, 0);
+        ssl_shutdown(ssl, 0, 0, 0);
+        ssl_bebas(ssl, 0, 0, 0);
+        ctx_bebas(ctx, 0, 0, 0);
+    } else {
+        close_fn(fd, 0, 0, 0);
+    }
+    if kirim_gagal || respons == "" {
+        return gagal;
+    }
+    let status: i64 = http::status_dari_respons(&respons);
+    let mut body: String = http::body_dari_respons(&respons);
+    let kepala: String = lower(potong(&respons, 0,
+        jumlah_karakter(&respons) - jumlah_karakter(&body)));
+    if kepala.contains("transfer-encoding:")
+        && kepala.contains("chunked") {
+        body = gh_dechunk(&body);
+    }
+    return GhRespons { status: status, body: body };
+}
+
+// Token GitHub hanya [A-Za-z0-9_.-], 8-512 karakter; selain
+// itu ditolak sebelum masuk header (anti injeksi header).
+fn token_github_valid(token: &String) -> bool {
+    let cs: Vec<char> = chars(token.clone());
+    if cs.len() < 8 || cs.len() > 512 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let boleh: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.';
+        if !boleh {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tangani_login_github(body: String) -> String {
+    if !json::valid(&body) {
+        return error_json(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&body);
+    let token_github: String = trim(json::sebagai_teks(
+        json::field(&data, "token")));
+    if !token_github_valid(&token_github) {
+        return error_json(400, "token GitHub tidak sah bentuknya");
+    }
+    let mut api_base: String = "https://api.github.com";
+    let dari_env: Option<String> = env_var("DZECK_GITHUB_API_BASE");
+    if dari_env.is_some() {
+        let isi: String = trim(dari_env.unwrap_or(""));
+        if isi != "" {
+            api_base = isi;
+        }
+    }
+    api_base = gh_tanpa_garis_akhir(api_base);
+    if !api_base.starts_with("http://")
+        && !api_base.starts_with("https://") {
+        return error_json(500,
+            "DZECK_GITHUB_API_BASE harus http:// atau https://");
+    }
+    let respons: GhRespons = gh_get(api_base.clone() + "/user",
+        token_github);
+    if respons.status == 0 {
+        return error_json(502, "tidak bisa menghubungi GitHub API "
+            + "di " + api_base);
+    }
+    if respons.status == 401 || respons.status == 403 {
+        return error_json(401,
+            "token GitHub ditolak GitHub API ("
+            + to_string(respons.status) + ")");
+    }
+    if respons.status != 200 {
+        return error_json(502, "GitHub API menjawab "
+            + to_string(respons.status) + " untuk GET /user");
+    }
+    if !json::valid(&respons.body) {
+        return error_json(502,
+            "respons GitHub API /user bukan JSON yang sah");
+    }
+    let pengguna: json::Json = json::parse(&respons.body);
+    let login: String = trim(json::sebagai_teks(
+        json::field(&pengguna, "login")));
+    let nama: String = lower(login.clone());
+    if !nama_akun_valid(&nama) {
+        return error_json(400, "login GitHub '" + login
+            + "' di luar aturan namespace registry "
+            + "(2-32 karakter [a-z][a-z0-9_-] sesudah huruf kecil)");
+    }
+    let b: db::Db = basis();
+    let sumber: String = db::nilai_tunggal(&b,
+        "SELECT sumber FROM akun WHERE nama = "
+        + db::kutip(&nama) + ";");
+    if sumber == "lokal" {
+        return error_json(409, "namespace " + nama
+            + " sudah didaftarkan sebagai akun lokal; login "
+            + "GitHub tidak bisa mengambil alihnya");
+    }
+    let token: String = token_baru();
+    if token == "" {
+        return error_json(500, "gagal membuat token acak");
+    }
+    let hash: String = sha256::hex(token.clone());
+    let mut status: i64 = 201;
+    if sumber == "github" {
+        // Login ulang: putar token, yang lama langsung tidak sah.
+        db::jalankan(&b, "UPDATE akun SET token_hash = "
+            + db::kutip(&hash) + " WHERE nama = "
+            + db::kutip(&nama) + ";");
+        status = 200;
+    } else {
+        db::sisip(&b, "akun",
+            ["nama", "token_hash", "dibuat", "sumber"],
+            [nama.clone(), hash.clone(), to_string(time_ms()),
+             "github"]);
+    }
+    let bukti: String = db::nilai_tunggal(&b,
+        "SELECT token_hash FROM akun WHERE nama = "
+        + db::kutip(&nama) + ";");
+    if bukti != hash {
+        return error_json(500, "gagal menyimpan akun GitHub");
+    }
+    let mut ok: json::Json = json::objek_kosong();
+    ok = json::tambah_field(ok, "nama", json::dari_teks(nama));
+    ok = json::tambah_field(ok, "token", json::dari_teks(token));
+    ok = json::tambah_field(ok, "sumber",
+        json::dari_teks("github"));
+    ok = json::tambah_field(ok, "catatan", json::dari_teks(
+        "simpan token registry ini; login GitHub berikutnya "
+        + "memutarnya"));
+    return http::respon_json(status, json::stringify(ok));
 }
 
 // --- Publish -----------------------------------------------------------
@@ -911,6 +1551,12 @@ fn handler(request: String) -> String {
         }
         return tangani_akun(req.body.clone());
     }
+    if req.path == "/login/github" {
+        if req.method != "POST" {
+            return error_json(405, "pakai POST /login/github");
+        }
+        return tangani_login_github(req.body.clone());
+    }
     if req.path == "/saya" {
         let siapa: String = pemilik_token(&req);
         if siapa == "" {
@@ -1006,7 +1652,12 @@ fn main() {
         + "checksum TEXT NOT NULL, dok TEXT NOT NULL, "
         + "deprecated INTEGER NOT NULL, alasan TEXT NOT NULL, "
         + "unduhan INTEGER NOT NULL, dibuat INTEGER NOT NULL, "
-        + "PRIMARY KEY (pemilik, nama, versi));"
+        + "PRIMARY KEY (pemilik, nama, versi));",
+        // Sumber akun: 'lokal' (POST /akun) atau 'github'
+        // (POST /login/github). Namespace lokal tidak bisa
+        // diambil alih login GitHub (409).
+        "ALTER TABLE akun ADD COLUMN sumber TEXT NOT NULL "
+        + "DEFAULT 'lokal';"
     ]);
     println("Registry DZECK v2 di http://127.0.0.1:"
         + to_string(port));

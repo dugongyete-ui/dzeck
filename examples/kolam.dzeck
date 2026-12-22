@@ -1,0 +1,45 @@
+// Contoh kolam thread (Fase C async): 4 pekerja menghitung
+// kuadrat 1..100 lewat antrean tugas terbatas kapasitas 16.
+// Urutan hasil adalah urutan selesai (tidak dijamin), jadi
+// yang dicetak jumlahnya, yang deterministik:
+// 1^2+2^2+...+100^2 = 338350.
+//
+// Bangun dan jalankan lewat rantai DZECK tanpa cc:
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   sh scripts/rantai-dzeck.sh examples/kolam.dzeck kolam
+//   ./kolam
+use stdlib::kolam;
+
+fn kuadrat(x: i64) -> i64 {
+    return x * x;
+}
+
+fn main() {
+    let k: i64 = kolam::buat(4, 16, kuadrat);
+    println("pekerja: " + to_string(kolam::jumlah_pekerja(k)));
+    let mut i: i64 = 1;
+    while i <= 100 {
+        kolam::kirim_tugas(k, i);
+        i = i + 1;
+    }
+    // tutup() menunggu antrean habis dan pekerja selesai;
+    // hasil tetap bisa diambil sesudahnya sampai None.
+    kolam::tutup(k);
+    let mut diterima: i64 = 0;
+    let mut total: i64 = 0;
+    let mut jalan: bool = true;
+    while jalan {
+        let hasil: Option<i64> = kolam::ambil_hasil(k);
+        if hasil.is_none() {
+            jalan = false;
+        } else {
+            total = total + hasil.unwrap_or(0);
+            diterima = diterima + 1;
+        }
+    }
+    println("hasil: " + to_string(diterima));
+    println("total kuadrat: " + to_string(total));
+    kolam::bebas(k);
+}

@@ -1,0 +1,70 @@
+// Contoh saluran antar-thread (Fase C async): 4 produsen
+// mengirim nilai 1..1000 lewat saluran terbatas kapasitas 8
+// (kirim memblokir bila penuh), konsumen di thread utama
+// menjumlah semuanya. Keluaran deterministik berapa pun
+// urutan antar-produsennya: total 1+2+...+1000 = 500500.
+//
+// Bangun dan jalankan lewat rantai DZECK tanpa cc:
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   sh scripts/rantai-dzeck.sh examples/saluran.dzeck saluran
+//   ./saluran
+use stdlib::saluran;
+
+// Produsen id (0..3) mengirim 250 nilai: id*250+1 .. id*250+250.
+// Argumen thread hanya satu i64, jadi (saluran, id) datang
+// sebagai paket saluran::paket_*.
+fn produsen(arg: i64) -> i64 {
+    let s: i64 = saluran::paket_saluran(arg);
+    let id: i64 = saluran::paket_nilai(arg);
+    saluran::paket_bebas(arg);
+    let mut terkirim: i64 = 0;
+    let mut i: i64 = 1;
+    while i <= 250 {
+        if saluran::kirim(s, id * 250 + i) {
+            terkirim = terkirim + 1;
+        }
+        i = i + 1;
+    }
+    return terkirim;
+}
+
+fn main() {
+    let s: i64 = saluran::buat(8);
+    let mut benang: Vec<i64> = Vec::new();
+    let mut id: i64 = 0;
+    while id < 4 {
+        benang.push(thread_spawn(produsen,
+            saluran::paket_buat(s, id)));
+        id = id + 1;
+    }
+    // Konsumen: terima tepat 1000 nilai, jumlahkan.
+    let mut diterima: i64 = 0;
+    let mut total: i64 = 0;
+    while diterima < 1000 {
+        let nilai: Option<i64> = saluran::terima(s);
+        if nilai.is_none() {
+            break;
+        }
+        total = total + nilai.unwrap_or(0);
+        diterima = diterima + 1;
+    }
+    let mut terkirim: i64 = 0;
+    let mut j: usize = 0;
+    while j < benang.len() {
+        terkirim = terkirim + thread_join(benang[j]);
+        j = j + 1;
+    }
+    saluran::tutup(s);
+    println("diterima: " + to_string(diterima));
+    println("total: " + to_string(total));
+    println("terkirim: " + to_string(terkirim));
+    // Sesudah tutup dan antrean kosong, terima -> None dan
+    // kirim -> false, tanpa memblokir.
+    if saluran::terima(s).is_none()
+        && !saluran::kirim(s, 999) {
+        println("setelah tutup: kosong, kirim ditolak");
+    }
+    saluran::bebas(s);
+}

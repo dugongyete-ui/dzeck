@@ -64,6 +64,27 @@ menyebut jalur-jalur itu.
   `/produk/[id]` dan `/api/[...sisa]`, middleware, template SSR
   `{{nama}}`/`{{#daftar}}{{.}}{{/daftar}}`, respons
   html/json/teks/alih, 404/405/500 berbahasa Indonesia.
+- `saluran.dzeck` — channel antar-thread nilai `i64` dengan
+  pthread mutex/cond per saluran lewat FFI (mutex global
+  builtin tidak cukup): `buat(kapasitas)` (kapasitas > 0
+  terbatas dan `kirim` memblokir bila penuh; <= 0 tidak
+  terbatas dan tumbuh), `kirim`/`coba_kirim`,
+  `terima`/`coba_terima` (`Option<i64>`, `None` = ditutup dan
+  kosong), `tutup` (idempoten, membangunkan yang terblokir,
+  sisa antrean tetap dikuras), `panjang`/`kapasitas`/
+  `tertutup`, `bebas`, dan `paket_*` untuk membungkus
+  (saluran, nilai) jadi satu argumen `i64` thread. Handle
+  saluran adalah `i64`. Contoh: `examples/saluran.dzeck`
+  (4 produsen, total 500500).
+- `kolam.dzeck` — thread pool di atas `saluran`:
+  `buat(jumlah_pekerja, kapasitas_antrean, fungsi)` dengan
+  fungsi `fn(i64) -> i64`, `kirim_tugas`, `ambil_hasil`/
+  `coba_ambil_hasil` (urutan hasil = urutan selesai, bukan
+  urutan kirim), `jumlah_pekerja`, `tutup` (menunggu antrean
+  habis dan pekerja selesai), `bebas`. Saluran hasil tidak
+  terbatas supaya pekerja tidak terblokir mengirim hasil.
+  Contoh: `examples/kolam.dzeck` (kuadrat 1..100, total
+  338350). Tes saluran+kolam+async: `sh scripts/async-test.sh`.
 
 Contoh backend lengkap: `examples/backend.dzeck` (API JSON produk
 di atas SQLite). Tesnya: `sh scripts/backend-test.sh`.

@@ -1,0 +1,244 @@
+// stdlib/kolam.dzeck — kolam thread (thread pool) sederhana
+// murni DZECK di atas stdlib/saluran. Sejumlah pekerja tetap
+// mengambil tugas i64 dari antrean saluran, menjalankan fungsi
+// yang diberikan, dan mengirim hasil i64 ke saluran hasil.
+//
+// Pakai dari program lain:
+//     use stdlib::kolam;
+//     fn kuadrat(x: i64) -> i64 { return x * x; }
+//     fn main() {
+//         let k: i64 = kolam::buat(4, 16, kuadrat);
+//         let mut i: i64 = 1;
+//         while i <= 100 {
+//             kolam::kirim_tugas(k, i);
+//             i = i + 1;
+//         }
+//         kolam::tutup(k);
+//         let mut total: i64 = 0;
+//         let mut jalan: bool = true;
+//         while jalan {
+//             let hasil: Option<i64> = kolam::ambil_hasil(k);
+//             if hasil.is_none() {
+//                 jalan = false;
+//             } else {
+//                 total = total + hasil.unwrap_or(0);
+//             }
+//         }
+//         println(total); // 338350
+//         kolam::bebas(k);
+//     }
+//
+// Pola pakai yang aman: kirim semua tugas, tutup(), lalu ambil
+// hasil sampai None. tutup() memblokir sampai antrean tugas
+// habis dan semua pekerja selesai; hasil yang sudah jadi
+// tetap bisa diambil sesudahnya. Mengambil hasil sebelum
+// tutup() juga boleh (mis. tahu persis jumlah tugasnya).
+//
+// Batas jujur:
+// - Tugas dan hasil hanya i64, dan fungsi pekerja bertipe
+//   fn(i64) -> i64. Tidak ada tugas String/struct, tidak ada
+//   prioritas, tidak ada pembatalan tugas yang sedang jalan.
+// - Urutan hasil adalah urutan selesai, BUKAN urutan kirim.
+//   Bila urutan penting, sematkan indeks di tugas/hasil
+//   (mis. hasil = indeks * 1000000 + nilai) dan urutkan sendiri.
+// - Antrean tugas terbatas sebesar kapasitas_antrean bila
+//   > 0: kirim_tugas memblokir selama antrean penuh
+//   (backpressure). kapasitas_antrean <= 0: antrean tugas
+//   tidak terbatas. Saluran hasil selalu tidak terbatas
+//   supaya pekerja tidak pernah terblokir mengirim hasil —
+//   konsekuensinya hasil menumpuk di memori bila tidak diambil.
+// - jumlah_pekerja di luar 1..64 dijepit ke rentang itu.
+// - Fungsi pekerja dipanggil bersamaan dari banyak thread:
+//   fungsi itu harus aman dipanggil serentak (tanpa state
+//   bersama yang tidak dilindungi mutex sendiri). Closure
+//   yang menangkap variabel boleh dipakai selama kolam hidup;
+//   jangan bebas() kolam selagi tugas masih mungkin jalan.
+// - tutup()/bebas() dipanggil dari satu thread pemilik, bukan
+//   dari dalam fungsi pekerja (pekerja tidak bisa men-join
+//   dirinya sendiri). bebas() otomatis menutup dulu bila
+//   belum; bebas dua kali adalah perilaku tak terdefinisi.
+// - Handle 0 berarti buat() gagal; semua fungsi aman
+//   dipanggil dengan handle 0.
+
+use stdlib::saluran;
+
+extern "C" {
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    // wmemset/wmempcpy mengembalikan argumen pertamanya; dengan
+    // n = 0 tidak ada byte yang ditulis/disalin. Itu cara
+    // modul ini menyimpan nilai fn(i64) -> i64 sebagai i64 di
+    // blok heap dan mengambilnya lagi, karena DZECK tidak
+    // punya cast. Nilai fn DZECK adalah penunjuk ke env
+    // closure [penunjuk kode, tangkapan...].
+    fn wmemset(dst: fn(i64) -> i64, c: i32, n: i64) -> i64;
+    fn wmempcpy(dst: i64, src: i64, n: i64) -> fn(i64) -> i64;
+    fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64) -> i64;
+    fn wmemmove(dst: i64, src: i64, n: i64) -> *mut i64;
+}
+
+// Tata letak blok kolam (byte dari awal blok, slot i64):
+//   0  handle saluran tugas
+//   8  handle saluran hasil (tidak terbatas)
+//   16 bit nilai fn pekerja
+//   24 jumlah pekerja
+//   32 tertutup (0/1)
+//   40.. handle thread pekerja, satu slot per pekerja
+
+fn kolam_baca(k: i64, offset: i64) -> i64 {
+    let p: *mut i64 = wmemmove(k + offset, 0, 0);
+    return *p;
+}
+
+fn kolam_tulis(k: i64, offset: i64, nilai: i64) {
+    let p: *mut i64 = wmemmove(k + offset, 0, 0);
+    *p = nilai;
+}
+
+// Lingkaran pekerja: ambil tugas sampai saluran tugas ditutup
+// dan kosong, jalankan fungsi, kirim hasil. Berjalan di thread
+// sendiri; argumennya alamat blok kolam.
+fn kolam_pekerja(k: i64) -> i64 {
+    let fungsi: fn(i64) -> i64 =
+        wmempcpy(kolam_baca(k, 16), 0, 0);
+    let tugas: i64 = kolam_baca(k, 0);
+    let hasil: i64 = kolam_baca(k, 8);
+    let mut jalan: bool = true;
+    while jalan {
+        let ambil: Option<i64> = saluran::terima(tugas);
+        if ambil.is_none() {
+            jalan = false;
+        } else {
+            saluran::kirim(hasil, fungsi(ambil.unwrap_or(0)));
+        }
+    }
+    return 0;
+}
+
+// Buat kolam dengan jumlah_pekerja thread (dijepit 1..64)
+// yang menjalankan fungsi untuk tiap tugas. kapasitas_antrean
+// > 0 membatasi antrean tugas (kirim_tugas memblokir bila
+// penuh); <= 0 antrean tugas tidak terbatas. Pekerja langsung
+// dimulai. Mengembalikan handle i64, atau 0 bila gagal.
+pub fn buat(jumlah_pekerja: i64, kapasitas_antrean: i64,
+        fungsi: fn(i64) -> i64) -> i64 {
+    let mut pekerja: i64 = jumlah_pekerja;
+    if pekerja < 1 {
+        pekerja = 1;
+    }
+    if pekerja > 64 {
+        pekerja = 64;
+    }
+    let tugas: i64 = saluran::buat(kapasitas_antrean);
+    if tugas == 0 {
+        return 0;
+    }
+    let hasil: i64 = saluran::buat(0);
+    if hasil == 0 {
+        saluran::bebas(tugas);
+        return 0;
+    }
+    let blok: *mut i64 = calloc(5 + pekerja, 8);
+    if blok == null {
+        saluran::tutup(tugas);
+        saluran::bebas(tugas);
+        saluran::tutup(hasil);
+        saluran::bebas(hasil);
+        return 0;
+    }
+    let k: i64 = wmemcpy(blok, null, 0);
+    kolam_tulis(k, 0, tugas);
+    kolam_tulis(k, 8, hasil);
+    kolam_tulis(k, 16, wmemset(fungsi, 0, 0));
+    kolam_tulis(k, 24, pekerja);
+    kolam_tulis(k, 32, 0);
+    let mut i: i64 = 0;
+    while i < pekerja {
+        let t: i64 = thread_spawn(kolam_pekerja, k);
+        kolam_tulis(k, 40 + i * 8, t);
+        i = i + 1;
+    }
+    return k;
+}
+
+// Kirim satu tugas i64. Memblokir selama antrean tugas
+// terbatas penuh. false bila kolam sudah ditutup/gagal.
+pub fn kirim_tugas(k: i64, tugas: i64) -> bool {
+    if k == 0 {
+        return false;
+    }
+    return saluran::kirim(kolam_baca(k, 0), tugas);
+}
+
+// Ambil satu hasil. Memblokir selama belum ada hasil dan
+// kolam belum ditutup-selesai. None berarti kolam sudah
+// ditutup dan semua hasil sudah diambil. Urutan hasil =
+// urutan selesai, bukan urutan kirim.
+pub fn ambil_hasil(k: i64) -> Option<i64> {
+    if k == 0 {
+        return Option::None;
+    }
+    return saluran::terima(kolam_baca(k, 8));
+}
+
+// Seperti ambil_hasil, tetapi tidak pernah memblokir.
+pub fn coba_ambil_hasil(k: i64) -> Option<i64> {
+    if k == 0 {
+        return Option::None;
+    }
+    return saluran::coba_terima(kolam_baca(k, 8));
+}
+
+// Jumlah pekerja kolam (sesudah penjepitan 1..64).
+pub fn jumlah_pekerja(k: i64) -> i64 {
+    if k == 0 {
+        return 0;
+    }
+    return kolam_baca(k, 24);
+}
+
+// Tutup kolam: tidak ada tugas baru diterima, pekerja
+// menghabiskan antrean lalu berhenti, dan fungsi ini
+// memblokir sampai semua pekerja selesai di-join. Hasil yang
+// sudah jadi tetap bisa diambil sesudahnya sampai None.
+// Idempoten; panggil dari thread pemilik, bukan dari pekerja.
+pub fn tutup(k: i64) {
+    if k == 0 {
+        return;
+    }
+    // Tandai tertutup di bawah mutex global builtin supaya
+    // tutup() kedua tidak men-join thread yang sama dua kali.
+    mutex_lock();
+    let sudah: bool = kolam_baca(k, 32) != 0;
+    if !sudah {
+        kolam_tulis(k, 32, 1);
+    }
+    mutex_unlock();
+    if sudah {
+        return;
+    }
+    saluran::tutup(kolam_baca(k, 0));
+    let pekerja: i64 = kolam_baca(k, 24);
+    let mut i: i64 = 0;
+    while i < pekerja {
+        let t: i64 = kolam_baca(k, 40 + i * 8);
+        if t != 0 {
+            thread_join(t);
+        }
+        i = i + 1;
+    }
+    saluran::tutup(kolam_baca(k, 8));
+}
+
+// Bebaskan kolam dan kedua salurannya. Menutup dulu bila
+// belum ditutup (memblokir sampai pekerja selesai). Sesudah
+// bebas, handle tidak boleh dipakai lagi.
+pub fn bebas(k: i64) {
+    if k == 0 {
+        return;
+    }
+    tutup(k);
+    saluran::bebas(kolam_baca(k, 0));
+    saluran::bebas(kolam_baca(k, 8));
+    free(wmemmove(k, 0, 0));
+}

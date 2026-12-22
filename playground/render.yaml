@@ -1,0 +1,15 @@
+# Blueprint Render untuk playground DZECK (runtime Docker).
+# Render membaca render.yaml dari AKAR REPO: salin berkas ini ke akar
+# repo (atau arahkan Blueprint path ke playground/render.yaml) sebelum
+# deploy. dockerContext harus akar repo agar bootstrap/ ikut ter-copy.
+services:
+  - type: web
+    name: dzeck-playground
+    runtime: docker
+    plan: free
+    dockerfilePath: ./playground/Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: "8090"
