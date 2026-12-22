@@ -248,6 +248,10 @@ if [ -d "$SUMBER/templates" ]; then
 fi
 cp "$SUMBER/scripts/rantai-dzeck.sh" "$STAGE/scripts/" \
     2>/dev/null || true
+if [ -d "$SUMBER/packaging/android" ]; then
+    mkdir -p "$STAGE/packaging"
+    cp -r "$SUMBER/packaging/android" "$STAGE/packaging/android"
+fi
 chmod +x "$STAGE/bin/dzeckc-dzeck" "$STAGE/bin/asm-dzeck" \
     "$STAGE/bin/link-dzeck"
 
@@ -288,7 +292,7 @@ DZECK_STDLIB="$STAGE/stdlib" \
     "$STAGE/bin/dzeckc" "$STAGE/tools/buat.dzeck" \
     -o "$STAGE/bin/dzeck" >/dev/null
 chmod +x "$STAGE/bin/dzeck"
-echo "OK: tools/buat.dzeck dibangun -> bin/dzeck (dzeck new/dev)"
+echo "OK: tools/buat.dzeck dibangun -> bin/dzeck (dzeck new/dev/android)"
 
 # Uji asap sebelum menukar instalasi lama: hello harus jalan.
 "$STAGE/bin/dzeckc" "$STAGE/examples/hello.dzeck" \

@@ -1,0 +1,11 @@
+# Konfigurasi APK template Android DZECK.
+# Ubah package/label/versi sebelum rilis publik.
+[android]
+package = "id.dzeck.app"
+label = "Aplikasi DZECK"
+version_code = 1
+version_name = "1.0.0"
+min_sdk = 26
+target_sdk = 28
+abi = "arm64-v8a"
+port = 18080

@@ -414,11 +414,17 @@ tidak perlu clone repo lagi untuk mulai — persis pola
 
 ```sh
 dzeck new situs-saya          # website umum bersih (bawaan)
-# pilihan lain: dzeck new blog-saya blog | toko | booking | game-ular | game-2d | gui-audio
+# pilihan lain: dzeck new blog-saya blog | toko | booking | game-ular | game-2d | gui-audio | android
 cd situs-saya
 dzeck dev                     # Preview: http://localhost:3000
 dzeck bangun                  # executable produksi ./situs-saya
 dzeck template                # daftar template
+
+# Android ARM64:
+dzeck new create-app android
+cd create-app
+dzeck dev                     # Preview: http://localhost:3000
+dzeck android                 # create-app.apk (WebView + native DZECK)
 ```
 
 `dzeck dev` membangun `main.dzeck`, menjalankan server,
@@ -427,9 +433,12 @@ server tiap `main.dzeck` berubah (refresh browser; proyek
 routing berkas `app/` didelegasikan ke `kerangka dev` yang
 hot reload browser-nya otomatis). Panduan awam:
 [docs/MULAI.md](docs/MULAI.md); template:
-[templates/README.md](templates/README.md); bukti:
+[templates/README.md](templates/README.md); Android:
+[docs/ANDROID.md](docs/ANDROID.md); bukti:
 `sh scripts/buat-test.sh` (7/7) + `scripts/installer-test.sh`
-(9/9, termasuk `dzeck new` hasil install dari nol).
+(9/9, termasuk `dzeck new` hasil install dari nol) +
+`scripts/android-test.sh` (10/10 struktur APK/DEX/AXML/
+native ARM64 + simulasi HTTP; belum HP Android asli).
 
 ## Online publik
 

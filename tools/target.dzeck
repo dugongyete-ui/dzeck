@@ -2,8 +2,8 @@
 //
 // Pakai:
 //     target wasm|arm64|windows|macos <masukan.dzeck> <keluaran>
-//     target windows-exe|macos-exe|arm64-exe|riscv-exe|
-//         freebsd-exe|openbsd-exe|linux-musl-exe
+//     target windows-exe|macos-exe|arm64-exe|android-so|
+//         riscv-exe|freebsd-exe|openbsd-exe|linux-musl-exe
 //         <masukan.dzeck> <keluaran>
 //
 // Mode *-exe menulis executable native langsung dari kode DZECK
@@ -16,12 +16,31 @@
 // - arm64-exe: ELF64 AArch64 statis, syscall Linux langsung
 //   (write/exit + builtin Termux di bawah), PT_LOAD R+X +
 //   PT_LOAD RW BSS 256KiB (buffer global), tanpa PT_INTERP.
+// - android-so: pustaka bersama Android ELF64 AArch64
+//   ET_DYN PIC (SONAME libdzeck.so), kode/runtime/builtin
+//   yang sama dengan arm64-exe (mode 6, flag android di Gen;
+//   semua referensi ADR/branch PC-relatif, tanpa relokasi).
+//   PT_LOAD R+X (header+kode+string+hash/dynsym/dynstr) +
+//   PT_LOAD RW sejajar 16384 (PT_DYNAMIC + BSS buffer
+//   global 256KiB) + PT_DYNAMIC + PT_GNU_STACK, dynamic
+//   SysV hash/dynsym/dynstr/soname, tanpa PT_INTERP,
+//   DT_NEEDED, maupun relokasi (header section di luar
+//   PT_LOAD agar readelf membaca dynsym). Ekspor: JNI_OnLoad
+//   (mengembalikan 0x10006 = JNI_VERSION_1_6, tidak
+//   menjalankan main), ANativeActivity_onCreate (langsung
+//   ret, tidak menjalankan main), serta
+//   Java_id_dzeck_app_MainActivity_mulai dan dzeck_main
+//   yang memasang argc/argv palsu (argc=1,
+//   argv={"dzeck", NULL}) di buf_global lalu memanggil
+//   fn main dan mengembalikan 0. Keluaran print/builtin
+//   tetap syscall Linux langsung (fd 1 dsb.), bukan
+//   logcat/JNI; belum dijalankan di Android/APK asli.
 // - riscv-exe: ELF64 RISC-V (RV64IM, e_machine 243) statis,
 //   syscall Linux langsung (write=64/exit=93 lewat ecall,
 //   a7=nomor, a0-a2 argumen), PT_LOAD R+X, tanpa PT_INTERP.
 //   Maks 8 parameter, frame/slot maks 253 slot i64 (offset
 //   ld/sd 12 bit dari s0). Indeks array dinamis dan builtin
-//   Termux ditolak (khusus arm64-exe).
+//   Termux ditolak (khusus arm64-exe/android-so).
 // - freebsd-exe/openbsd-exe: ELF64 x86-64 statis, OSABI
 //   FreeBSD (9, + PT_NOTE ABI tag "FreeBSD") / OpenBSD (12),
 //   syscall BSD langsung (write=4/exit=1, rdi/rsi/rdx),
@@ -29,7 +48,7 @@
 // - linux-musl-exe: ELF64 x86-64 statis OSABI System V,
 //   syscall Linux langsung (write=1/exit=60), tanpa libc
 //   sama sekali sehingga jalan di Alpine/musl maupun glibc.
-// BELUM dijalankan di Windows/macOS/ARM/RISC-V/BSD asli
+// BELUM dijalankan di Windows/macOS/ARM/Android/RISC-V/BSD asli
 // (tidak ada OS/CPU itu di sini; linux-musl-exe memang jalan
 // di Linux x86-64 ini); buktinya struktur header/impor +
 // eksekusi kode mesin x86-64 dengan mock KERNEL32/libSystem
@@ -59,8 +78,9 @@
 // Subset yang didukung (semua target sama):
 // - fn tingkat atas saja; wajib fn main() tanpa parameter/kembalian;
 // - parameter dan nilai kembalian i64 (tipe integer lain diterima
-//   dan diperlakukan i64); maks parameter: arm64 8,
-//   target lain 12 (x86-64 memakai tumpukan untuk argumen ke-5/7+);
+//   dan diperlakukan i64); maks parameter: arm64/arm64-exe/
+//   android-so/riscv-exe 8, target lain 12 (x86-64 memakai
+//   tumpukan untuk argumen ke-5/7+);
 // - let/const, penugasan dan penugasan majemuk, if/else-if/else
 //   (juga sebagai ekspresi), while, loop, for rentang .. dan ..=
 //   (batas akhir dihitung sekali), break, continue, return;
@@ -93,7 +113,7 @@
 //   sebagai init let (anotasi opsional `[i64; N]`), baca/tulis
 //   `a[indeks literal]` (di luar batas ditolak), `a.len()`.
 //   Array sebagai parameter/kembalian/nilai utuh ditolak.
-// - KHUSUS arm64-exe (mode lain menolak dengan pesan jelas):
+// - KHUSUS arm64-exe/android-so (mode lain menolak jelas):
 //   indeks array dinamis `a[expr]` baca/tulis dengan cek batas
 //   runtime (di luar batas -> brk/SIGTRAP; penugasan majemuk
 //   mengevaluasi ekspresi indeks dua kali), plus builtin i64:
@@ -120,8 +140,8 @@
 // generik, closure, Map, String/Vec di mode selain wasm atau
 // sebagai parameter/kembalian, float, metode selain
 // len/push/pop/push_str/is_empty, indeks dinamis array tetap
-// di mode selain arm64-exe,
-// builtin Termux di mode selain arm64-exe, tuple,
+// di mode selain arm64-exe/android-so, builtin Termux di
+// mode selain arm64-exe/android-so, tuple,
 // variabel/fungsi tak dikenal, jumlah argumen salah,
 // break/continue di luar perulangan.
 // Pemeriksaan tipe ekspresi tidak penuh: program yang tidak valid
@@ -725,7 +745,7 @@ fn cari_struct(p: &Par, nama: String) -> i64 {
 }
 
 // Indeks literal array, atau -2 bila ekspresi dinamis
-// (hanya arm64-exe; mode lain menolak saat codegen).
+// (hanya arm64-exe/android-so; mode lain menolak codegen).
 fn indeks_literal(p: &Par, node_index: i64) -> i64 {
     let expr: i64 = p.node_a[node_index];
     if p.node_jenis[expr] != k_int() {
@@ -1400,7 +1420,7 @@ fn urai_struct(p: &mut Par) {
     p.st_field_jumlah.push(jumlah);
 }
 
-// Builtin khusus arm64-exe: jumlah argumen, atau -1 bila
+// Builtin khusus arm64-exe/android-so: jumlah argumen, -1 bila
 // bukan builtin. tulis_teks argumen keduanya wajib literal
 // String (diperiksa di gen_panggil).
 fn jumlah_arg_builtin(nama: String) -> i64 {
@@ -1644,8 +1664,14 @@ fn daftar_argumen(p: &Par, node_call: i64) -> Vec<i64> {
 
 // ---------- codegen ----------
 
+// mode: 0 wasm, 1 arm64, 2 windows, 3 macos, 4 windows-exe,
+// 5 macos-exe, 6 arm64-exe/android-so, 7 riscv-exe,
+// 8 freebsd-exe, 9 openbsd-exe, 10 linux-musl-exe. Flag
+// android membedakan android-so (ET_DYN + ekspor JNI) dari
+// arm64-exe (ET_EXEC + _start) di dalam mode 6 yang sama.
 struct Gen {
     mode: i64,
+    android: bool,
     out: String,
     bytes: Vec<i64>,
     label: i64,
@@ -2668,7 +2694,7 @@ fn gen_panggil(p: &Par, g: &mut Gen, node: i64,
     if butuh_builtin >= 0 {
         if g.mode != 6 {
             gagal("builtin '" + nama.clone()
-                + "' hanya didukung target arm64-exe "
+                + "' hanya didukung target arm64-exe/android-so "
                 + "(Termux/Android), bukan mode ini");
         }
         let argumen_b: Vec<i64> = daftar_argumen(p, node);
@@ -2886,7 +2912,7 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
         if indeks == 0 - 2 {
             if g.mode != 6 {
                 gagal("indeks array dinamis hanya didukung "
-                    + "target arm64-exe (Termux/Android), "
+                    + "target arm64-exe/android-so (Termux/Android), "
                     + "bukan mode ini");
             }
             gen_expr(p, g, p.node_a[node]);
@@ -3176,7 +3202,7 @@ fn gen_expr(p: &Par, g: &mut Gen, node: i64) {
         if indeks == 0 - 2 {
             if g.mode != 6 {
                 gagal("indeks array dinamis hanya didukung "
-                    + "target arm64-exe (Termux/Android), "
+                    + "target arm64-exe/android-so (Termux/Android), "
                     + "bukan mode ini");
             }
             let tipe_d: String = tipe_scope(g, nama.clone());
@@ -4849,7 +4875,7 @@ fn emisi_runtime_native(g: &mut Gen) {
         arm_sp_imm(g, true, 48);
         arm_kata(g, 0xa8c17bfd);
         arm_kata(g, 0xd65f03c0);
-        // --- Runtime builtin Termux (arm64-exe) ---
+        // --- Runtime builtin Termux (arm64-exe/android-so) ---
         // Semua leaf kecuali tulis_byte (bl tulis_penuh).
         // svc Linux hanya merusak x0.
         nlabel(g, "rt_minus_satu".clone());
@@ -5739,9 +5765,67 @@ fn selesaikan_fixup(g: &mut Gen, code_va: i64,
     }
 }
 
+// Entry ekspor android-so (mode 6 + flag android), menggantikan
+// _start arm64-exe: pustaka bersama tidak punya titik masuk
+// proses, jadi tidak ada simpan sp kernel maupun exit sesudah
+// main. Label "akhir_<nama>" menandai ujung tiap ekspor untuk
+// st_size dynsym di tulis_elf_android.
+fn emisi_entry_android(g: &mut Gen) {
+    // JNI_OnLoad(JavaVM*, void*) -> jint JNI_VERSION_1_6.
+    // Sengaja tidak menjalankan main: pemuatan pustaka oleh
+    // Android/JVM tidak boleh menjalankan program pengguna.
+    nlabel(g, "JNI_OnLoad".clone());
+    arm_mov_besar(g, 0, 0x10006);
+    arm_kata(g, 0xd65f03c0);
+    nlabel(g, "akhir_JNI_OnLoad".clone());
+    // ANativeActivity_onCreate(activity, savedState, size):
+    // langsung ret, main tidak dijalankan dari sini.
+    nlabel(g, "ANativeActivity_onCreate".clone());
+    arm_kata(g, 0xd65f03c0);
+    nlabel(g, "akhir_ANativeActivity_onCreate".clone());
+    // Java_id_dzeck_app_MainActivity_mulai(JNIEnv*, jobject):
+    // lompat ekor ke dzeck_main, nilai kembali 0 diteruskan.
+    nlabel(g,
+        "Java_id_dzeck_app_MainActivity_mulai".clone());
+    arm_b(g, "dzeck_main".clone());
+    nlabel(g,
+        "akhir_Java_id_dzeck_app_MainActivity_mulai".clone());
+    // dzeck_main() -> 0: pasang argc/argv palsu yang dibaca
+    // builtin arg_*/buka_arg dari buf_global+0 (penunjuk ke
+    // tumpukan awal kernel di arm64-exe), lalu panggil main.
+    // Tata letak di 4KiB cadangan runtime buf_global, jauh
+    // dari flag/termios terminal_mentah (+8..+144):
+    //   +0   penunjuk ke +256
+    //   +256 argc = 1, argv[0] = penunjuk ke +288,
+    //        argv[1] = NULL
+    //   +288 "dzeck\0"
+    // Jadi arg_jumlah() = 1 dan argumen pengguna kosong.
+    // Dipanggil ulang aman: susunan palsu ditulis ulang.
+    nlabel(g, "dzeck_main".clone());
+    arm_kata(g, 0xa9bf7bfd);
+    arm_adr(g, 1, "buf_global".clone());
+    arm_add_imm(g, 2, 1, 256);
+    arm_kata(g, 0xf9000022);
+    arm_mov_imm(g, 3, 1);
+    arm_kata(g, 0xf9000043);
+    arm_add_imm(g, 4, 1, 288);
+    arm_kata(g, 0xf9000444);
+    arm_mov_imm(g, 3, 0);
+    arm_kata(g, 0xf9000843);
+    arm_mov_besar(g, 3, 0x6b63657a64);
+    arm_kata(g, 0xf9000083);
+    arm_bl(g, "fn_main".clone());
+    arm_mov_imm(g, 0, 0);
+    arm_kata(g, 0xa8c17bfd);
+    arm_kata(g, 0xd65f03c0);
+    nlabel(g, "akhir_dzeck_main".clone());
+}
+
 fn emisi_kode_native(p: &Par, g: &mut Gen) {
-    nlabel(g, "_start".clone());
-    if g.mode == 4 {
+    if g.android {
+        emisi_entry_android(g);
+    } else if g.mode == 4 {
+        nlabel(g, "_start".clone());
         x86_sub_rsp(g, 40);
         nb(g, 0xb9);
         nu32_code(g, 0 - 11);
@@ -5754,6 +5838,7 @@ fn emisi_kode_native(p: &Par, g: &mut Gen) {
         nfix(g, 1, 0, "iat_ExitProcess".clone());
         nb(g, 0xc3);
     } else if g.mode == 5 {
+        nlabel(g, "_start".clone());
         x86_call_label(g, "fn_main".clone());
         nbs(g, [0x31, 0xff]);
         nbs(g, [0x48, 0x8b, 0x05]);
@@ -5761,11 +5846,13 @@ fn emisi_kode_native(p: &Par, g: &mut Gen) {
         nbs(g, [0xff, 0xd0]);
         nb(g, 0xc3);
     } else if g.mode == 7 {
+        nlabel(g, "_start".clone());
         rv_jal(g, 1, "fn_main".clone());
         rv_addi(g, 10, 0, 0);
         rv_addi(g, 17, 0, 93);
         rv_kata(g, 0x00000073);
     } else if g.mode >= 8 {
+        nlabel(g, "_start".clone());
         // BSD exit=1 / Linux exit=60, kode 0 di rdi.
         x86_call_label(g, "fn_main".clone());
         nbs(g, [0x31, 0xff]);
@@ -5774,6 +5861,7 @@ fn emisi_kode_native(p: &Par, g: &mut Gen) {
         nbs(g, [0x0f, 0x05]);
         nb(g, 0xc3);
     } else {
+        nlabel(g, "_start".clone());
         // Simpan sp awal (argc/argv kernel) ke buf_global+0
         // untuk builtin arg_*/buka_arg.
         arm_kata(g, 0x910003e0);
@@ -5820,7 +5908,8 @@ fn emisi_kode_native(p: &Par, g: &mut Gen) {
         } else if g.mode == 6 {
             if 16 + total * 8 > 32760 {
                 gagal("terlalu banyak variabel lokal untuk target "
-                    + "arm64-exe di fungsi '" + nama.clone() + "'");
+                    + "arm64-exe/android-so di fungsi '"
+                    + nama.clone() + "'");
             }
             let frame: i64 = ((16 + total * 8 + 15) / 16) * 16;
             arm_kata(g, 0xa9bf7bfd);
@@ -6235,8 +6324,289 @@ fn tulis_macho(g: &mut Gen) -> Vec<i64> {
     return buf;
 }
 
-// ELF64 AArch64 statis: satu PT_LOAD R+X (header+kode+string),
-// PT_GNU_STACK RW, tanpa interpreter/impor.
+// XOR dua bilangan tak-negatif, dihitung aritmetika karena
+// berkas ini menghindari operator bit (lihat hash_elf).
+fn xor_i64(a: i64, b: i64) -> i64 {
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut hasil: i64 = 0;
+    let mut tempat: i64 = 1;
+    while x > 0 || y > 0 {
+        if x % 2 != y % 2 {
+            hasil = hasil + tempat;
+        }
+        x = x / 2;
+        y = y / 2;
+        tempat = tempat * 2;
+    }
+    return hasil;
+}
+
+// Hash SysV ELF (DT_HASH) untuk satu nama simbol:
+// h = (h << 4) + c; g = h & 0xf0000000;
+// bila g != 0 { h ^= g >> 24; h &= ~g; } dalam 32 bit.
+fn hash_elf(nama: String) -> i64 {
+    let cs: Vec<char> = chars(nama);
+    let mut h: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        h = (h * 16 + kode_ascii(cs[i])) % 4294967296;
+        let g: i64 = (h / 268435456) * 268435456;
+        if g != 0 {
+            h = xor_i64(h, g / 16777216);
+            h = h - g;
+        }
+        i = i + 1;
+    }
+    return h;
+}
+
+// Posisi label kode (offset dari awal g.code), untuk nilai
+// dan ukuran simbol ekspor android-so.
+fn posisi_label(g: &Gen, nama: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < ulen(g.lab_nama.len()) {
+        if g.lab_nama[i] == nama {
+            return g.lab_pos[i];
+        }
+        i = i + 1;
+    }
+    gagal("label ekspor android-so tidak dikenal: "
+        + nama.clone());
+    return 0 - 1;
+}
+
+// ELF64 AArch64 ET_DYN PIC untuk Android (libdzeck.so):
+// PT_LOAD R+X (header+kode+string+hash/dynsym/dynstr),
+// PT_LOAD RW sejajar 16384 (PT_DYNAMIC di awal berkas
+// segmen, lalu BSS buffer global 256KiB sesudah satu
+// halaman), PT_DYNAMIC, PT_GNU_STACK. Semua alamat virtual
+// = offset berkas (basis 0); pemuat menambah bias muat,
+// kode hanya memakai ADR/branch PC-relatif sehingga tidak
+// perlu PT_INTERP, DT_NEEDED, maupun relokasi apa pun.
+// Header section (.hash/.dynsym/.dynstr/.text/.rodata/
+// .dynamic/.bss/.shstrtab) ditulis sesudah segmen RW di
+// berkas, di luar PT_LOAD, agar readelf/alat Android dapat
+// membaca dynsym; pemuat sendiri memakai phdr/dynamic.
+fn tulis_elf_android(g: &mut Gen) -> Vec<i64> {
+    let blob: BlobString = blob_string(g);
+    let code_ukuran: i64 = ulen(g.code.len());
+    let ekspor: Vec<String> = ["JNI_OnLoad".clone(),
+        "ANativeActivity_onCreate".clone(),
+        "Java_id_dzeck_app_MainActivity_mulai".clone(),
+        "dzeck_main".clone()];
+    // dynstr: byte 0 kosong, nama ekspor, lalu SONAME.
+    let mut dynstr: Vec<i64> = Vec::new();
+    buf_u8(&mut dynstr, 0);
+    let mut nama_off: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 4 {
+        nama_off.push(ulen(dynstr.len()));
+        buf_teks(&mut dynstr, ekspor[i].clone(), true);
+        i = i + 1;
+    }
+    let soname_off: i64 = ulen(dynstr.len());
+    buf_teks(&mut dynstr, "libdzeck.so".clone(), true);
+    // shstrtab: nama section untuk header section di akhir.
+    let nama_section: Vec<String> = ["".clone(),
+        ".hash".clone(), ".dynsym".clone(), ".dynstr".clone(),
+        ".text".clone(), ".rodata".clone(), ".dynamic".clone(),
+        ".bss".clone(), ".shstrtab".clone()];
+    let mut shstr: Vec<i64> = Vec::new();
+    buf_u8(&mut shstr, 0);
+    let mut nama_sh_off: Vec<i64> = [0];
+    i = 1;
+    while i < 9 {
+        nama_sh_off.push(ulen(shstr.len()));
+        buf_teks(&mut shstr, nama_section[i].clone(), true);
+        i = i + 1;
+    }
+    // Tabel hash SysV: nbucket, nchain (= jumlah dynsym
+    // termasuk simbol nol), bucket[], chain[]. Simbol
+    // 1..4 dirantai dari bucket hash namanya.
+    let nbucket: i64 = 5;
+    let nchain: i64 = 5;
+    let mut bucket: Vec<i64> = [0, 0, 0, 0, 0];
+    let mut chain: Vec<i64> = [0, 0, 0, 0, 0];
+    i = 1;
+    while i < nchain {
+        let b: i64 = hash_elf(ekspor[i - 1].clone()) % nbucket;
+        chain[i] = bucket[b];
+        bucket[b] = i;
+        i = i + 1;
+    }
+    let hash_ukuran: i64 = (2 + nbucket + nchain) * 4;
+    let dynsym_ukuran: i64 = 5 * 24;
+    let dynamic_ukuran: i64 = 7 * 16;
+    // 64 header + 4 phdr * 56.
+    let code_off: i64 = 64 + 4 * 56;
+    let hash_off: i64 = sejajar(code_off + code_ukuran
+        + ulen(blob.bytes.len()), 8);
+    let dynsym_off: i64 = hash_off + hash_ukuran;
+    let dynstr_off: i64 = dynsym_off + dynsym_ukuran;
+    let rx_ukuran: i64 = dynstr_off + ulen(dynstr.len());
+    // Segmen RW sejajar 16384 (halaman 16KiB Android);
+    // p_vaddr % p_align == p_offset % p_align terpenuhi
+    // karena vaddr = offset di kedua PT_LOAD.
+    let rw_off: i64 = sejajar(rx_ukuran, 16384);
+    let buf_off: i64 = rw_off + 4096;
+    let bss_ukuran: i64 = 262144;
+    // shstrtab + header section sesudah .dynamic di berkas,
+    // di luar PT_LOAD RW (filesz segmen tetap dynamic saja).
+    let shstr_off: i64 = sejajar(rw_off + dynamic_ukuran, 8);
+    let shoff: i64 = sejajar(shstr_off + ulen(shstr.len()), 8);
+    let mut data_nama: Vec<String> = Vec::new();
+    let mut data_va: Vec<i64> = Vec::new();
+    i = 0;
+    while i < ulen(blob.offset.len()) {
+        data_nama.push("str" + to_string(i));
+        data_va.push(code_off + code_ukuran + blob.offset[i]);
+        i = i + 1;
+    }
+    data_nama.push("str_nl".clone());
+    data_va.push(code_off + code_ukuran + blob.offset_nl);
+    data_nama.push("buf_global".clone());
+    data_va.push(buf_off);
+    data_nama.push("buf_pengguna".clone());
+    data_va.push(buf_off + 4096);
+    selesaikan_fixup(g, code_off, &data_nama, &data_va);
+    let mut buf: Vec<i64> = Vec::new();
+    buf_bytes(&mut buf, [127, 69, 76, 70, 2, 1, 1, 0]);
+    buf_pad(&mut buf, 16);
+    buf_u16(&mut buf, 3);
+    buf_u16(&mut buf, 183);
+    buf_u32(&mut buf, 1);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 64);
+    buf_u64(&mut buf, shoff);
+    buf_u32(&mut buf, 0);
+    buf_u16(&mut buf, 64);
+    buf_u16(&mut buf, 56);
+    buf_u16(&mut buf, 4);
+    buf_u16(&mut buf, 64);
+    buf_u16(&mut buf, 9);
+    buf_u16(&mut buf, 8);
+    // PT_LOAD R+X: header, kode, string, hash/dynsym/dynstr.
+    buf_u32(&mut buf, 1);
+    buf_u32(&mut buf, 5);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, rx_ukuran);
+    buf_u64(&mut buf, rx_ukuran);
+    buf_u64(&mut buf, 16384);
+    // PT_LOAD RW: .dynamic di berkas, BSS 256KiB sesudah
+    // satu halaman (memsz - halaman itu = bss_ukuran).
+    buf_u32(&mut buf, 1);
+    buf_u32(&mut buf, 6);
+    buf_u64(&mut buf, rw_off);
+    buf_u64(&mut buf, rw_off);
+    buf_u64(&mut buf, rw_off);
+    buf_u64(&mut buf, dynamic_ukuran);
+    buf_u64(&mut buf, 4096 + bss_ukuran);
+    buf_u64(&mut buf, 16384);
+    // PT_DYNAMIC di awal segmen RW.
+    buf_u32(&mut buf, 2);
+    buf_u32(&mut buf, 6);
+    buf_u64(&mut buf, rw_off);
+    buf_u64(&mut buf, rw_off);
+    buf_u64(&mut buf, rw_off);
+    buf_u64(&mut buf, dynamic_ukuran);
+    buf_u64(&mut buf, dynamic_ukuran);
+    buf_u64(&mut buf, 8);
+    // PT_GNU_STACK RW (tidak executable).
+    buf_u32(&mut buf, 0x6474e551);
+    buf_u32(&mut buf, 6);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 0);
+    buf_u64(&mut buf, 16);
+    buf_bytes(&mut buf, g.code.clone());
+    buf_bytes(&mut buf, blob.bytes.clone());
+    buf_pad(&mut buf, hash_off);
+    buf_u32(&mut buf, nbucket);
+    buf_u32(&mut buf, nchain);
+    i = 0;
+    while i < nbucket {
+        buf_u32(&mut buf, bucket[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < nchain {
+        buf_u32(&mut buf, chain[i]);
+        i = i + 1;
+    }
+    // dynsym: simbol nol, lalu 4 ekspor GLOBAL FUNC di
+    // section .text (indeks 4).
+    buf_pad(&mut buf, dynsym_off + 24);
+    i = 0;
+    while i < 4 {
+        buf_u32(&mut buf, nama_off[i]);
+        buf_u8(&mut buf, 0x12);
+        buf_u8(&mut buf, 0);
+        buf_u16(&mut buf, 4);
+        buf_u64(&mut buf,
+            code_off + posisi_label(g, ekspor[i].clone()));
+        buf_u64(&mut buf,
+            posisi_label(g, "akhir_" + ekspor[i].clone())
+                - posisi_label(g, ekspor[i].clone()));
+        i = i + 1;
+    }
+    buf_bytes(&mut buf, dynstr.clone());
+    buf_pad(&mut buf, rw_off);
+    // .dynamic: hash/strtab/symtab/strsz/syment/soname/null.
+    // Nilai penunjuk adalah alamat virtual basis 0 di atas.
+    let tag: Vec<i64> = [4, 5, 6, 10, 11, 14, 0];
+    let nilai: Vec<i64> = [hash_off, dynstr_off, dynsym_off,
+        ulen(dynstr.len()), 24, soname_off, 0];
+    i = 0;
+    while i < 7 {
+        buf_u64(&mut buf, tag[i]);
+        buf_u64(&mut buf, nilai[i]);
+        i = i + 1;
+    }
+    // Header section: nol, .hash, .dynsym, .dynstr, .text,
+    // .rodata, .dynamic, .bss, .shstrtab.
+    buf_pad(&mut buf, shstr_off);
+    buf_bytes(&mut buf, shstr.clone());
+    buf_pad(&mut buf, shoff);
+    let sh_jenis: Vec<i64> = [0, 5, 11, 3, 1, 1, 6, 8, 3];
+    let sh_flag: Vec<i64> = [0, 2, 2, 2, 6, 2, 3, 3, 0];
+    let sh_alamat: Vec<i64> = [0, hash_off, dynsym_off,
+        dynstr_off, code_off, code_off + code_ukuran,
+        rw_off, buf_off, 0];
+    let sh_offset: Vec<i64> = [0, hash_off, dynsym_off,
+        dynstr_off, code_off, code_off + code_ukuran,
+        rw_off, buf_off, shstr_off];
+    let sh_ukuran: Vec<i64> = [0, hash_ukuran, dynsym_ukuran,
+        ulen(dynstr.len()), code_ukuran,
+        ulen(blob.bytes.len()), dynamic_ukuran, bss_ukuran,
+        ulen(shstr.len())];
+    let sh_link: Vec<i64> = [0, 2, 3, 0, 0, 0, 3, 0, 0];
+    let sh_info: Vec<i64> = [0, 0, 1, 0, 0, 0, 0, 0, 0];
+    let sh_sejajar: Vec<i64> = [0, 8, 8, 1, 4, 1, 8, 4096, 1];
+    let sh_entsize: Vec<i64> = [0, 4, 24, 0, 0, 0, 16, 0, 0];
+    i = 0;
+    while i < 9 {
+        buf_u32(&mut buf, nama_sh_off[i]);
+        buf_u32(&mut buf, sh_jenis[i]);
+        buf_u64(&mut buf, sh_flag[i]);
+        buf_u64(&mut buf, sh_alamat[i]);
+        buf_u64(&mut buf, sh_offset[i]);
+        buf_u64(&mut buf, sh_ukuran[i]);
+        buf_u32(&mut buf, sh_link[i]);
+        buf_u32(&mut buf, sh_info[i]);
+        buf_u64(&mut buf, sh_sejajar[i]);
+        buf_u64(&mut buf, sh_entsize[i]);
+        i = i + 1;
+    }
+    return buf;
+}
+
+// ELF64 AArch64 statis: PT_LOAD R+X (header+kode+string) +
+// PT_LOAD RW BSS 256KiB + PT_GNU_STACK, tanpa interpreter.
 fn tulis_elf_arm(g: &mut Gen) -> Vec<i64> {
     let blob: BlobString = blob_string(g);
     let code_ukuran: i64 = ulen(g.code.len());
@@ -6403,6 +6773,9 @@ fn emisi_native(p: &Par, g: &mut Gen) -> Vec<i64> {
         return tulis_macho(g);
     }
     if g.mode == 6 {
+        if g.android {
+            return tulis_elf_android(g);
+        }
         return tulis_elf_arm(g);
     }
     if g.mode == 7 {
@@ -6684,13 +7057,14 @@ fn main() {
     let a: Vec<String> = args();
     if a.len() != 4 {
         println("pakai: target wasm|arm64|windows|macos|windows-exe"
-            + "|macos-exe|arm64-exe|riscv-exe|freebsd-exe"
-            + "|openbsd-exe|linux-musl-exe"
+            + "|macos-exe|arm64-exe|android-so|riscv-exe"
+            + "|freebsd-exe|openbsd-exe|linux-musl-exe"
             + " <masukan.dzeck> <keluaran>");
         exit(2);
     }
     let target: String = a[1].clone();
     let mut mode: i64 = 0 - 1;
+    let mut android: bool = false;
     if target == "wasm" {
         mode = 0;
     } else if target == "arm64" {
@@ -6705,6 +7079,9 @@ fn main() {
         mode = 5;
     } else if target == "arm64-exe" {
         mode = 6;
+    } else if target == "android-so" {
+        mode = 6;
+        android = true;
     } else if target == "riscv-exe" {
         mode = 7;
     } else if target == "freebsd-exe" {
@@ -6716,8 +7093,8 @@ fn main() {
     } else {
         println("error: target: target tidak dikenal: " + target.clone()
             + " (pilih wasm, arm64, windows, macos, windows-exe, "
-            + "macos-exe, arm64-exe, riscv-exe, freebsd-exe, "
-            + "openbsd-exe, atau linux-musl-exe)");
+            + "macos-exe, arm64-exe, android-so, riscv-exe, "
+            + "freebsd-exe, openbsd-exe, atau linux-musl-exe)");
         exit(2);
     }
     let src: String = baca_berkas(a[2].clone());
@@ -6773,6 +7150,7 @@ fn main() {
     }
     let mut g: Gen = Gen {
         mode: mode,
+        android: android,
         out: "".clone(),
         bytes: Vec::new(),
         label: 0,

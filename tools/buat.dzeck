@@ -6,10 +6,11 @@
 //   dzeck dev [dir] [port]        preview + bangun ulang otomatis
 //   dzeck bangun [dir] [keluaran] kompilasi jadi satu executable
 //   dzeck jalankan [dir] [port]   bangun lalu jalankan
+//   dzeck android [dir] [apk]     bangun APK Android ARM64
 //   dzeck template                daftar template
 //
 // Template: website (bawaan, website umum bersih), blog,
-// toko, booking,
+// toko, booking, android,
 // game-ular (alias game), game-2d, gui-audio.
 //
 // Contoh persis seperti create-next-app:
@@ -253,7 +254,8 @@ fn template_resmi(nama: String) -> String {
     if nama == "website" || nama == "web" {
         return "website";
     }
-    if nama == "blog" || nama == "toko" || nama == "booking" {
+    if nama == "blog" || nama == "toko" || nama == "booking"
+            || nama == "android" {
         return nama;
     }
     if nama == "game" || nama == "game-ular" {
@@ -302,6 +304,7 @@ fn daftar_template() {
     cetak("  game-ular  game ular terminal (alias: game)");
     cetak("  game-2d    paddle + bola + skor, jendela SDL2");
     cetak("  gui-audio  jendela SDL2 + HUD + bunyi sintesis");
+    cetak("  android    aplikasi Android ARM64 (WebView + native DZECK)");
 }
 
 fn cmd_new(nama: String, template_mentah: String,
@@ -353,16 +356,19 @@ fn cmd_new(nama: String, template_mentah: String,
         + "port = 3000\n";
     write_file(nama.clone() + "/dzeck.toml", toml);
     write_file(nama.clone() + "/.gitignore",
-        nama.clone() + "\n.dzeck-program\n*.db\n");
+        nama.clone() + "\n.dzeck-program\n*.db\n*.apk\n");
     cetak("OK: proyek '" + nama.clone() + "' dibuat dari"
         + " template " + template.clone());
     cetak("");
     cetak("Langkah berikutnya:");
     cetak("  cd " + nama.clone());
-    if adalah_game(template) {
+    if adalah_game(template.clone()) {
         cetak("  dzeck dev        # bangun + jalankan game");
     } else {
         cetak("  dzeck dev        # Preview: http://localhost:3000");
+    }
+    if template == "android" {
+        cetak("  dzeck android    # APK ./" + nama.clone() + ".apk");
     }
     cetak("  dzeck bangun     # executable produksi ./" + nama);
 }
@@ -556,6 +562,70 @@ fn cmd_dev(dir: String, port: String, dir_exe: String) {
     }
 }
 
+
+fn cari_builder_android(dir_exe: String) -> String {
+    let dari_env: Option<String> =
+        env_var("DZECK_ANDROID_BUILDER");
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    let templates: String = cari_templates(dir_exe.clone());
+    let rumah: String = env_var("HOME").unwrap_or("");
+    let kandidat: Vec<String> = [
+        "packaging/android/build-apk.sh",
+        dir_exe.clone() + "/../packaging/android/build-apk.sh",
+        templates.clone() + "/../packaging/android/build-apk.sh",
+        rumah + "/.local/dzeck/packaging/android/build-apk.sh"
+    ];
+    let mut i: i64 = 0;
+    while i < ke_i64(kandidat.len()) {
+        if file_exists(kandidat[i].clone()) {
+            return kandidat[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn cmd_android(dir: String, keluaran_mentah: String,
+    dir_exe: String) {
+    if !file_exists(dir.clone() + "/android/main.dzeck")
+            && !file_exists(dir.clone() + "/main.dzeck") {
+        cetak("error: proyek Android tidak ditemukan di " + dir
+            + "; buat dulu: dzeck new create-app android");
+        exit(1);
+    }
+    let builder: String = cari_builder_android(dir_exe);
+    if builder == "" {
+        cetak("error: builder APK tidak ditemukan; pasang DZECK"
+            + " (sh install.sh) atau set"
+            + " DZECK_ANDROID_BUILDER=<build-apk.sh>");
+        exit(1);
+    }
+    let mut keluaran: String = keluaran_mentah;
+    if keluaran == "" {
+        let mut nama: String = nama_dari(dir.clone());
+        if nama == "." || nama == "" {
+            nama = nama_dari(trim(run_command("pwd")));
+        }
+        keluaran = nama + ".apk";
+    }
+    cetak("[android] membangun APK dari " + dir.clone()
+        + " -> " + keluaran.clone());
+    let kode: i32 = system("sh " + kutip(builder)
+        + " " + kutip(dir) + " " + kutip(keluaran.clone()));
+    if kode != 0 {
+        cetak("error: bangun APK GAGAL (exit "
+            + to_string(kode) + ")");
+        exit(1);
+    }
+    cetak("OK: APK '" + keluaran.clone() + "' dihasilkan");
+    cetak("Pasang: adb install -r " + keluaran);
+}
+
 fn bantuan() {
     cetak("dzeck — buat dan jalankan proyek DZECK");
     cetak("");
@@ -564,6 +634,7 @@ fn bantuan() {
     cetak("  dzeck dev [dir] [port]        preview (bawaan port 3000)");
     cetak("  dzeck bangun [dir] [keluaran] executable produksi");
     cetak("  dzeck jalankan [dir] [port]   bangun + jalankan");
+    cetak("  dzeck android [dir] [apk]     bangun APK Android ARM64");
     cetak("  dzeck template                daftar template");
     cetak("  dzeck --help | --version");
     cetak("");
@@ -647,6 +718,16 @@ fn main() {
         || perintah == "start" {
         let dp: Vec<String> = dir_dan_port(a);
         cmd_jalankan(dp[0].clone(), dp[1].clone(), dir_exe.clone());
+    } else if perintah == "android" || perintah == "apk" {
+        let mut dir: String = ".";
+        let mut keluaran: String = "";
+        if a.len() > 2 {
+            dir = a[2].clone();
+        }
+        if a.len() > 3 {
+            keluaran = a[3].clone();
+        }
+        cmd_android(dir, keluaran, dir_exe.clone());
     } else {
         cetak("error: perintah '" + perintah + "' tidak dikenal");
         bantuan();

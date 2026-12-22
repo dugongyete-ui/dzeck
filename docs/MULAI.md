@@ -74,7 +74,7 @@ Ctrl+C. Port lain: `dzeck dev 8080`. Produksi:
 `dzeck bangun` menghasilkan executable `./website-saya`.
 
 Template lain tinggal diganti namanya: `blog`, `toko`,
-`booking`, `game-ular`, `game-2d`, `gui-audio`
+`booking`, `game-ular`, `game-2d`, `gui-audio`, `android`
 (lihat `dzeck template`).
 
 Belum memasang DZECK? Bangun dari repo tanpa install —
@@ -101,6 +101,9 @@ Template web lain, cara yang sama persis:
 - `dzeck new toko-saya toko` — toko: produk + keranjang
   belanja + total harga + API JSON.
 - `dzeck template` — daftar semua template.
+- Android: `dzeck new create-app android`, lalu
+  `dzeck dev` untuk preview dan `dzeck android` untuk
+  APK ARM64. Panduan: `docs/ANDROID.md`.
 
 ## 3. Game pertama (template game-ular dan game-2d)
 

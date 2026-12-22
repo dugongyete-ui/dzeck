@@ -4,6 +4,32 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — dukungan Android inti
+
+### Ditambah
+
+- APK Android ARM64 tanpa SDK/NDK/Java: target DZECK
+  `android-so` menghasilkan `libdzeck.so` ELF AArch64
+  ET_DYN PIC (ekspor JNI_OnLoad,
+  ANativeActivity_onCreate,
+  Java_id_dzeck_app_MainActivity_mulai, dzeck_main);
+  `packaging/android/buat_apk.py` (Python stdlib +
+  OpenSSL) menulis manifest AXML biner, DEX loader
+  Activity/WebView, assets, native lib sejajar 16K,
+  tanda JAR v1 (debug sekali pakai atau kunci rilis
+  env). Template umum `templates/android`
+  (preview komputer + server native subset +
+  assets pemuat), `dzeck new create-app android`,
+  `dzeck dev`, `dzeck android` -> `create-app.apk`,
+  panduan `docs/ANDROID.md` (build/sign/adb install).
+  Tes `scripts/android-test.sh` 10/10 (struktur
+  AXML/DEX/ELF/tanda + simulasi HTTP native),
+  paritas 39/39, buat 7/7, template 56/56,
+  target-native 14/14. Jujur: belum dipasang di HP
+  Android asli; targetSdk 28 + JAR v1 untuk sideload,
+  belum Signature Scheme v2/AAB/Play Store, UI
+  WebView + server lokal, belum API perangkat native.
+
 ## [Belum dirilis] — dzeck new/dev seperti create-next-app
 
 ### Ditambah

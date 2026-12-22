@@ -1,0 +1,93 @@
+// Server native Android DZECK (subset ARM64).
+//
+// Berkas ini dikompilasi target DZECK mode android-so
+// menjadi lib/arm64-v8a/libdzeck.so di dalam APK.
+// Activity WebView memanggil Java_..._mulai() di thread
+// terpisah; fungsi main() di bawah melayani HTTP lokal
+// 127.0.0.1:18080 untuk WebView.
+//
+// Subset jujur: HTTP satu permintaan per koneksi, baca
+// maks 4096 byte, rute persis /, /tentang, /api/halo.
+// Tanpa TLS/keep-alive/berkas statis dari server native.
+
+fn port_dari_arg() -> i64 {
+    if arg_jumlah() < 2 { return 18080; }
+    let mut nilai: i64 = 0;
+    let mut i: i64 = 0;
+    let panjang: i64 = arg_panjang(1);
+    while i < panjang {
+        let b: i64 = arg_byte(1, i);
+        if b < 48 || b > 57 { return 18080; }
+        nilai = nilai * 10 + (b - 48);
+        i = i + 1;
+    }
+    if nilai < 1 || nilai > 65535 { return 18080; }
+    return nilai;
+}
+
+fn rute() -> i64 {
+    // 1 = "/", 2 = "/tentang", 3 = "/api/halo", 0 = lain.
+    if byte_buf(4) != 47 { return 0; }
+    let b5: i64 = byte_buf(5);
+    if b5 == 32 { return 1; }
+    if b5 == 116 {
+        if byte_buf(6) == 101 && byte_buf(7) == 110
+                && byte_buf(8) == 116 && byte_buf(9) == 97
+                && byte_buf(10) == 110 && byte_buf(11) == 103
+                && byte_buf(12) == 32 {
+            return 2;
+        }
+        return 0;
+    }
+    if b5 == 97 {
+        if byte_buf(6) == 112 && byte_buf(7) == 105
+                && byte_buf(8) == 47 && byte_buf(9) == 104
+                && byte_buf(10) == 97 && byte_buf(11) == 108
+                && byte_buf(12) == 111 && byte_buf(13) == 32 {
+            return 3;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+fn kirim(klien: i64, r: i64) {
+    if r == 1 {
+        tulis_teks(klien, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n");
+        tulis_teks(klien, "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Aplikasi DZECK</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#10131a;color:#f4f6fb}main{padding:2rem 1.25rem}nav{display:flex;gap:1rem;padding:1rem;background:#171c26}nav a{color:#9fc1ff;text-decoration:none}.kartu{background:#1b2230;border:1px solid #2b3548;border-radius:1rem;padding:1.25rem}button{font:inherit;border:0;border-radius:.75rem;padding:.8rem 1rem;background:#4f7cff;color:#fff}</style></head><body><nav><a href=\"/\">Beranda</a><a href=\"/tentang\">Tentang</a><a href=\"/api/halo\">API</a></nav><main><h1>Aplikasi DZECK saya</h1><p>UI ini dilayani libdzeck.so ARM64 hasil target DZECK di dalam APK Android.</p><section class=\"kartu\"><h2>Template umum</h2><p>Ubah android/main.dzeck dan assets/index.html sesuai aplikasi Anda.</p><button onclick=\"fetch('/api/halo').then(r=>r.json()).then(j=>alert(j.pesan))\">Tes API DZECK</button></section></main></body></html>\n");
+    } else if r == 2 {
+        tulis_teks(klien, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n");
+        tulis_teks(klien, "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Tentang DZECK</title></head><body><main><h1>Tentang DZECK</h1><p>Android memakai loader DEX/WebView kecil dan server native DZECK ARM64.</p><p><a href=\"/\">kembali</a></p></main></body></html>\n");
+    } else if r == 3 {
+        tulis_teks(klien, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+        tulis_teks(klien, "{\"pesan\":\"Halo dari DZECK\",\"target\":\"android-arm64\"}\n");
+    } else {
+        tulis_teks(klien, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n");
+        tulis_teks(klien, "404: rute tidak dikenal\n");
+    }
+}
+
+fn main() {
+    let port: i64 = port_dari_arg();
+    let fd: i64 = soket_tcp();
+    if fd < 0 {
+        tulis_teks(2, "dzeck-android: gagal membuat soket\n");
+        keluar(1);
+    }
+    if ikat_dengar(fd, port) < 0 {
+        tulis_teks(2, "dzeck-android: gagal bind/listen\n");
+        keluar(1);
+    }
+    print("DZECK Android di http://127.0.0.1:");
+    println(port);
+    loop {
+        let klien: i64 = terima(fd);
+        if klien >= 0 {
+            let n: i64 = baca(klien, 0, 4096);
+            if n > 0 {
+                kirim(klien, rute());
+            }
+            tutup(klien);
+        }
+    }
+}

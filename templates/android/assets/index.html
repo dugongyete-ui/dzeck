@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Aplikasi DZECK</title>
+  <style>
+    body{margin:0;min-height:100vh;display:grid;place-items:center;
+      font-family:system-ui,sans-serif;background:#10131a;color:#f4f6fb}
+    main{text-align:center;padding:2rem}
+    .putar{width:2.5rem;height:2.5rem;margin:0 auto 1rem;border-radius:50%;
+      border:.3rem solid #2b3548;border-top-color:#4f7cff;
+      animation:putar .8s linear infinite}
+    @keyframes putar{to{transform:rotate(360deg)}}
+    small{color:#aeb9cc}
+  </style>
+</head>
+<body>
+<main>
+  <div class="putar" aria-hidden="true"></div>
+  <h1>Aplikasi DZECK</h1>
+  <p id="status">Menyalakan server native DZECK…</p>
+  <small>WebView akan berpindah otomatis ke UI aplikasi.</small>
+</main>
+<script>
+(function () {
+  var tujuan = 'http://127.0.0.1:18080/';
+  var percobaan = 0;
+  function coba() {
+    percobaan++;
+    fetch(tujuan + 'api/halo', {mode: 'no-cors', cache: 'no-store'})
+      .then(function () { location.replace(tujuan); })
+      .catch(function () {
+        if (percobaan === 20) {
+          document.getElementById('status').textContent =
+            'Server native belum menjawab; tetap mencoba…';
+        }
+        setTimeout(coba, 500);
+      });
+  }
+  coba();
+})();
+</script>
+</body>
+</html>

@@ -24,7 +24,9 @@ DZECK tanpa cc, dan dibuktikan jalan oleh
 | [`game-ular/`](game-ular/) | game ular terminal (TUI) | `./game-ular` (`--demo`/`--uji` tanpa terminal) |
 | [`game-2d/`](game-2d/) | paddle + bola + skor di jendela SDL2 | `./game-2d` (`--demo` headless, `--uji` tanpa SDL) |
 | [`gui-audio/`](gui-audio/) | jendela SDL2 + teks HUD + bunyi sintesis | `./gui-audio` (`--demo` headless, `--uji` tanpa SDL) |
+| [`android/`](android/) | aplikasi Android ARM64 umum: preview website + WebView + server native DZECK | `dzeck new create-app android`, `dzeck dev`, `dzeck android` |
 
+Android lengkap: [`docs/ANDROID.md`](../docs/ANDROID.md).
 Panduan orang awam dari nol (install, website pertama, game
 pertama): [`docs/MULAI.md`](../docs/MULAI.md). Membawa
 template ke produksi (HTTPS, rahasia, backup, pantau):

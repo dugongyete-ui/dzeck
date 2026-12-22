@@ -30,7 +30,7 @@ HTTP/ORM 75/75, situs komponen/i18n/cari/blog-ecommerce-
 chat 38/38) dan bukti perangkat Termux asli fase 64,
 dihitung ulang dari tabel di bawah dengan
 grep baris `| <no> | ... | <status> |`:
-89 selesai sebagian, 5 belum,
+90 selesai sebagian, 4 belum,
 6 butuh perangkat (total 100). Belum ada fase yang
 selesai penuh. Kenaikan dari 66/27/7 pada integrasi
 2.2.0 berasal dari batch bahasa (fase 9 makro dan 11
@@ -144,7 +144,7 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
 | No | Fase konkret | Bukti selesai | Status |
 |----|--------------|---------------|--------|
 | 64 | Termux ARM64: rantai DZECK jalan di perangkat Android asli | Paket nyata `dist/dzeck_2.2.0_aarch64.deb` (24.012 byte) berisi binary ARM64 statis hasil target DZECK: dzeck-halo/website/ular/jalankan (interpreter subset) + dzeck-termux, `scripts/termux-test.sh` 16/16 simulasi instruksi+curl; **terbukti di perangkat Termux asli pengguna 2026-12-22: `pkg install dzeck` 2.2.0 berhasil dan `dzeck-halo` mengeluarkan `fib(20) = 6765`**; sisa: compiler penuh ARM64, bukti perangkat untuk dzeck-website/ular/jalankan, dan perluasan subset interpreter (String nilai/Vec/struct/enum/modul) | selesai sebagian |
-| 65 | Android: APK contoh DZECK terbangun (NDK) | APK terpasang dan jalan | belum |
+| 65 | Android: APK contoh DZECK terbangun | Builder tanpa SDK/NDK (`packaging/android/buat_apk.py` Python+OpenSSL): manifest AXML biner, DEX loader Activity/WebView, `lib/arm64-v8a/libdzeck.so` ELF AArch64 ET_DYN hasil target DZECK `android-so` (ekspor JNI_OnLoad/dzeck_main), assets UI, tanda JAR v1, lib sejajar 16K; template `android` + `dzeck new create-app android` + `dzeck android`; `scripts/android-test.sh` 10/10 struktur+simulasi HTTP; **belum dipasang di HP Android asli**, targetSdk 28 sideload, belum Signature Scheme v2/AAB/Play Store/API perangkat native | selesai sebagian |
 | 66 | iOS: aplikasi contoh DZECK di perangkat/simulator Apple | Jalan di iOS asli | butuh perangkat |
 | 67 | UI mobile: sentuh, layout responsif, navigasi | Contoh UI mobile teruji | stdlib/mobile.dzeck UI sentuh responsif web; bukan native | selesai sebagian |
 | 68 | API perangkat: notifikasi, kamera, GPS, penyimpanan | Tiap API terbukti di perangkat | butuh perangkat |
@@ -318,6 +318,14 @@ Keamanan 88–93 · Dokumentasi 94–97 · Komunitas 98–100.
   gui-mobile 81/81. Sisa belum: 44 HTTP/2, 59 GPU,
   65 APK Android, 78 bare metal, 99 komunitas hidup.
   Hitungan 89/5/6, belum push saat catatan ditulis.
+- Dukungan Android inti (2026-12-22 malam): fase **65**
+  belum -> selesai sebagian. APK struktur nyata tanpa
+  SDK/NDK: AXML biner, DEX loader WebView, native
+  ARM64 DZECK `android-so`, tanda JAR v1; template
+  android + `dzeck android`; android-test 10/10,
+  paritas 39/39. Belum bukti HP asli. Sisa belum:
+  44 HTTP/2, 59 GPU, 78 bare metal, 99 komunitas.
+  Hitungan 90/4/6.
 - Fase berstatus *butuh perangkat* tidak boleh dinaikkan
   statusnya hanya dengan mock/simulasi; buktinya harus dari
   OS/perangkat/akun asli.

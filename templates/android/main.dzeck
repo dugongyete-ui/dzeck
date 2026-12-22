@@ -1,0 +1,85 @@
+// Template ANDROID DZECK — website/aplikasi umum bersih.
+//
+// Berkas ini untuk preview di komputer:
+//   dzeck new create-app android
+//   cd create-app
+//   dzeck dev          # Preview: http://localhost:3000
+//
+// APK Android dibangun dari android/main.dzeck (subset
+// ARM64 native) + assets/index.html (layar pemuat WebView):
+//   dzeck android      # menghasilkan create-app.apk
+//
+// Ubah nama aplikasi, teks, dan rute di bawah. Ini template
+// umum, bukan aplikasi khusus.
+
+use stdlib::kerangka;
+
+fn halaman(judul: String, isi: String) -> String {
+    let body: String = "<!doctype html><html lang=\"id\">"
+        + "<head><meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
+        + "<title>" + kerangka::escape_html(judul) + "</title>"
+        + "<style>"
+        + "*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;"
+        + "background:#10131a;color:#f4f6fb}main{max-width:44rem;margin:auto;"
+        + "padding:2rem 1.25rem}nav{display:flex;gap:1rem;padding:1rem 1.25rem;"
+        + "background:#171c26;position:sticky;top:0}nav a{color:#9fc1ff;"
+        + "text-decoration:none}.kartu{background:#1b2230;border:1px solid #2b3548;"
+        + "border-radius:1rem;padding:1.25rem;margin:1rem 0}button{font:inherit;"
+        + "border:0;border-radius:.75rem;padding:.8rem 1rem;background:#4f7cff;"
+        + "color:white}code{color:#ffd479}</style></head><body>"
+        + "<nav><a href=\"/\">Beranda</a><a href=\"/tentang\">Tentang</a>"
+        + "<a href=\"/api/halo\">API</a></nav><main>" + isi + "</main>"
+        + "</body></html>";
+    return kerangka::html(200, body);
+}
+
+fn beranda(ctx: kerangka::Konteks) -> String {
+    let isi: String = "<h1>Aplikasi DZECK saya</h1>"
+        + "<p>Template Android umum. Preview ini jalan di komputer; "
+        + "APK menampilkan UI yang sama lewat WebView dan server "
+        + "native DZECK ARM64 di dalam aplikasi.</p>"
+        + "<section class=\"kartu\"><h2>Mulai mengembangkan</h2>"
+        + "<p>Ubah <code>main.dzeck</code> untuk preview, "
+        + "<code>android/main.dzeck</code> untuk server native Android, "
+        + "dan <code>assets/index.html</code> untuk layar pemuat.</p>"
+        + "<button onclick=\"fetch('/api/halo').then(r=>r.json())"
+        + ".then(j=>alert(j.pesan))\">Tes API DZECK</button></section>";
+    return halaman("Aplikasi DZECK", isi);
+}
+
+fn tentang(ctx: kerangka::Konteks) -> String {
+    return halaman("Tentang",
+        "<h1>Tentang</h1><p>Dibuat dengan bahasa DZECK. "
+        + "Android memakai loader DEX/WebView kecil dan "
+        + "libdzeck.so ARM64 hasil target DZECK.</p>");
+}
+
+fn api_halo(ctx: kerangka::Konteks) -> String {
+    return kerangka::json(200,
+        "{\"pesan\":\"Halo dari DZECK\",\"target\":\"android\"}");
+}
+
+fn handler(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.pakai_header_keamanan();
+    app.get("/", beranda);
+    app.get("/tentang", tentang);
+    app.get("/api/halo", api_halo);
+    return app.tangani(request);
+}
+
+fn main() {
+    let mut port: i64 = 3000;
+    let port_env: Option<String> = env_var("PORT");
+    if port_env.is_some() {
+        port = parse_i64(port_env.unwrap_or("")).unwrap_or(3000);
+    }
+    let argumen: Vec<String> = args();
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(port);
+    }
+    println("Preview Android DZECK di http://localhost:"
+        + to_string(port) + "/");
+    http_serve(port, handler);
+}
