@@ -1281,13 +1281,12 @@ fn cmd_login_github(url_mentah: String) {
             + url.clone());
         exit(1);
     }
-    let client_id: String = trim(env_var(
+    // Client ID resmi DZECK Registry (publik, bukan rahasia);
+    // env DZECK_GITHUB_CLIENT_ID menimpanya bila diisi.
+    let mut client_id: String = trim(env_var(
         "DZECK_GITHUB_CLIENT_ID").unwrap_or(""));
     if client_id == "" {
-        println("error: env DZECK_GITHUB_CLIENT_ID belum diisi; "
-            + "daftarkan OAuth App GitHub (aktifkan Device Flow) "
-            + "lalu isi client id-nya, lihat docs/OAUTH_GITHUB.md");
-        exit(1);
+        client_id = "Ov23li2bhMIXkNUsZrxY";
     }
     let mut oauth_base: String = "https://github.com";
     let dari_env: String = trim(env_var(

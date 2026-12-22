@@ -54,7 +54,8 @@ client id-nya milik akun GitHub dzeck. Persisnya:
 Sesudah itu pengguna cukup:
 
 ```sh
-export DZECK_GITHUB_CLIENT_ID=<client id dari langkah 5>
+# Client ID resmi sudah tertanam di pkg; env ini hanya untuk menimpa
+export DZECK_GITHUB_CLIENT_ID=Ov23li2bhMIXkNUsZrxY
 pkg login-github https://registry.contoh.id
 # Buka https://github.com/login/device lalu masukkan kode: XXXX-XXXX
 # OK: login GitHub sebagai dugongyete-ui di https://registry.contoh.id
