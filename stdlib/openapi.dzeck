@@ -538,7 +538,7 @@ fn hasilkan_dokumen(dok: &Dokumen) -> Hasil {
         let kunci: String = dok.rute[r].method.clone() + " "
             + path_openapi(dok.rute[r].pola.clone());
         if berisi(&terlihat, kunci.clone()) {
-            galat.push("rute duplikat '" + kunci + "'");
+            galat.push("rute duplikat '" + kunci.clone() + "'");
         }
         terlihat.push(kunci);
         if dok.rute[r].respons.len() == 0 {

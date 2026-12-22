@@ -1,0 +1,19 @@
+// metode: POST
+// app/api/auth/keluar/route.dzeck — POST /api/auth/keluar:
+// hapus session dari SQLite + cookie kedaluwarsa.
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::session;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    session::hapus(audit_db_path(),
+        kerangka::cookie(&ctx, "sesi"));
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "status",
+        json::dari_teks("keluar"));
+    let header: Vec<String> = ["Set-Cookie: "
+        + session::cookie_hapus()];
+    return kerangka::respon_dengan_header(200,
+        "application/json", json::stringify(o), header);
+}

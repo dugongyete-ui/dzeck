@@ -57,8 +57,11 @@
 // Generator menyalin isi halaman ke rute.dzeck dengan handler
 // diganti nama unik (halaman_0, halaman_1, ...), membuang baris
 // `use stdlib::...;` halaman (rute.dzeck memuat kerangka, json,
-// db, web, http sekali di atas), lalu mendaftarkan rute dengan
-// urutan statis sebelum [param] sebelum [...catch-all].
+// db, web, http sekali di atas, ditambah modul stdlib lain yang
+// dinyatakan halaman/layout, mis. `use stdlib::auth;` atau
+// `use stdlib::session;`, masing-masing sekali), lalu
+// mendaftarkan rute dengan urutan statis sebelum [param]
+// sebelum [...catch-all].
 // PENTING: nama fungsi helper antarhalaman harus unik, karena
 // semua halaman disalin ke satu berkas rute.dzeck.
 //
@@ -418,6 +421,60 @@ fn toml_bool(dir: &String, kunci: String) -> bool {
     return false;
 }
 
+// Kumpulkan modul stdlib tambahan yang dinyatakan satu berkas
+// halaman/layout lewat baris `use stdlib::nama;` di luar lima
+// bawaan rute.dzeck (kerangka/json/db/web/http). Tanpa ini
+// halaman yang memakai mis. stdlib::auth/session gagal
+// kompilasi E0202 karena baris use-nya dibuang salin_halaman
+// tetapi modulnya tidak pernah dimuat. Nama divalidasi ketat
+// [a-z0-9_] (nama berkas stdlib/<nama>.dzeck) dan didedupe;
+// bentuk `use stdlib::nama::item;` dicatat sebagai nama.
+fn catat_stdlib_tambahan(isi: &String,
+        daftar: Vec<String>) -> Vec<String> {
+    let mut hasil: Vec<String> = daftar;
+    let baris: Vec<String> = split(isi.clone(), "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with("use stdlib::") {
+            let sisa: String = potong(&t, 12,
+                jumlah_karakter(&t));
+            let cs: Vec<char> = chars(sisa);
+            let mut nama: String = "";
+            let mut sah: bool = true;
+            let mut j: usize = 0;
+            while j < cs.len() && cs[j] != ';' && cs[j] != ':' {
+                let c: char = cs[j];
+                let huruf: bool = c >= 'a' && c <= 'z';
+                let angka: bool = c >= '0' && c <= '9';
+                if !huruf && !angka && c != '_' {
+                    sah = false;
+                }
+                nama.push_str(to_string(c));
+                j = j + 1;
+            }
+            let bawaan: bool = nama == "kerangka"
+                || nama == "json" || nama == "db"
+                || nama == "web" || nama == "http";
+            if sah && nama != "" && !bawaan {
+                let mut sudah: bool = false;
+                let mut k: usize = 0;
+                while k < hasil.len() {
+                    if hasil[k] == nama.clone() {
+                        sudah = true;
+                    }
+                    k = k + 1;
+                }
+                if !sudah {
+                    hasil.push(nama);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
 fn buat(dir_mentah: String) -> bool {
     let dir: String = tanpa_garis_akhir(dir_mentah);
     let awalan: String = dir.clone() + "/app/";
@@ -429,6 +486,7 @@ fn buat(dir_mentah: String) -> bool {
     let mut metode: Vec<String> = Vec::new();
     let mut isi_halaman: Vec<String> = Vec::new();
     let mut isi_layout: String = "";
+    let mut stdlib_tambahan: Vec<String> = Vec::new();
     let mut i: usize = 0;
     while i < baris.len() {
         let path: String = trim(baris[i].clone());
@@ -445,6 +503,8 @@ fn buat(dir_mentah: String) -> bool {
                 return false;
             }
             let isi: String = isi_opt.unwrap_or("");
+            stdlib_tambahan = catat_stdlib_tambahan(&isi,
+                stdlib_tambahan);
             if relatif == "layout.dzeck" {
                 isi_layout = salin_layout(&isi);
                 if isi_layout == "" {
@@ -539,6 +599,14 @@ fn buat(dir_mentah: String) -> bool {
         + "use stdlib::db;\n"
         + "use stdlib::web;\n"
         + "use stdlib::http;\n";
+    // Modul stdlib tambahan yang dinyatakan halaman/layout
+    // (mis. auth/session), masing-masing sekali.
+    let mut s: usize = 0;
+    while s < stdlib_tambahan.len() {
+        keluar.push_str("use stdlib::"
+            + stdlib_tambahan[s].clone() + ";\n");
+        s = s + 1;
+    }
     if isi_layout != "" {
         keluar.push_str("\n// --- layout  (app/layout.dzeck)\n");
         keluar.push_str(isi_layout.clone());

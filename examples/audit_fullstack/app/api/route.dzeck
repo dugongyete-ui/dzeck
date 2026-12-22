@@ -1,0 +1,33 @@
+// metode: GET
+// app/api/route.dzeck — GET /api (seperti app/api/route.ts):
+// indeks API JSON aplikasi audit ini.
+
+use stdlib::kerangka;
+use stdlib::json;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let mut rute: json::Json = json::array_kosong();
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET / (SSR)"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET POST /api/catatan"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET PUT DELETE /api/catatan/[id]"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("POST /api/auth/daftar"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("POST /api/auth/masuk"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("POST /api/auth/keluar"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET /api/profil (terproteksi)"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET POST /api/game (tebak angka)"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET /api/events (SSE, main.dzeck)"));
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "aplikasi",
+        json::dari_teks("audit_fullstack"));
+    o = json::tambah_field(o, "rute", rute);
+    return kerangka::json(200, json::stringify(o));
+}

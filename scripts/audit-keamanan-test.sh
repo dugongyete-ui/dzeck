@@ -91,9 +91,13 @@ if command -v gpg >/dev/null 2>&1 \
     [ $? -ne 0 ]
     catat "apt-verifikasi gagal pada Release yang dirusak" $?
     # Bangun ulang indeks DENGAN kunci: tanda tangan segar.
+    # .deb diambil dari pool apa adanya (versi berubah tiap
+    # rilis; jangan hardcode nomor versi di sini).
+    DEB_POOL="$(ls docs/apt/termux/pool/main/d/dzeck/*.deb \
+        2>/dev/null | head -n 1)"
     DZECK_APT_GPG_KEY="$FPR" DZECK_APT_REPO="$TMP/repo-apt" \
         sh packaging/termux/build-apt-repo.sh \
-        docs/apt/termux/pool/main/d/dzeck/dzeck_2.2.0_aarch64.deb \
+        "$DEB_POOL" \
         >"$TMP/build-tanda.out" 2>&1
     catat "build-apt-repo dengan kunci menandatangani ulang" $?
     DZECK_APT_REPO="$TMP/repo-apt" \
@@ -104,7 +108,7 @@ if command -v gpg >/dev/null 2>&1 \
     # bukan disajikan basi.
     DZECK_APT_REPO="$TMP/repo-apt" \
         sh packaging/termux/build-apt-repo.sh \
-        docs/apt/termux/pool/main/d/dzeck/dzeck_2.2.0_aarch64.deb \
+        "$DEB_POOL" \
         >"$TMP/build-tanpa.out" 2>&1 \
         && [ ! -f "$TMP/repo-apt/dists/stable/InRelease" ] \
         && [ ! -f "$TMP/repo-apt/dists/stable/Release.gpg" ]

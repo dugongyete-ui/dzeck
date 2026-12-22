@@ -1,0 +1,94 @@
+// metode: GET PUT DELETE
+// app/api/catatan/[id]/route.dzeck — satu catatan:
+//   GET    -> 200 catatan / 404
+//   PUT    -> {"judul":"...","isi":"..."} pemilik saja:
+//             200 / 400 / 401 belum masuk / 403 bukan
+//             pemilik / 404
+//   DELETE -> pemilik saja: 200 {"status":"dihapus"} /
+//             401 / 403 / 404
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::db;
+
+fn catatan_json_id(id: i64, judul: String, isi: String,
+        pemilik: String) -> json::Json {
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "id", json::dari_bulat(id));
+    o = json::tambah_field(o, "judul", json::dari_teks(judul));
+    o = json::tambah_field(o, "isi", json::dari_teks(isi));
+    o = json::tambah_field(o, "pemilik",
+        json::dari_teks(pemilik));
+    return o;
+}
+
+// Baris "judul|isi|pemilik" catatan id; "" bila tidak ada.
+fn baris_catatan(b: &db::Db, id: i64) -> String {
+    return db::pilih(b, "catatan", ["judul", "isi", "pemilik"])
+        .where_eq_angka("id", id)
+        .jalankan();
+}
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = audit_basis();
+    let id_teks: String = kerangka::param(&ctx, "id");
+    let id_opt: Option<i64> = parse_i64(id_teks.clone());
+    if id_opt.is_none() {
+        return audit_galat(400, "id catatan harus angka");
+    }
+    let id: i64 = id_opt.unwrap_or(0);
+    let baris: String = trim(baris_catatan(&b, id));
+    if baris == "" {
+        return audit_galat(404, "catatan tidak ditemukan");
+    }
+    let kolom: Vec<String> = split(baris, "|");
+    if kolom.len() < 3 {
+        return audit_galat(404, "catatan tidak ditemukan");
+    }
+    if ctx.method == "GET" {
+        return kerangka::json(200, json::stringify(
+            catatan_json_id(id, kolom[0].clone(),
+                kolom[1].clone(), kolom[2].clone())));
+    }
+    // PUT/DELETE: wajib masuk dan pemilik catatan.
+    let pemilik: String = audit_pengguna(&ctx);
+    if pemilik == "" {
+        return audit_galat(401,
+            "belum masuk; masuk dulu lewat /api/auth/masuk");
+    }
+    if pemilik != kolom[2].clone() {
+        return audit_galat(403,
+            "catatan ini milik pengguna lain");
+    }
+    if ctx.method == "DELETE" {
+        db::jalankan(&b, "DELETE FROM catatan WHERE id = "
+            + to_string(id) + ";");
+        let mut o: json::Json = json::objek_kosong();
+        o = json::tambah_field(o, "status",
+            json::dari_teks("dihapus"));
+        o = json::tambah_field(o, "id", json::dari_bulat(id));
+        return kerangka::json(200, json::stringify(o));
+    }
+    // PUT
+    if !json::valid(&ctx.body) {
+        return audit_galat(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&ctx.body);
+    let judul: String = trim(json::sebagai_teks(
+        json::field(&data, "judul")));
+    let isi: String = json::sebagai_teks(
+        json::field(&data, "isi"));
+    if judul == "" {
+        return audit_galat(400, "judul wajib diisi");
+    }
+    if !audit_teks_aman(judul.clone())
+            || !audit_teks_aman(isi.clone()) {
+        return audit_galat(400,
+            "judul/isi tidak boleh mengandung | atau baris baru");
+    }
+    db::jalankan(&b, "UPDATE catatan SET judul = "
+        + db::kutip(&judul) + ", isi = " + db::kutip(&isi)
+        + " WHERE id = " + to_string(id) + ";");
+    return kerangka::json(200, json::stringify(
+        catatan_json_id(id, judul, isi, pemilik)));
+}

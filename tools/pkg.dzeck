@@ -1349,16 +1349,11 @@ fn dechunk(body: &String) -> String {
     return hasil;
 }
 
-// Body respons mentah, didekode bila Transfer-Encoding: chunked.
+// Body respons: http::body_dari_respons sudah mendekode
+// Transfer-Encoding: chunked, jadi jangan didekode lagi
+// (dekode kedua menghancurkan body; audit web 2026-12-23).
 fn body_bersih(respons: &String) -> String {
-    let body: String = http::body_dari_respons(respons);
-    let kepala: String = lower(potong(respons, 0,
-        jumlah_karakter(respons) - jumlah_karakter(&body)));
-    if kepala.contains("transfer-encoding:")
-        && kepala.contains("chunked") {
-        return dechunk(&body);
-    }
-    return body;
+    return http::body_dari_respons(respons);
 }
 
 // POST form ke GitHub OAuth dengan Accept: application/json.

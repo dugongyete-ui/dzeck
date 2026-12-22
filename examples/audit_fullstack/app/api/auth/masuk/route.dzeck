@@ -1,0 +1,53 @@
+// metode: POST
+// app/api/auth/masuk/route.dzeck — POST /api/auth/masuk
+// {"nama":"budi","sandi":"..."}: verifikasi PBKDF2, lalu
+// session persisten SQLite (stdlib::session) dikirim
+// sebagai cookie sesi HttpOnly. Nama tak dikenal dan
+// sandi salah dijawab 401 yang sama, dan nama tak dikenal
+// tetap diverifikasi ke hash samar supaya lama respons
+// tidak membocorkan nama terdaftar (pola login_aman).
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::db;
+use stdlib::auth;
+use stdlib::session;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    if !json::valid(&ctx.body) {
+        return audit_galat(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&ctx.body);
+    let nama: String = trim(json::sebagai_teks(
+        json::field(&data, "nama")));
+    let sandi: String = json::sebagai_teks(
+        json::field(&data, "sandi"));
+    if nama == "" || sandi == "" {
+        return audit_galat(400, "nama dan sandi wajib diisi");
+    }
+    let b: db::Db = audit_basis();
+    let mut hash: String = db::nilai_tunggal(&b,
+        "SELECT hash_sandi FROM pengguna WHERE nama = "
+        + db::kutip(&nama) + ";");
+    let terdaftar: bool = hash != "";
+    if !terdaftar {
+        hash = auth::hash_samar_dengan_iterasi(audit_iterasi());
+    }
+    let cocok: bool = auth::verifikasi(sandi, hash);
+    if !terdaftar || !cocok {
+        return audit_galat(401, "nama atau kata sandi salah");
+    }
+    let token: String = session::buat(audit_db_path(),
+        nama.clone(), 3600);
+    if token == "" {
+        return audit_galat(500, "gagal membuat session");
+    }
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "nama", json::dari_teks(nama));
+    o = json::tambah_field(o, "status",
+        json::dari_teks("masuk"));
+    let header: Vec<String> = ["Set-Cookie: "
+        + session::cookie(token, 3600, false)];
+    return kerangka::respon_dengan_header(200,
+        "application/json", json::stringify(o), header);
+}

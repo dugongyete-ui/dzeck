@@ -93,6 +93,41 @@ else
     grep -n 'app\.' "$TMP/mini/rute.dzeck" 2>/dev/null
 fi
 
+# --- 2b. stdlib tambahan halaman (auth/session) ikut dimuat ---------
+# Regresi: generator dulu membuang semua `use stdlib::...;`
+# halaman tetapi hanya memuat kerangka/json/db/web/http di
+# rute.dzeck, jadi halaman ber-stdlib::auth gagal E0202.
+mkdir -p "$TMP/mini-auth/app/api/hash"
+cat >"$TMP/mini-auth/app/api/hash/route.dzeck" <<'EOF'
+// metode: GET
+use stdlib::kerangka;
+use stdlib::auth;
+use stdlib::session;
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let c: String = session::cookie("x", 60, false);
+    return kerangka::json(200, "{\"iterasi\":"
+        + to_string(auth::iterasi_bawaan())
+        + ",\"cookie\":" + to_string(c.len()) + "}");
+}
+EOF
+if "$KERANGKA" buat "$TMP/mini-auth" >"$TMP/buat-auth.log" 2>&1 &&
+   grep -q '^use stdlib::auth;$' "$TMP/mini-auth/rute.dzeck" &&
+   grep -q '^use stdlib::session;$' "$TMP/mini-auth/rute.dzeck" &&
+   [ "$(grep -c '^use stdlib::auth;$' "$TMP/mini-auth/rute.dzeck")" -eq 1 ]; then
+    catat "buat: stdlib tambahan halaman (auth/session) dimuat sekali di rute.dzeck" 0
+else
+    catat "buat: stdlib tambahan halaman (auth/session) dimuat sekali di rute.dzeck" 1
+    cat "$TMP/buat-auth.log" 2>/dev/null
+    head -n 12 "$TMP/mini-auth/rute.dzeck" 2>/dev/null
+fi
+if "$KERANGKA" bangun "$TMP/mini-auth" "$TMP/run/mini-auth" \
+        >"$TMP/bangun-auth.log" 2>&1 && [ -x "$TMP/run/mini-auth" ]; then
+    catat "bangun: halaman ber-stdlib::auth/session menjadi satu binary" 0
+else
+    catat "bangun: halaman ber-stdlib::auth/session menjadi satu binary" 1
+    tail -n 10 "$TMP/bangun-auth.log" 2>/dev/null
+fi
+
 # --- 3. bangun: contoh situs menjadi SATU binary ----------------------
 if "$KERANGKA" bangun examples/situs "$TMP/run/situs" \
         >"$TMP/bangun.log" 2>&1 && [ -x "$TMP/run/situs" ]; then

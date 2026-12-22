@@ -1,0 +1,76 @@
+// metode: GET POST
+// app/api/catatan/route.dzeck — CRUD koleksi catatan:
+//   GET  -> {"catatan":[{id,judul,isi,pemilik}, ...]}
+//   POST -> {"judul":"...","isi":"..."} (wajib masuk)
+//           201 catatan baru; 400 JSON rusak/judul kosong;
+//           401 belum masuk.
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::db;
+
+fn catatan_json(id: i64, judul: String, isi: String,
+        pemilik: String) -> json::Json {
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "id", json::dari_bulat(id));
+    o = json::tambah_field(o, "judul", json::dari_teks(judul));
+    o = json::tambah_field(o, "isi", json::dari_teks(isi));
+    o = json::tambah_field(o, "pemilik",
+        json::dari_teks(pemilik));
+    return o;
+}
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = audit_basis();
+    if ctx.method == "POST" {
+        let pemilik: String = audit_pengguna(&ctx);
+        if pemilik == "" {
+            return audit_galat(401,
+                "belum masuk; masuk dulu lewat /api/auth/masuk");
+        }
+        if !json::valid(&ctx.body) {
+            return audit_galat(400, "body bukan JSON yang sah");
+        }
+        let data: json::Json = json::parse(&ctx.body);
+        let judul: String = trim(json::sebagai_teks(
+            json::field(&data, "judul")));
+        let isi: String = json::sebagai_teks(
+            json::field(&data, "isi"));
+        if judul == "" {
+            return audit_galat(400, "judul wajib diisi");
+        }
+        if !audit_teks_aman(judul.clone())
+                || !audit_teks_aman(isi.clone()) {
+            return audit_galat(400,
+                "judul/isi tidak boleh mengandung | atau baris baru");
+        }
+        db::sisip(&b, "catatan", ["judul", "isi", "pemilik"],
+            [judul.clone(), isi.clone(), pemilik.clone()]);
+        let id: i64 = parse_i64(db::nilai_tunggal(&b,
+            "SELECT MAX(id) FROM catatan;")).unwrap_or(0);
+        return kerangka::json(201, json::stringify(
+            catatan_json(id, judul, isi, pemilik)));
+    }
+    let hasil: String = db::pilih(&b, "catatan",
+            ["id", "judul", "isi", "pemilik"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut daftar: json::Json = json::array_kosong();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> = split(baris[i].clone(), "|");
+            if kolom.len() >= 4 {
+                daftar = json::tambah_array(daftar, catatan_json(
+                    parse_i64(kolom[0].clone()).unwrap_or(0),
+                    kolom[1].clone(), kolom[2].clone(),
+                    kolom[3].clone()));
+            }
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "catatan", daftar);
+    return kerangka::json(200, json::stringify(bungkus));
+}

@@ -260,5 +260,57 @@ grep -q "event: selesai" "$TMP/tls-sse.out" || OK=1
 kill $PID_SRV 2>/dev/null
 catat "server: aliran SSE lewat TLS port sama" $OK
 
+# --- 7. Kombinasi server aliran + web/session/auth -----------
+# Regresi: server.dzeck dulu mendeklarasi cast extern
+# wmemcpy/stpncpy dengan tanda tangan berbeda dari
+# web/session/dll; compiler menggabungkan extern per nama
+# sehingga kombinasi ini (dan examples/login_aman) gagal
+# E0205. Cast server kini strstr/memmem.
+cat > "$TMP/kombo.dzeck" <<'EOF'
+use stdlib::web;
+use stdlib::session;
+use stdlib::auth;
+use stdlib::server;
+fn handler(request: String) -> String {
+    return http_response(200, "text/plain",
+        "kombo-" + to_string(auth::iterasi_bawaan())
+        + "-" + to_string(session::cookie("x", 60, false).len()));
+}
+fn aliran(request: String, h: i64) -> bool {
+    if !request.contains("/aliran") {
+        return false;
+    }
+    server::aliran_mulai(h, 200, "text/event-stream");
+    server::aliran_sse(h, "mulai", "{}", 1);
+    server::aliran_selesai(h);
+    return true;
+}
+fn main() {
+    let a: Vec<String> = args();
+    let port: i64 = parse_i64(a[1].clone()).unwrap_or(18455);
+    if !server::layani_aliran(port, handler, aliran) {
+        exit(1);
+    }
+}
+EOF
+KOMBO_PORT=$((PORT + 4))
+OK=0
+sh scripts/rantai-dzeck.sh "$TMP/kombo.dzeck" \
+    "$TMP/kombo" >"$TMP/kombo-build.log" 2>&1 || OK=1
+if [ $OK -eq 0 ]; then
+    "$TMP/kombo" "$KOMBO_PORT" >"$TMP/kombo.log" 2>&1 &
+    PID_KOMBO=$!
+    sleep 1
+    curl -s -m 5 "http://127.0.0.1:$KOMBO_PORT/" \
+        | grep -q "kombo-16384-" || OK=1
+    curl -s -N -m 5 "http://127.0.0.1:$KOMBO_PORT/aliran" \
+        | grep -q "event: mulai" || OK=1
+    kill $PID_KOMBO 2>/dev/null
+else
+    tail -n 5 "$TMP/kombo-build.log"
+fi
+catat "server aliran + web/session/auth satu binary (regresi extern wmemcpy)" $OK
+
+
 echo "RINGKASAN STREAMING: $LULUS/$TOTAL lulus"
 [ "$LULUS" -eq "$TOTAL" ]

@@ -13,6 +13,10 @@
 # dari cache tanpa kompilasi ulang, hasilnya identik
 # byte-per-byte; mengubah sumber, modul mana pun, atau
 # binary rantai mengubah kunci sehingga build ulang penuh.
+# Baris peringatan compiler (mis. atribut usang) ikut
+# disimpan di samping executable cache dan diputar ulang
+# pada cache hit, supaya diagnostik tidak hilang diam-diam
+# hanya karena build kedua tidak mengompilasi ulang.
 # Folder cache: $DZECK_CACHE_DIR, atau
 # ${XDG_CACHE_HOME:-$HOME/.cache}/dzeck-rantai.
 # Matikan dengan DZECK_TANPA_CACHE=1 (mis. tes paritas yang
@@ -135,7 +139,7 @@ KUNCI=""
 if [ -n "$CACHE_DIR" ]; then
     pindai_modul "$MASUKAN"
     KUNCI="$({
-        echo "rantai-cache-v1"
+        echo "rantai-cache-v2"
         echo "masukan:$MASUKAN"
         hash_stdin <"$MASUKAN"
         for _alat in "$DZECKC_DZECK" "$ASM_DZECK" "$LINK_DZECK"; do
@@ -158,6 +162,9 @@ if [ -n "$CACHE_DIR" ]; then
     if [ -n "$KUNCI" ] && [ -f "$CACHE_DIR/$KUNCI.program" ]; then
         cp "$CACHE_DIR/$KUNCI.program" "$KELUARAN"
         chmod +x "$KELUARAN"
+        if [ -f "$CACHE_DIR/$KUNCI.peringatan" ]; then
+            cat "$CACHE_DIR/$KUNCI.peringatan"
+        fi
         _pendek="$(printf '%.12s' "$KUNCI")"
         echo "OK: executable '$KELUARAN' dari cache rantai (hash $_pendek, tanpa kompilasi ulang)"
         exit 0
@@ -165,12 +172,31 @@ if [ -n "$CACHE_DIR" ]; then
 fi
 
 # --- Build penuh ------------------------------------------------------
-"$DZECKC_DZECK" "$MASUKAN" "$TMP/program.s"
+# Keluaran compiler ditangkap lalu dicetak apa adanya supaya
+# baris peringatannya bisa disimpan untuk cache hit; kode
+# keluar compiler diteruskan persis bila kompilasi gagal.
+if "$DZECKC_DZECK" "$MASUKAN" "$TMP/program.s" \
+        >"$TMP/dzeckc.log" 2>&1; then
+    cat "$TMP/dzeckc.log"
+else
+    _rc=$?
+    cat "$TMP/dzeckc.log"
+    exit "$_rc"
+fi
+grep '^peringatan:' "$TMP/dzeckc.log" >"$TMP/peringatan.txt" || true
 "$ASM_DZECK" "$TMP/program.s" "$TMP/program.o"
 "$LINK_DZECK" "$TMP/program.o" "$KELUARAN"
 if [ -n "$CACHE_DIR" ] && [ -n "$KUNCI" ] && [ -f "$KELUARAN" ]; then
     # Simpan atomik (tulis sementara lalu rename); kegagalan
     # menyimpan cache tidak menggagalkan build yang berhasil.
+    # Peringatan disimpan lebih dulu: adanya .program berarti
+    # .peringatan pasangannya sudah tersimpan.
+    if cp "$TMP/peringatan.txt" \
+            "$CACHE_DIR/.tmp.$$.peringatan" 2>/dev/null; then
+        mv -f "$CACHE_DIR/.tmp.$$.peringatan" \
+            "$CACHE_DIR/$KUNCI.peringatan" 2>/dev/null \
+            || rm -f "$CACHE_DIR/.tmp.$$.peringatan"
+    fi
     if cp "$KELUARAN" "$CACHE_DIR/.tmp.$$.program" 2>/dev/null; then
         chmod +x "$CACHE_DIR/.tmp.$$.program" 2>/dev/null || true
         mv -f "$CACHE_DIR/.tmp.$$.program" \

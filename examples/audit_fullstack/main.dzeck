@@ -1,0 +1,191 @@
+// main.dzeck — entry aplikasi audit full-stack: SATU binary
+// berisi website SSR + API JSON (app/** lewat rute.dzeck
+// hasil `kerangka buat`), SSE streaming port yang sama
+// (stdlib::server layani_aliran), dan CLI subcommand.
+//
+//   ./audit_fullstack serve [port]   server (bawaan env
+//                                    PORT, lalu 3000)
+//   ./audit_fullstack [port]         sama dengan serve
+//   ./audit_fullstack seed           isi data awal
+//                                    (idempoten)
+//   ./audit_fullstack stats          ringkasan isi DB
+//   ./audit_fullstack bantuan        bantuan ini
+//
+// Env: DZECK_AUDIT_DB (berkas SQLite, bawaan audit.db),
+// DZECK_AUDIT_ITERASI (iterasi PBKDF2, hanya untuk tes).
+//
+// Kenapa main.dzeck ditulis tangan, bukan entry hasil
+// generate: entry bawaan kerangka hanya http_serve polos —
+// tidak ada CLI subcommand dan tidak ada streaming SSE
+// port-sama. Handler halaman/API tetap 100% struktur app/
+// seperti Next.js; main hanya memasang server produksi
+// (concurrent + keep-alive + rate limit + CORS + gzip)
+// dan jalur aliran /api/events di depannya.
+
+mod rute;
+
+use stdlib::server;
+use stdlib::db;
+use stdlib::json;
+
+// Semua handler app/** diserialisasi satu mutex global:
+// builtin sqlite_exec memakai buffer hasil global yang
+// tidak aman serentak (pola examples/toko + login_aman).
+// Konsekuensi jujur: request DB berjalan bergantian,
+// termasuk verifikasi PBKDF2 saat masuk.
+fn handler(request: String) -> String {
+    mutex_lock();
+    let hasil: String = rute::tangani_request(request);
+    mutex_unlock();
+    return hasil;
+}
+
+// SSE GET /api/events: 5 event "audit" berurutan id 1..5,
+// jeda 200 ms, tiap event membawa hitungan DB saat itu.
+// Handler aliran dipanggil sebelum handler biasa; false
+// (tanpa memulai aliran) meneruskan ke rute app/**.
+fn aliran(request: String, h: i64) -> bool {
+    if !request.starts_with("GET /api/events") {
+        return false;
+    }
+    if !server::aliran_mulai(h, 200,
+            "text/event-stream; charset=utf-8") {
+        return true;
+    }
+    let mut ke: i64 = 1;
+    while ke <= 5 {
+        mutex_lock();
+        let b: db::Db = rute::audit_basis();
+        let catatan: i64 = parse_i64(db::nilai_tunggal(&b,
+            "SELECT COUNT(*) FROM catatan;")).unwrap_or(0);
+        let pengguna: i64 = parse_i64(db::nilai_tunggal(&b,
+            "SELECT COUNT(*) FROM pengguna;")).unwrap_or(0);
+        mutex_unlock();
+        let mut o: json::Json = json::objek_kosong();
+        o = json::tambah_field(o, "ke", json::dari_bulat(ke));
+        o = json::tambah_field(o, "catatan",
+            json::dari_bulat(catatan));
+        o = json::tambah_field(o, "pengguna",
+            json::dari_bulat(pengguna));
+        if !server::aliran_sse(h, "audit",
+                json::stringify(o), ke) {
+            return true; // klien putus
+        }
+        if ke < 5 {
+            sleep_ms(200);
+        }
+        ke = ke + 1;
+    }
+    server::aliran_selesai(h);
+    return true;
+}
+
+fn bantuan() {
+    println("audit_fullstack — contoh full-stack DZECK satu binary");
+    println("  serve [port]  jalankan server (bawaan env PORT, lalu 3000)");
+    println("  seed          isi data awal ke SQLite (idempoten)");
+    println("  stats         ringkasan isi basis data");
+    println("  bantuan       bantuan ini");
+    println("Env: DZECK_AUDIT_DB (bawaan audit.db)");
+}
+
+fn seed() {
+    let b: db::Db = rute::audit_basis();
+    if db::nilai_tunggal(&b,
+            "SELECT COUNT(*) FROM catatan;") == "0" {
+        db::sisip(&b, "catatan", ["judul", "isi", "pemilik"],
+            ["Selamat datang",
+             "Catatan awal dari CLI seed audit_fullstack.",
+             "sistem"]);
+        db::sisip(&b, "catatan", ["judul", "isi", "pemilik"],
+            ["Cara memakai",
+             "Daftar, masuk, lalu POST /api/catatan.",
+             "sistem"]);
+        println("seed: 2 catatan awal ditambahkan");
+    } else {
+        println("seed: catatan sudah ada, tidak diubah");
+    }
+    if db::nilai_tunggal(&b,
+            "SELECT COUNT(*) FROM game;") == "0" {
+        // Target benih 7: (7 * 37 + 11) % 100 + 1 = 71.
+        db::jalankan(&b,
+            "INSERT INTO game (id, target, tebakan, skor, "
+            + "selesai) VALUES (1, 71, 0, 0, 0);");
+        println("seed: game tebak angka disiapkan (benih 7)");
+    } else {
+        println("seed: game sudah ada, tidak diubah");
+    }
+    println("seed: basis data " + rute::audit_db_path());
+}
+
+fn stats() {
+    let b: db::Db = rute::audit_basis();
+    println("basis data: " + rute::audit_db_path());
+    println("pengguna: " + db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM pengguna;"));
+    println("catatan: " + db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM catatan;"));
+    let game: String = trim(db::pilih(&b, "game",
+            ["tebakan", "skor", "selesai"])
+        .where_eq_angka("id", 1)
+        .jalankan());
+    if game == "" {
+        println("game: belum dimulai");
+    } else {
+        let kolom: Vec<String> = split(game, "|");
+        println("game: tebakan_ke=" + kolom[0].clone()
+            + " skor=" + kolom[1].clone()
+            + " selesai=" + kolom[2].clone());
+    }
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut perintah: String = "serve";
+    let mut port: i64 = 3000;
+    let port_env: Option<String> = env_var("PORT");
+    if port_env.is_some() {
+        port = parse_i64(port_env.unwrap_or(""))
+            .unwrap_or(3000);
+    }
+    if argumen.len() > 1 {
+        let pertama: String = argumen[1].clone();
+        let sebagai_port: Option<i64> = parse_i64(pertama.clone());
+        if sebagai_port.is_some() {
+            perintah = "serve";
+            port = sebagai_port.unwrap_or(port);
+        } else {
+            perintah = pertama;
+        }
+    }
+    if argumen.len() > 2 {
+        port = parse_i64(argumen[2].clone()).unwrap_or(port);
+    }
+    if perintah == "seed" {
+        seed();
+        return;
+    }
+    if perintah == "stats" {
+        stats();
+        return;
+    }
+    if perintah == "bantuan" || perintah == "--help"
+            || perintah == "-h" {
+        bantuan();
+        return;
+    }
+    if perintah != "serve" {
+        println("perintah tidak dikenal: " + perintah);
+        bantuan();
+        exit(2);
+    }
+    let mut konfig: server::Konfig =
+        server::konfig_bawaan(port);
+    konfig.cors_origin = "*";
+    println("audit_fullstack di http://127.0.0.1:"
+        + to_string(port) + "/ (DB "
+        + rute::audit_db_path() + ")");
+    if !server::layani_aliran_konfig(konfig, handler, aliran) {
+        exit(1);
+    }
+}

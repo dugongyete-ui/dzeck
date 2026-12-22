@@ -1,0 +1,138 @@
+// app/layout.dzeck — pembungkus semua halaman (seperti
+// layout.tsx di Next.js) SEKALIGUS tempat helper bersama.
+//
+// Kenapa helper bersama di sini: generator `kerangka buat`
+// menyalin layout + semua halaman ke satu rute.dzeck (layout
+// paling atas), jadi fungsi di berkas ini bisa dipanggil
+// semua halaman. Itu pola yang benar-benar jalan hari ini;
+// belum ada modul bersama antarhalaman selain layout ini.
+// Helper diberi awalan audit_ dan pub supaya main.dzeck
+// (CLI seed/stats + SSE) juga bisa memakainya lewat
+// rute::audit_* — satu skema DB untuk semua jalur.
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::db;
+use stdlib::auth;
+use stdlib::session;
+
+// Berkas SQLite: env DZECK_AUDIT_DB, bawaan audit.db di
+// direktori kerja. Pengguna, catatan, game, dan session
+// login (tabel sesi dari stdlib::session) semua di berkas
+// yang sama, jadi data bertahan antar-restart proses.
+pub fn audit_db_path() -> String {
+    let dari_env: Option<String> = env_var("DZECK_AUDIT_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return "audit.db";
+}
+
+// Buka DB + migrasi idempoten. Aman dipanggil tiap request
+// dan dari CLI; tabel yang sudah ada tidak disentuh.
+pub fn audit_basis() -> db::Db {
+    let b: db::Db = db::buka(audit_db_path());
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS pengguna ("
+        + "nama TEXT PRIMARY KEY, "
+        + "hash_sandi TEXT NOT NULL, "
+        + "dibuat INTEGER NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS catatan ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "judul TEXT NOT NULL, isi TEXT NOT NULL, "
+        + "pemilik TEXT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS game ("
+        + "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        + "target INTEGER NOT NULL, "
+        + "tebakan INTEGER NOT NULL, "
+        + "skor INTEGER NOT NULL, "
+        + "selesai INTEGER NOT NULL);"
+    ]);
+    return b;
+}
+
+// Respons galat JSON seragam: {"error":"..."}.
+pub fn audit_galat(status: i64, pesan: String) -> String {
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "error", json::dari_teks(pesan));
+    return kerangka::json(status, json::stringify(o));
+}
+
+// Nama pengguna dari cookie sesi (session persisten
+// SQLite); "" bila belum masuk / token kedaluwarsa.
+pub fn audit_pengguna(ctx: &kerangka::Konteks) -> String {
+    return session::nama(audit_db_path(),
+        kerangka::cookie(ctx, "sesi"));
+}
+
+// Teks hasil query db format "kolom|kolom" per baris tidak
+// bisa membedakan nilai yang mengandung "|" atau baris
+// baru (batas jujur stdlib::db), jadi nilai seperti itu
+// ditolak di pintu masuk API, bukan disimpan rusak.
+pub fn audit_teks_aman(s: String) -> bool {
+    return !s.contains("|") && !s.contains("\n")
+        && !s.contains("\r");
+}
+
+// Nama pengguna sah: 2..32 karakter [a-z0-9_-], diawali
+// huruf. Ketat supaya aman jadi kunci + pemilik catatan.
+pub fn audit_nama_sah(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() < 2 || cs.len() > 32 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = c >= 'a' && c <= 'z';
+        let angka: bool = c >= '0' && c <= '9';
+        if i == 0 && !huruf {
+            return false;
+        }
+        if !huruf && !angka && c != '-' && c != '_' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Iterasi PBKDF2: bawaan auth (16384), bisa diturunkan
+// lewat env DZECK_AUDIT_ITERASI hanya untuk tes cepat —
+// jangan di produksi (lihat batas jujur stdlib::auth).
+pub fn audit_iterasi() -> i64 {
+    let dari_env: Option<String> =
+        env_var("DZECK_AUDIT_ITERASI");
+    if dari_env.is_some() {
+        let n: i64 = parse_i64(dari_env.unwrap_or(""))
+            .unwrap_or(0);
+        if n >= 1 {
+            return n;
+        }
+    }
+    return auth::iterasi_bawaan();
+}
+
+pub fn layout(judul: String, isi: String) -> String {
+    let body: String = "<!doctype html><html lang=\"id\">"
+        + "<head><meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" "
+        + "content=\"width=device-width, initial-scale=1\">"
+        + "<title>" + kerangka::escape_html(judul) + "</title>"
+        + "<style>body{font-family:sans-serif;max-width:42rem;"
+        + "margin:2rem auto;padding:0 1rem;line-height:1.5}"
+        + "nav a{margin-right:1rem}code{background:#eee;"
+        + "padding:.1rem .3rem}</style></head><body>"
+        + "<nav><a href=\"/\">Beranda</a>"
+        + "<a href=\"/api\">API</a>"
+        + "<a href=\"/api/catatan\">Catatan JSON</a>"
+        + "<a href=\"/api/profil\">Profil</a></nav>"
+        + "<main>" + isi + "</main>"
+        + "<footer><p>Audit full-stack DZECK: SSR + API JSON "
+        + "+ SQLite + auth/session + SSE + CLI, satu binary."
+        + "</p></footer></body></html>";
+    return kerangka::html(200, body);
+}

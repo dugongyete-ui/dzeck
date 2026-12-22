@@ -112,9 +112,22 @@ while [ $i -lt 480 ]; do
 done
 OK=0
 [ -n "$BERUBAH" ] || OK=1
-grep -q "hot reload selesai" dev.log || OK=1
-curl -sf "http://127.0.0.1:$PORT/__dzeck_reload" \
-    | grep -q '"versi":"2"' || OK=1
+# Anak baru bisa melayani konten baru sebelum proses dev
+# mencetak "hot reload selesai" (log ditulis sesudah
+# tunggu_anak_dev), jadi tunggu log + versi, jangan
+# periksa sekali jalan (race terbukti audit web 2026-12-23:
+# konten berubah + versi 2 ada, log belum tercetak).
+i=0
+SELESAI=""
+while [ $i -lt 120 ]; do
+    if grep -q "hot reload selesai" dev.log && \
+       curl -sf "http://127.0.0.1:$PORT/__dzeck_reload" \
+            2>/dev/null | grep -q '"versi":"2"'; then
+        SELESAI=1; break
+    fi
+    i=$((i + 1)); sleep 0.25
+done
+[ -n "$SELESAI" ] || OK=1
 catat "dev app: hot reload page.dzeck + versi naik" $OK
 
 # --- 4. Overlay galat: rusak -> galat payload, lama tetap ---

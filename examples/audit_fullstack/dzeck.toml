@@ -1,0 +1,14 @@
+# Proyek audit full-stack DZECK — struktur app/ terpecah
+# seperti Next.js, satu binary (website + API + CLI + SSE).
+[proyek]
+nama = "audit_fullstack"
+template = "website"
+port = 3000
+
+[web]
+struktur = "app"
+csrf = true
+header_keamanan = true
+
+[deploy]
+nama = "audit_fullstack"

@@ -1,0 +1,55 @@
+// metode: GET
+// app/page.dzeck — beranda GET / (seperti app/page.tsx):
+// SSR daftar catatan dari SQLite + ringkasan jumlah
+// pengguna/catatan, dirender di server tiap request.
+
+use stdlib::kerangka;
+use stdlib::db;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = audit_basis();
+    let hasil: String = db::pilih(&b, "catatan",
+            ["id", "judul", "pemilik"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut item: Vec<String> = Vec::new();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> = split(baris[i].clone(), "|");
+            if kolom.len() >= 3 {
+                item.push("<a href=\"/api/catatan/"
+                    + kolom[0].clone() + "\">"
+                    + kerangka::escape_html(kolom[1].clone())
+                    + "</a> oleh "
+                    + kerangka::escape_html(kolom[2].clone()));
+            }
+        }
+        i = i + 1;
+    }
+    let jumlah_pengguna: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM pengguna;");
+    let siapa: String = audit_pengguna(&ctx);
+    let mut sapaan: String = "Anda belum masuk. "
+        + "Daftar/masuk lewat <code>POST /api/auth/daftar</code> "
+        + "dan <code>POST /api/auth/masuk</code>.";
+    if siapa != "" {
+        sapaan = "Halo, " + kerangka::escape_html(siapa)
+            + " — Anda sudah masuk.";
+    }
+    let mut data: kerangka::Data = kerangka::data_baru();
+    data.isi("judul", "Audit Full-Stack DZECK");
+    data.daftar("catatan", item);
+    let template: String = "<h1>{{judul}}</h1>"
+        + "<p>" + sapaan + "</p>"
+        + "<p>Pengguna terdaftar: " + jumlah_pengguna
+        + ". Catatan (SSR dari SQLite):</p><ul>"
+        + "{{#catatan}}<li>{{{.}}}</li>{{/catatan}}</ul>"
+        + "<p>API: <code>GET/POST /api/catatan</code>, "
+        + "<code>GET/PUT/DELETE /api/catatan/[id]</code>, "
+        + "<code>POST /api/game</code> (tebak angka), "
+        + "<code>GET /api/events</code> (SSE).</p>";
+    return layout("Audit Full-Stack DZECK",
+        kerangka::render(template, &data));
+}

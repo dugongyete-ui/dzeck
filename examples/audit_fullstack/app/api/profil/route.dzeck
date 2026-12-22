@@ -1,0 +1,25 @@
+// metode: GET
+// app/api/profil/route.dzeck — GET /api/profil, rute
+// terproteksi: tanpa cookie sesi sah -> 401; dengan sesi
+// -> {"nama":..., "catatan":<jumlah catatan miliknya>}.
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::db;
+
+pub fn tangani(ctx: kerangka::Konteks) -> String {
+    let nama: String = audit_pengguna(&ctx);
+    if nama == "" {
+        return audit_galat(401,
+            "belum masuk; masuk dulu lewat /api/auth/masuk");
+    }
+    let b: db::Db = audit_basis();
+    let jumlah: i64 = parse_i64(db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM catatan WHERE pemilik = "
+        + db::kutip(&nama) + ";")).unwrap_or(0);
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "nama", json::dari_teks(nama));
+    o = json::tambah_field(o, "catatan",
+        json::dari_bulat(jumlah));
+    return kerangka::json(200, json::stringify(o));
+}

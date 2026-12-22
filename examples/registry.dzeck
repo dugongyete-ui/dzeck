@@ -967,13 +967,11 @@ fn gh_get(url: String, token: String) -> GhRespons {
         return gagal;
     }
     let status: i64 = http::status_dari_respons(&respons);
-    let mut body: String = http::body_dari_respons(&respons);
-    let kepala: String = lower(potong(&respons, 0,
-        jumlah_karakter(&respons) - jumlah_karakter(&body)));
-    if kepala.contains("transfer-encoding:")
-        && kepala.contains("chunked") {
-        body = gh_dechunk(&body);
-    }
+    // body_dari_respons sudah mendekode Transfer-Encoding:
+    // chunked; mendekode lagi dengan gh_dechunk menghancurkan
+    // body JSON (audit web 2026-12-23: /user chunked -> 502).
+    // gh_dechunk tetap dipakai jalur request server di bawah.
+    let body: String = http::body_dari_respons(&respons);
     return GhRespons { status: status, body: body };
 }
 

@@ -179,12 +179,22 @@ extern "C" {
     fn memset(dst: *mut i64, c: i32, n: i64)
         -> fn(i64, i32, i64, i64) -> i64;
     // Cast handler aliran fn(String, i64) -> bool, pola sama:
-    // wmemcpy(dst, "", 0) dan stpncpy(dst, "", 0) sama-sama
-    // mengembalikan dst tanpa menyalin byte apa pun (n=0
-    // wajib: dst adalah alamat kode, menulis ke sana crash).
-    fn wmemcpy(dst: fn(String, i64) -> bool, src: String,
-        n: i64) -> i64;
-    fn stpncpy(dst: i64, src: String, n: i64)
+    // strstr(dst, "") mengembalikan dst (jarum kosong) dan
+    // memmem(dst, 0, "", 0) mengembalikan dst, keduanya
+    // tanpa menulis byte apa pun (wajib: dst adalah alamat
+    // kode, menulis ke sana crash). Bukan wcsstr: String
+    // DZECK adalah byte, jarum wide "" terbaca sampah
+    // sesudah NUL-nya dan pemindaian dst segfault
+    // (terverifikasi). Nama wmemcpy/stpncpy
+    // TIDAK dipakai di sini: modul stdlib lain (web, session,
+    // kolam, saluran, global, bench / sdl, gpu) mendeklarasi
+    // extern bernama sama dengan tanda tangan berbeda, dan
+    // compiler menggabungkan deklarasi extern berdasarkan
+    // nama — kombinasi server+web/session gagal E0205
+    // (terverifikasi; examples/login_aman ikut rusak).
+    fn strstr(dst: fn(String, i64) -> bool, src: String)
+        -> i64;
+    fn memmem(dst: i64, n: i64, src: String, m: i64)
         -> fn(String, i64) -> bool;
 }
 
@@ -1623,8 +1633,8 @@ fn layani_koneksi(blok: i64, fd: i32, ip: i64) {
                         blok_tulis(handle, 64, sisa_maks);
                         let handler_aliran:
                                 fn(String, i64) -> bool =
-                            stpncpy(blok_baca(blok, 13712),
-                                "", 0);
+                            memmem(blok_baca(blok, 13712),
+                                0, "", 0);
                         let ditangani: bool =
                             handler_aliran(request_teks.clone(),
                                 handle);
@@ -1848,7 +1858,7 @@ fn layani_dalam(konfig: Konfig, handler: fn(String) -> String,
     blok_tulis(blok, 168, wcsncpy(handler, "", 0));
     // Handler aliran di slot bebas sesudah ring antrean
     // (12688 + 128*8 = 13712); 13720 = ada handler aliran.
-    blok_tulis(blok, 13712, wmemcpy(handler_aliran, "", 0));
+    blok_tulis(blok, 13712, strstr(handler_aliran, ""));
     if ada_aliran {
         blok_tulis(blok, 13720, 1);
     }

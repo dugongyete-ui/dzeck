@@ -1,0 +1,718 @@
+// rute.dzeck — DIBANGKITKAN oleh `kerangka buat`, jangan disunting tangan.
+// Sumber: halaman di app/** (routing berbasis berkas).
+
+use stdlib::kerangka;
+use stdlib::json;
+use stdlib::db;
+use stdlib::web;
+use stdlib::http;
+use stdlib::auth;
+use stdlib::session;
+
+// --- layout  (app/layout.dzeck)
+// app/layout.dzeck — pembungkus semua halaman (seperti
+// layout.tsx di Next.js) SEKALIGUS tempat helper bersama.
+//
+// Kenapa helper bersama di sini: generator `kerangka buat`
+// menyalin layout + semua halaman ke satu rute.dzeck (layout
+// paling atas), jadi fungsi di berkas ini bisa dipanggil
+// semua halaman. Itu pola yang benar-benar jalan hari ini;
+// belum ada modul bersama antarhalaman selain layout ini.
+// Helper diberi awalan audit_ dan pub supaya main.dzeck
+// (CLI seed/stats + SSE) juga bisa memakainya lewat
+// rute::audit_* — satu skema DB untuk semua jalur.
+
+
+// Berkas SQLite: env DZECK_AUDIT_DB, bawaan audit.db di
+// direktori kerja. Pengguna, catatan, game, dan session
+// login (tabel sesi dari stdlib::session) semua di berkas
+// yang sama, jadi data bertahan antar-restart proses.
+pub fn audit_db_path() -> String {
+    let dari_env: Option<String> = env_var("DZECK_AUDIT_DB");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return "audit.db";
+}
+
+// Buka DB + migrasi idempoten. Aman dipanggil tiap request
+// dan dari CLI; tabel yang sudah ada tidak disentuh.
+pub fn audit_basis() -> db::Db {
+    let b: db::Db = db::buka(audit_db_path());
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS pengguna ("
+        + "nama TEXT PRIMARY KEY, "
+        + "hash_sandi TEXT NOT NULL, "
+        + "dibuat INTEGER NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS catatan ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "judul TEXT NOT NULL, isi TEXT NOT NULL, "
+        + "pemilik TEXT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS game ("
+        + "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        + "target INTEGER NOT NULL, "
+        + "tebakan INTEGER NOT NULL, "
+        + "skor INTEGER NOT NULL, "
+        + "selesai INTEGER NOT NULL);"
+    ]);
+    return b;
+}
+
+// Respons galat JSON seragam: {"error":"..."}.
+pub fn audit_galat(status: i64, pesan: String) -> String {
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "error", json::dari_teks(pesan));
+    return kerangka::json(status, json::stringify(o));
+}
+
+// Nama pengguna dari cookie sesi (session persisten
+// SQLite); "" bila belum masuk / token kedaluwarsa.
+pub fn audit_pengguna(ctx: &kerangka::Konteks) -> String {
+    return session::nama(audit_db_path(),
+        kerangka::cookie(ctx, "sesi"));
+}
+
+// Teks hasil query db format "kolom|kolom" per baris tidak
+// bisa membedakan nilai yang mengandung "|" atau baris
+// baru (batas jujur stdlib::db), jadi nilai seperti itu
+// ditolak di pintu masuk API, bukan disimpan rusak.
+pub fn audit_teks_aman(s: String) -> bool {
+    return !s.contains("|") && !s.contains("\n")
+        && !s.contains("\r");
+}
+
+// Nama pengguna sah: 2..32 karakter [a-z0-9_-], diawali
+// huruf. Ketat supaya aman jadi kunci + pemilik catatan.
+pub fn audit_nama_sah(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() < 2 || cs.len() > 32 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = c >= 'a' && c <= 'z';
+        let angka: bool = c >= '0' && c <= '9';
+        if i == 0 && !huruf {
+            return false;
+        }
+        if !huruf && !angka && c != '-' && c != '_' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Iterasi PBKDF2: bawaan auth (16384), bisa diturunkan
+// lewat env DZECK_AUDIT_ITERASI hanya untuk tes cepat —
+// jangan di produksi (lihat batas jujur stdlib::auth).
+pub fn audit_iterasi() -> i64 {
+    let dari_env: Option<String> =
+        env_var("DZECK_AUDIT_ITERASI");
+    if dari_env.is_some() {
+        let n: i64 = parse_i64(dari_env.unwrap_or(""))
+            .unwrap_or(0);
+        if n >= 1 {
+            return n;
+        }
+    }
+    return auth::iterasi_bawaan();
+}
+
+pub fn layout(judul: String, isi: String) -> String {
+    let body: String = "<!doctype html><html lang=\"id\">"
+        + "<head><meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" "
+        + "content=\"width=device-width, initial-scale=1\">"
+        + "<title>" + kerangka::escape_html(judul) + "</title>"
+        + "<style>body{font-family:sans-serif;max-width:42rem;"
+        + "margin:2rem auto;padding:0 1rem;line-height:1.5}"
+        + "nav a{margin-right:1rem}code{background:#eee;"
+        + "padding:.1rem .3rem}</style></head><body>"
+        + "<nav><a href=\"/\">Beranda</a>"
+        + "<a href=\"/api\">API</a>"
+        + "<a href=\"/api/catatan\">Catatan JSON</a>"
+        + "<a href=\"/api/profil\">Profil</a></nav>"
+        + "<main>" + isi + "</main>"
+        + "<footer><p>Audit full-stack DZECK: SSR + API JSON "
+        + "+ SQLite + auth/session + SSE + CLI, satu binary."
+        + "</p></footer></body></html>";
+    return kerangka::html(200, body);
+}
+
+
+// --- GET /  (examples/audit_fullstack/app/page.dzeck)
+// metode: GET
+// app/page.dzeck — beranda GET / (seperti app/page.tsx):
+// SSR daftar catatan dari SQLite + ringkasan jumlah
+// pengguna/catatan, dirender di server tiap request.
+
+
+fn halaman_0(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = audit_basis();
+    let hasil: String = db::pilih(&b, "catatan",
+            ["id", "judul", "pemilik"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut item: Vec<String> = Vec::new();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> = split(baris[i].clone(), "|");
+            if kolom.len() >= 3 {
+                item.push("<a href=\"/api/catatan/"
+                    + kolom[0].clone() + "\">"
+                    + kerangka::escape_html(kolom[1].clone())
+                    + "</a> oleh "
+                    + kerangka::escape_html(kolom[2].clone()));
+            }
+        }
+        i = i + 1;
+    }
+    let jumlah_pengguna: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM pengguna;");
+    let siapa: String = audit_pengguna(&ctx);
+    let mut sapaan: String = "Anda belum masuk. "
+        + "Daftar/masuk lewat <code>POST /api/auth/daftar</code> "
+        + "dan <code>POST /api/auth/masuk</code>.";
+    if siapa != "" {
+        sapaan = "Halo, " + kerangka::escape_html(siapa)
+            + " — Anda sudah masuk.";
+    }
+    let mut data: kerangka::Data = kerangka::data_baru();
+    data.isi("judul", "Audit Full-Stack DZECK");
+    data.daftar("catatan", item);
+    let template: String = "<h1>{{judul}}</h1>"
+        + "<p>" + sapaan + "</p>"
+        + "<p>Pengguna terdaftar: " + jumlah_pengguna
+        + ". Catatan (SSR dari SQLite):</p><ul>"
+        + "{{#catatan}}<li>{{{.}}}</li>{{/catatan}}</ul>"
+        + "<p>API: <code>GET/POST /api/catatan</code>, "
+        + "<code>GET/PUT/DELETE /api/catatan/[id]</code>, "
+        + "<code>POST /api/game</code> (tebak angka), "
+        + "<code>GET /api/events</code> (SSE).</p>";
+    return layout("Audit Full-Stack DZECK",
+        kerangka::render(template, &data));
+}
+
+
+// --- GET /api  (examples/audit_fullstack/app/api/route.dzeck)
+// metode: GET
+// app/api/route.dzeck — GET /api (seperti app/api/route.ts):
+// indeks API JSON aplikasi audit ini.
+
+
+fn halaman_1(ctx: kerangka::Konteks) -> String {
+    let mut rute: json::Json = json::array_kosong();
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET / (SSR)"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET POST /api/catatan"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET PUT DELETE /api/catatan/[id]"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("POST /api/auth/daftar"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("POST /api/auth/masuk"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("POST /api/auth/keluar"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET /api/profil (terproteksi)"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET POST /api/game (tebak angka)"));
+    rute = json::tambah_array(rute,
+        json::dari_teks("GET /api/events (SSE, main.dzeck)"));
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "aplikasi",
+        json::dari_teks("audit_fullstack"));
+    o = json::tambah_field(o, "rute", rute);
+    return kerangka::json(200, json::stringify(o));
+}
+
+
+// --- POST /api/auth/daftar  (examples/audit_fullstack/app/api/auth/daftar/route.dzeck)
+// metode: POST
+// app/api/auth/daftar/route.dzeck — POST /api/auth/daftar
+// {"nama":"budi","sandi":"...minimal 12 karakter..."}:
+// kata sandi hanya disimpan sebagai hash PBKDF2-HMAC-SHA256
+// salt acak (stdlib::auth), tidak pernah teks asli.
+// 201 {"nama":...}; 400 JSON/nama/sandi tidak sah;
+// 409 nama sudah terdaftar.
+
+
+fn halaman_2(ctx: kerangka::Konteks) -> String {
+    if !json::valid(&ctx.body) {
+        return audit_galat(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&ctx.body);
+    let nama: String = trim(json::sebagai_teks(
+        json::field(&data, "nama")));
+    let sandi: String = json::sebagai_teks(
+        json::field(&data, "sandi"));
+    if !audit_nama_sah(&nama) {
+        return audit_galat(400,
+            "nama harus 2-32 karakter [a-z0-9_-] diawali huruf");
+    }
+    let galat: String = auth::galat_password(&sandi);
+    if galat != "" {
+        return audit_galat(400, galat);
+    }
+    let b: db::Db = audit_basis();
+    let ada: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM pengguna WHERE nama = "
+        + db::kutip(&nama) + ";");
+    if ada != "0" {
+        return audit_galat(409, "nama sudah terdaftar");
+    }
+    let hash: String = auth::hash_password_dengan_iterasi(
+        sandi, audit_iterasi());
+    if hash == "" {
+        return audit_galat(500, "gagal membuat hash kata sandi");
+    }
+    db::sisip(&b, "pengguna", ["nama", "hash_sandi", "dibuat"],
+        [nama.clone(), hash, to_string(time_ms())]);
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "nama", json::dari_teks(nama));
+    o = json::tambah_field(o, "status",
+        json::dari_teks("terdaftar"));
+    return kerangka::json(201, json::stringify(o));
+}
+
+
+// --- POST /api/auth/keluar  (examples/audit_fullstack/app/api/auth/keluar/route.dzeck)
+// metode: POST
+// app/api/auth/keluar/route.dzeck — POST /api/auth/keluar:
+// hapus session dari SQLite + cookie kedaluwarsa.
+
+
+fn halaman_3(ctx: kerangka::Konteks) -> String {
+    session::hapus(audit_db_path(),
+        kerangka::cookie(&ctx, "sesi"));
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "status",
+        json::dari_teks("keluar"));
+    let header: Vec<String> = ["Set-Cookie: "
+        + session::cookie_hapus()];
+    return kerangka::respon_dengan_header(200,
+        "application/json", json::stringify(o), header);
+}
+
+
+// --- POST /api/auth/masuk  (examples/audit_fullstack/app/api/auth/masuk/route.dzeck)
+// metode: POST
+// app/api/auth/masuk/route.dzeck — POST /api/auth/masuk
+// {"nama":"budi","sandi":"..."}: verifikasi PBKDF2, lalu
+// session persisten SQLite (stdlib::session) dikirim
+// sebagai cookie sesi HttpOnly. Nama tak dikenal dan
+// sandi salah dijawab 401 yang sama, dan nama tak dikenal
+// tetap diverifikasi ke hash samar supaya lama respons
+// tidak membocorkan nama terdaftar (pola login_aman).
+
+
+fn halaman_4(ctx: kerangka::Konteks) -> String {
+    if !json::valid(&ctx.body) {
+        return audit_galat(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&ctx.body);
+    let nama: String = trim(json::sebagai_teks(
+        json::field(&data, "nama")));
+    let sandi: String = json::sebagai_teks(
+        json::field(&data, "sandi"));
+    if nama == "" || sandi == "" {
+        return audit_galat(400, "nama dan sandi wajib diisi");
+    }
+    let b: db::Db = audit_basis();
+    let mut hash: String = db::nilai_tunggal(&b,
+        "SELECT hash_sandi FROM pengguna WHERE nama = "
+        + db::kutip(&nama) + ";");
+    let terdaftar: bool = hash != "";
+    if !terdaftar {
+        hash = auth::hash_samar_dengan_iterasi(audit_iterasi());
+    }
+    let cocok: bool = auth::verifikasi(sandi, hash);
+    if !terdaftar || !cocok {
+        return audit_galat(401, "nama atau kata sandi salah");
+    }
+    let token: String = session::buat(audit_db_path(),
+        nama.clone(), 3600);
+    if token == "" {
+        return audit_galat(500, "gagal membuat session");
+    }
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "nama", json::dari_teks(nama));
+    o = json::tambah_field(o, "status",
+        json::dari_teks("masuk"));
+    let header: Vec<String> = ["Set-Cookie: "
+        + session::cookie(token, 3600, false)];
+    return kerangka::respon_dengan_header(200,
+        "application/json", json::stringify(o), header);
+}
+
+
+// --- GET POST /api/catatan  (examples/audit_fullstack/app/api/catatan/route.dzeck)
+// metode: GET POST
+// app/api/catatan/route.dzeck — CRUD koleksi catatan:
+//   GET  -> {"catatan":[{id,judul,isi,pemilik}, ...]}
+//   POST -> {"judul":"...","isi":"..."} (wajib masuk)
+//           201 catatan baru; 400 JSON rusak/judul kosong;
+//           401 belum masuk.
+
+
+fn catatan_json(id: i64, judul: String, isi: String,
+        pemilik: String) -> json::Json {
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "id", json::dari_bulat(id));
+    o = json::tambah_field(o, "judul", json::dari_teks(judul));
+    o = json::tambah_field(o, "isi", json::dari_teks(isi));
+    o = json::tambah_field(o, "pemilik",
+        json::dari_teks(pemilik));
+    return o;
+}
+
+fn halaman_5(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = audit_basis();
+    if ctx.method == "POST" {
+        let pemilik: String = audit_pengguna(&ctx);
+        if pemilik == "" {
+            return audit_galat(401,
+                "belum masuk; masuk dulu lewat /api/auth/masuk");
+        }
+        if !json::valid(&ctx.body) {
+            return audit_galat(400, "body bukan JSON yang sah");
+        }
+        let data: json::Json = json::parse(&ctx.body);
+        let judul: String = trim(json::sebagai_teks(
+            json::field(&data, "judul")));
+        let isi: String = json::sebagai_teks(
+            json::field(&data, "isi"));
+        if judul == "" {
+            return audit_galat(400, "judul wajib diisi");
+        }
+        if !audit_teks_aman(judul.clone())
+                || !audit_teks_aman(isi.clone()) {
+            return audit_galat(400,
+                "judul/isi tidak boleh mengandung | atau baris baru");
+        }
+        db::sisip(&b, "catatan", ["judul", "isi", "pemilik"],
+            [judul.clone(), isi.clone(), pemilik.clone()]);
+        let id: i64 = parse_i64(db::nilai_tunggal(&b,
+            "SELECT MAX(id) FROM catatan;")).unwrap_or(0);
+        return kerangka::json(201, json::stringify(
+            catatan_json(id, judul, isi, pemilik)));
+    }
+    let hasil: String = db::pilih(&b, "catatan",
+            ["id", "judul", "isi", "pemilik"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut daftar: json::Json = json::array_kosong();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> = split(baris[i].clone(), "|");
+            if kolom.len() >= 4 {
+                daftar = json::tambah_array(daftar, catatan_json(
+                    parse_i64(kolom[0].clone()).unwrap_or(0),
+                    kolom[1].clone(), kolom[2].clone(),
+                    kolom[3].clone()));
+            }
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "catatan", daftar);
+    return kerangka::json(200, json::stringify(bungkus));
+}
+
+
+// --- GET POST /api/game  (examples/audit_fullstack/app/api/game/route.dzeck)
+// metode: GET POST
+// app/api/game/route.dzeck — game mini tebak angka via API,
+// keadaan + skor tersimpan di SQLite (bertahan restart):
+//   POST {"aksi":"mulai","benih":7}
+//        target deterministik dari benih:
+//        (benih * 37 + 11) % 100 + 1  (benih 7 -> 71),
+//        supaya bisa dites persis; benih bebas dipilih
+//        pemain, target tidak pernah dikirim sebelum menang.
+//   POST {"aksi":"tebak","tebakan":50}
+//        -> {"hasil":"terlalu_kecil"|"terlalu_besar"|"benar",
+//            "tebakan_ke":n, "skor":s, "selesai":bool}
+//        skor menang = maks(10, 110 - tebakan_ke * 10).
+//   GET  -> status tanpa membocorkan target.
+// 400: JSON rusak, aksi tak dikenal, tebak sebelum mulai,
+// tebakan di luar 1..100, game sudah selesai.
+
+
+fn status_game(b: &db::Db) -> json::Json {
+    let baris: String = trim(db::pilih(b, "game",
+            ["target", "tebakan", "skor", "selesai"])
+        .where_eq_angka("id", 1)
+        .jalankan());
+    let mut o: json::Json = json::objek_kosong();
+    if baris == "" {
+        o = json::tambah_field(o, "bermain",
+            json::dari_bool(false));
+        o = json::tambah_field(o, "selesai",
+            json::dari_bool(false));
+        o = json::tambah_field(o, "tebakan_ke",
+            json::dari_bulat(0));
+        o = json::tambah_field(o, "skor", json::dari_bulat(0));
+        return o;
+    }
+    let kolom: Vec<String> = split(baris, "|");
+    let selesai: bool = kolom[3].clone() == "1";
+    o = json::tambah_field(o, "bermain", json::dari_bool(true));
+    o = json::tambah_field(o, "selesai",
+        json::dari_bool(selesai));
+    o = json::tambah_field(o, "tebakan_ke", json::dari_bulat(
+        parse_i64(kolom[1].clone()).unwrap_or(0)));
+    o = json::tambah_field(o, "skor", json::dari_bulat(
+        parse_i64(kolom[2].clone()).unwrap_or(0)));
+    if selesai {
+        o = json::tambah_field(o, "target", json::dari_bulat(
+            parse_i64(kolom[0].clone()).unwrap_or(0)));
+    }
+    return o;
+}
+
+fn halaman_6(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = audit_basis();
+    if ctx.method == "GET" {
+        return kerangka::json(200,
+            json::stringify(status_game(&b)));
+    }
+    if !json::valid(&ctx.body) {
+        return audit_galat(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&ctx.body);
+    let aksi: String = json::sebagai_teks(
+        json::field(&data, "aksi"));
+    if aksi == "mulai" {
+        let mut benih: i64 = json::sebagai_bulat(
+            json::field(&data, "benih"));
+        if benih < 0 {
+            benih = 0 - benih;
+        }
+        let target: i64 = (benih * 37 + 11) % 100 + 1;
+        db::jalankan(&b,
+            "INSERT INTO game (id, target, tebakan, skor, "
+            + "selesai) VALUES (1, " + to_string(target)
+            + ", 0, 0, 0) ON CONFLICT(id) DO UPDATE SET "
+            + "target = excluded.target, tebakan = 0, "
+            + "skor = 0, selesai = 0;");
+        let mut o: json::Json = status_game(&b);
+        o = json::tambah_field(o, "hasil",
+            json::dari_teks("dimulai"));
+        o = json::tambah_field(o, "rentang",
+            json::dari_teks("1..100"));
+        return kerangka::json(200, json::stringify(o));
+    }
+    if aksi == "tebak" {
+        let tebakan: i64 = json::sebagai_bulat(
+            json::field(&data, "tebakan"));
+        if tebakan < 1 || tebakan > 100 {
+            return audit_galat(400,
+                "tebakan harus angka 1..100");
+        }
+        let baris: String = trim(db::pilih(&b, "game",
+                ["target", "tebakan", "skor", "selesai"])
+            .where_eq_angka("id", 1)
+            .jalankan());
+        if baris == "" {
+            return audit_galat(400,
+                "game belum dimulai; POST aksi mulai dulu");
+        }
+        let kolom: Vec<String> = split(baris, "|");
+        if kolom[3].clone() == "1" {
+            return audit_galat(400,
+                "game sudah selesai; mulai game baru");
+        }
+        let target: i64 =
+            parse_i64(kolom[0].clone()).unwrap_or(0);
+        let ke: i64 =
+            parse_i64(kolom[1].clone()).unwrap_or(0) + 1;
+        let mut hasil: String = "benar";
+        let mut skor: i64 = 110 - ke * 10;
+        if skor < 10 {
+            skor = 10;
+        }
+        let mut selesai: i64 = 1;
+        if tebakan < target {
+            hasil = "terlalu_kecil";
+            skor = 0;
+            selesai = 0;
+        } else if tebakan > target {
+            hasil = "terlalu_besar";
+            skor = 0;
+            selesai = 0;
+        }
+        db::jalankan(&b, "UPDATE game SET tebakan = "
+            + to_string(ke) + ", skor = " + to_string(skor)
+            + ", selesai = " + to_string(selesai)
+            + " WHERE id = 1;");
+        let mut o: json::Json = status_game(&b);
+        o = json::tambah_field(o, "hasil",
+            json::dari_teks(hasil));
+        return kerangka::json(200, json::stringify(o));
+    }
+    return audit_galat(400,
+        "aksi harus \"mulai\" atau \"tebak\"");
+}
+
+
+// --- GET /api/profil  (examples/audit_fullstack/app/api/profil/route.dzeck)
+// metode: GET
+// app/api/profil/route.dzeck — GET /api/profil, rute
+// terproteksi: tanpa cookie sesi sah -> 401; dengan sesi
+// -> {"nama":..., "catatan":<jumlah catatan miliknya>}.
+
+
+fn halaman_7(ctx: kerangka::Konteks) -> String {
+    let nama: String = audit_pengguna(&ctx);
+    if nama == "" {
+        return audit_galat(401,
+            "belum masuk; masuk dulu lewat /api/auth/masuk");
+    }
+    let b: db::Db = audit_basis();
+    let jumlah: i64 = parse_i64(db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM catatan WHERE pemilik = "
+        + db::kutip(&nama) + ";")).unwrap_or(0);
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "nama", json::dari_teks(nama));
+    o = json::tambah_field(o, "catatan",
+        json::dari_bulat(jumlah));
+    return kerangka::json(200, json::stringify(o));
+}
+
+
+// --- GET PUT DELETE /api/catatan/[id]  (examples/audit_fullstack/app/api/catatan/[id]/route.dzeck)
+// metode: GET PUT DELETE
+// app/api/catatan/[id]/route.dzeck — satu catatan:
+//   GET    -> 200 catatan / 404
+//   PUT    -> {"judul":"...","isi":"..."} pemilik saja:
+//             200 / 400 / 401 belum masuk / 403 bukan
+//             pemilik / 404
+//   DELETE -> pemilik saja: 200 {"status":"dihapus"} /
+//             401 / 403 / 404
+
+
+fn catatan_json_id(id: i64, judul: String, isi: String,
+        pemilik: String) -> json::Json {
+    let mut o: json::Json = json::objek_kosong();
+    o = json::tambah_field(o, "id", json::dari_bulat(id));
+    o = json::tambah_field(o, "judul", json::dari_teks(judul));
+    o = json::tambah_field(o, "isi", json::dari_teks(isi));
+    o = json::tambah_field(o, "pemilik",
+        json::dari_teks(pemilik));
+    return o;
+}
+
+// Baris "judul|isi|pemilik" catatan id; "" bila tidak ada.
+fn baris_catatan(b: &db::Db, id: i64) -> String {
+    return db::pilih(b, "catatan", ["judul", "isi", "pemilik"])
+        .where_eq_angka("id", id)
+        .jalankan();
+}
+
+fn halaman_8(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = audit_basis();
+    let id_teks: String = kerangka::param(&ctx, "id");
+    let id_opt: Option<i64> = parse_i64(id_teks.clone());
+    if id_opt.is_none() {
+        return audit_galat(400, "id catatan harus angka");
+    }
+    let id: i64 = id_opt.unwrap_or(0);
+    let baris: String = trim(baris_catatan(&b, id));
+    if baris == "" {
+        return audit_galat(404, "catatan tidak ditemukan");
+    }
+    let kolom: Vec<String> = split(baris, "|");
+    if kolom.len() < 3 {
+        return audit_galat(404, "catatan tidak ditemukan");
+    }
+    if ctx.method == "GET" {
+        return kerangka::json(200, json::stringify(
+            catatan_json_id(id, kolom[0].clone(),
+                kolom[1].clone(), kolom[2].clone())));
+    }
+    // PUT/DELETE: wajib masuk dan pemilik catatan.
+    let pemilik: String = audit_pengguna(&ctx);
+    if pemilik == "" {
+        return audit_galat(401,
+            "belum masuk; masuk dulu lewat /api/auth/masuk");
+    }
+    if pemilik != kolom[2].clone() {
+        return audit_galat(403,
+            "catatan ini milik pengguna lain");
+    }
+    if ctx.method == "DELETE" {
+        db::jalankan(&b, "DELETE FROM catatan WHERE id = "
+            + to_string(id) + ";");
+        let mut o: json::Json = json::objek_kosong();
+        o = json::tambah_field(o, "status",
+            json::dari_teks("dihapus"));
+        o = json::tambah_field(o, "id", json::dari_bulat(id));
+        return kerangka::json(200, json::stringify(o));
+    }
+    // PUT
+    if !json::valid(&ctx.body) {
+        return audit_galat(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&ctx.body);
+    let judul: String = trim(json::sebagai_teks(
+        json::field(&data, "judul")));
+    let isi: String = json::sebagai_teks(
+        json::field(&data, "isi"));
+    if judul == "" {
+        return audit_galat(400, "judul wajib diisi");
+    }
+    if !audit_teks_aman(judul.clone())
+            || !audit_teks_aman(isi.clone()) {
+        return audit_galat(400,
+            "judul/isi tidak boleh mengandung | atau baris baru");
+    }
+    db::jalankan(&b, "UPDATE catatan SET judul = "
+        + db::kutip(&judul) + ", isi = " + db::kutip(&isi)
+        + " WHERE id = " + to_string(id) + ";");
+    return kerangka::json(200, json::stringify(
+        catatan_json_id(id, judul, isi, pemilik)));
+}
+
+
+// Nama tangani_request, bukan tangani: fn lokal bernama
+// tangani membuat compiler me-rename metode app.tangani
+// menjadi rute__tangani (E0201, terverifikasi).
+pub fn tangani_request(request: String) -> String {
+    // Dev preview: endpoint SSE /__dzeck_reload hanya
+    // aktif bila env DZECK_DEV=1 (kerangka dev).
+    let reload: String =
+        kerangka::dev_respons_reload(request.clone());
+    if reload != "" {
+        return reload;
+    }
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.pakai_log();
+    app.pakai_header_keamanan();
+    app.pakai_csrf();
+    app.csrf_kecuali("/api");
+    app.get("/", halaman_0);
+    app.get("/api", halaman_1);
+    app.post("/api/auth/daftar", halaman_2);
+    app.post("/api/auth/keluar", halaman_3);
+    app.post("/api/auth/masuk", halaman_4);
+    app.get("/api/catatan", halaman_5);
+    app.post("/api/catatan", halaman_5);
+    app.get("/api/game", halaman_6);
+    app.post("/api/game", halaman_6);
+    app.get("/api/profil", halaman_7);
+    app.get("/api/catatan/[id]", halaman_8);
+    app.rute("PUT", "/api/catatan/[id]", halaman_8);
+    app.rute("DELETE", "/api/catatan/[id]", halaman_8);
+    // dev_sisip: skrip hot-reload hanya di mode dev.
+    return kerangka::dev_sisip(app.tangani(request));
+}
