@@ -1,0 +1,115 @@
+// tools/doc.dzeck — dokumentasi HTML otomatis paket DZECK.
+// Membaca komentar /// + tanda tangan pub fn/struct/enum/const
+// dari src/lib.dzeck (stdlib::dok), plus README.md.
+//
+// Pakai:
+//     doc <dir-paket> [keluaran.html]   dokumentasi paket
+//                                       (dzeck.toml + src/lib.dzeck
+//                                       + README.md bila ada)
+//     doc <berkas.dzeck> [keluaran]     dokumentasi satu berkas
+// Tanpa keluaran, HTML dicetak ke stdout. Registry menyajikan
+// hasil yang sama di /dok/<pemilik>/<paket> saat publish.
+
+use stdlib::dok;
+
+fn berakhir(s: &String, akhiran: String) -> bool {
+    let cs: Vec<char> = chars(s.clone());
+    let as_: Vec<char> = chars(akhiran);
+    if as_.len() > cs.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < as_.len() {
+        if cs[cs.len() - as_.len() + i] != as_[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tanpa_garis_akhir(s: String) -> String {
+    let mut hasil: String = s;
+    while hasil.len() > 1 && berakhir(&hasil, "/") {
+        let cs: Vec<char> = chars(hasil.clone());
+        let mut baru: String = "";
+        let mut i: usize = 0;
+        while i + 1 < cs.len() {
+            baru.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+        hasil = baru;
+    }
+    return hasil;
+}
+
+// Nilai "...." dari baris kunci = "nilai" di bagian [paket].
+fn nilai_paket(toml: &String, kunci: String) -> String {
+    let baris: Vec<String> = split(toml.clone(), "\n");
+    let mut dalam_paket: bool = false;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with("[") {
+            dalam_paket = t == "[paket]";
+        } else if dalam_paket && t.starts_with(kunci.clone()) {
+            let bagian: Vec<String> = split(t.clone(), "\"");
+            if bagian.len() >= 2 {
+                return bagian[1].clone();
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    if a.len() < 2 {
+        println("pakai: doc <dir-paket|berkas.dzeck> [keluaran.html]");
+        exit(2);
+    }
+    let target: String = tanpa_garis_akhir(a[1].clone());
+    let mut html: String = "";
+    if berakhir(&target, ".dzeck") {
+        let sumber_opt: Option<String> = read_file(target.clone());
+        if sumber_opt.is_none() {
+            println("error: berkas tidak ditemukan: " + target);
+            exit(1);
+        }
+        html = dok::html_sumber(target.clone(),
+            sumber_opt.unwrap_or(""));
+    } else {
+        let toml_opt: Option<String> = read_file(
+            target.clone() + "/dzeck.toml");
+        let lib_opt: Option<String> = read_file(
+            target.clone() + "/src/lib.dzeck");
+        if toml_opt.is_none() || lib_opt.is_none() {
+            println("error: " + target
+                + " bukan dir paket (butuh dzeck.toml + "
+                + "src/lib.dzeck)");
+            exit(1);
+        }
+        let toml: String = toml_opt.unwrap_or("");
+        let pemilik: String = nilai_paket(&toml, "pemilik");
+        let nama: String = nilai_paket(&toml, "nama");
+        let versi: String = nilai_paket(&toml, "versi");
+        let mut lengkap: String = nama.clone();
+        if pemilik != "" {
+            lengkap = pemilik + "/" + nama;
+        }
+        let readme: String = read_file(target.clone() + "/README.md")
+            .unwrap_or("");
+        html = dok::html_paket(lengkap, versi,
+            lib_opt.unwrap_or(""), readme);
+    }
+    if a.len() > 2 {
+        if !write_file(a[2].clone(), html) {
+            println("error: gagal menulis " + a[2].clone());
+            exit(1);
+        }
+        println("OK: dokumentasi ditulis ke " + a[2].clone());
+    } else {
+        print(html);
+    }
+}

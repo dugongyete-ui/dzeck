@@ -49,9 +49,17 @@ menyebut jalur-jalur itu.
   `Permintaan` (method/path/query/versi/header/body),
   `query_param`, `form_param`, `cookie`, `header`, `url_encode`,
   `url_decode`, `respon_json/teks/html`, dan client `http_get`/
-  `http_post` untuk `http://` (belum TLS) dengan
+  `http_post`, `https_get`/`https_post` terverifikasi, dan
+  `kirim_dengan_header` (mis. Authorization Bearer) dengan
   `status_dari_respons`/`body_dari_respons`.
 
+- `sha256.dzeck` — SHA-256 murni DZECK: `hex(teks)` 64 digit
+  heksadesimal. Aritmetika per bit (tanpa operator bitwise),
+  benar tetapi tidak cepat untuk payload megabita.
+- `dok.dzeck` — dokumentasi HTML otomatis dari komentar `///`
+  + tanda tangan `pub fn/struct/enum/const`: `html_paket`,
+  `html_sumber`, `escape_html`. Dipakai `tools/doc.dzeck` dan
+  registry `/dok/<pemilik>/<paket>`.
 - `kerangka.dzeck` — framework web seperti Next.js: routing pola
   `/produk/[id]` dan `/api/[...sisa]`, middleware, template SSR
   `{{nama}}`/`{{#daftar}}{{.}}{{/daftar}}`, respons

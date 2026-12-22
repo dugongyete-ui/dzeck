@@ -1,44 +1,62 @@
-// Registry paket DZECK: server sederhana murni DZECK di atas
-// stdlib http (parser request + client), json, dan db (SQLite).
+// Registry paket DZECK v2 (ala mooncakes.io): namespace
+// pemilik/paket, akun + token, semver wajib naik, dependensi,
+// checksum SHA256, deprecate, pencarian, halaman web, dan
+// dokumentasi otomatis. Murni DZECK di atas stdlib http/json/
+// db/sha256/dok + SQLite.
 //
 // Jalankan:  ./registry [port]       (bawaan 18090)
-// Basis data: env DZECK_REGISTRY_DB, bawaan registry.db di
-// direktori kerja saat ini.
+// Basis data: env DZECK_REGISTRY_DB, bawaan registry.db.
 //
-//   GET  /                        -> {"status":"ok",...}
-//   POST /publish                 -> terbitkan paket, body JSON
-//                                    payload pkg (lihat di bawah);
-//                                    201, 409 bila nama+versi sudah
-//                                    ada (versi tidak bisa ditimpa)
-//   GET  /paket/<nama>/<versi>    -> payload JSON paket itu,
-//                                    404 bila tidak ada
-//   GET  /daftar                  -> {"paket":[{"nama":..,
-//                                    "versi":..}, ...]}
-//   rute lain                     -> 404 JSON; metode salah -> 405
+//   GET  /                       halaman HTML (Accept: text/html
+//                                atau ?q=...); tanpa itu JSON
+//                                status (kompatibel v1)
+//   GET  /?q=hitung              halaman pencarian HTML
+//   GET  /cari?q=hitung          hasil pencarian JSON
+//   POST /akun {"nama":"alice"}  buat akun -> {"token":"..."}
+//                                token hanya ditampilkan sekali;
+//                                yang disimpan hash SHA256-nya
+//   GET  /saya                   Authorization: Bearer <token>
+//                                -> {"nama":"alice"} / 401
+//   POST /publish                body payload pkg + header
+//                                Authorization untuk paket
+//                                ber-namespace; 201/401/403/409
+//   POST /deprecate              tandai versi deprecated
+//                                (hanya pemilik namespace)
+//   GET  /paket/<pemilik>/<nama>/<versi>   payload + checksum
+//   GET  /paket/<nama>/<versi>             jalur lama v1
+//   GET  /info/<pemilik>/<nama>  metadata + semua versi JSON
+//   GET  /dok/<pemilik>/<nama>   dokumentasi HTML versi terbaru
+//   GET  /daftar                 daftar lama {nama, versi}
+//   GET  /api/daftar             daftar lengkap JSON
 //
-// Payload (sama dengan tools/pkg.dzeck):
-//     {"nama":"hitung","versi":"0.1.0","berkas":[
-//        {"path":"dzeck.toml","isi":"..."},
-//        {"path":"src/lib.dzeck","isi":"..."}]}
-// Path berkas hanya boleh dzeck.toml, README.md, atau
-// src/<modul>.dzeck datar; nama paket harus identifier DZECK sah,
-// versi charset [0-9A-Za-z.+-] diawali digit. Payload disimpan
-// dikanonikkan (di-parse lalu di-stringify ulang) sebagai satu
-// baris JSON di SQLite, jadi GET mengembalikan bentuk yang sama
-// persis untuk pkg install.
+// Payload kanonik (checksum = SHA256 teks JSON ini persis):
+//   {"pemilik":"alice","nama":"hitung","versi":"1.0.0",
+//    "deskripsi":"...","dependensi":[{"paket":"bob/bantu",
+//    "syarat":">=1.0.0"}],"berkas":[{"path":"dzeck.toml",
+//    "isi":"..."},{"path":"src/lib.dzeck","isi":"..."}]}
+// GET payload menambahkan field checksum/deprecated/unduhan di
+// luar bentuk kanonik; pkg memverifikasi checksum dengan
+// membangun ulang bentuk kanonik dari field-field itu.
 //
-// Batas jujur: TIDAK ada autentikasi/otorisasi — siapa pun yang
-// bisa menghubungi server bisa menerbitkan nama+versi baru
-// (menimpa versi yang sudah ada ditolak 409, tetapi nama belum
-// dimiliki siapa pun). Tidak ada tanda tangan/checksum, tidak ada
-// rentang versi/semver (install meminta versi persis), berkas
-// hanya teks (biner/ber-NUL tidak didukung String DZECK), body
-// publish dibatasi 8 MiB di sini (http_serve sendiri 64 MiB),
-// dan server melayani request berurutan satu per satu.
+// Batas jujur auth: akun lokal nama+token saja, BELUM OAuth
+// GitHub, belum verifikasi email, belum reset token, belum
+// rate-limit. Siapa pun bisa mendaftarkan nama yang belum
+// dipakai. Token salah 401, token pemilik lain 403. Paket lama
+// tanpa namespace (pemilik "") masih bisa diterbitkan tanpa
+// token demi kompatibilitas v1 dan TIDAK dimiliki siapa pun;
+// paket ber-namespace selalu wajib token pemiliknya. Berkas
+// hanya teks, body publish <= 8 MiB, server satu request
+// berurutan, unduhan dihitung per GET payload.
 
 use stdlib::http;
 use stdlib::json;
 use stdlib::db;
+use stdlib::sha256;
+use stdlib::dok;
+
+extern "C" {
+    fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
+}
 
 fn basis() -> db::Db {
     let mut path: String = "registry.db";
@@ -52,7 +70,7 @@ fn basis() -> db::Db {
     return db::buka(path);
 }
 
-// --- Validasi (aturan sama dengan tools/pkg.dzeck) --------------------
+// --- Util teks ---------------------------------------------------------
 
 fn jumlah_karakter(s: &String) -> i64 {
     let cs: Vec<char> = chars(s.clone());
@@ -89,6 +107,19 @@ fn berakhir(s: &String, akhiran: String) -> bool {
     return potong(s, n - m, n) == akhiran;
 }
 
+fn ganti(s: String, dari: String, ke: String) -> String {
+    let bagian: Vec<String> = split(s, dari);
+    return join(bagian, ke);
+}
+
+// Teks aman untuk kolom daftar SQL (pemisah | dan baris).
+fn bersih_kolom(s: String) -> String {
+    let mut hasil: String = ganti(s, "|", "/");
+    hasil = ganti(hasil, "\n", " ");
+    hasil = ganti(hasil, "\r", " ");
+    return trim(hasil);
+}
+
 fn nama_paket_valid(nama: &String) -> bool {
     let cs: Vec<char> = chars(nama.clone());
     if cs.len() == 0 {
@@ -97,8 +128,8 @@ fn nama_paket_valid(nama: &String) -> bool {
     let mut i: usize = 0;
     while i < cs.len() {
         let c: char = cs[i];
-        let huruf: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-            || c == '_';
+        let huruf: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || c == '_';
         let angka: bool = c >= '0' && c <= '9';
         if i == 0 && !huruf {
             return false;
@@ -111,20 +142,100 @@ fn nama_paket_valid(nama: &String) -> bool {
     return true;
 }
 
-fn versi_valid(versi: &String) -> bool {
-    let cs: Vec<char> = chars(versi.clone());
-    if cs.len() == 0 {
+// Nama akun/namespace: huruf kecil, angka, '-', '_'.
+fn nama_akun_valid(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() < 2 || cs.len() > 32 {
         return false;
     }
     let mut i: usize = 0;
     while i < cs.len() {
         let c: char = cs[i];
-        let huruf: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        let huruf: bool = c >= 'a' && c <= 'z';
         let angka: bool = c >= '0' && c <= '9';
-        if i == 0 && !angka {
+        if i == 0 && !huruf {
             return false;
         }
-        if !huruf && !angka && c != '.' && c != '-' && c != '+' {
+        if !huruf && !angka && c != '-' && c != '_' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// --- Semver ------------------------------------------------------------
+
+struct Semver {
+    mayor: i64,
+    minor: i64,
+    patch: i64,
+    sah: bool
+}
+
+fn parse_semver(versi: &String) -> Semver {
+    let bagian: Vec<String> = split(versi.clone(), ".");
+    if bagian.len() != 3 {
+        return Semver { mayor: 0, minor: 0, patch: 0, sah: false };
+    }
+    let mut nilai: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let teks: String = bagian[i].clone();
+        if teks == "" {
+            return Semver { mayor: 0, minor: 0, patch: 0, sah: false };
+        }
+        let cs: Vec<char> = chars(teks.clone());
+        let mut j: usize = 0;
+        while j < cs.len() {
+            if cs[j] < '0' || cs[j] > '9' {
+                return Semver { mayor: 0, minor: 0, patch: 0,
+                    sah: false };
+            }
+            j = j + 1;
+        }
+        // Tolak nol di depan ("01.0.0") agar bentuknya kanonik.
+        if cs.len() > 1 && cs[0] == '0' {
+            return Semver { mayor: 0, minor: 0, patch: 0, sah: false };
+        }
+        nilai.push(parse_i64(teks).unwrap_or(0 - 1));
+        i = i + 1;
+    }
+    return Semver { mayor: nilai[0], minor: nilai[1],
+        patch: nilai[2], sah: true };
+}
+
+// -1 bila a<b, 0 bila sama, 1 bila a>b. Keduanya harus sah.
+fn banding_semver(a: &String, b: &String) -> i64 {
+    let x: Semver = parse_semver(a);
+    let y: Semver = parse_semver(b);
+    if x.mayor != y.mayor {
+        if x.mayor < y.mayor { return 0 - 1; }
+        return 1;
+    }
+    if x.minor != y.minor {
+        if x.minor < y.minor { return 0 - 1; }
+        return 1;
+    }
+    if x.patch != y.patch {
+        if x.patch < y.patch { return 0 - 1; }
+        return 1;
+    }
+    return 0;
+}
+
+fn syarat_valid(syarat: &String) -> bool {
+    let cs: Vec<char> = chars(syarat.clone());
+    if cs.len() == 0 || cs.len() > 64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let boleh: bool = (c >= '0' && c <= '9') || c == '.'
+            || c == '>' || c == '<' || c == '=' || c == '^'
+            || c == '~' || c == '*' || c == ',' || c == ' ';
+        if !boleh {
             return false;
         }
         i = i + 1;
@@ -139,7 +250,8 @@ fn path_berkas_valid(path: &String) -> bool {
     if !path.starts_with("src/") || !berakhir(path, ".dzeck") {
         return false;
     }
-    let nama_berkas: String = potong(path, 4, jumlah_karakter(path) - 6);
+    let nama_berkas: String = potong(path, 4,
+        jumlah_karakter(path) - 6);
     return nama_paket_valid(&nama_berkas);
 }
 
@@ -149,9 +261,105 @@ fn error_json(status: i64, pesan: String) -> String {
     return http::respon_json(status, json::stringify(e));
 }
 
-// --- Handler ------------------------------------------------------------
+// --- Akun & token ------------------------------------------------------
 
-fn tangani_publish(body: String) -> String {
+fn token_baru() -> String {
+    let mut buf: Vec<i64> = [0, 0, 0];
+    let terbaca: i64 = getrandom(&mut buf[0], 24, 0);
+    if terbaca != 24 {
+        return "";
+    }
+    let digit: String = "0123456789abcdef";
+    let dcs: Vec<char> = chars(digit);
+    let mut token: String = "";
+    let mut offset: i64 = 0;
+    while offset < 24 {
+        let mut kata: i64 = buf[offset / 8];
+        let mut geser: i64 = 0;
+        while geser < offset % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        token.push_str(to_string(dcs[b / 16]));
+        token.push_str(to_string(dcs[b % 16]));
+        offset = offset + 1;
+    }
+    return token;
+}
+
+// Nama pemilik token Bearer pada request; "" bila tidak sah.
+fn pemilik_token(req: &http::Permintaan) -> String {
+    let auth: String = http::header(req, "authorization");
+    if !auth.starts_with("Bearer ") {
+        return "";
+    }
+    let token: String = trim(potong(&auth, 7, jumlah_karakter(&auth)));
+    if token == "" {
+        return "";
+    }
+    let b: db::Db = basis();
+    let hash: String = sha256::hex(token);
+    return db::nilai_tunggal(&b,
+        "SELECT nama FROM akun WHERE token_hash = "
+        + db::kutip(&hash) + ";");
+}
+
+fn tangani_akun(body: String) -> String {
+    if !json::valid(&body) {
+        return error_json(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&body);
+    let nama: String = lower(trim(json::sebagai_teks(
+        json::field(&data, "nama"))));
+    if !nama_akun_valid(&nama) {
+        return error_json(400,
+            "nama akun harus 2-32 karakter [a-z][a-z0-9_-]: '"
+            + nama + "'");
+    }
+    let b: db::Db = basis();
+    let sudah: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM akun WHERE nama = "
+        + db::kutip(&nama) + ";");
+    if sudah != "0" && sudah != "" {
+        return error_json(409, "akun " + nama + " sudah ada; "
+            + "pakai token yang diterbitkan saat pendaftaran");
+    }
+    let token: String = token_baru();
+    if token == "" {
+        return error_json(500, "gagal membuat token acak");
+    }
+    db::sisip(&b, "akun", ["nama", "token_hash", "dibuat"],
+        [nama.clone(), sha256::hex(token.clone()),
+         to_string(time_ms())]);
+    let bukti: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM akun WHERE nama = "
+        + db::kutip(&nama) + ";");
+    if bukti != "1" {
+        return error_json(500, "gagal menyimpan akun");
+    }
+    let mut ok: json::Json = json::objek_kosong();
+    ok = json::tambah_field(ok, "nama", json::dari_teks(nama));
+    ok = json::tambah_field(ok, "token", json::dari_teks(token));
+    ok = json::tambah_field(ok, "catatan", json::dari_teks(
+        "simpan token ini; hanya ditampilkan sekali"));
+    return http::respon_json(201, json::stringify(ok));
+}
+
+// --- Publish -----------------------------------------------------------
+
+fn tangani_publish(req: &http::Permintaan) -> String {
+    let body: String = req.body.clone();
     if body.len() > 8388608 {
         return error_json(413, "payload melebihi 8 MiB");
     }
@@ -159,29 +367,87 @@ fn tangani_publish(body: String) -> String {
         return error_json(400, "body bukan JSON yang sah");
     }
     let data: json::Json = json::parse(&body);
+    let pemilik: String = lower(trim(json::sebagai_teks(
+        json::field(&data, "pemilik"))));
     let nama: String = json::sebagai_teks(json::field(&data, "nama"));
-    let versi: String = json::sebagai_teks(json::field(&data, "versi"));
+    let versi: String = json::sebagai_teks(
+        json::field(&data, "versi"));
+    let deskripsi: String = bersih_kolom(json::sebagai_teks(
+        json::field(&data, "deskripsi")));
+    if pemilik != "" && !nama_akun_valid(&pemilik) {
+        return error_json(400, "nama pemilik tidak sah: '"
+            + pemilik + "'");
+    }
     if !nama_paket_valid(&nama) {
         return error_json(400,
             "nama paket harus identifier DZECK sah: '" + nama + "'");
     }
-    if !versi_valid(&versi) {
-        return error_json(400, "versi tidak sah: '" + versi + "'");
+    if !parse_semver(&versi).sah {
+        return error_json(400,
+            "versi harus semver MAJOR.MINOR.PATCH: '" + versi + "'");
+    }
+    // Auth namespace: token wajib dan harus milik pemilik.
+    if pemilik != "" {
+        let siapa: String = pemilik_token(req);
+        if siapa == "" {
+            return error_json(401,
+                "token tidak ada atau tidak sah untuk namespace "
+                + pemilik);
+        }
+        if siapa != pemilik {
+            return error_json(403, "token milik " + siapa
+                + " tidak boleh menerbitkan ke namespace "
+                + pemilik);
+        }
+    }
+    // Dependensi: [{paket: "pemilik/nama"|"nama", syarat: ">=1.0.0"}]
+    let dep_masuk: json::Json = json::field(&data, "dependensi");
+    let mut dependensi: json::Json = json::array_kosong();
+    if json::jenis(&dep_masuk) == "array" {
+        let jumlah_dep: i64 = json::panjang(&dep_masuk);
+        let mut d: i64 = 0;
+        while d < jumlah_dep {
+            let item: json::Json = json::indeks(&dep_masuk, d);
+            let paket_dep: String = trim(json::sebagai_teks(
+                json::field(&item, "paket")));
+            let syarat: String = trim(json::sebagai_teks(
+                json::field(&item, "syarat")));
+            let bagian: Vec<String> = split(paket_dep.clone(), "/");
+            let mut dep_sah: bool = false;
+            if bagian.len() == 1 {
+                dep_sah = nama_paket_valid(&bagian[0]);
+            } else if bagian.len() == 2 {
+                dep_sah = nama_akun_valid(&bagian[0])
+                    && nama_paket_valid(&bagian[1]);
+            }
+            if !dep_sah || !syarat_valid(&syarat) {
+                return error_json(400, "dependensi tidak sah: '"
+                    + paket_dep + "' syarat '" + syarat + "'");
+            }
+            let mut dep_bersih: json::Json = json::objek_kosong();
+            dep_bersih = json::tambah_field(dep_bersih, "paket",
+                json::dari_teks(paket_dep));
+            dep_bersih = json::tambah_field(dep_bersih, "syarat",
+                json::dari_teks(syarat));
+            dependensi = json::tambah_array(dependensi, dep_bersih);
+            d = d + 1;
+        }
     }
     let berkas: json::Json = json::field(&data, "berkas");
     let jumlah: i64 = json::panjang(&berkas);
     if json::jenis(&berkas) != "array" || jumlah == 0 {
         return error_json(400, "payload tidak punya daftar berkas");
     }
-    // Validasi + kanonikkan: bangun ulang payload hanya dari field
-    // yang dikenal, supaya yang tersimpan satu baris JSON bersih.
     let mut berkas_bersih: json::Json = json::array_kosong();
     let mut ada_toml: bool = false;
     let mut ada_lib: bool = false;
+    let mut sumber_lib: String = "";
+    let mut readme: String = "";
     let mut n: i64 = 0;
     while n < jumlah {
         let item: json::Json = json::indeks(&berkas, n);
-        let path: String = json::sebagai_teks(json::field(&item, "path"));
+        let path: String = json::sebagai_teks(
+            json::field(&item, "path"));
         let isi: json::Json = json::field(&item, "isi");
         if !path_berkas_valid(&path) {
             return error_json(400,
@@ -192,7 +458,13 @@ fn tangani_publish(body: String) -> String {
                 "isi berkas harus teks: '" + path + "'");
         }
         if path == "dzeck.toml" { ada_toml = true; }
-        if path == "src/lib.dzeck" { ada_lib = true; }
+        if path == "src/lib.dzeck" {
+            ada_lib = true;
+            sumber_lib = json::sebagai_teks(isi.clone());
+        }
+        if path == "README.md" {
+            readme = json::sebagai_teks(isi.clone());
+        }
         let mut item_bersih: json::Json = json::objek_kosong();
         item_bersih = json::tambah_field(item_bersih, "path",
             json::dari_teks(path));
@@ -206,58 +478,287 @@ fn tangani_publish(body: String) -> String {
             "payload wajib berisi dzeck.toml dan src/lib.dzeck");
     }
     let mut payload: json::Json = json::objek_kosong();
+    payload = json::tambah_field(payload, "pemilik",
+        json::dari_teks(pemilik.clone()));
     payload = json::tambah_field(payload, "nama",
         json::dari_teks(nama.clone()));
     payload = json::tambah_field(payload, "versi",
         json::dari_teks(versi.clone()));
+    payload = json::tambah_field(payload, "deskripsi",
+        json::dari_teks(deskripsi.clone()));
+    payload = json::tambah_field(payload, "dependensi", dependensi);
     payload = json::tambah_field(payload, "berkas", berkas_bersih);
+    let dependensi_teks: String = json::stringify(
+        json::field(&payload, "dependensi"));
     let tersimpan: String = json::stringify(payload);
+    let checksum: String = sha256::hex(tersimpan.clone());
 
     let b: db::Db = basis();
-    let sudah: String = db::nilai_tunggal(&b,
-        "SELECT COUNT(*) FROM paket WHERE nama = " + db::kutip(&nama)
-        + " AND versi = " + db::kutip(&versi) + ";");
-    if sudah != "0" && sudah != "" {
-        return error_json(409, "paket " + nama + " " + versi
-            + " sudah diterbitkan; naikkan versi");
+    // Semver wajib naik dari versi tertinggi yang sudah ada.
+    let versi_lama: String = db::jalankan(&b,
+        "SELECT versi FROM paket_v2 WHERE pemilik = "
+        + db::kutip(&pemilik) + " AND nama = " + db::kutip(&nama)
+        + ";");
+    let baris: Vec<String> = split(versi_lama, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let lama: String = trim(baris[i].clone());
+        if lama != "" && banding_semver(&versi, &lama) <= 0 {
+            return error_json(409, "versi " + versi
+                + " tidak lebih tinggi dari " + lama
+                + " yang sudah diterbitkan; semver wajib naik");
+        }
+        i = i + 1;
     }
-    db::sisip(&b, "paket", ["nama", "versi", "payload"],
-        [nama.clone(), versi.clone(), tersimpan]);
-    // sqlite_exec tidak melaporkan error; buktikan tersimpan.
+    let mut nama_lengkap: String = nama.clone();
+    if pemilik != "" {
+        nama_lengkap = pemilik.clone() + "/" + nama.clone();
+    }
+    let dok_html: String = dok::html_paket(nama_lengkap.clone(),
+        versi.clone(), sumber_lib, readme);
+    db::sisip(&b, "paket_v2",
+        ["pemilik", "nama", "versi", "deskripsi", "dependensi",
+         "payload", "checksum", "dok", "deprecated", "alasan",
+         "unduhan", "dibuat"],
+        [pemilik.clone(), nama.clone(), versi.clone(), deskripsi,
+         dependensi_teks,
+         tersimpan, checksum.clone(), dok_html, "0", "", "0",
+         to_string(time_ms())]);
     let bukti: String = db::nilai_tunggal(&b,
-        "SELECT COUNT(*) FROM paket WHERE nama = " + db::kutip(&nama)
+        "SELECT COUNT(*) FROM paket_v2 WHERE pemilik = "
+        + db::kutip(&pemilik) + " AND nama = " + db::kutip(&nama)
         + " AND versi = " + db::kutip(&versi) + ";");
     if bukti != "1" {
         return error_json(500, "gagal menyimpan paket ke basis data");
     }
     let mut ok: json::Json = json::objek_kosong();
-    ok = json::tambah_field(ok, "status", json::dari_teks("diterbitkan"));
+    ok = json::tambah_field(ok, "status",
+        json::dari_teks("diterbitkan"));
+    ok = json::tambah_field(ok, "pemilik", json::dari_teks(pemilik));
     ok = json::tambah_field(ok, "nama", json::dari_teks(nama));
     ok = json::tambah_field(ok, "versi", json::dari_teks(versi));
+    ok = json::tambah_field(ok, "checksum",
+        json::dari_teks(checksum));
     return http::respon_json(201, json::stringify(ok));
 }
 
-fn tangani_ambil(nama: String, versi: String) -> String {
-    if !nama_paket_valid(&nama) || !versi_valid(&versi) {
-        return error_json(400, "nama/versi tidak sah");
+fn tangani_deprecate(req: &http::Permintaan) -> String {
+    if !json::valid(&req.body) {
+        return error_json(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&req.body);
+    let pemilik: String = lower(trim(json::sebagai_teks(
+        json::field(&data, "pemilik"))));
+    let nama: String = json::sebagai_teks(json::field(&data, "nama"));
+    let versi: String = json::sebagai_teks(
+        json::field(&data, "versi"));
+    let alasan: String = bersih_kolom(json::sebagai_teks(
+        json::field(&data, "alasan")));
+    let siapa: String = pemilik_token(req);
+    if siapa == "" {
+        return error_json(401, "token tidak ada atau tidak sah");
+    }
+    if siapa != pemilik {
+        return error_json(403, "token milik " + siapa
+            + " tidak boleh mengubah namespace " + pemilik);
     }
     let b: db::Db = basis();
-    // Payload satu baris JSON; nilai_tunggal mengambil baris
-    // pertama utuh (termasuk '|' di dalam isi berkas).
+    let ada: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM paket_v2 WHERE pemilik = "
+        + db::kutip(&pemilik) + " AND nama = " + db::kutip(&nama)
+        + " AND versi = " + db::kutip(&versi) + ";");
+    if ada != "1" {
+        return error_json(404, "paket tidak ditemukan");
+    }
+    db::jalankan(&b, "UPDATE paket_v2 SET deprecated = 1, alasan = "
+        + db::kutip(&alasan) + " WHERE pemilik = "
+        + db::kutip(&pemilik) + " AND nama = " + db::kutip(&nama)
+        + " AND versi = " + db::kutip(&versi) + ";");
+    let mut ok: json::Json = json::objek_kosong();
+    ok = json::tambah_field(ok, "status",
+        json::dari_teks("deprecated"));
+    ok = json::tambah_field(ok, "pemilik", json::dari_teks(pemilik));
+    ok = json::tambah_field(ok, "nama", json::dari_teks(nama));
+    ok = json::tambah_field(ok, "versi", json::dari_teks(versi));
+    return http::respon_json(200, json::stringify(ok));
+}
+
+// --- Ambil / info / daftar ---------------------------------------------
+
+fn tangani_ambil(pemilik: String, nama: String,
+        versi: String) -> String {
+    if (pemilik != "" && !nama_akun_valid(&pemilik))
+        || !nama_paket_valid(&nama) || !parse_semver(&versi).sah {
+        return error_json(400, "pemilik/nama/versi tidak sah");
+    }
+    let b: db::Db = basis();
     let payload: String = db::nilai_tunggal(&b,
-        "SELECT payload FROM paket WHERE nama = " + db::kutip(&nama)
+        "SELECT payload FROM paket_v2 WHERE pemilik = "
+        + db::kutip(&pemilik) + " AND nama = " + db::kutip(&nama)
         + " AND versi = " + db::kutip(&versi) + ";");
     if payload == "" {
         return error_json(404, "paket " + nama + " " + versi
             + " tidak ditemukan");
     }
-    return http::respon_json(200, payload);
+    db::jalankan(&b, "UPDATE paket_v2 SET unduhan = unduhan + 1 "
+        + "WHERE pemilik = " + db::kutip(&pemilik)
+        + " AND nama = " + db::kutip(&nama)
+        + " AND versi = " + db::kutip(&versi) + ";");
+    let meta: String = db::nilai_tunggal(&b,
+        "SELECT checksum || '|' || deprecated || '|' || unduhan "
+        + "|| '|' || alasan FROM paket_v2 WHERE pemilik = "
+        + db::kutip(&pemilik) + " AND nama = " + db::kutip(&nama)
+        + " AND versi = " + db::kutip(&versi) + ";");
+    let kolom: Vec<String> = split(meta, "|");
+    let mut data: json::Json = json::parse(&payload);
+    if kolom.len() >= 4 {
+        data = json::tambah_field(data, "checksum",
+            json::dari_teks(kolom[0].clone()));
+        data = json::tambah_field(data, "deprecated",
+            json::dari_bool(kolom[1] == "1"));
+        data = json::tambah_field(data, "unduhan",
+            json::dari_bulat(parse_i64(kolom[2].clone())
+                .unwrap_or(0)));
+        data = json::tambah_field(data, "alasan_deprecated",
+            json::dari_teks(kolom[3].clone()));
+    }
+    return http::respon_json(200, json::stringify(data));
 }
 
-fn tangani_daftar() -> String {
+// Baris metadata: pemilik|nama|versi|deskripsi|unduhan|deprecated|
+// checksum|dependensi-json (dependensi tidak mengandung |).
+fn baris_metadata(urutan: String) -> Vec<String> {
     let b: db::Db = basis();
     let hasil: String = db::jalankan(&b,
-        "SELECT nama, versi FROM paket ORDER BY nama, versi;");
+        "SELECT pemilik, nama, versi, deskripsi, unduhan, "
+        + "deprecated, checksum, dependensi FROM paket_v2 "
+        + urutan + ";");
+    let mut baris: Vec<String> = Vec::new();
+    let mentah: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < mentah.len() {
+        if trim(mentah[i].clone()) != "" {
+            baris.push(trim(mentah[i].clone()));
+        }
+        i = i + 1;
+    }
+    return baris;
+}
+
+fn item_metadata(baris: &String) -> json::Json {
+    let kolom: Vec<String> = split(baris.clone(), "|");
+    let mut item: json::Json = json::objek_kosong();
+    if kolom.len() < 8 {
+        return item;
+    }
+    item = json::tambah_field(item, "pemilik",
+        json::dari_teks(kolom[0].clone()));
+    item = json::tambah_field(item, "nama",
+        json::dari_teks(kolom[1].clone()));
+    item = json::tambah_field(item, "versi",
+        json::dari_teks(kolom[2].clone()));
+    item = json::tambah_field(item, "deskripsi",
+        json::dari_teks(kolom[3].clone()));
+    item = json::tambah_field(item, "unduhan",
+        json::dari_bulat(parse_i64(kolom[4].clone()).unwrap_or(0)));
+    item = json::tambah_field(item, "deprecated",
+        json::dari_bool(kolom[5] == "1"));
+    item = json::tambah_field(item, "checksum",
+        json::dari_teks(kolom[6].clone()));
+    let dep: String = kolom[7].clone();
+    if json::valid(&dep) {
+        item = json::tambah_field(item, "dependensi",
+            json::parse(&dep));
+    } else {
+        item = json::tambah_field(item, "dependensi",
+            json::array_kosong());
+    }
+    return item;
+}
+
+fn tangani_info(pemilik: String, nama: String) -> String {
+    let baris: Vec<String> = baris_metadata(
+        "WHERE pemilik = " + db::kutip(&pemilik)
+        + " AND nama = " + db::kutip(&nama)
+        + " ORDER BY dibuat ASC");
+    if baris.len() == 0 {
+        return error_json(404, "paket tidak ditemukan");
+    }
+    let mut versi: json::Json = json::array_kosong();
+    let mut terbaru: String = "";
+    let mut total_unduhan: i64 = 0;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let item: json::Json = item_metadata(&baris[i]);
+        let v: String = json::sebagai_teks(json::field(&item,
+            "versi"));
+        if terbaru == "" || banding_semver(&v, &terbaru) > 0 {
+            terbaru = v;
+        }
+        total_unduhan = total_unduhan
+            + json::sebagai_bulat(json::field(&item, "unduhan"));
+        versi = json::tambah_array(versi, item);
+        i = i + 1;
+    }
+    let mut hasil: json::Json = json::objek_kosong();
+    hasil = json::tambah_field(hasil, "pemilik",
+        json::dari_teks(pemilik));
+    hasil = json::tambah_field(hasil, "nama", json::dari_teks(nama));
+    hasil = json::tambah_field(hasil, "terbaru",
+        json::dari_teks(terbaru));
+    hasil = json::tambah_field(hasil, "unduhan",
+        json::dari_bulat(total_unduhan));
+    hasil = json::tambah_field(hasil, "versi", versi);
+    return http::respon_json(200, json::stringify(hasil));
+}
+
+fn cocok_cari(baris: &String, kata: &String) -> bool {
+    if kata.clone() == "" {
+        return true;
+    }
+    // Cari hanya di pemilik/nama/deskripsi, bukan dependensi.
+    let kolom: Vec<String> = split(baris.clone(), "|");
+    if kolom.len() < 4 {
+        return false;
+    }
+    let teks: String = kolom[0].clone() + "/" + kolom[1].clone()
+        + " " + kolom[3].clone();
+    return lower(teks).contains(lower(kata.clone()));
+}
+
+fn tangani_cari(kata: String) -> String {
+    let baris: Vec<String> = baris_metadata(
+        "ORDER BY unduhan DESC, dibuat DESC");
+    let mut daftar: json::Json = json::array_kosong();
+    let mut terlihat: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let kolom: Vec<String> = split(baris[i].clone(), "|");
+        if kolom.len() >= 8 {
+            let kunci: String = kolom[0].clone() + "/" + kolom[1].clone();
+            let mut sudah: bool = false;
+            let mut j: usize = 0;
+            while j < terlihat.len() {
+                if terlihat[j] == kunci { sudah = true; }
+                j = j + 1;
+            }
+            if !sudah && cocok_cari(&baris[i], &kata) {
+                terlihat.push(kunci);
+                daftar = json::tambah_array(daftar,
+                    item_metadata(&baris[i]));
+            }
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "paket", daftar);
+    return http::respon_json(200, json::stringify(bungkus));
+}
+
+fn tangani_daftar_lama() -> String {
+    let b: db::Db = basis();
+    let hasil: String = db::jalankan(&b,
+        "SELECT nama, versi FROM paket_v2 ORDER BY nama, versi;");
     let mut daftar: json::Json = json::array_kosong();
     let baris: Vec<String> = split(hasil, "\n");
     let mut i: usize = 0;
@@ -281,37 +782,205 @@ fn tangani_daftar() -> String {
     return http::respon_json(200, json::stringify(bungkus));
 }
 
+fn tangani_dok(pemilik: String, nama: String) -> String {
+    let b: db::Db = basis();
+    // Versi semver tertinggi (publish wajib naik, jadi yang
+    // terakhir diterbitkan adalah yang tertinggi).
+    let hasil: String = db::jalankan(&b,
+        "SELECT dok FROM paket_v2 WHERE pemilik = "
+        + db::kutip(&pemilik) + " AND nama = " + db::kutip(&nama)
+        + " ORDER BY dibuat DESC LIMIT 1;");
+    if trim(hasil.clone()) == "" {
+        return http::respon_html(404,
+            "<h1>404 — dokumentasi tidak ditemukan</h1>");
+    }
+    // jalankan menambahkan newline akhir per baris; HTML utuh
+    // dikembalikan apa adanya (newline ekstra tidak masalah).
+    return http::respon_html(200, hasil);
+}
+
+// --- Halaman web ---------------------------------------------------------
+
+fn kartu_paket(baris: &String) -> String {
+    let kolom: Vec<String> = split(baris.clone(), "|");
+    if kolom.len() < 8 {
+        return "";
+    }
+    let mut nama_lengkap: String = kolom[1].clone();
+    let mut tautan_dok: String = "/dok/" + kolom[1].clone();
+    if kolom[0] != "" {
+        nama_lengkap = kolom[0].clone() + "/" + kolom[1].clone();
+        tautan_dok = "/dok/" + kolom[0].clone() + "/"
+            + kolom[1].clone();
+    }
+    let mut hasil: String = "<li><a href=\"" + tautan_dok + "\">"
+        + dok::escape_html(nama_lengkap) + "</a> "
+        + dok::escape_html(kolom[2].clone());
+    if kolom[5] == "1" {
+        hasil.push_str(" <em>(deprecated)</em>");
+    }
+    hasil.push_str(" — " + dok::escape_html(kolom[3].clone())
+        + " <small>(" + kolom[4].clone() + " unduhan)</small></li>\n");
+    return hasil;
+}
+
+fn daftar_unik(baris: Vec<String>, kata: String,
+        maks: i64) -> String {
+    let mut hasil: String = "<ul>\n";
+    let mut terlihat: Vec<String> = Vec::new();
+    let mut tampil: i64 = 0;
+    let mut i: usize = 0;
+    while i < baris.len() && tampil < maks {
+        let kolom: Vec<String> = split(baris[i].clone(), "|");
+        if kolom.len() >= 8 {
+            let kunci: String = kolom[0].clone() + "/" + kolom[1].clone();
+            let mut sudah: bool = false;
+            let mut j: usize = 0;
+            while j < terlihat.len() {
+                if terlihat[j] == kunci { sudah = true; }
+                j = j + 1;
+            }
+            if !sudah && cocok_cari(&baris[i], &kata) {
+                terlihat.push(kunci);
+                hasil.push_str(kartu_paket(&baris[i]));
+                tampil = tampil + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if tampil == 0 {
+        hasil.push_str("<li><em>Belum ada paket.</em></li>\n");
+    }
+    hasil.push_str("</ul>\n");
+    return hasil;
+}
+
+fn halaman_utama(kata: String) -> String {
+    let mut isi: String = "<!DOCTYPE html>\n<html lang=\"id\">\n"
+        + "<head><meta charset=\"utf-8\"><title>Registry DZECK"
+        + "</title><style>body{font-family:system-ui,sans-serif;"
+        + "max-width:52rem;margin:2rem auto;padding:0 1rem;"
+        + "line-height:1.55}a{color:#06c}</style></head>\n<body>\n";
+    isi.push_str("<h1>Registry DZECK</h1>\n");
+    isi.push_str("<p>Paket bahasa pemrograman DZECK: namespace "
+        + "pemilik/paket, semver, checksum SHA256, dokumentasi "
+        + "otomatis.</p>\n");
+    isi.push_str("<form method=\"get\" action=\"/\">"
+        + "<input name=\"q\" value=\"" + dok::escape_html(kata.clone())
+        + "\" placeholder=\"Cari paket...\">"
+        + "<button type=\"submit\">Cari</button></form>\n");
+    if kata != "" {
+        isi.push_str("<h2>Hasil pencarian: "
+            + dok::escape_html(kata.clone()) + "</h2>\n");
+        isi.push_str(daftar_unik(baris_metadata(
+            "ORDER BY unduhan DESC, dibuat DESC"), kata, 50));
+    } else {
+        isi.push_str("<h2>Terbaru</h2>\n");
+        isi.push_str(daftar_unik(baris_metadata(
+            "ORDER BY dibuat DESC"), "", 10));
+        isi.push_str("<h2>Trending</h2>\n");
+        isi.push_str(daftar_unik(baris_metadata(
+            "ORDER BY unduhan DESC, dibuat DESC"), "", 10));
+    }
+    isi.push_str("<p><small>Pasang paket: <code>pkg install "
+        + "pemilik/nama &lt;syarat&gt; &lt;url-registry&gt;</code>"
+        + "</small></p>\n</body>\n</html>\n");
+    return http::respon_html(200, isi);
+}
+
+// --- Router --------------------------------------------------------------
+
 fn handler(request: String) -> String {
     let req: http::Permintaan = http::parse(&request);
     if req.path == "/" {
         if req.method != "GET" {
             return error_json(405, "metode tidak didukung");
         }
+        let kata: String = http::query_param(&req, "q");
+        let terima: String = http::header(&req, "accept");
+        if kata != "" || terima.contains("text/html") {
+            return halaman_utama(kata);
+        }
         return http::respon_json(200,
-            "{\"status\":\"ok\",\"layanan\":\"registry DZECK\"}");
+            "{\"status\":\"ok\",\"layanan\":\"registry DZECK\","
+            + "\"versi_registry\":\"2\"}");
+    }
+    if req.path == "/akun" {
+        if req.method != "POST" {
+            return error_json(405, "pakai POST /akun");
+        }
+        return tangani_akun(req.body.clone());
+    }
+    if req.path == "/saya" {
+        let siapa: String = pemilik_token(&req);
+        if siapa == "" {
+            return error_json(401, "token tidak sah");
+        }
+        let mut ok: json::Json = json::objek_kosong();
+        ok = json::tambah_field(ok, "nama", json::dari_teks(siapa));
+        return http::respon_json(200, json::stringify(ok));
     }
     if req.path == "/publish" {
         if req.method != "POST" {
             return error_json(405, "pakai POST /publish");
         }
-        return tangani_publish(req.body.clone());
+        return tangani_publish(&req);
+    }
+    if req.path == "/deprecate" {
+        if req.method != "POST" {
+            return error_json(405, "pakai POST /deprecate");
+        }
+        return tangani_deprecate(&req);
     }
     if req.path == "/daftar" {
         if req.method != "GET" {
             return error_json(405, "pakai GET /daftar");
         }
-        return tangani_daftar();
+        return tangani_daftar_lama();
+    }
+    if req.path == "/api/daftar" || req.path == "/cari" {
+        if req.method != "GET" {
+            return error_json(405, "metode tidak didukung");
+        }
+        return tangani_cari(http::query_param(&req, "q"));
     }
     if req.path.starts_with("/paket/") {
         if req.method != "GET" {
-            return error_json(405, "pakai GET /paket/<nama>/<versi>");
+            return error_json(405,
+                "pakai GET /paket/<pemilik>/<nama>/<versi>");
         }
         let bagian: Vec<String> = split(req.path.clone(), "/");
-        // ["", "paket", nama, versi]
-        if bagian.len() != 4 {
-            return error_json(404, "rute tidak ditemukan");
+        if bagian.len() == 4 {
+            return tangani_ambil("", bagian[2].clone(),
+                bagian[3].clone());
         }
-        return tangani_ambil(bagian[2].clone(), bagian[3].clone());
+        if bagian.len() == 5 {
+            return tangani_ambil(bagian[2].clone(),
+                bagian[3].clone(), bagian[4].clone());
+        }
+        return error_json(404, "rute tidak ditemukan");
+    }
+    if req.path.starts_with("/info/") {
+        let bagian: Vec<String> = split(req.path.clone(), "/");
+        if bagian.len() == 3 {
+            return tangani_info("", bagian[2].clone());
+        }
+        if bagian.len() == 4 {
+            return tangani_info(bagian[2].clone(),
+                bagian[3].clone());
+        }
+        return error_json(404, "rute tidak ditemukan");
+    }
+    if req.path.starts_with("/dok/") {
+        let bagian: Vec<String> = split(req.path.clone(), "/");
+        if bagian.len() == 3 {
+            return tangani_dok("", bagian[2].clone());
+        }
+        if bagian.len() == 4 {
+            return tangani_dok(bagian[2].clone(),
+                bagian[3].clone());
+        }
+        return error_json(404, "rute tidak ditemukan");
     }
     return error_json(404, "rute tidak ditemukan");
 }
@@ -326,8 +995,20 @@ fn main() {
     db::migrasi(&b, [
         "CREATE TABLE IF NOT EXISTS paket ("
         + "nama TEXT NOT NULL, versi TEXT NOT NULL, "
-        + "payload TEXT NOT NULL, PRIMARY KEY (nama, versi));"
+        + "payload TEXT NOT NULL, PRIMARY KEY (nama, versi));",
+        "CREATE TABLE IF NOT EXISTS akun ("
+        + "nama TEXT PRIMARY KEY, token_hash TEXT NOT NULL, "
+        + "dibuat INTEGER NOT NULL);"
+        + "CREATE TABLE IF NOT EXISTS paket_v2 ("
+        + "pemilik TEXT NOT NULL, nama TEXT NOT NULL, "
+        + "versi TEXT NOT NULL, deskripsi TEXT NOT NULL, "
+        + "dependensi TEXT NOT NULL, payload TEXT NOT NULL, "
+        + "checksum TEXT NOT NULL, dok TEXT NOT NULL, "
+        + "deprecated INTEGER NOT NULL, alasan TEXT NOT NULL, "
+        + "unduhan INTEGER NOT NULL, dibuat INTEGER NOT NULL, "
+        + "PRIMARY KEY (pemilik, nama, versi));"
     ]);
-    println("Registry DZECK di http://127.0.0.1:" + to_string(port));
+    println("Registry DZECK v2 di http://127.0.0.1:"
+        + to_string(port));
     http_serve(port, handler);
 }

@@ -1,50 +1,59 @@
-// tools/pkg.dzeck — package manager DZECK, ditulis dalam DZECK.
-// Format dzeck.toml sama dengan pkg compiler Rust.
+// tools/pkg.dzeck — package manager DZECK v2 (ala mooncakes.io),
+// ditulis dalam DZECK.
 //
 // Pakai:
-//     pkg new <nama>                     buat <nama>/dzeck.toml +
-//                                        <nama>/src/main.dzeck
-//     pkg add <nama> <versi>             tambah dependensi ke
-//                                        ./dzeck.toml
+//     pkg new <nama>                     buat proyek baru
+//     pkg add <pemilik/nama> <syarat>    catat dependensi
 //     pkg list                           daftar dependensi
-//                                        ./dzeck.toml
-//     pkg publish <dir> <url-registry>   terbitkan paket di <dir>
-//                                        ke registry (POST /publish)
-//     pkg install <nama> <versi> <url>   pasang paket dari registry
-//                                        ke proyek saat ini
+//     pkg login <pemilik> <url> [token]  daftar akun registry /
+//                                        simpan token lokal di
+//                                        ~/.dzeck/credentials
+//     pkg publish <dir> <url>            terbitkan (namespace
+//                                        wajib token pemilik)
+//     pkg install <pemilik/nama> <syarat> <url>
+//                                        resolusi MVS + transitif
+//                                        + dzeck.lock + checksum
+//     pkg install <nama> <versi> <url>   bentuk lama v1
+//     pkg install <url>                  pasang dari dzeck.toml
+//                                        (menghormati dzeck.lock)
+//     pkg update <url>                   resolusi ulang versi
+//                                        tertinggi yang cocok
+//     pkg remove <pemilik/nama>          hapus dependensi+vendor
+//     pkg search <kata> <url>            cari paket di registry
+//     pkg view <pemilik/nama> <url>      metadata + versi paket
+//     pkg tree                           pohon dependensi lock
+//     pkg deprecate <pemilik/nama> <versi> <url> [alasan...]
 //
-// Paket yang diterbitkan: dzeck.toml ([paket] nama + versi),
-// src/lib.dzeck sebagai titik masuk (item pub), modul tambahan
-// sejajar di src/*.dzeck (dimuat lib lewat `mod <modul>;`), dan
-// README.md bila ada. Nama paket wajib identifier DZECK yang sah
-// ([A-Za-z_][A-Za-z0-9_]*) karena nama itu menjadi nama modul;
-// versi bebas dengan charset [0-9A-Za-z.+-] diawali digit (bukan
-// rentang semver: install selalu meminta versi persis).
+// dzeck.toml paket:
+//     [paket]
+//     pemilik = "alice"
+//     nama = "hitung"
+//     versi = "1.0.0"          (semver, wajib naik tiap publish)
+//     deskripsi = "..."
+//     [dependensi]
+//     bob/bantu = ">=1.0.0"    (syarat: persis, >=, >, <=, <,
+//                               ^, ~, *, gabungan koma)
 //
-// Payload publish/install adalah JSON (stdlib::json):
-//     {"nama":"hitung","versi":"0.1.0","berkas":[
-//        {"path":"dzeck.toml","isi":"..."},
-//        {"path":"src/lib.dzeck","isi":"..."}]}
-// Isi berkas teks ter-escape JSON; berkas biner/ber-NUL tidak
-// didukung (String DZECK berakhir NUL). Client memakai
-// stdlib::http: http:// polos, https:// terverifikasi.
+// Resolusi MVS sederhana: pilih versi TERENDAH yang memenuhi
+// semua syarat (termasuk transitif), naikkan bila syarat baru
+// menuntut; deprecated dilewati kecuali terkunci di dzeck.lock.
+// dzeck.lock mencatat versi persis + checksum SHA256 payload;
+// install memverifikasi checksum sebelum menulis berkas apa pun
+// dan menolak payload yang rusak/diubah.
 //
-// install menulis paket apa adanya ke vendor/<nama>/ lalu
-// menyalin src/lib.dzeck menjadi src/<nama>.dzeck dan modul
-// src/*.dzeck lain ke src/ proyek, karena `mod <nama>;` compiler
-// DZECK hanya memuat <nama>.dzeck di direktori berkas sumber yang
-// sama. Program proyek lalu memakai paketnya dengan:
-//     mod hitung;
-//     println(hitung::kali(6, 7));
-// Bila proyek tidak punya src/main.dzeck dan tidak punya
-// dzeck.toml, salinan modul ditaruh di direktori saat ini.
-// Direktori dibuat lewat builtin run_command (mkdir -p); sisanya
-// builtin berkas inti + stdlib http/json. Karena memakai stdlib,
-// pkg dibangun dengan compiler generasi-1 + DZECK_STDLIB (pola
-// scripts/backend-test.sh), bukan langsung bibit bootstrap.
+// install menulis vendor/<pemilik>/<nama>/ (paket lama tanpa
+// namespace: vendor/<nama>/) lalu menyalin src/lib.dzeck menjadi
+// src/<nama>.dzeck agar `mod <nama>;` ketemu. Nama modul adalah
+// nama paket saja: dua pemilik dengan nama paket sama tidak bisa
+// dipasang bersamaan (dideteksi dari dzeck.lock).
+//
+// Batas jujur auth: token lokal di ~/.dzeck/credentials (izin
+// berkas mengikuti umask; jaga seperti kata sandi), akun lokal
+// registry, belum OAuth GitHub.
 
 use stdlib::http;
 use stdlib::json;
+use stdlib::sha256;
 
 // --- Util teks --------------------------------------------------------
 
@@ -239,8 +248,11 @@ fn http_kirim(url: String, body: String) -> String {
 // --- dzeck.toml -------------------------------------------------------
 
 struct InfoPaket {
+    pemilik: String,
     nama: String,
     versi: String,
+    deskripsi: String,
+    dependensi: Vec<String>,
     ada: bool
 }
 
@@ -258,30 +270,86 @@ fn nilai_kutip(baris: &String) -> String {
     return potong(&sisa, 0, akhir);
 }
 
-// Baca nama + versi dari bagian [paket] dzeck.toml di dir.
+// Kunci sebelum '=' pada baris toml, ter-trim.
+fn kunci_toml(baris: &String) -> String {
+    let sama: i64 = cari(baris, "=");
+    if sama < 0 {
+        return "";
+    }
+    return trim(potong(baris, 0, sama));
+}
+
+// Baca [paket] + [dependensi] dzeck.toml di dir. Dependensi
+// dikodekan "paket|syarat" dan diurutkan menurut nama paket
+// supaya payload publish kanonik.
 fn baca_info_paket(dir: &String) -> InfoPaket {
     let isi_opt: Option<String> = read_file(dir.clone() + "/dzeck.toml");
     if isi_opt.is_none() {
-        return InfoPaket { nama: "", versi: "", ada: false };
+        return InfoPaket { pemilik: "", nama: "", versi: "",
+            deskripsi: "", dependensi: Vec::new(), ada: false };
     }
     let isi: String = isi_opt.unwrap_or("");
     let baris: Vec<String> = split(isi, "\n");
+    let mut pemilik: String = "";
     let mut nama: String = "";
     let mut versi: String = "";
-    let mut dalam_paket: bool = false;
+    let mut deskripsi: String = "";
+    let mut dependensi: Vec<String> = Vec::new();
+    let mut bagian: String = "";
     let mut i: usize = 0;
     while i < baris.len() {
         let t: String = trim(baris[i].clone());
         if t.starts_with("[") {
-            dalam_paket = t == "[paket]";
-        } else if dalam_paket && t.starts_with("nama") {
+            bagian = t.clone();
+        } else if bagian == "[paket]" && t.starts_with("pemilik") {
+            pemilik = nilai_kutip(&t);
+        } else if bagian == "[paket]" && t.starts_with("nama") {
             nama = nilai_kutip(&t);
-        } else if dalam_paket && t.starts_with("versi") {
+        } else if bagian == "[paket]" && t.starts_with("versi") {
             versi = nilai_kutip(&t);
+        } else if bagian == "[paket]"
+            && t.starts_with("deskripsi") {
+            deskripsi = nilai_kutip(&t);
+        } else if bagian == "[dependensi]" && t.contains("=") {
+            let kunci: String = kunci_toml(&t);
+            let syarat: String = nilai_kutip(&t);
+            if kunci != "" && syarat != "" {
+                dependensi.push(kunci + "|" + syarat.clone());
+            }
         }
         i = i + 1;
     }
-    return InfoPaket { nama: nama, versi: versi, ada: true };
+    // Urutkan dependensi (bubble sort; jumlahnya kecil).
+    let mut jumlah_dep: i64 = 0;
+    let mut hitung: usize = 0;
+    while hitung < dependensi.len() {
+        jumlah_dep = jumlah_dep + 1;
+        hitung = hitung + 1;
+    }
+    let mut a: i64 = 0;
+    while a < jumlah_dep {
+        let mut b: usize = 0;
+        let mut bi: i64 = 0;
+        while b + 1 < dependensi.len() {
+            if dependensi[b] > dependensi[b + 1] {
+                let tukar: String = dependensi[b].clone();
+                dependensi.set(bi, dependensi[b + 1].clone());
+                dependensi.set(bi + 1, tukar);
+            }
+            b = b + 1;
+            bi = bi + 1;
+        }
+        a = a + 1;
+    }
+    return InfoPaket { pemilik: pemilik, nama: nama, versi: versi,
+        deskripsi: deskripsi, dependensi: dependensi, ada: true };
+}
+
+// Dependensi proyek saat ini dari ./dzeck.toml ("paket|syarat").
+fn dependensi_proyek() -> Vec<String> {
+    let titik: String = ".";
+    let info: InfoPaket = baca_info_paket(&titik);
+    return info.dependensi.clone();
 }
 
 // Tambah/perbarui dependensi di ./dzeck.toml (toleran: versi lama
@@ -290,7 +358,7 @@ fn catat_dependensi(nama: String, versi: String) {
     let isi_opt: Option<String> = read_file("dzeck.toml");
     if isi_opt.is_none() {
         println("peringatan: dzeck.toml tidak ditemukan, dependensi "
-            + nama + " " + versi + " tidak dicatat");
+            + nama.clone() + " " + versi.clone() + " tidak dicatat");
         return;
     }
     let isi: String = isi_opt.unwrap_or("");
@@ -322,7 +390,7 @@ fn catat_dependensi(nama: String, versi: String) {
         println("peringatan: gagal menulis dzeck.toml");
         return;
     }
-    println("OK: dependensi " + nama + " " + versi
+    println("OK: dependensi " + nama.clone() + " " + versi
         + " dicatat di dzeck.toml");
 }
 
@@ -331,11 +399,11 @@ fn catat_dependensi(nama: String, versi: String) {
 fn cmd_new(nama: String) {
     if !nama_valid(&nama) {
         println("error: nama proyek hanya boleh huruf, angka, '-', '_': "
-            + nama);
+            + nama.clone());
         exit(1);
     }
     if file_exists(nama.clone() + "/dzeck.toml") {
-        println("error: direktori '" + nama + "' sudah ada");
+        println("error: direktori '" + nama.clone() + "' sudah ada");
         exit(1);
     }
     let buat: String = run_command("mkdir -p " + nama.clone() + "/src");
@@ -343,18 +411,20 @@ fn cmd_new(nama: String) {
         // mkdir diam bila berhasil; kegagalan dicek lewat write_file.
         println("catatan mkdir: " + trim(buat));
     }
-    let toml: String = "[paket]\nnama = \"" + nama.clone()
-        + "\"\nversi = \"0.1.0\"\n\n[dependensi]\n";
+    let toml: String = "[paket]\npemilik = \"\"\nnama = \""
+        + nama.clone()
+        + "\"\nversi = \"0.1.0\"\ndeskripsi = \"\""
+        + "\n\n[dependensi]\n";
     if !write_file(nama.clone() + "/dzeck.toml", toml) {
-        println("error: gagal membuat proyek '" + nama + "'");
+        println("error: gagal membuat proyek '" + nama.clone() + "'");
         exit(1);
     }
     let utama: String = "fn main() {\n    println(\"Halo dari DZECK\");\n}\n";
     if !write_file(nama.clone() + "/src/main.dzeck", utama) {
-        println("error: gagal membuat proyek '" + nama + "'");
+        println("error: gagal membuat proyek '" + nama.clone() + "'");
         exit(1);
     }
-    println("OK: proyek '" + nama + "' dibuat (dzeck.toml + src/main.dzeck)");
+    println("OK: proyek '" + nama.clone() + "' dibuat (dzeck.toml + src/main.dzeck)");
 }
 
 fn cmd_add(nama: String, versi: String) {
@@ -383,7 +453,7 @@ fn cmd_add(nama: String, versi: String) {
         println("error: gagal menulis dzeck.toml");
         exit(1);
     }
-    println("OK: dependensi " + nama + " " + versi + " ditambahkan");
+    println("OK: dependensi " + nama.clone() + " " + versi.clone() + " ditambahkan");
 }
 
 fn cmd_list() {
@@ -412,7 +482,746 @@ fn cmd_list() {
     }
 }
 
-// --- publish ----------------------------------------------------------
+// --- Semver & syarat ---------------------------------------------------
+
+struct Semver {
+    mayor: i64,
+    minor: i64,
+    patch: i64,
+    sah: bool
+}
+
+fn parse_semver(versi: &String) -> Semver {
+    let bagian: Vec<String> = split(versi.clone(), ".");
+    if bagian.len() != 3 {
+        return Semver { mayor: 0, minor: 0, patch: 0, sah: false };
+    }
+    let mut nilai: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let teks: String = bagian[i].clone();
+        if teks == "" {
+            return Semver { mayor: 0, minor: 0, patch: 0, sah: false };
+        }
+        let cs: Vec<char> = chars(teks.clone());
+        let mut j: usize = 0;
+        while j < cs.len() {
+            if cs[j] < '0' || cs[j] > '9' {
+                return Semver { mayor: 0, minor: 0, patch: 0,
+                    sah: false };
+            }
+            j = j + 1;
+        }
+        if cs.len() > 1 && cs[0] == '0' {
+            return Semver { mayor: 0, minor: 0, patch: 0, sah: false };
+        }
+        nilai.push(parse_i64(teks).unwrap_or(0 - 1));
+        i = i + 1;
+    }
+    return Semver { mayor: nilai[0], minor: nilai[1],
+        patch: nilai[2], sah: true };
+}
+
+fn banding_semver(a: &String, b: &String) -> i64 {
+    let x: Semver = parse_semver(a);
+    let y: Semver = parse_semver(b);
+    if x.mayor != y.mayor {
+        if x.mayor < y.mayor { return 0 - 1; }
+        return 1;
+    }
+    if x.minor != y.minor {
+        if x.minor < y.minor { return 0 - 1; }
+        return 1;
+    }
+    if x.patch != y.patch {
+        if x.patch < y.patch { return 0 - 1; }
+        return 1;
+    }
+    return 0;
+}
+
+fn syarat_satu_cocok(versi: &String, syarat_mentah: String) -> bool {
+    let syarat: String = trim(syarat_mentah);
+    if syarat == "*" || syarat == "" {
+        return true;
+    }
+    let mut operator: String = "=";
+    let mut target: String = syarat.clone();
+    if syarat.starts_with(">=") || syarat.starts_with("<=") {
+        operator = potong(&syarat, 0, 2);
+        target = trim(potong(&syarat, 2, jumlah_karakter(&syarat)));
+    } else if syarat.starts_with(">") || syarat.starts_with("<")
+        || syarat.starts_with("=") || syarat.starts_with("^")
+        || syarat.starts_with("~") {
+        operator = potong(&syarat, 0, 1);
+        target = trim(potong(&syarat, 1, jumlah_karakter(&syarat)));
+    }
+    if !parse_semver(&target).sah {
+        return false;
+    }
+    let banding: i64 = banding_semver(versi, &target);
+    if operator == "=" {
+        return banding == 0;
+    }
+    if operator == ">=" {
+        return banding >= 0;
+    }
+    if operator == ">" {
+        return banding > 0;
+    }
+    if operator == "<=" {
+        return banding <= 0;
+    }
+    if operator == "<" {
+        return banding < 0;
+    }
+    let t: Semver = parse_semver(&target);
+    if operator == "^" {
+        if banding < 0 {
+            return false;
+        }
+        let mut batas: String = to_string(t.mayor + 1) + ".0.0";
+        if t.mayor == 0 {
+            batas = "0." + to_string(t.minor + 1) + ".0";
+        }
+        return banding_semver(versi, &batas) < 0;
+    }
+    if operator == "~" {
+        if banding < 0 {
+            return false;
+        }
+        let batas: String = to_string(t.mayor) + "."
+            + to_string(t.minor + 1) + ".0";
+        return banding_semver(versi, &batas) < 0;
+    }
+    return false;
+}
+
+// Syarat gabungan koma = semua harus cocok (">=1.0.0, <2.0.0").
+fn syarat_cocok(versi: &String, syarat: &String) -> bool {
+    let bagian: Vec<String> = split(syarat.clone(), ",");
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        if !syarat_satu_cocok(versi, bagian[i].clone()) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// --- Nama lengkap pemilik/nama ------------------------------------------
+
+fn nama_lengkap(pemilik: String, nama: String) -> String {
+    if pemilik == "" {
+        return nama;
+    }
+    return pemilik + "/" + nama.clone();
+}
+
+// [pemilik, nama]; pemilik "" untuk paket lama tanpa namespace.
+fn pisah_lengkap(lengkap: &String) -> Vec<String> {
+    let bagian: Vec<String> = split(lengkap.clone(), "/");
+    if bagian.len() == 2 {
+        return [bagian[0].clone(), bagian[1].clone()];
+    }
+    return ["", lengkap.clone()];
+}
+
+fn lengkap_valid(lengkap: &String) -> bool {
+    let bagian: Vec<String> = pisah_lengkap(lengkap);
+    if bagian[0] != "" && !nama_valid(&bagian[0]) {
+        return false;
+    }
+    return nama_paket_valid(&bagian[1]);
+}
+
+// --- Kredensial lokal ----------------------------------------------------
+
+fn dir_kredensial() -> String {
+    let dari_env: Option<String> = env_var("DZECK_HOME");
+    if dari_env.is_some() {
+        let isi: String = dari_env.unwrap_or("");
+        if isi != "" {
+            return tanpa_garis_akhir(isi);
+        }
+    }
+    let rumah: String = env_var("HOME").unwrap_or("");
+    if rumah == "" {
+        return ".dzeck";
+    }
+    return tanpa_garis_akhir(rumah) + "/.dzeck";
+}
+
+fn path_kredensial() -> String {
+    return dir_kredensial() + "/credentials";
+}
+
+// Baris credentials: pemilik|url|token.
+fn token_untuk(pemilik: &String, url: &String) -> String {
+    let isi_opt: Option<String> = read_file(path_kredensial());
+    if isi_opt.is_none() {
+        return "";
+    }
+    let baris: Vec<String> = split(isi_opt.unwrap_or(""), "\n");
+    let mut cadangan: String = "";
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let kolom: Vec<String> = split(trim(baris[i].clone()), "|");
+        if kolom.len() >= 3 && kolom[0] == pemilik.clone() {
+            if kolom[1] == url.clone() {
+                return kolom[2].clone();
+            }
+            cadangan = kolom[2].clone();
+        }
+        i = i + 1;
+    }
+    return cadangan;
+}
+
+fn simpan_kredensial(pemilik: String, url: String, token: String) {
+    let dir: String = dir_kredensial();
+    if !dir_aman(&dir) {
+        println("error: path kredensial tidak aman: " + dir);
+        exit(1);
+    }
+    run_command("mkdir -p " + dir.clone());
+    let mut hasil: String = "";
+    let isi_opt: Option<String> = read_file(path_kredensial());
+    if isi_opt.is_some() {
+        let baris: Vec<String> = split(isi_opt.unwrap_or(""), "\n");
+        let mut i: usize = 0;
+        while i < baris.len() {
+            let t: String = trim(baris[i].clone());
+            let kolom: Vec<String> = split(t.clone(), "|");
+            if t != "" && !(kolom.len() >= 2
+                && kolom[0] == pemilik.clone()
+                && kolom[1] == url.clone()) {
+                hasil.push_str(t + "\n");
+            }
+            i = i + 1;
+        }
+    }
+    hasil.push_str(pemilik + "|" + url.clone() + "|" + token.clone() + "\n");
+    if !write_file(path_kredensial(), hasil) {
+        println("error: gagal menulis " + path_kredensial());
+        exit(1);
+    }
+    run_command("chmod 600 " + path_kredensial());
+}
+
+// --- HTTP dengan auth ------------------------------------------------------
+
+fn http_auth(url: String, method: String, body: String,
+        token: String) -> String {
+    let mut header: String = "";
+    if token != "" {
+        header = "Authorization: Bearer " + token.clone();
+    }
+    let mut tipe: String = "";
+    if body != "" {
+        tipe = "application/json";
+    }
+    return http::kirim_dengan_header(url, method, body, tipe, header);
+}
+
+fn ambil_info(pemilik: &String, nama: &String,
+        url: &String) -> json::Json {
+    let mut path: String = url.clone() + "/info/" + nama.clone();
+    if pemilik.clone() != "" {
+        path = url.clone() + "/info/" + pemilik.clone() + "/"
+            + nama.clone();
+    }
+    let respons: String = http_ambil(path);
+    if respons == "" {
+        println("error: tidak bisa menghubungi registry " + url.clone());
+        exit(1);
+    }
+    let status: i64 = http::status_dari_respons(&respons);
+    if status != 200 {
+        println("error: registry menjawab " + to_string(status)
+            + " untuk info " + nama_lengkap(pemilik.clone(),
+                nama.clone()) + ": "
+            + http::body_dari_respons(&respons));
+        exit(1);
+    }
+    let body: String = http::body_dari_respons(&respons);
+    if !json::valid(&body) {
+        println("error: info registry bukan JSON yang sah");
+        exit(1);
+    }
+    return json::parse(&body);
+}
+
+// Dependensi satu versi dari info, dikodekan "paket|syarat".
+fn dependensi_versi(info: &json::Json, versi: &String) -> Vec<String> {
+    let daftar: json::Json = json::field(info, "versi");
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: i64 = 0;
+    while i < json::panjang(&daftar) {
+        let item: json::Json = json::indeks(&daftar, i);
+        if json::sebagai_teks(json::field(&item, "versi"))
+            == versi.clone() {
+            let dep: json::Json = json::field(&item, "dependensi");
+            let mut d: i64 = 0;
+            while d < json::panjang(&dep) {
+                let satu: json::Json = json::indeks(&dep, d);
+                hasil.push(json::sebagai_teks(json::field(&satu,
+                    "paket")) + "|" + json::sebagai_teks(
+                    json::field(&satu, "syarat")));
+                d = d + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- dzeck.lock -------------------------------------------------------------
+// Format:
+//   # dzeck.lock — dihasilkan pkg; jangan edit manual.
+//   [[paket]]
+//   nama = "alice/hitung"
+//   versi = "1.0.0"
+//   checksum = "abc..."
+//   dependensi = "bob/bantu >=1.0.0; ..."
+// Entri di memori dikodekan "lengkap|versi|checksum|dep;dep".
+
+fn baca_lock() -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let isi_opt: Option<String> = read_file("dzeck.lock");
+    if isi_opt.is_none() {
+        return hasil;
+    }
+    let baris: Vec<String> = split(isi_opt.unwrap_or(""), "\n");
+    let mut nama: String = "";
+    let mut versi: String = "";
+    let mut checksum: String = "";
+    let mut dep: String = "";
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t == "[[paket]]" {
+            if nama != "" {
+                hasil.push(nama.clone() + "|" + versi.clone() + "|"
+                    + checksum.clone() + "|" + dep.clone());
+            }
+            nama = "";
+            versi = "";
+            checksum = "";
+            dep = "";
+        } else if t.starts_with("nama") {
+            nama = nilai_kutip(&t);
+        } else if t.starts_with("versi") {
+            versi = nilai_kutip(&t);
+        } else if t.starts_with("checksum") {
+            checksum = nilai_kutip(&t);
+        } else if t.starts_with("dependensi") {
+            dep = nilai_kutip(&t);
+        }
+        i = i + 1;
+    }
+    if nama != "" {
+        hasil.push(nama + "|" + versi.clone() + "|" + checksum.clone() + "|" + dep);
+    }
+    return hasil;
+}
+
+fn tulis_lock(entri: Vec<String>) {
+    let mut urut: Vec<String> = entri;
+    let mut jumlah_entri: i64 = 0;
+    let mut hitung: usize = 0;
+    while hitung < urut.len() {
+        jumlah_entri = jumlah_entri + 1;
+        hitung = hitung + 1;
+    }
+    let mut a: i64 = 0;
+    while a < jumlah_entri {
+        let mut b: usize = 0;
+        let mut bi: i64 = 0;
+        while b + 1 < urut.len() {
+            if urut[b] > urut[b + 1] {
+                let tukar: String = urut[b].clone();
+                urut.set(bi, urut[b + 1].clone());
+                urut.set(bi + 1, tukar);
+            }
+            b = b + 1;
+            bi = bi + 1;
+        }
+        a = a + 1;
+    }
+    let mut isi: String = "# dzeck.lock — dihasilkan pkg; "
+        + "jangan edit manual.\n";
+    let mut i: usize = 0;
+    while i < urut.len() {
+        let kolom: Vec<String> = split(urut[i].clone(), "|");
+        if kolom.len() >= 4 {
+            isi.push_str("\n[[paket]]\n");
+            isi.push_str("nama = \"" + kolom[0].clone() + "\"\n");
+            isi.push_str("versi = \"" + kolom[1].clone() + "\"\n");
+            isi.push_str("checksum = \"" + kolom[2].clone() + "\"\n");
+            isi.push_str("dependensi = \"" + kolom[3].clone()
+                + "\"\n");
+        }
+        i = i + 1;
+    }
+    if !write_file("dzeck.lock", isi) {
+        println("error: gagal menulis dzeck.lock");
+        exit(1);
+    }
+}
+
+fn versi_terkunci(lock: &Vec<String>, lengkap: &String) -> String {
+    let mut i: usize = 0;
+    while i < lock.len() {
+        let kolom: Vec<String> = split(lock[i].clone(), "|");
+        if kolom.len() >= 2 && kolom[0] == lengkap.clone() {
+            return kolom[1].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// --- Resolver MVS -------------------------------------------------------------
+
+fn ada_di(daftar: &Vec<String>, nilai: &String) -> bool {
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if daftar[i] == nilai.clone() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Pilih versi untuk satu paket dari info registry.
+// tertinggi=false: MVS (terendah yang cocok); true: tertinggi.
+fn pilih_versi(info: &json::Json, syarat_daftar: Vec<String>,
+        tertinggi: bool, terkunci: String) -> String {
+    let daftar: json::Json = json::field(info, "versi");
+    let mut pilihan: String = "";
+    let mut i: i64 = 0;
+    while i < json::panjang(&daftar) {
+        let item: json::Json = json::indeks(&daftar, i);
+        let versi: String = json::sebagai_teks(
+            json::field(&item, "versi"));
+        let deprecated: bool = json::sebagai_bool(
+            json::field(&item, "deprecated"));
+        let mut cocok: bool = parse_semver(&versi).sah;
+        let mut s: usize = 0;
+        while s < syarat_daftar.len() {
+            if !syarat_cocok(&versi, &syarat_daftar[s]) {
+                cocok = false;
+            }
+            s = s + 1;
+        }
+        if cocok && (!deprecated || versi == terkunci) {
+            if pilihan == "" {
+                pilihan = versi.clone();
+            } else if tertinggi
+                && banding_semver(&versi, &pilihan) > 0 {
+                pilihan = versi.clone();
+            } else if !tertinggi
+                && banding_semver(&versi, &pilihan) < 0 {
+                pilihan = versi.clone();
+            }
+        }
+        i = i + 1;
+    }
+    return pilihan;
+}
+
+// Resolusi akar ("paket|syarat") + transitif. Hasil "lengkap|versi".
+fn resolusi(akar: Vec<String>, url: String, pakai_lock: bool,
+        tertinggi: bool) -> Vec<String> {
+    let lock: Vec<String> = baca_lock();
+    let mut terpilih: Vec<String> = Vec::new();
+    let mut putaran: i64 = 0;
+    while putaran < 100 {
+        // Syarat = akar + dependensi versi terpilih saat ini.
+        let mut syarat: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < akar.len() {
+            if !ada_di(&syarat, &akar[i]) {
+                syarat.push(akar[i].clone());
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < terpilih.len() {
+            let kolom: Vec<String> = split(terpilih[i].clone(), "|");
+            let bagian: Vec<String> = pisah_lengkap(&kolom[0]);
+            let info: json::Json = ambil_info(&bagian[0],
+                &bagian[1], &url);
+            let dep: Vec<String> = dependensi_versi(&info,
+                &kolom[1]);
+            let mut d: usize = 0;
+            while d < dep.len() {
+                if !ada_di(&syarat, &dep[d]) {
+                    syarat.push(dep[d].clone());
+                }
+                d = d + 1;
+            }
+            i = i + 1;
+        }
+        // Paket unik dari semua syarat.
+        let mut paket: Vec<String> = Vec::new();
+        i = 0;
+        while i < syarat.len() {
+            let kolom: Vec<String> = split(syarat[i].clone(), "|");
+            if kolom.len() >= 2 && !ada_di(&paket, &kolom[0]) {
+                paket.push(kolom[0].clone());
+            }
+            i = i + 1;
+        }
+        let mut baru: Vec<String> = Vec::new();
+        let mut berubah: bool = false;
+        i = 0;
+        while i < paket.len() {
+            let lengkap: String = paket[i].clone();
+            if !lengkap_valid(&lengkap) {
+                println("error: nama paket tidak sah: " + lengkap.clone());
+                exit(1);
+            }
+            let mut syarat_paket: Vec<String> = Vec::new();
+            let mut s: usize = 0;
+            while s < syarat.len() {
+                let kolom: Vec<String> = split(syarat[s].clone(),
+                    "|");
+                if kolom.len() >= 2 && kolom[0] == lengkap {
+                    syarat_paket.push(kolom[1].clone());
+                }
+                s = s + 1;
+            }
+            let bagian: Vec<String> = pisah_lengkap(&lengkap);
+            let info: json::Json = ambil_info(&bagian[0],
+                &bagian[1], &url);
+            let mut terkunci: String = "";
+            if pakai_lock {
+                terkunci = versi_terkunci(&lock, &lengkap);
+            }
+            let mut versi: String = "";
+            if terkunci != "" {
+                // Hormati lock bila masih memenuhi semua syarat.
+                let mut cocok: bool = true;
+                let mut q: usize = 0;
+                while q < syarat_paket.len() {
+                    if !syarat_cocok(&terkunci, &syarat_paket[q]) {
+                        cocok = false;
+                    }
+                    q = q + 1;
+                }
+                if cocok {
+                    versi = terkunci.clone();
+                }
+            }
+            if versi == "" {
+                versi = pilih_versi(&info, syarat_paket, tertinggi,
+                    terkunci);
+            }
+            if versi == "" {
+                println("error: registry menjawab 404: tidak ada versi " + lengkap.clone()
+                    + " yang memenuhi syarat di registry");
+                exit(1);
+            }
+            let entri: String = lengkap.clone() + "|" + versi.clone();
+            baru.push(entri.clone());
+            if !ada_di(&terpilih, &entri) {
+                berubah = true;
+            }
+            i = i + 1;
+        }
+        if baru.len() != terpilih.len() {
+            berubah = true;
+        }
+        terpilih = baru;
+        if !berubah {
+            return terpilih;
+        }
+        putaran = putaran + 1;
+    }
+    println("error: resolusi dependensi tidak konvergen");
+    exit(1);
+    return terpilih;
+}
+
+// --- login / search / view -----------------------------------------------------
+
+fn cmd_login(pemilik: String, url_mentah: String, token_arg: String) {
+    let url: String = tanpa_garis_akhir(url_mentah);
+    if !nama_valid(&pemilik) || pemilik.contains("/") {
+        println("error: nama pemilik tidak sah: " + pemilik.clone());
+        exit(1);
+    }
+    if !url_registry_valid(&url) {
+        println("error: url registry harus http:// atau https://: "
+            + url.clone());
+        exit(1);
+    }
+    let mut token: String = token_arg;
+    if token == "" {
+        let mut body: json::Json = json::objek_kosong();
+        body = json::tambah_field(body, "nama",
+            json::dari_teks(pemilik.clone()));
+        let respons: String = http_kirim(url.clone() + "/akun",
+            json::stringify(body));
+        if respons == "" {
+            println("error: tidak bisa menghubungi registry " + url.clone());
+            exit(1);
+        }
+        let status: i64 = http::status_dari_respons(&respons);
+        if status == 409 {
+            println("error: akun " + pemilik.clone() + " sudah ada; "
+                + "login dengan token: pkg login " + pemilik
+                + " " + url.clone() + " <token>");
+            exit(1);
+        }
+        if status != 201 {
+            println("error: registry menjawab " + to_string(status)
+                + ": " + http::body_dari_respons(&respons));
+            exit(1);
+        }
+        let body_respons: String = http::body_dari_respons(&respons);
+        let data: json::Json = json::parse(&body_respons);
+        token = json::sebagai_teks(json::field(&data, "token"));
+        if token == "" {
+            println("error: registry tidak memberi token");
+            exit(1);
+        }
+        println("OK: akun " + pemilik.clone() + " dibuat di " + url.clone());
+    } else {
+        let respons: String = http_auth(url.clone() + "/saya",
+            "GET", "", token.clone());
+        if respons == ""
+            || http::status_dari_respons(&respons) != 200 {
+            println("error: token ditolak registry (401)");
+            exit(1);
+        }
+        let body_respons: String = http::body_dari_respons(&respons);
+        let data: json::Json = json::parse(&body_respons);
+        let siapa: String = json::sebagai_teks(
+            json::field(&data, "nama"));
+        if siapa != pemilik {
+            println("error: token itu milik " + siapa
+                + ", bukan " + pemilik.clone());
+            exit(1);
+        }
+        println("OK: token " + pemilik.clone() + " sah di " + url.clone());
+    }
+    simpan_kredensial(pemilik.clone(), url.clone(), token);
+    println("OK: kredensial " + pemilik.clone() + " disimpan di "
+        + path_kredensial());
+}
+
+fn cmd_search(kata: String, url_mentah: String) {
+    let url: String = tanpa_garis_akhir(url_mentah);
+    let respons: String = http_ambil(url.clone() + "/cari?q="
+        + http::url_encode(kata.clone()));
+    if respons == "" || http::status_dari_respons(&respons) != 200 {
+        println("error: pencarian gagal di registry " + url.clone());
+        exit(1);
+    }
+    let body_respons: String = http::body_dari_respons(&respons);
+    let data: json::Json = json::parse(&body_respons);
+    let daftar: json::Json = json::field(&data, "paket");
+    if json::panjang(&daftar) == 0 {
+        println("(tidak ada paket cocok dengan '" + kata.clone() + "')");
+        return;
+    }
+    let mut i: i64 = 0;
+    while i < json::panjang(&daftar) {
+        let item: json::Json = json::indeks(&daftar, i);
+        let pemilik: String = json::sebagai_teks(
+            json::field(&item, "pemilik"));
+        let nama: String = json::sebagai_teks(
+            json::field(&item, "nama"));
+        println(nama_lengkap(pemilik, nama) + " "
+            + json::sebagai_teks(json::field(&item, "versi"))
+            + " — " + json::sebagai_teks(
+                json::field(&item, "deskripsi"))
+            + " (" + to_string(json::sebagai_bulat(
+                json::field(&item, "unduhan"))) + " unduhan)");
+        i = i + 1;
+    }
+}
+
+fn cmd_view(lengkap: String, url_mentah: String) {
+    let url: String = tanpa_garis_akhir(url_mentah);
+    let bagian: Vec<String> = pisah_lengkap(&lengkap);
+    let info: json::Json = ambil_info(&bagian[0], &bagian[1], &url);
+    println(lengkap.clone());
+    println("  terbaru: " + json::sebagai_teks(
+        json::field(&info, "terbaru")));
+    println("  unduhan: " + to_string(json::sebagai_bulat(
+        json::field(&info, "unduhan"))));
+    let daftar: json::Json = json::field(&info, "versi");
+    let mut i: i64 = 0;
+    while i < json::panjang(&daftar) {
+        let item: json::Json = json::indeks(&daftar, i);
+        let mut baris: String = "  " + json::sebagai_teks(
+            json::field(&item, "versi")) + " — "
+            + json::sebagai_teks(json::field(&item, "deskripsi"));
+        if json::sebagai_bool(json::field(&item, "deprecated")) {
+            baris.push_str(" (deprecated)");
+        }
+        println(baris);
+        let dep: json::Json = json::field(&item, "dependensi");
+        let mut d: i64 = 0;
+        while d < json::panjang(&dep) {
+            let satu: json::Json = json::indeks(&dep, d);
+            println("    bergantung: " + json::sebagai_teks(
+                json::field(&satu, "paket")) + " "
+                + json::sebagai_teks(json::field(&satu, "syarat")));
+            d = d + 1;
+        }
+        i = i + 1;
+    }
+    if bagian[0] != "" {
+        println("  dokumentasi: " + url.clone() + "/dok/" + lengkap.clone());
+    }
+}
+
+fn cmd_deprecate(lengkap: String, versi: String,
+        url_mentah: String, alasan: String) {
+    let url: String = tanpa_garis_akhir(url_mentah);
+    let bagian: Vec<String> = pisah_lengkap(&lengkap);
+    if bagian[0] == "" {
+        println("error: deprecate butuh pemilik/nama");
+        exit(1);
+    }
+    let token: String = token_untuk(&bagian[0], &url);
+    if token == "" {
+        println("error: belum login sebagai " + bagian[0]
+            + "; jalankan pkg login " + bagian[0] + " " + url.clone());
+        exit(1);
+    }
+    let mut body: json::Json = json::objek_kosong();
+    body = json::tambah_field(body, "pemilik",
+        json::dari_teks(bagian[0].clone()));
+    body = json::tambah_field(body, "nama",
+        json::dari_teks(bagian[1].clone()));
+    body = json::tambah_field(body, "versi",
+        json::dari_teks(versi.clone()));
+    body = json::tambah_field(body, "alasan",
+        json::dari_teks(alasan));
+    let respons: String = http_auth(url.clone() + "/deprecate",
+        "POST", json::stringify(body), token);
+    if respons == "" {
+        println("error: tidak bisa menghubungi registry " + url.clone());
+        exit(1);
+    }
+    let status: i64 = http::status_dari_respons(&respons);
+    println("registry menjawab " + to_string(status) + ": "
+        + http::body_dari_respons(&respons));
+    if status != 200 {
+        exit(1);
+    }
+    println("OK: " + lengkap.clone() + " " + versi.clone() + " deprecated");
+}
+
+// --- publish -----------------------------------------------------------------
 
 fn tambah_berkas(daftar: json::Json, path: String,
         isi: String) -> json::Json {
@@ -426,12 +1235,13 @@ fn cmd_publish(dir_mentah: String, url_mentah: String) {
     let dir: String = tanpa_garis_akhir(dir_mentah);
     let url: String = tanpa_garis_akhir(url_mentah);
     if !dir_aman(&dir) {
-        println("error: path dir paket mengandung karakter tidak aman: "
-            + dir);
+        println("error: path dir paket mengandung karakter tidak "
+            + "aman: " + dir);
         exit(1);
     }
     if !url_registry_valid(&url) {
-        println("error: url registry harus http:// atau https://: " + url);
+        println("error: url registry harus http:// atau https://: "
+            + url.clone());
         exit(1);
     }
     let info: InfoPaket = baca_info_paket(&dir);
@@ -439,22 +1249,36 @@ fn cmd_publish(dir_mentah: String, url_mentah: String) {
         println("error: " + dir + "/dzeck.toml tidak ditemukan");
         exit(1);
     }
+    if info.pemilik != "" && !nama_valid(&info.pemilik) {
+        println("error: nama pemilik tidak sah: '" + info.pemilik
+            + "'");
+        exit(1);
+    }
     if !nama_paket_valid(&info.nama) {
         println("error: nama paket harus identifier DZECK sah "
             + "([A-Za-z_][A-Za-z0-9_]*): '" + info.nama + "'");
         exit(1);
     }
-    if !versi_valid(&info.versi) {
-        println("error: versi tidak sah ([0-9A-Za-z.+-], diawali digit): '"
+    if !parse_semver(&info.versi).sah {
+        println("error: versi harus semver MAJOR.MINOR.PATCH: '"
             + info.versi + "'");
         exit(1);
+    }
+    let mut token: String = "";
+    if info.pemilik != "" {
+        token = token_untuk(&info.pemilik, &url);
+        if token == "" {
+            println("error: belum login sebagai " + info.pemilik
+                + "; jalankan pkg login " + info.pemilik + " "
+                + url.clone());
+            exit(1);
+        }
     }
     if !file_exists(dir.clone() + "/src/lib.dzeck") {
         println("error: paket wajib punya src/lib.dzeck sebagai "
             + "titik masuk: " + dir + "/src/lib.dzeck tidak ada");
         exit(1);
     }
-    // Kemas dzeck.toml + README.md (bila ada) + src/*.dzeck.
     let mut berkas: json::Json = json::array_kosong();
     let toml: String = read_file(dir.clone() + "/dzeck.toml")
         .unwrap_or("");
@@ -488,58 +1312,122 @@ fn cmd_publish(dir_mentah: String, url_mentah: String) {
         }
         i = i + 1;
     }
+    let mut dependensi: json::Json = json::array_kosong();
+    let mut d: usize = 0;
+    while d < info.dependensi.len() {
+        let kolom: Vec<String> = split(info.dependensi[d].clone(),
+            "|");
+        if kolom.len() >= 2 {
+            let mut satu: json::Json = json::objek_kosong();
+            satu = json::tambah_field(satu, "paket",
+                json::dari_teks(kolom[0].clone()));
+            satu = json::tambah_field(satu, "syarat",
+                json::dari_teks(kolom[1].clone()));
+            dependensi = json::tambah_array(dependensi, satu);
+        }
+        d = d + 1;
+    }
     let mut payload: json::Json = json::objek_kosong();
+    payload = json::tambah_field(payload, "pemilik",
+        json::dari_teks(info.pemilik.clone()));
     payload = json::tambah_field(payload, "nama",
         json::dari_teks(info.nama.clone()));
     payload = json::tambah_field(payload, "versi",
         json::dari_teks(info.versi.clone()));
+    payload = json::tambah_field(payload, "deskripsi",
+        json::dari_teks(info.deskripsi.clone()));
+    payload = json::tambah_field(payload, "dependensi", dependensi);
     payload = json::tambah_field(payload, "berkas", berkas);
     let body: String = json::stringify(payload);
-    let respons: String = http_kirim(url.clone() + "/publish", body);
+    let respons: String = http_auth(url.clone() + "/publish",
+        "POST", body, token);
     if respons == "" {
-        println("error: tidak bisa menghubungi registry " + url);
+        println("error: tidak bisa menghubungi registry " + url.clone());
         exit(1);
     }
     let status: i64 = http::status_dari_respons(&respons);
     println("registry menjawab " + to_string(status) + ": "
         + http::body_dari_respons(&respons));
     if status != 201 {
-        println("error: publish " + info.nama + " " + info.versi
-            + " ditolak registry");
+        println("error: publish "
+            + nama_lengkap(info.pemilik.clone(), info.nama.clone())
+            + " " + info.versi + " ditolak registry");
         exit(1);
     }
-    println("OK: paket " + info.nama + " " + info.versi
-        + " diterbitkan ke " + url + " (" + to_string(jumlah_src)
-        + " berkas src)");
+    println("OK: paket "
+        + nama_lengkap(info.pemilik.clone(), info.nama.clone())
+        + " " + info.versi + " diterbitkan ke " + url.clone() + " ("
+        + to_string(jumlah_src) + " berkas src)");
 }
 
-// --- install ----------------------------------------------------------
+// --- install -------------------------------------------------------------------
 
-fn cmd_install(nama: String, versi: String, url_mentah: String) {
-    let url: String = tanpa_garis_akhir(url_mentah);
-    if !nama_paket_valid(&nama) {
-        println("error: nama paket harus identifier DZECK sah: '"
-            + nama + "'");
-        exit(1);
+// Bangun ulang payload kanonik dari data GET untuk checksum.
+fn payload_kanonik(data: &json::Json) -> String {
+    let mut dependensi: json::Json = json::array_kosong();
+    let dep: json::Json = json::field(data, "dependensi");
+    let mut d: i64 = 0;
+    while d < json::panjang(&dep) {
+        let satu: json::Json = json::indeks(&dep, d);
+        let mut bersih: json::Json = json::objek_kosong();
+        bersih = json::tambah_field(bersih, "paket",
+            json::dari_teks(json::sebagai_teks(
+                json::field(&satu, "paket"))));
+        bersih = json::tambah_field(bersih, "syarat",
+            json::dari_teks(json::sebagai_teks(
+                json::field(&satu, "syarat"))));
+        dependensi = json::tambah_array(dependensi, bersih);
+        d = d + 1;
     }
-    if !versi_valid(&versi) {
-        println("error: versi tidak sah: '" + versi + "'");
-        exit(1);
+    let mut berkas: json::Json = json::array_kosong();
+    let daftar: json::Json = json::field(data, "berkas");
+    let mut n: i64 = 0;
+    while n < json::panjang(&daftar) {
+        let item: json::Json = json::indeks(&daftar, n);
+        berkas = tambah_berkas(berkas,
+            json::sebagai_teks(json::field(&item, "path")),
+            json::sebagai_teks(json::field(&item, "isi")));
+        n = n + 1;
     }
-    if !url_registry_valid(&url) {
-        println("error: url registry harus http:// atau https://: " + url);
-        exit(1);
+    let mut payload: json::Json = json::objek_kosong();
+    payload = json::tambah_field(payload, "pemilik",
+        json::dari_teks(json::sebagai_teks(
+            json::field(data, "pemilik"))));
+    payload = json::tambah_field(payload, "nama",
+        json::dari_teks(json::sebagai_teks(
+            json::field(data, "nama"))));
+    payload = json::tambah_field(payload, "versi",
+        json::dari_teks(json::sebagai_teks(
+            json::field(data, "versi"))));
+    payload = json::tambah_field(payload, "deskripsi",
+        json::dari_teks(json::sebagai_teks(
+            json::field(data, "deskripsi"))));
+    payload = json::tambah_field(payload, "dependensi", dependensi);
+    payload = json::tambah_field(payload, "berkas", berkas);
+    return json::stringify(payload);
+}
+
+// Pasang satu paket persis; kembalikan entri lock
+// "lengkap|versi|checksum|dep;dep". Gagal = exit non-nol
+// sebelum menulis bila checksum tidak cocok.
+fn install_satu(pemilik: String, nama: String, versi: String,
+        url: String) -> String {
+    let lengkap: String = nama_lengkap(pemilik.clone(), nama.clone());
+    let mut path: String = url.clone() + "/paket/" + nama.clone()
+        + "/" + versi.clone();
+    if pemilik != "" {
+        path = url.clone() + "/paket/" + pemilik.clone() + "/"
+            + nama.clone() + "/" + versi.clone();
     }
-    let respons: String = http_ambil(url.clone() + "/paket/"
-        + nama.clone() + "/" + versi.clone());
+    let respons: String = http_ambil(path);
     if respons == "" {
-        println("error: tidak bisa menghubungi registry " + url);
+        println("error: tidak bisa menghubungi registry " + url.clone());
         exit(1);
     }
     let status: i64 = http::status_dari_respons(&respons);
     if status != 200 {
-        println("error: registry menjawab " + to_string(status) + ": "
-            + http::body_dari_respons(&respons));
+        println("error: registry menjawab " + to_string(status)
+            + ": " + http::body_dari_respons(&respons));
         exit(1);
     }
     let body: String = http::body_dari_respons(&respons);
@@ -548,14 +1436,29 @@ fn cmd_install(nama: String, versi: String, url_mentah: String) {
         exit(1);
     }
     let data: json::Json = json::parse(&body);
-    let nama_payload: String = json::sebagai_teks(
-        json::field(&data, "nama"));
-    let versi_payload: String = json::sebagai_teks(
-        json::field(&data, "versi"));
-    if nama_payload != nama || versi_payload != versi {
-        println("error: payload registry untuk " + nama_payload + " "
-            + versi_payload + ", bukan " + nama + " " + versi);
+    if json::sebagai_teks(json::field(&data, "pemilik")) != pemilik
+        || json::sebagai_teks(json::field(&data, "nama")) != nama
+        || json::sebagai_teks(json::field(&data, "versi")) != versi {
+        println("error: payload registry tidak cocok dengan "
+            + lengkap.clone() + " " + versi.clone());
         exit(1);
+    }
+    let checksum: String = json::sebagai_teks(
+        json::field(&data, "checksum"));
+    if checksum != "" {
+        let hitung: String = sha256::hex(payload_kanonik(&data));
+        if hitung != checksum {
+            println("error: checksum payload " + lengkap.clone() + " "
+                + versi.clone() + " tidak cocok (registry: " + checksum
+                + ", dihitung: " + hitung
+                + "); payload rusak/diubah, install ditolak");
+            exit(1);
+        }
+    }
+    if json::sebagai_bool(json::field(&data, "deprecated")) {
+        println("peringatan: " + lengkap.clone() + " " + versi
+            + " deprecated: " + json::sebagai_teks(
+                json::field(&data, "alasan_deprecated")));
     }
     let berkas: json::Json = json::field(&data, "berkas");
     let jumlah: i64 = json::panjang(&berkas);
@@ -563,19 +1466,20 @@ fn cmd_install(nama: String, versi: String, url_mentah: String) {
         println("error: payload registry tidak punya daftar berkas");
         exit(1);
     }
-    // Validasi semua path dulu sebelum menulis apa pun.
     let mut ada_toml: bool = false;
     let mut ada_lib: bool = false;
     let mut n: i64 = 0;
     while n < jumlah {
         let item: json::Json = json::indeks(&berkas, n);
-        let path: String = json::sebagai_teks(json::field(&item, "path"));
-        if !path_berkas_valid(&path) {
-            println("error: path berkas payload tidak sah: '" + path + "'");
+        let path_berkas: String = json::sebagai_teks(
+            json::field(&item, "path"));
+        if !path_berkas_valid(&path_berkas) {
+            println("error: path berkas payload tidak sah: '"
+                + path_berkas + "'");
             exit(1);
         }
-        if path == "dzeck.toml" { ada_toml = true; }
-        if path == "src/lib.dzeck" { ada_lib = true; }
+        if path_berkas == "dzeck.toml" { ada_toml = true; }
+        if path_berkas == "src/lib.dzeck" { ada_lib = true; }
         n = n + 1;
     }
     if !ada_toml || !ada_lib {
@@ -583,22 +1487,42 @@ fn cmd_install(nama: String, versi: String, url_mentah: String) {
             + "src/lib.dzeck");
         exit(1);
     }
-    // Tulis apa adanya ke vendor/<nama>/.
-    run_command("mkdir -p vendor/" + nama.clone() + "/src");
+    // Tabrakan nama modul dengan pemilik lain di lock.
+    let lock_lama: Vec<String> = baca_lock();
+    let mut li: usize = 0;
+    while li < lock_lama.len() {
+        let kolom: Vec<String> = split(lock_lama[li].clone(), "|");
+        if kolom.len() >= 1 && kolom[0] != lengkap {
+            let lain: Vec<String> = pisah_lengkap(&kolom[0]);
+            if lain[1] == nama {
+                println("error: modul " + nama.clone() + " sudah dipakai "
+                    + kolom[0] + "; tidak bisa memasang "
+                    + lengkap.clone() + " bersamaan");
+                exit(1);
+            }
+        }
+        li = li + 1;
+    }
+    let mut vendor: String = "vendor/" + nama.clone();
+    if pemilik != "" {
+        vendor = "vendor/" + pemilik.clone() + "/" + nama.clone();
+    }
+    run_command("mkdir -p " + vendor.clone() + "/src");
     n = 0;
     while n < jumlah {
         let item: json::Json = json::indeks(&berkas, n);
-        let path: String = json::sebagai_teks(json::field(&item, "path"));
-        let isi: String = json::sebagai_teks(json::field(&item, "isi"));
-        if !write_file("vendor/" + nama.clone() + "/" + path.clone(), isi) {
-            println("error: gagal menulis vendor/" + nama + "/" + path);
+        let path_berkas: String = json::sebagai_teks(
+            json::field(&item, "path"));
+        let isi: String = json::sebagai_teks(
+            json::field(&item, "isi"));
+        if !write_file(vendor.clone() + "/" + path_berkas.clone(),
+            isi) {
+            println("error: gagal menulis " + vendor.clone() + "/"
+                + path_berkas);
             exit(1);
         }
         n = n + 1;
     }
-    // Salin modul ke direktori sumber proyek agar `mod <nama>;`
-    // ketemu: src/lib.dzeck -> src/<nama>.dzeck, modul lain apa
-    // adanya (lib memuatnya lewat `mod <modul>;`).
     let mut tujuan: String = ".";
     if file_exists("src/main.dzeck") {
         tujuan = "src";
@@ -609,21 +1533,19 @@ fn cmd_install(nama: String, versi: String, url_mentah: String) {
     n = 0;
     while n < jumlah {
         let item: json::Json = json::indeks(&berkas, n);
-        let path: String = json::sebagai_teks(json::field(&item, "path"));
-        let isi: String = json::sebagai_teks(json::field(&item, "isi"));
-        if path.starts_with("src/") {
-            let berkas_src: String = potong(&path, 4,
-                jumlah_karakter(&path));
+        let path_berkas: String = json::sebagai_teks(
+            json::field(&item, "path"));
+        let isi: String = json::sebagai_teks(
+            json::field(&item, "isi"));
+        if path_berkas.starts_with("src/") {
+            let berkas_src: String = potong(&path_berkas, 4,
+                jumlah_karakter(&path_berkas));
             let mut nama_tujuan: String = berkas_src.clone();
             if berkas_src == "lib.dzeck" {
                 nama_tujuan = nama.clone() + ".dzeck";
             }
-            let path_tujuan: String = tujuan.clone() + "/" + nama_tujuan;
-            if file_exists(path_tujuan.clone())
-                && berkas_src != "lib.dzeck" {
-                println("peringatan: menimpa " + path_tujuan
-                    + " dengan modul paket " + nama);
-            }
+            let path_tujuan: String = tujuan.clone() + "/"
+                + nama_tujuan;
             if !write_file(path_tujuan.clone(), isi) {
                 println("error: gagal menulis " + path_tujuan);
                 exit(1);
@@ -631,18 +1553,245 @@ fn cmd_install(nama: String, versi: String, url_mentah: String) {
         }
         n = n + 1;
     }
-    catat_dependensi(nama.clone(), versi.clone());
-    println("OK: paket " + nama.clone() + " " + versi + " terpasang di "
-        + "vendor/" + nama.clone() + " (modul: " + tujuan + "/"
+    // Dependensi untuk lock: "paket syarat;paket syarat".
+    let dep: json::Json = json::field(&data, "dependensi");
+    let mut dep_teks: String = "";
+    let mut d: i64 = 0;
+    while d < json::panjang(&dep) {
+        let satu: json::Json = json::indeks(&dep, d);
+        if dep_teks != "" {
+            dep_teks.push_str(";");
+        }
+        dep_teks.push_str(json::sebagai_teks(
+            json::field(&satu, "paket")) + " "
+            + json::sebagai_teks(json::field(&satu, "syarat")));
+        d = d + 1;
+    }
+    println("OK: paket " + lengkap.clone() + " " + versi.clone()
+        + " terpasang di " + vendor.clone() + " (modul: " + tujuan + "/"
         + nama.clone() + ".dzeck)");
-    println("pakai di program: mod " + nama.clone() + "; lalu " + nama
-        + "::fungsi(...)");
+    return lengkap + "|" + versi.clone() + "|" + checksum.clone() + "|" + dep_teks.clone();
+}
+
+// Pasang sekumpulan hasil resolusi + tulis dzeck.lock.
+// gabung=true mempertahankan entri lock lain yang tidak berubah.
+fn install_hasil(terpilih: Vec<String>, url: String, gabung: bool) {
+    let mut entri: Vec<String> = Vec::new();
+    if gabung {
+        let lama: Vec<String> = baca_lock();
+        let mut i: usize = 0;
+        while i < lama.len() {
+            let kolom: Vec<String> = split(lama[i].clone(), "|");
+            let mut diganti: bool = false;
+            let mut j: usize = 0;
+            while j < terpilih.len() {
+                let baru: Vec<String> = split(terpilih[j].clone(),
+                    "|");
+                if kolom.len() >= 1 && baru.len() >= 1
+                    && kolom[0] == baru[0] {
+                    diganti = true;
+                }
+                j = j + 1;
+            }
+            if !diganti {
+                entri.push(lama[i].clone());
+            }
+            i = i + 1;
+        }
+    }
+    let mut i: usize = 0;
+    while i < terpilih.len() {
+        let kolom: Vec<String> = split(terpilih[i].clone(), "|");
+        let bagian: Vec<String> = pisah_lengkap(&kolom[0]);
+        entri.push(install_satu(bagian[0].clone(), bagian[1].clone(),
+            kolom[1].clone(), url.clone()));
+        i = i + 1;
+    }
+    tulis_lock(entri);
+    println("OK: dzeck.lock diperbarui (" + to_string(terpilih.len())
+        + " paket terpasang)");
+}
+
+fn url_dari_env() -> String {
+    let dari_env: String = env_var("DZECK_REGISTRY").unwrap_or("");
+    if dari_env != "" {
+        return tanpa_garis_akhir(dari_env);
+    }
+    return "http://127.0.0.1:18090";
+}
+
+fn cmd_install_paket(lengkap: String, syarat: String,
+        url_mentah: String) {
+    let url: String = tanpa_garis_akhir(url_mentah);
+    if !lengkap_valid(&lengkap) {
+        println("error: nama paket tidak sah: " + lengkap.clone());
+        exit(1);
+    }
+    if !url_registry_valid(&url) {
+        println("error: url registry harus http:// atau https://: "
+            + url.clone());
+        exit(1);
+    }
+    let akar: Vec<String> = [lengkap.clone() + "|" + syarat.clone()];
+    let terpilih: Vec<String> = resolusi(akar, url.clone(), true,
+        false);
+    install_hasil(terpilih, url, true);
+    catat_dependensi(lengkap.clone(), syarat);
+    let bagian: Vec<String> = pisah_lengkap(&lengkap);
+    println("pakai di program: mod " + bagian[1].clone()
+        + "; lalu " + bagian[1] + "::fungsi(...)");
+}
+
+fn cmd_install_proyek(url_mentah: String, tertinggi: bool) {
+    let url: String = tanpa_garis_akhir(url_mentah);
+    if !url_registry_valid(&url) {
+        println("error: url registry harus http:// atau https://: "
+            + url.clone());
+        exit(1);
+    }
+    let akar: Vec<String> = dependensi_proyek();
+    if akar.len() == 0 {
+        println("error: tidak ada [dependensi] di dzeck.toml");
+        exit(1);
+    }
+    let terpilih: Vec<String> = resolusi(akar, url.clone(),
+        !tertinggi, tertinggi);
+    install_hasil(terpilih, url, false);
+}
+
+// --- remove / tree --------------------------------------------------------------
+
+fn cmd_remove(lengkap: String) {
+    let bagian: Vec<String> = pisah_lengkap(&lengkap);
+    // Hapus baris dependensi dari dzeck.toml.
+    let isi_opt: Option<String> = read_file("dzeck.toml");
+    if isi_opt.is_some() {
+        let baris: Vec<String> = split(isi_opt.unwrap_or(""), "\n");
+        let mut hasil: String = "";
+        let mut dalam_dep: bool = false;
+        let mut i: usize = 0;
+        while i < baris.len() {
+            let t: String = trim(baris[i].clone());
+            if t.starts_with("[") {
+                dalam_dep = t == "[dependensi]";
+            }
+            let kunci: String = kunci_toml(&t);
+            if !(dalam_dep && (kunci == lengkap
+                || kunci == bagian[1].clone())) {
+                hasil.push_str(baris[i].clone() + "\n");
+            }
+            i = i + 1;
+        }
+        write_file("dzeck.toml", hasil);
+    }
+    let mut vendor: String = "vendor/" + bagian[1].clone();
+    if bagian[0] != "" {
+        vendor = "vendor/" + bagian[0].clone() + "/"
+            + bagian[1].clone();
+    }
+    if dir_aman(&vendor) {
+        run_command("rm -rf " + vendor.clone());
+    }
+    if nama_paket_valid(&bagian[1]) {
+        run_command("rm -f src/" + bagian[1].clone() + ".dzeck");
+    }
+    let lama: Vec<String> = baca_lock();
+    let mut entri: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < lama.len() {
+        let kolom: Vec<String> = split(lama[i].clone(), "|");
+        if kolom.len() == 0 || kolom[0] != lengkap {
+            entri.push(lama[i].clone());
+        }
+        i = i + 1;
+    }
+    tulis_lock(entri);
+    println("OK: " + lengkap.clone() + " dihapus (dependensi, " + vendor
+        + ", modul, entri lock)");
+    println("catatan: dependensi transitif yang kini tidak terpakai "
+        + "tidak ikut dihapus; jalankan pkg update untuk "
+        + "membersihkan lock");
+}
+
+fn cetak_pohon(lengkap: String, lock: Vec<String>, awalan: String,
+        terlihat: Vec<String>) {
+    let mut versi: String = "";
+    let mut dep_teks: String = "";
+    let mut i: usize = 0;
+    while i < lock.len() {
+        let kolom: Vec<String> = split(lock[i].clone(), "|");
+        if kolom.len() >= 4 && kolom[0] == lengkap {
+            versi = kolom[1].clone();
+            dep_teks = kolom[3].clone();
+        }
+        i = i + 1;
+    }
+    if versi == "" {
+        println(awalan.clone() + lengkap.clone() + " (tidak terkunci)");
+        return;
+    }
+    println(awalan.clone() + lengkap.clone() + " " + versi.clone());
+    if ada_di(&terlihat, &lengkap) {
+        return;
+    }
+    let mut terlihat_baru: Vec<String> = terlihat;
+    terlihat_baru.push(lengkap.clone());
+    if dep_teks == "" {
+        return;
+    }
+    let dep: Vec<String> = split(dep_teks, ";");
+    let mut d: usize = 0;
+    while d < dep.len() {
+        let potong_dep: String = trim(dep[d].clone());
+        if potong_dep != "" {
+            let kata: Vec<String> = split(potong_dep.clone(), " ");
+            cetak_pohon(kata[0].clone(), lock.clone(),
+                awalan.clone() + "  ", terlihat_baru.clone());
+        }
+        d = d + 1;
+    }
+}
+
+fn cmd_tree() {
+    let lock: Vec<String> = baca_lock();
+    if lock.len() == 0 {
+        println("(dzeck.lock kosong; jalankan pkg install dulu)");
+        return;
+    }
+    let akar: Vec<String> = dependensi_proyek();
+    if akar.len() == 0 {
+        let mut i: usize = 0;
+        while i < lock.len() {
+            let kolom: Vec<String> = split(lock[i].clone(), "|");
+            if kolom.len() >= 2 {
+                println(kolom[0].clone() + " " + kolom[1].clone());
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    let mut i: usize = 0;
+    while i < akar.len() {
+        let kolom: Vec<String> = split(akar[i].clone(), "|");
+        cetak_pohon(kolom[0].clone(), lock.clone(), "",
+            Vec::new());
+        i = i + 1;
+    }
 }
 
 fn pakai() {
-    println("pakai: pkg new <nama> | pkg add <nama> <versi> | pkg list");
+    println("pakai: pkg new <nama> | pkg add <pemilik/nama> <syarat>"
+        + " | pkg list");
+    println("       pkg login <pemilik> <url-registry> [token]");
     println("       pkg publish <dir-paket> <url-registry>");
-    println("       pkg install <nama> <versi> <url-registry>");
+    println("       pkg install <pemilik/nama> <syarat> <url>");
+    println("       pkg install <nama> <versi> <url>   (lama)");
+    println("       pkg install <url> | pkg update <url>");
+    println("       pkg remove <pemilik/nama> | pkg tree");
+    println("       pkg search <kata> <url> | pkg view "
+        + "<pemilik/nama> <url>");
+    println("       pkg deprecate <pemilik/nama> <versi> <url>"
+        + " [alasan...]");
 }
 
 fn main() {
@@ -657,10 +1806,44 @@ fn main() {
         cmd_add(a[2].clone(), a[3].clone());
     } else if a[1] == "list" {
         cmd_list();
+    } else if a[1] == "login" && a.len() > 3 {
+        let mut token: String = "";
+        if a.len() > 4 {
+            token = a[4].clone();
+        }
+        cmd_login(a[2].clone(), a[3].clone(), token);
     } else if a[1] == "publish" && a.len() > 3 {
         cmd_publish(a[2].clone(), a[3].clone());
     } else if a[1] == "install" && a.len() > 4 {
-        cmd_install(a[2].clone(), a[3].clone(), a[4].clone());
+        cmd_install_paket(a[2].clone(), a[3].clone(), a[4].clone());
+    } else if a[1] == "install" && a.len() > 2 {
+        cmd_install_proyek(a[2].clone(), false);
+    } else if a[1] == "install" {
+        cmd_install_proyek(url_dari_env(), false);
+    } else if a[1] == "update" && a.len() > 2 {
+        cmd_install_proyek(a[2].clone(), true);
+    } else if a[1] == "update" {
+        cmd_install_proyek(url_dari_env(), true);
+    } else if a[1] == "remove" && a.len() > 2 {
+        cmd_remove(a[2].clone());
+    } else if a[1] == "tree" {
+        cmd_tree();
+    } else if a[1] == "search" && a.len() > 3 {
+        cmd_search(a[2].clone(), a[3].clone());
+    } else if a[1] == "view" && a.len() > 3 {
+        cmd_view(a[2].clone(), a[3].clone());
+    } else if a[1] == "deprecate" && a.len() > 4 {
+        let mut alasan: String = "";
+        let mut i: usize = 5;
+        while i < a.len() {
+            if alasan != "" {
+                alasan.push_str(" ");
+            }
+            alasan.push_str(a[i].clone());
+            i = i + 1;
+        }
+        cmd_deprecate(a[2].clone(), a[3].clone(), a[4].clone(),
+            alasan);
     } else {
         pakai();
         exit(2);

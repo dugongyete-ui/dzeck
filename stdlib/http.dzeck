@@ -484,12 +484,16 @@ fn sambung(host: String, port: i64) -> i32 {
 }
 
 fn buat_request(host: String, port: i64, path: String,
-        method: String, body: String, content_type: String) -> String {
+        method: String, body: String, content_type: String,
+        header_tambahan: String) -> String {
     let mut req: String = method.clone() + " " + path + " HTTP/1.1\r\n";
     req.push_str("Host: " + host + ":" + to_string(port) + "\r\n");
     req.push_str("Connection: close\r\n");
     if content_type != "" {
         req.push_str("Content-Type: " + content_type + "\r\n");
+    }
+    if header_tambahan != "" {
+        req.push_str(header_tambahan);
     }
     if body != "" || method == "POST" {
         req.push_str("Content-Length: "
@@ -502,6 +506,11 @@ fn buat_request(host: String, port: i64, path: String,
 
 fn kirim_request(url: String, method: String, body: String,
         content_type: String) -> String {
+    return kirim_request_header(url, method, body, content_type, "");
+}
+
+fn kirim_request_header(url: String, method: String, body: String,
+        content_type: String, header_tambahan: String) -> String {
     let u: Url = parse_url(&url);
     // Client polos hanya http://; https:// lewat https_*.
     if !u.sah || u.tls {
@@ -512,7 +521,7 @@ fn kirim_request(url: String, method: String, body: String,
         return "";
     }
     let req: String = buat_request(u.host.clone(), u.port,
-        u.path.clone(), method, body, content_type);
+        u.path.clone(), method, body, content_type, header_tambahan);
     let total: i64 = strlen(req.clone());
     let mut terkirim: i64 = 0;
     while terkirim < total {
@@ -552,6 +561,13 @@ fn kirim_request(url: String, method: String, body: String,
 // verifikasi gagal.
 fn kirim_request_tls(url: String, method: String, body: String,
         content_type: String, verifikasi: bool) -> String {
+    return kirim_request_tls_header(url, method, body, content_type,
+        verifikasi, "");
+}
+
+fn kirim_request_tls_header(url: String, method: String, body: String,
+        content_type: String, verifikasi: bool,
+        header_tambahan: String) -> String {
     let u: Url = parse_url(&url);
     if !u.sah || !u.tls {
         return "";
@@ -661,7 +677,7 @@ fn kirim_request_tls(url: String, method: String, body: String,
         return "";
     }
     let req: String = buat_request(u.host.clone(), u.port,
-        u.path.clone(), method, body, content_type);
+        u.path.clone(), method, body, content_type, header_tambahan);
     let total: i64 = strlen(req.clone());
     let mut terkirim: i64 = 0;
     let mut gagal: bool = false;
@@ -758,4 +774,29 @@ pub fn body_dari_respons(respons: &String) -> String {
         return "";
     }
     return potong(respons, batas + lebar, jumlah_karakter(respons));
+}
+
+// Request dengan satu header tambahan mentah, mis.
+// "Authorization: Bearer <token>\r\n". Header mengandung CR/LF
+// selain penutup barisnya ditolak (anti injeksi header).
+pub fn kirim_dengan_header(url: String, method: String,
+        body: String, content_type: String,
+        header_tambahan: String) -> String {
+    let mut header: String = header_tambahan.clone();
+    if header != "" && !header.contains("\r\n") {
+        header.push_str("\r\n");
+    }
+    // Hanya tepat satu penutup CRLF di ujung yang boleh.
+    let tanpa_akhir: String = potong(&header, 0,
+        jumlah_karakter(&header) - 2);
+    if header != "" && (tanpa_akhir.contains("\r")
+        || tanpa_akhir.contains("\n")) {
+        return "";
+    }
+    if url.starts_with("https://") {
+        return kirim_request_tls_header(url, method, body,
+            content_type, true, header);
+    }
+    return kirim_request_header(url, method, body, content_type,
+        header);
 }

@@ -1,0 +1,278 @@
+// stdlib/dok.dzeck — dokumentasi HTML otomatis dari kode DZECK.
+// Komentar /// tepat di atas item pub menjadi teks dokumentasi;
+// tanda tangan pub fn / pub struct / pub enum / pub const
+// ditampilkan sebagai blok kode. Dipakai tools/doc.dzeck dan
+// registry (halaman /dok/<pemilik>/<paket>).
+//
+//     use stdlib::dok;
+//     let html: String = dok::html_paket("alice/hitung", "1.0.0",
+//         sumber_lib, readme);
+//
+// Batas jujur: ini pengurai baris, bukan parser penuh. Tanda
+// tangan multi-baris digabung sampai '{' atau ';'; field/varian
+// pub di dalam struct/enum ikut ditampilkan. Markdown README
+// hanya judul (#..###), paragraf, dan pagar kode ```.
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Escape teks untuk HTML (& < > " ').
+pub fn escape_html(s: String) -> String {
+    let cs: Vec<char> = chars(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '&' {
+            hasil.push_str("&amp;");
+        } else if c == '<' {
+            hasil.push_str("&lt;");
+        } else if c == '>' {
+            hasil.push_str("&gt;");
+        } else if c == '"' {
+            hasil.push_str("&quot;");
+        } else if c == '\'' {
+            hasil.push_str("&#39;");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn nama_item(tanda_tangan: &String) -> String {
+    // "pub fn kali(...)" -> kali; "pub struct Titik {" -> Titik.
+    let bagian: Vec<String> = split(trim(tanda_tangan.clone()), " ");
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let kata: String = trim(bagian[i].clone());
+        if kata == "fn" || kata == "struct" || kata == "enum"
+            || kata == "const" || kata == "type" {
+            if i + 1 < bagian.len() {
+                let mut nama: String = trim(bagian[i + 1].clone());
+                let kurung: Vec<String> = split(nama.clone(), "(");
+                nama = kurung[0].clone();
+                let generik: Vec<String> = split(nama.clone(), "<");
+                nama = generik[0].clone();
+                let titik: Vec<String> = split(nama.clone(), ":");
+                nama = titik[0].clone();
+                return nama;
+            }
+        }
+        i = i + 1;
+    }
+    return "item";
+}
+
+fn jenis_item(tanda_tangan: &String) -> String {
+    if tanda_tangan.contains("pub fn ") {
+        return "fungsi";
+    }
+    if tanda_tangan.contains("pub struct ") {
+        return "struct";
+    }
+    if tanda_tangan.contains("pub enum ") {
+        return "enum";
+    }
+    if tanda_tangan.contains("pub const ") {
+        return "konstanta";
+    }
+    return "item";
+}
+
+fn adalah_item_pub(baris: &String) -> bool {
+    let t: String = trim(baris.clone());
+    return t.starts_with("pub fn ") || t.starts_with("pub struct ")
+        || t.starts_with("pub enum ") || t.starts_with("pub const ")
+        || t.starts_with("pub type ");
+}
+
+// Render README Markdown sederhana ke HTML.
+fn render_readme(readme: String) -> String {
+    if trim(readme.clone()) == "" {
+        return "";
+    }
+    let mut hasil: String = "<section class=\"readme\">\n";
+    let baris: Vec<String> = split(readme, "\n");
+    let mut dalam_kode: bool = false;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let t: String = trim(baris[i].clone());
+        if t.starts_with("```") {
+            if dalam_kode {
+                hasil.push_str("</code></pre>\n");
+                dalam_kode = false;
+            } else {
+                hasil.push_str("<pre><code>");
+                dalam_kode = true;
+            }
+        } else if dalam_kode {
+            hasil.push_str(escape_html(baris[i].clone()) + "\n");
+        } else if t.starts_with("### ") {
+            hasil.push_str("<h4>" + escape_html(potong(&t, 4,
+                jumlah_karakter(&t))) + "</h4>\n");
+        } else if t.starts_with("## ") {
+            hasil.push_str("<h3>" + escape_html(potong(&t, 3,
+                jumlah_karakter(&t))) + "</h3>\n");
+        } else if t.starts_with("# ") {
+            hasil.push_str("<h2>" + escape_html(potong(&t, 2,
+                jumlah_karakter(&t))) + "</h2>\n");
+        } else if t != "" {
+            hasil.push_str("<p>" + escape_html(t) + "</p>\n");
+        }
+        i = i + 1;
+    }
+    if dalam_kode {
+        hasil.push_str("</code></pre>\n");
+    }
+    hasil.push_str("</section>\n");
+    return hasil;
+}
+
+// Item-item pub dari sumber sebagai HTML (tanpa rangka halaman).
+fn render_item(sumber: String) -> String {
+    let baris: Vec<String> = split(sumber, "\n");
+    let mut hasil: String = "";
+    let mut dok: String = "";
+    let mut jumlah_item: i64 = 0;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let mentah: String = baris[i].clone();
+        let t: String = trim(mentah.clone());
+        if t.starts_with("///") {
+            let mut isi: String = potong(&t, 3, jumlah_karakter(&t));
+            if isi.starts_with(" ") {
+                isi = potong(&isi, 1, jumlah_karakter(&isi));
+            }
+            if dok != "" {
+                dok.push_str("\n");
+            }
+            dok.push_str(isi);
+            i = i + 1;
+        } else if adalah_item_pub(&t) {
+            // Gabung tanda tangan sampai '{' atau ';'.
+            let mut tanda: String = t.clone();
+            while !tanda.contains("{") && !tanda.contains(";")
+                && i + 1 < baris.len() {
+                i = i + 1;
+                tanda.push_str(" " + trim(baris[i].clone()));
+            }
+            let jenis: String = jenis_item(&tanda);
+            // Field/varian pub struct/enum sampai '}' penutup.
+            let mut anggota: String = "";
+            if (jenis == "struct" || jenis == "enum")
+                && tanda.contains("{") && !tanda.contains("}") {
+                let mut kedalaman: i64 = 1;
+                while kedalaman > 0 && i + 1 < baris.len() {
+                    i = i + 1;
+                    let dalam: String = trim(baris[i].clone());
+                    if dalam.contains("{") {
+                        kedalaman = kedalaman + 1;
+                    }
+                    if dalam.starts_with("}") {
+                        kedalaman = kedalaman - 1;
+                    } else if kedalaman == 1 && dalam != ""
+                        && !dalam.starts_with("//") {
+                        anggota.push_str("    " + dalam + "\n");
+                    }
+                }
+            }
+            let nama: String = nama_item(&tanda);
+            hasil.push_str("<section class=\"item\" id=\""
+                + escape_html(nama.clone()) + "\">\n");
+            hasil.push_str("<h3><span class=\"jenis\">" + jenis
+                + "</span> " + escape_html(nama) + "</h3>\n");
+            hasil.push_str("<pre><code>" + escape_html(tanda));
+            if anggota != "" {
+                hasil.push_str("\n" + escape_html(anggota) + "}");
+            }
+            hasil.push_str("</code></pre>\n");
+            if dok != "" {
+                let paragraf: Vec<String> = split(dok.clone(), "\n");
+                let mut p: usize = 0;
+                while p < paragraf.len() {
+                    if trim(paragraf[p].clone()) != "" {
+                        hasil.push_str("<p>"
+                            + escape_html(paragraf[p].clone())
+                            + "</p>\n");
+                    }
+                    p = p + 1;
+                }
+            }
+            hasil.push_str("</section>\n");
+            jumlah_item = jumlah_item + 1;
+            dok = "";
+            i = i + 1;
+        } else {
+            if t != "" && !t.starts_with("//") {
+                dok = "";
+            }
+            i = i + 1;
+        }
+    }
+    if jumlah_item == 0 {
+        hasil.push_str("<p><em>Belum ada item pub terdokumentasi.</em></p>\n");
+    }
+    return hasil;
+}
+
+fn rangka(judul: String, isi: String) -> String {
+    let mut hasil: String = "<!DOCTYPE html>\n<html lang=\"id\">\n"
+        + "<head><meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width,"
+        + " initial-scale=1\">"
+        + "<title>" + escape_html(judul.clone()) + " — DZECK</title>"
+        + "<style>body{font-family:system-ui,sans-serif;max-width:52rem;"
+        + "margin:2rem auto;padding:0 1rem;line-height:1.55}"
+        + "pre{background:#111;color:#eee;padding:1rem;overflow:auto;"
+        + "border-radius:.5rem}.jenis{color:#b58900;font-size:.85em;"
+        + "text-transform:uppercase}section.item{border-top:1px solid #ccc;"
+        + "padding:1rem 0}a{color:#06c}</style></head>\n<body>\n";
+    hasil.push_str(isi);
+    hasil.push_str("</body>\n</html>\n");
+    return hasil;
+}
+
+/// Halaman dokumentasi satu berkas sumber DZECK.
+pub fn html_sumber(judul: String, sumber: String) -> String {
+    let isi: String = "<h1>" + escape_html(judul.clone()) + "</h1>\n"
+        + render_item(sumber);
+    return rangka(judul, isi);
+}
+
+/// Halaman dokumentasi paket: judul pemilik/nama + versi,
+/// README, lalu item pub dari src/lib.dzeck.
+pub fn html_paket(nama_lengkap: String, versi: String,
+        sumber_lib: String, readme: String) -> String {
+    let mut isi: String = "<p><a href=\"/\">Registry DZECK</a></p>\n";
+    isi.push_str("<h1>" + escape_html(nama_lengkap.clone())
+        + " <small>" + escape_html(versi.clone()) + "</small></h1>\n");
+    isi.push_str(render_readme(readme));
+    isi.push_str("<h2>API</h2>\n");
+    isi.push_str(render_item(sumber_lib));
+    return rangka(nama_lengkap + " " + versi, isi);
+}
