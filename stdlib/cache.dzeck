@@ -1,0 +1,307 @@
+// stdlib/cache.dzeck — cache memori dengan TTL (time to
+// live) dan eviksi LRU untuk produksi satu proses: hasil
+// kueri/konfigurasi yang mahal dihitung disimpan sebentar
+// supaya tidak dihitung ulang tiap permintaan.
+//
+//     use stdlib::cache;
+//     fn main() {
+//         let mut c: cache::Cache = cache::baru(1000);
+//         c.taruh("produk:1", "{\"nama\":\"Kopi\"}", 60);
+//         let hasil: cache::Hasil = c.ambil("produk:1");
+//         if hasil.ada {
+//             println(hasil.nilai);
+//         }
+//         println(c.hit());   // 1
+//         println(c.miss());  // 0
+//     }
+//
+// Aturan:
+// - taruh(kunci, nilai, ttl_detik): ttl_detik > 0 berarti
+//   entri kedaluwarsa sesudah sekian detik; ttl_detik == 0
+//   berarti tanpa kedaluwarsa (hanya hilang karena eviksi/
+//   hapus); ttl_detik < 0 ditolak (false). taruh_ms() sama
+//   dengan TTL milidetik untuk entri sangat singkat.
+// - ambil() mengembalikan Hasil { ada, nilai }; entri
+//   kedaluwarsa dianggap tidak ada, dihapus saat ditemui,
+//   dan dihitung miss. Kunci kosong selalu ditolak.
+// - Kapasitas maks_entri (baru(0) atau negatif = tanpa
+//   batas): bila penuh dan kunci baru masuk, entri
+//   kedaluwarsa dibuang dulu, lalu entri yang paling lama
+//   tidak dipakai (LRU) — ambil() yang kena dan taruh()
+//   ulang sama-sama menyegarkan posisi LRU entri itu.
+// - hit()/miss() menghitung ambil() sejak cache dibuat
+//   (atau sejak reset_statistik()); ada() tidak mengubah
+//   statistik maupun urutan LRU.
+//
+// Batas jujur: cache ini di memori satu proses — tidak
+// dibagi antar proses dan hilang saat restart (untuk yang
+// persisten/terbagi pakai SQLite, mis. pola
+// stdlib/session.dzeck). Tidak aman dipakai serentak dari
+// beberapa thread tanpa penguncian pemanggil (mis.
+// mutex_lock di sekeliling akses) karena Vec di dalamnya
+// diubah di tempat. Kunci/nilai String berakhir NUL.
+// Pencarian linear O(n) per operasi: cocok untuk ribuan
+// entri, bukan ratusan ribu.
+
+// Cache LRU+TTL. Urutan Vec adalah urutan pakai: indeks 0
+// paling lama tidak dipakai, indeks terakhir paling baru.
+pub struct Cache {
+    pub kunci: Vec<String>,
+    pub nilai: Vec<String>,
+    // Epoch ms kedaluwarsa; 0 = tanpa kedaluwarsa.
+    pub kedaluwarsa_ms: Vec<i64>,
+    pub maks_entri: i64,
+    pub jumlah_hit: i64,
+    pub jumlah_miss: i64
+}
+
+// Hasil ambil(): ada=false berarti kunci tidak ada atau
+// sudah kedaluwarsa (nilai "").
+pub struct Hasil {
+    pub ada: bool,
+    pub nilai: String
+}
+
+// Cache baru berkapasitas maks_entri entri; maks_entri
+// <= 0 berarti tanpa batas kapasitas.
+pub fn baru(maks_entri: i64) -> Cache {
+    let k: Vec<String> = Vec::new();
+    let v: Vec<String> = Vec::new();
+    let e: Vec<i64> = Vec::new();
+    return Cache {
+        kunci: k, nilai: v, kedaluwarsa_ms: e,
+        maks_entri: maks_entri, jumlah_hit: 0, jumlah_miss: 0
+    };
+}
+
+impl Cache {
+    // Indeks kunci, atau -1. n adalah indeks i64 sejajar i.
+    fn indeks(&self, kunci: &String) -> i64 {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.kunci.len() {
+            if self.kunci[i] == kunci.clone() {
+                return n;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn jumlah_entri(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.kunci.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // Buang entri ke-idx (Vec dibangun ulang tanpa dia).
+    fn buang(&mut self, idx: i64) {
+        let mut k: Vec<String> = Vec::new();
+        let mut v: Vec<String> = Vec::new();
+        let mut e: Vec<i64> = Vec::new();
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.kunci.len() {
+            if n != idx {
+                k.push(self.kunci[i].clone());
+                v.push(self.nilai[i].clone());
+                e.push(self.kedaluwarsa_ms[i]);
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        self.kunci = k;
+        self.nilai = v;
+        self.kedaluwarsa_ms = e;
+    }
+
+    // Pindah entri ke-idx ke posisi paling baru dipakai.
+    fn segarkan(&mut self, idx: i64) {
+        let total: i64 = self.jumlah_entri();
+        if idx < 0 || idx >= total - 1 {
+            return;
+        }
+        let k: String = self.kunci[idx].clone();
+        let v: String = self.nilai[idx].clone();
+        let e: i64 = self.kedaluwarsa_ms[idx];
+        self.buang(idx);
+        self.kunci.push(k);
+        self.nilai.push(v);
+        self.kedaluwarsa_ms.push(e);
+    }
+
+    fn kedaluwarsa(&self, idx: i64, sekarang: i64) -> bool {
+        let batas: i64 = self.kedaluwarsa_ms[idx];
+        return batas > 0 && batas <= sekarang;
+    }
+
+    // Simpan nilai dengan TTL milidetik. ttl_ms == 0 tanpa
+    // kedaluwarsa; ttl_ms < 0 atau kunci kosong ditolak.
+    // true bila tersimpan.
+    pub fn taruh_ms(&mut self, kunci: String, nilai: String,
+            ttl_ms: i64) -> bool {
+        if kunci.clone() == "" || ttl_ms < 0 {
+            return false;
+        }
+        let sekarang: i64 = time_ms();
+        let mut batas: i64 = 0;
+        if ttl_ms > 0 {
+            batas = sekarang + ttl_ms;
+        }
+        let idx: i64 = self.indeks(&kunci);
+        if idx >= 0 {
+            self.nilai.set(idx, nilai);
+            self.kedaluwarsa_ms.set(idx, batas);
+            self.segarkan(idx);
+            return true;
+        }
+        if self.maks_entri > 0 {
+            // Buang yang kedaluwarsa dulu sebelum mengorbankan
+            // entri hidup yang paling lama tidak dipakai.
+            self.bersihkan_kedaluwarsa();
+            while self.jumlah_entri() >= self.maks_entri {
+                self.buang(0);
+            }
+        }
+        self.kunci.push(kunci);
+        self.nilai.push(nilai);
+        self.kedaluwarsa_ms.push(batas);
+        return true;
+    }
+
+    // Simpan nilai dengan TTL detik (0 = tanpa kedaluwarsa).
+    pub fn taruh(&mut self, kunci: String, nilai: String,
+            ttl_detik: i64) -> bool {
+        if ttl_detik < 0 {
+            return false;
+        }
+        return self.taruh_ms(kunci, nilai, ttl_detik * 1000);
+    }
+
+    // Ambil nilai kunci. Kena = hit + posisi LRU disegarkan;
+    // tidak ada/kedaluwarsa = miss (yang kedaluwarsa sekalian
+    // dihapus).
+    pub fn ambil(&mut self, kunci: String) -> Hasil {
+        let idx: i64 = self.indeks(&kunci);
+        if idx < 0 {
+            self.jumlah_miss = self.jumlah_miss + 1;
+            return Hasil { ada: false, nilai: "" };
+        }
+        if self.kedaluwarsa(idx, time_ms()) {
+            self.buang(idx);
+            self.jumlah_miss = self.jumlah_miss + 1;
+            return Hasil { ada: false, nilai: "" };
+        }
+        self.jumlah_hit = self.jumlah_hit + 1;
+        let nilai: String = self.nilai[idx].clone();
+        self.segarkan(idx);
+        return Hasil { ada: true, nilai: nilai };
+    }
+
+    // Ada dan belum kedaluwarsa? Tidak mengubah statistik
+    // hit/miss maupun urutan LRU; entri kedaluwarsa yang
+    // ditemui tetap dihapus.
+    pub fn ada(&mut self, kunci: String) -> bool {
+        let idx: i64 = self.indeks(&kunci);
+        if idx < 0 {
+            return false;
+        }
+        if self.kedaluwarsa(idx, time_ms()) {
+            self.buang(idx);
+            return false;
+        }
+        return true;
+    }
+
+    // Sisa umur entri dalam milidetik: -1 bila tidak ada/
+    // kedaluwarsa, 0 bila tanpa kedaluwarsa.
+    pub fn sisa_ttl_ms(&mut self, kunci: String) -> i64 {
+        let idx: i64 = self.indeks(&kunci);
+        if idx < 0 {
+            return 0 - 1;
+        }
+        let batas: i64 = self.kedaluwarsa_ms[idx];
+        if batas == 0 {
+            return 0;
+        }
+        let sisa: i64 = batas - time_ms();
+        if sisa <= 0 {
+            self.buang(idx);
+            return 0 - 1;
+        }
+        return sisa;
+    }
+
+    // Hapus satu kunci; true bila sebelumnya ada (termasuk
+    // yang sudah kedaluwarsa tetapi belum dibersihkan).
+    pub fn hapus(&mut self, kunci: String) -> bool {
+        let idx: i64 = self.indeks(&kunci);
+        if idx < 0 {
+            return false;
+        }
+        self.buang(idx);
+        return true;
+    }
+
+    // Hapus semua entri kedaluwarsa; kembalikan jumlahnya.
+    pub fn bersihkan_kedaluwarsa(&mut self) -> i64 {
+        let sekarang: i64 = time_ms();
+        let mut k: Vec<String> = Vec::new();
+        let mut v: Vec<String> = Vec::new();
+        let mut e: Vec<i64> = Vec::new();
+        let mut dibuang: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.kunci.len() {
+            let batas: i64 = self.kedaluwarsa_ms[i];
+            if batas > 0 && batas <= sekarang {
+                dibuang = dibuang + 1;
+            } else {
+                k.push(self.kunci[i].clone());
+                v.push(self.nilai[i].clone());
+                e.push(batas);
+            }
+            i = i + 1;
+        }
+        self.kunci = k;
+        self.nilai = v;
+        self.kedaluwarsa_ms = e;
+        return dibuang;
+    }
+
+    // Kosongkan semua entri (statistik hit/miss tetap).
+    pub fn bersihkan_semua(&mut self) {
+        let k: Vec<String> = Vec::new();
+        let v: Vec<String> = Vec::new();
+        let e: Vec<i64> = Vec::new();
+        self.kunci = k;
+        self.nilai = v;
+        self.kedaluwarsa_ms = e;
+    }
+
+    // Jumlah entri tersimpan, termasuk yang kedaluwarsa
+    // tetapi belum dibersihkan/ditemui.
+    pub fn jumlah(&self) -> i64 {
+        return self.jumlah_entri();
+    }
+
+    // Jumlah ambil() yang kena sejak dibuat/reset.
+    pub fn hit(&self) -> i64 {
+        return self.jumlah_hit;
+    }
+
+    // Jumlah ambil() yang meleset sejak dibuat/reset.
+    pub fn miss(&self) -> i64 {
+        return self.jumlah_miss;
+    }
+
+    // Nolkan hit/miss (entri tidak disentuh).
+    pub fn reset_statistik(&mut self) {
+        self.jumlah_hit = 0;
+        self.jumlah_miss = 0;
+    }
+}

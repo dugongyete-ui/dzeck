@@ -1,0 +1,263 @@
+// stdlib/uji.dzeck — kerangka pengujian murni DZECK.
+//
+//     use stdlib::uji;
+//
+//     fn main() {
+//         let mut t: uji::Penguji = uji::buat("matematika");
+//         t.sama_bulat(2 + 3, 5, "2 + 3 = 5");
+//         t.benar(10 > 1, "10 lebih besar dari 1");
+//         t.sama_teks("DZECK", "DZECK", "nama bahasa");
+//         t.selesai_atau_keluar();
+//     }
+//
+// Keluaran satu baris per pengujian:
+//   LULUS: [matematika] 2 + 3 = 5
+//   GAGAL: [matematika] nama (diharapkan ..., didapat ...)
+// dan ringkasan di akhir lewat selesai_atau_keluar():
+//   Hasil uji 'matematika': 3 lulus, 0 gagal dari 3 pengujian.
+// selesai_atau_keluar() keluar dengan kode 0 bila semua lulus
+// dan 1 bila ada yang gagal, jadi berkas uji bisa dijalankan
+// langsung oleh tools/uji.dzeck (runner) atau CI mana pun.
+//
+// Lingkungan:
+//   DZECK_UJI_DIAM=1        hanya cetak yang GAGAL + ringkasan
+//   DZECK_UJI_SARING=<teks> hanya jalankan pengujian yang
+//                           pesannya mengandung <teks>; sisanya
+//                           dihitung sebagai dilewati
+// Keduanya diisi runner tools/uji.dzeck dari --diam/--saring,
+// tetapi bisa juga disetel sendiri.
+//
+// Untuk pemeriksaan cepat tanpa Penguji ada pastikan(),
+// pastikan_sama_bulat(), dan pastikan_sama_teks(): gagal =
+// panic berbahasa Indonesia (exit 101).
+
+pub struct Penguji {
+    pub nama: String,
+    pub lulus: i64,
+    pub gagal: i64,
+    pub dilewati: i64,
+    pub kelompok: String,
+    pub tampilkan_lulus: bool,
+    pub saring: String,
+    pub pesan_gagal: Vec<String>
+}
+
+// Penguji baru. Membaca DZECK_UJI_DIAM dan DZECK_UJI_SARING.
+pub fn buat(nama: String) -> Penguji {
+    let diam: String = env_var("DZECK_UJI_DIAM").unwrap_or("");
+    let saring: String = env_var("DZECK_UJI_SARING").unwrap_or("");
+    return Penguji {
+        nama: nama,
+        lulus: 0,
+        gagal: 0,
+        dilewati: 0,
+        kelompok: "",
+        tampilkan_lulus: diam != "1",
+        saring: saring,
+        pesan_gagal: Vec::new()
+    };
+}
+
+fn label(nama: String, kelompok: String, pesan: &String) -> String {
+    if kelompok != "" {
+        return "[" + nama + "/" + kelompok + "] " + pesan.clone();
+    }
+    return "[" + nama + "] " + pesan.clone();
+}
+
+impl Penguji {
+    // Inti pencatatan: saring, hitung, cetak. Mengembalikan
+    // hasil kondisi (false juga bila dilewati saringan).
+    fn catat(&mut self, kondisi: bool, pesan: String,
+        rincian: String) -> bool {
+        if self.saring != "" && !pesan.contains(self.saring.clone())
+            && !self.kelompok.contains(self.saring.clone()) {
+            self.dilewati = self.dilewati + 1;
+            return false;
+        }
+        let teks_label: String = label(self.nama.clone(),
+            self.kelompok.clone(), &pesan);
+        if kondisi {
+            self.lulus = self.lulus + 1;
+            if self.tampilkan_lulus {
+                println("LULUS: " + teks_label);
+            }
+            return true;
+        }
+        self.gagal = self.gagal + 1;
+        let mut baris: String = "GAGAL: " + teks_label;
+        if rincian != "" {
+            baris.push_str(" (" + rincian + ")");
+        }
+        println(baris.clone());
+        self.pesan_gagal.push(baris);
+        return false;
+    }
+
+    // Awalan kelompok untuk pengujian berikutnya; "" mengosongkan.
+    pub fn kelompok(&mut self, nama: String) {
+        self.kelompok = nama;
+    }
+
+    pub fn benar(&mut self, kondisi: bool, pesan: String) -> bool {
+        return self.catat(kondisi, pesan,
+            "diharapkan true, didapat false");
+    }
+
+    pub fn salah(&mut self, kondisi: bool, pesan: String) -> bool {
+        return self.catat(!kondisi, pesan,
+            "diharapkan false, didapat true");
+    }
+
+    pub fn sama_bulat(&mut self, aktual: i64, harap: i64,
+        pesan: String) -> bool {
+        return self.catat(aktual == harap, pesan,
+            "diharapkan " + to_string(harap)
+            + ", didapat " + to_string(aktual));
+    }
+
+    // Untuk panjang Vec/String (usize) yang tidak bisa
+    // langsung masuk sama_bulat.
+    pub fn sama_panjang(&mut self, aktual: usize, harap: usize,
+        pesan: String) -> bool {
+        return self.catat(aktual == harap, pesan,
+            "diharapkan " + to_string(harap)
+            + ", didapat " + to_string(aktual));
+    }
+
+    pub fn tidak_sama_bulat(&mut self, aktual: i64, harap: i64,
+        pesan: String) -> bool {
+        return self.catat(aktual != harap, pesan,
+            "tidak diharapkan " + to_string(harap)
+            + ", tetapi didapat itu juga");
+    }
+
+    pub fn sama_teks(&mut self, aktual: String, harap: String,
+        pesan: String) -> bool {
+        let rincian: String = "diharapkan \"" + harap.clone()
+            + "\", didapat \"" + aktual.clone() + "\"";
+        return self.catat(aktual == harap, pesan, rincian);
+    }
+
+    pub fn tidak_sama_teks(&mut self, aktual: String, harap: String,
+        pesan: String) -> bool {
+        let rincian: String = "tidak diharapkan \"" + harap.clone()
+            + "\", tetapi didapat itu juga";
+        return self.catat(aktual != harap, pesan, rincian);
+    }
+
+    pub fn sama_bool(&mut self, aktual: bool, harap: bool,
+        pesan: String) -> bool {
+        return self.catat(aktual == harap, pesan,
+            "diharapkan " + to_string(harap)
+            + ", didapat " + to_string(aktual));
+    }
+
+    // Kesamaan angka pecahan dalam toleransi mutlak.
+    pub fn dekat_angka(&mut self, aktual: f64, harap: f64,
+        toleransi: f64, pesan: String) -> bool {
+        let mut selisih: f64 = aktual - harap;
+        if selisih < 0.0 {
+            selisih = 0.0 - selisih;
+        }
+        return self.catat(selisih <= toleransi, pesan,
+            "diharapkan " + to_string(harap) + " ± "
+            + to_string(toleransi) + ", didapat "
+            + to_string(aktual));
+    }
+
+    pub fn berisi_teks(&mut self, teks: String, potongan: String,
+        pesan: String) -> bool {
+        let rincian: String = "\"" + teks.clone()
+            + "\" tidak mengandung \"" + potongan.clone() + "\"";
+        return self.catat(teks.contains(potongan), pesan, rincian);
+    }
+
+    pub fn mulai_dengan(&mut self, teks: String, awalan: String,
+        pesan: String) -> bool {
+        let rincian: String = "\"" + teks.clone()
+            + "\" tidak diawali \"" + awalan.clone() + "\"";
+        return self.catat(teks.starts_with(awalan), pesan, rincian);
+    }
+
+    pub fn berakhir_dengan(&mut self, teks: String, akhiran: String,
+        pesan: String) -> bool {
+        let cs: Vec<char> = chars(teks.clone());
+        let ca: Vec<char> = chars(akhiran.clone());
+        let mut cocok: bool = ca.len() <= cs.len();
+        let mut i: usize = 0;
+        while cocok && i < ca.len() {
+            if cs[cs.len() - ca.len() + i] != ca[i] {
+                cocok = false;
+            }
+            i = i + 1;
+        }
+        let rincian: String = "\"" + teks
+            + "\" tidak diakhiri \"" + akhiran + "\"";
+        return self.catat(cocok, pesan, rincian);
+    }
+
+    pub fn total(&self) -> i64 {
+        return self.lulus + self.gagal;
+    }
+
+    // 0 bila tidak ada yang gagal, 1 bila ada.
+    pub fn kode_keluar(&self) -> i64 {
+        if self.gagal > 0 {
+            return 1;
+        }
+        return 0;
+    }
+
+    pub fn ringkasan(&self) -> String {
+        let mut hasil: String = "Hasil uji '" + self.nama.clone()
+            + "': " + to_string(self.lulus) + " lulus, "
+            + to_string(self.gagal) + " gagal dari "
+            + to_string(self.total()) + " pengujian";
+        if self.dilewati > 0 {
+            hasil.push_str(" (" + to_string(self.dilewati)
+                + " dilewati saringan)");
+        }
+        hasil.push_str(".");
+        return hasil;
+    }
+
+    // Cetak ringkasan (plus daftar kegagalan bila ada yang
+    // gagal dan mode diam menyembunyikan baris LULUS saja —
+    // baris GAGAL selalu sudah tercetak) lalu keluar dengan
+    // kode_keluar().
+    pub fn selesai_atau_keluar(&self) {
+        println(self.ringkasan());
+        if self.gagal > 0 {
+            println("Uji GAGAL: " + to_string(self.gagal)
+                + " pengujian gagal, lihat baris GAGAL di atas.");
+        }
+        if self.gagal > 0 {
+            exit(1);
+        }
+        exit(0);
+    }
+}
+
+// Pemeriksaan cepat: panic (exit 101) bila kondisi salah.
+pub fn pastikan(kondisi: bool, pesan: String) {
+    if !kondisi {
+        panic("uji gagal: " + pesan);
+    }
+}
+
+pub fn pastikan_sama_bulat(aktual: i64, harap: i64, pesan: String) {
+    if aktual != harap {
+        panic("uji gagal: " + pesan + " (diharapkan "
+            + to_string(harap) + ", didapat "
+            + to_string(aktual) + ")");
+    }
+}
+
+pub fn pastikan_sama_teks(aktual: String, harap: String,
+    pesan: String) {
+    if aktual != harap {
+        panic("uji gagal: " + pesan + " (diharapkan \""
+            + harap + "\", didapat \"" + aktual + "\")");
+    }
+}

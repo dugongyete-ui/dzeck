@@ -1,0 +1,531 @@
+// stdlib/auth.dzeck — autentikasi kata sandi produksi murni
+// DZECK: PBKDF2-HMAC-SHA256 (RFC 8018 + RFC 2104) di atas
+// stdlib/sha256.dzeck (hex_byte), salt acak getrandom(2),
+// verifikasi waktu-konstan.
+//
+//     use stdlib::auth;
+//     // Saat daftar: simpan hasil ini di basis data,
+//     // jangan pernah simpan kata sandi aslinya.
+//     let tersimpan: String = auth::hash_password(sandi);
+//     // Saat masuk:
+//     if auth::verifikasi(sandi, tersimpan) { /* boleh masuk */ }
+//
+// Format tersimpan (satu kolom teks):
+//     pbkdf2-sha256$<iterasi>$<salt hex 32 digit>$<hash hex 64 digit>
+// Salt 16 byte acak per kata sandi, kunci turunan 32 byte.
+// Jumlah iterasi ikut tersimpan, jadi iterasi bawaan boleh
+// dinaikkan di rilis berikut tanpa mematahkan hash lama:
+// periksa perlu_hash_ulang() sesudah login berhasil lalu
+// simpan hash_password() yang baru.
+//
+// Batas jujur kecepatan: SHA-256 DZECK dihitung aritmetika
+// per bit (bahasa belum punya operator bitwise), jauh lebih
+// lambat dari SHA-256 native. Iterasi bawaan di bawah dipilih
+// supaya satu verifikasi login tetap di kisaran detik di
+// mesin ini, BUKAN angka rekomendasi OWASP untuk PBKDF2-
+// HMAC-SHA256 native (600.000). Penyerang yang mencuri basis
+// data tetap harus menebak per kata sandi dengan salt unik,
+// tetapi biaya tebaknya lebih rendah dari standar native;
+// naikkan iterasi lewat hash_password_dengan_iterasi() bila
+// perangkat kerasmu sanggup, dan utamakan kata sandi panjang.
+// Angka terukur ada di scripts/keamanan-test.sh.
+//
+// Batas lain: String DZECK berakhir NUL, jadi kata sandi
+// terpotong di byte NUL pertama (form web biasa tidak bisa
+// mengirimnya). getrandom adalah Linux; di platform tanpa
+// getrandom hash_password()/token_acak() mengembalikan "".
+
+use stdlib::sha256;
+
+extern "C" {
+    fn strlen(s: String) -> i64;
+    fn strncpy(dst: *mut i64, src: String, n: i64) -> *mut i64;
+    fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
+}
+
+// Iterasi bawaan PBKDF2. Lihat catatan kecepatan di kepala
+// berkas sebelum mengubahnya; hash lama tetap sah karena
+// iterasinya tersimpan di formatnya.
+const ITERASI_BAWAAN: i64 = 4096;
+// Batas atas iterasi yang diterima verifikasi(): hash
+// tersimpan yang rusak/direkayasa tidak boleh membuat
+// server menghitung tanpa akhir (DoS lewat basis data).
+const ITERASI_MAKS: i64 = 1000000;
+const SALT_BYTE: i64 = 16;
+const KUNCI_BYTE: i64 = 32;
+
+pub fn iterasi_bawaan() -> i64 {
+    return ITERASI_BAWAAN;
+}
+
+// --- Util byte/teks internal -------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+
+// Panjang Vec<i64> sebagai i64 (len() adalah usize).
+fn jumlah(byte: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < byte.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Byte UTF-8 teks (pola stdlib/sha256.dzeck).
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if n > 0 {
+        strncpy(&mut buf[0], s, n);
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+fn hex2(n: i64) -> String {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut hasil: String = to_string(cs[n / 16]);
+    hasil.push_str(to_string(cs[n % 16]));
+    return hasil;
+}
+
+fn hex_dari_byte(byte: Vec<i64>) -> String {
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < byte.len() {
+        hasil.push_str(hex2(byte[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    let besar: String = "ABCDEF";
+    let bs: Vec<char> = chars(besar);
+    i = 0;
+    n = 10;
+    while i < bs.len() {
+        if bs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+struct HasilByte {
+    byte: Vec<i64>,
+    sah: bool
+}
+
+// Urai hex (huruf kecil/besar) jadi byte; sah=false bila
+// panjang ganjil atau ada digit bukan hex.
+fn byte_dari_hex(hex: String) -> HasilByte {
+    let cs: Vec<char> = chars(hex.clone());
+    let mut hasil: Vec<i64> = Vec::new();
+    if cs.len() % 2 != 0 {
+        return HasilByte { byte: hasil, sah: false };
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let tinggi: i64 = nilai_hex(cs[i]);
+        let rendah: i64 = nilai_hex(cs[i + 1]);
+        if tinggi < 0 || rendah < 0 {
+            let kosong: Vec<i64> = Vec::new();
+            return HasilByte { byte: kosong, sah: false };
+        }
+        hasil.push(tinggi * 16 + rendah);
+        i = i + 2;
+    }
+    return HasilByte { byte: hasil, sah: true };
+}
+
+// XOR satu byte aritmetika per bit (tanpa operator bitwise).
+fn xor8(a: i64, b: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 8 {
+        if x % 2 != y % 2 {
+            hasil = hasil + pangkat;
+        }
+        x = x / 2;
+        y = y / 2;
+        pangkat = pangkat * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Byte acak getrandom(2); kosong bila gagal (pemanggil
+// wajib menolak, tidak ada cadangan acak lemah).
+fn byte_acak(jumlah: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < jumlah + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if getrandom(&mut buf[0], jumlah, 0) != jumlah {
+        return hasil;
+    }
+    let mut offset: i64 = 0;
+    while offset < jumlah {
+        let mut kata: i64 = buf[offset / 8];
+        let mut geser: i64 = 0;
+        while geser < offset % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        offset = offset + 1;
+    }
+    return hasil;
+}
+
+// --- HMAC-SHA256 + PBKDF2 ----------------------------------------------
+
+// HMAC-SHA256 (RFC 2104) atas byte mentah, hasil 32 byte.
+fn hmac_byte(kunci: Vec<i64>, pesan: Vec<i64>) -> Vec<i64> {
+    let mut k: Vec<i64> = kunci;
+    if jumlah(&k) > 64 {
+        // Kunci lebih panjang dari blok: hash dulu (RFC 2104).
+        k = byte_dari_hex(sha256::hex_byte(k)).byte.clone();
+    }
+    let mut dalam: Vec<i64> = Vec::new();
+    let mut luar: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 64 {
+        let mut kb: i64 = 0;
+        if i < jumlah(&k) {
+            kb = k[i];
+        }
+        dalam.push(xor8(kb, 54));
+        luar.push(xor8(kb, 92));
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < pesan.len() {
+        dalam.push(pesan[j]);
+        j = j + 1;
+    }
+    let hash_dalam: Vec<i64> =
+        byte_dari_hex(sha256::hex_byte(dalam)).byte.clone();
+    let mut m: usize = 0;
+    while m < hash_dalam.len() {
+        luar.push(hash_dalam[m]);
+        m = m + 1;
+    }
+    return byte_dari_hex(sha256::hex_byte(luar)).byte.clone();
+}
+
+/// HMAC-SHA256 teks sebagai 64 digit hex huruf kecil.
+/// Cocok vektor RFC 4231 untuk masukan teks.
+pub fn hmac_sha256_hex(kunci: String, pesan: String) -> String {
+    return hex_dari_byte(hmac_byte(byte_teks(kunci),
+        byte_teks(pesan)));
+}
+
+// PBKDF2-HMAC-SHA256 (RFC 8018) atas byte mentah.
+fn pbkdf2_byte(sandi: Vec<i64>, salt: Vec<i64>,
+        iterasi: i64, panjang: i64) -> Vec<i64> {
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut blok: i64 = 1;
+    while jumlah(&hasil) < panjang {
+        // U1 = HMAC(sandi, salt || INT32_BE(blok)).
+        let mut pesan: Vec<i64> = Vec::new();
+        let mut j: usize = 0;
+        while j < salt.len() {
+            pesan.push(salt[j]);
+            j = j + 1;
+        }
+        pesan.push(blok / 16777216 % 256);
+        pesan.push(blok / 65536 % 256);
+        pesan.push(blok / 256 % 256);
+        pesan.push(blok % 256);
+        let mut u: Vec<i64> = hmac_byte(sandi.clone(), pesan);
+        let mut t: Vec<i64> = u.clone();
+        let mut c: i64 = 1;
+        while c < iterasi {
+            u = hmac_byte(sandi.clone(), u);
+            let mut x: i64 = 0;
+            while x < jumlah(&t) {
+                t.set(x, xor8(t[x], u[x]));
+                x = x + 1;
+            }
+            c = c + 1;
+        }
+        let mut y: usize = 0;
+        while y < t.len() && jumlah(&hasil) < panjang {
+            hasil.push(t[y]);
+            y = y + 1;
+        }
+        blok = blok + 1;
+    }
+    return hasil;
+}
+
+/// PBKDF2-HMAC-SHA256 mentah sebagai hex: kata sandi teks,
+/// salt dalam hex, hasil sepanjang panjang_byte byte.
+/// "" bila salt hex tidak sah, iterasi di luar
+/// 1..=1000000, atau panjang di luar 1..=64.
+pub fn pbkdf2_hex(sandi: String, salt_hex: String,
+        iterasi: i64, panjang_byte: i64) -> String {
+    let salt: HasilByte = byte_dari_hex(salt_hex.clone());
+    if !salt.sah || iterasi < 1 || iterasi > ITERASI_MAKS
+            || panjang_byte < 1 || panjang_byte > 64 {
+        return "";
+    }
+    return hex_dari_byte(pbkdf2_byte(byte_teks(sandi),
+        salt.byte.clone(), iterasi, panjang_byte));
+}
+
+// --- Hash kata sandi tersimpan ------------------------------------------
+
+/// Hash kata sandi dengan salt + iterasi tertentu
+/// (deterministik; untuk tes dan migrasi). "" bila kata
+/// sandi kosong, salt hex tidak sah/bukan 8..64 byte,
+/// atau iterasi di luar 1..=1000000.
+pub fn hash_password_salt(sandi: String, salt_hex: String,
+        iterasi: i64) -> String {
+    let salt: HasilByte = byte_dari_hex(salt_hex.clone());
+    if sandi.clone() == "" || !salt.sah
+            || jumlah(&salt.byte) < 8 || jumlah(&salt.byte) > 64
+            || iterasi < 1 || iterasi > ITERASI_MAKS {
+        return "";
+    }
+    let turunan: String = hex_dari_byte(pbkdf2_byte(
+        byte_teks(sandi), salt.byte.clone(), iterasi, KUNCI_BYTE));
+    return "pbkdf2-sha256$" + to_string(iterasi) + "$"
+        + lower(salt_hex) + "$" + turunan;
+}
+
+/// Hash kata sandi salt acak 16 byte + iterasi tertentu.
+/// "" bila kata sandi kosong, iterasi tidak sah, atau
+/// getrandom gagal.
+pub fn hash_password_dengan_iterasi(sandi: String,
+        iterasi: i64) -> String {
+    if sandi.clone() == "" || iterasi < 1
+            || iterasi > ITERASI_MAKS {
+        return "";
+    }
+    let salt: Vec<i64> = byte_acak(SALT_BYTE);
+    if jumlah(&salt) != SALT_BYTE {
+        return "";
+    }
+    return hash_password_salt(sandi, hex_dari_byte(salt),
+        iterasi);
+}
+
+/// Hash kata sandi siap simpan: salt acak 16 byte +
+/// iterasi bawaan. "" bila kata sandi kosong atau
+/// getrandom gagal.
+pub fn hash_password(sandi: String) -> String {
+    return hash_password_dengan_iterasi(sandi, ITERASI_BAWAAN);
+}
+
+struct FormatTersimpan {
+    iterasi: i64,
+    salt: Vec<i64>,
+    turunan: Vec<i64>,
+    sah: bool
+}
+
+fn urai_tersimpan(tersimpan: &String) -> FormatTersimpan {
+    let kosong: Vec<i64> = Vec::new();
+    let bagian: Vec<String> = split(tersimpan.clone(), "$");
+    if bagian.len() != 4 || bagian[0].clone() != "pbkdf2-sha256" {
+        return FormatTersimpan { iterasi: 0, salt: kosong.clone(),
+            turunan: kosong, sah: false };
+    }
+    let iterasi: i64 =
+        parse_i64(bagian[1].clone()).unwrap_or(0 - 1);
+    let salt: HasilByte = byte_dari_hex(bagian[2].clone());
+    let turunan: HasilByte = byte_dari_hex(bagian[3].clone());
+    if iterasi < 1 || iterasi > ITERASI_MAKS || !salt.sah
+            || jumlah(&salt.byte) < 8 || jumlah(&salt.byte) > 64
+            || !turunan.sah || jumlah(&turunan.byte) < 16
+            || jumlah(&turunan.byte) > 64 {
+        return FormatTersimpan { iterasi: 0, salt: kosong.clone(),
+            turunan: kosong, sah: false };
+    }
+    return FormatTersimpan { iterasi: iterasi,
+        salt: salt.byte.clone(), turunan: turunan.byte.clone(), sah: true };
+}
+
+// Perbandingan byte waktu-konstan: selalu memeriksa semua
+// posisi sampai panjang terpanjang, beda diakumulasi
+// tanpa berhenti di beda pertama.
+fn sama_byte_konstan(a: Vec<i64>, b: Vec<i64>) -> bool {
+    let mut beda: i64 = 0;
+    if a.len() != b.len() {
+        beda = 1;
+    }
+    let mut i: usize = 0;
+    while i < a.len() || i < b.len() {
+        let mut ba: i64 = 0;
+        let mut bb: i64 = 0;
+        if i < a.len() { ba = a[i]; }
+        if i < b.len() { bb = b[i]; }
+        beda = beda + xor8(ba, bb);
+        i = i + 1;
+    }
+    return beda == 0;
+}
+
+/// Verifikasi kata sandi terhadap hash tersimpan format
+/// hash_password(). Perbandingan hasil turunan
+/// waktu-konstan; format rusak/iterasi di luar batas
+/// ditolak false. Kata sandi kosong selalu false.
+pub fn verifikasi(sandi: String, tersimpan: String) -> bool {
+    if sandi.clone() == "" {
+        return false;
+    }
+    let format: FormatTersimpan = urai_tersimpan(&tersimpan);
+    if !format.sah {
+        return false;
+    }
+    let turunan: Vec<i64> = pbkdf2_byte(byte_teks(sandi),
+        format.salt.clone(), format.iterasi, jumlah(&format.turunan));
+    return sama_byte_konstan(turunan, format.turunan.clone());
+}
+
+/// True bila hash tersimpan formatnya tidak dikenal,
+/// iterasinya di bawah bawaan kini, atau salt-nya pendek:
+/// sesudah login berhasil, simpan ulang hash_password().
+pub fn perlu_hash_ulang(tersimpan: String) -> bool {
+    let format: FormatTersimpan = urai_tersimpan(&tersimpan);
+    if !format.sah {
+        return true;
+    }
+    return format.iterasi < ITERASI_BAWAAN
+        || jumlah(&format.salt) < SALT_BYTE;
+}
+
+/// Hash samar berformat sah dengan iterasi bawaan, untuk
+/// menyamakan waktu login pengguna tak dikenal: panggil
+/// verifikasi(sandi, hash_samar()) lalu tetap tolak,
+/// supaya lama respons tidak membocorkan nama terdaftar
+/// atau tidak. Hasil verifikasinya praktis selalu false.
+pub fn hash_samar() -> String {
+    return hash_samar_dengan_iterasi(ITERASI_BAWAAN);
+}
+
+/// Sama seperti hash_samar() tetapi iterasinya disamakan
+/// dengan iterasi hash asli aplikasi (bila aplikasi
+/// memakai hash_password_dengan_iterasi()).
+pub fn hash_samar_dengan_iterasi(iterasi: i64) -> String {
+    let mut pakai: i64 = iterasi;
+    if pakai < 1 || pakai > ITERASI_MAKS {
+        pakai = ITERASI_BAWAAN;
+    }
+    return "pbkdf2-sha256$" + to_string(pakai)
+        + "$00000000000000000000000000000000"
+        + "$00000000000000000000000000000000"
+        + "00000000000000000000000000000000";
+}
+
+/// Perbandingan teks rahasia waktu-konstan (token, dsb.):
+/// memeriksa semua karakter tanpa berhenti di beda
+/// pertama; panjang tetap terlihat dari waktu.
+pub fn sama_konstan(a: &String, b: &String) -> bool {
+    return sama_byte_konstan(byte_teks(a.clone()),
+        byte_teks(b.clone()));
+}
+
+/// Token acak hex dari getrandom (2 digit per byte) untuk
+/// token reset/session/API. "" bila jumlah_byte di luar
+/// 8..=128 atau getrandom gagal. Yang disimpan di basis
+/// data sebaiknya hash SHA-256 token ini, bukan tokennya.
+pub fn token_acak(jumlah_byte: i64) -> String {
+    if jumlah_byte < 8 || jumlah_byte > 128 {
+        return "";
+    }
+    let byte: Vec<i64> = byte_acak(jumlah_byte);
+    if jumlah(&byte) != jumlah_byte {
+        return "";
+    }
+    return hex_dari_byte(byte);
+}
+
+/// Galat kelayakan kata sandi baru berbahasa Indonesia;
+/// "" bila layak. Aturan: 12..128 karakter, tidak hanya
+/// spasi. (Panjang lebih penting dari campuran simbol.)
+pub fn galat_password(sandi: &String) -> String {
+    let n: i64 = jumlah_karakter(sandi);
+    if n == 0 {
+        return "kata sandi wajib diisi";
+    }
+    if trim(sandi.clone()) == "" {
+        return "kata sandi tidak boleh hanya spasi";
+    }
+    if n < 12 {
+        return "kata sandi minimal 12 karakter";
+    }
+    if n > 128 {
+        return "kata sandi maksimal 128 karakter";
+    }
+    return "";
+}

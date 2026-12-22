@@ -65,8 +65,39 @@ menyebut jalur-jalur itu.
   Python/Node/Perl/shell; Java/.NET menunggu interpreter-nya.
   Contoh: `examples/jembatan_runtime2.dzeck`.
 - `sha256.dzeck` — SHA-256 murni DZECK: `hex(teks)` 64 digit
-  heksadesimal. Aritmetika per bit (tanpa operator bitwise),
-  benar tetapi tidak cepat untuk payload megabita.
+  heksadesimal, `hex_byte(Vec<i64>)` untuk byte mentah
+  (byte 0x00 ikut ter-hash; dipakai HMAC di `auth`).
+  Tanpa operator bitwise: XOR 32-bit lewat tabel nibble,
+  AND dari identitas aritmetika. Benar tetapi tidak cepat
+  untuk payload megabita.
+- `auth.dzeck` — autentikasi kata sandi produksi:
+  PBKDF2-HMAC-SHA256 murni DZECK di atas `sha256`
+  (vektor RFC 4231/8018 cocok), salt acak 16 byte
+  getrandom, format simpan
+  `pbkdf2-sha256$<iterasi>$<salt hex>$<hash hex>`.
+  `hash_password(sandi)` / `hash_password_dengan_iterasi`,
+  `verifikasi(sandi, tersimpan)` waktu-konstan,
+  `perlu_hash_ulang` untuk naik iterasi, `hash_samar`
+  menyamakan waktu login nama tak dikenal,
+  `galat_password` (pesan Indonesia, minimal 12
+  karakter), `sama_konstan` untuk token, `token_acak(n)`
+  hex getrandom, mentahnya `hmac_sha256_hex` /
+  `pbkdf2_hex`. Iterasi bawaan 4096: SHA-256 DZECK jauh
+  lebih lambat dari native, jadi angka itu dipilih agar
+  satu login tetap kisaran detik di mesin ini (terukur
+  ~2,6-3,8 detik), bukan rekomendasi OWASP 600.000 untuk
+  PBKDF2 native — naikkan bila perangkat keras sanggup.
+  Contoh lengkap: `examples/login_aman.dzeck`.
+- `peran.dzeck` — otorisasi peran (RBAC) gagal-tertutup:
+  hierarki `tamu < pengguna < moderator < admin <
+  pemilik`, izin `baca/tulis/moderasi/hapus/
+  kelola_pengguna/kelola_sistem` mewarisi ke atas.
+  `boleh(peran, izin)`, `punya_peran`, `daftar_izin`,
+  daftar koma `boleh_dari_daftar("pengguna,moderator",
+  izin)` / `peran_tertinggi`, `boleh_atau_pemilik` untuk
+  milik sendiri, `tolak(peran, izin)` pesan 403
+  Indonesia ("" bila boleh), `status_akses` 0/401/403.
+  Peran/izin tidak dikenal selalu ditolak.
 - `dok.dzeck` — dokumentasi HTML otomatis dari komentar `///`
   + tanda tangan `pub fn/struct/enum/const`: `html_paket`,
   `html_sumber`, `escape_html`. Dipakai `tools/doc.dzeck` dan
@@ -282,7 +313,124 @@ di atas SQLite). Tesnya: `sh scripts/backend-test.sh`.
 Contoh server produksi (kerangka + server + session):
 `examples/server_produksi.dzeck`, tesnya
 `sh scripts/backend-produksi-test.sh`.
+Contoh login aman (auth PBKDF2 + session + peran +
+server rate-limit): `examples/login_aman.dzeck` (daftar,
+masuk, ganti sandi, admin kelola peran; admin awal dari
+env `DZECK_ADMIN_NAMA`/`DZECK_ADMIN_SANDI`). Registry
+`examples/registry.dzeck` memakai auth/peran yang sama
+untuk reset token akun dan rate limit per IP. Tes
+keamanan keduanya: `sh scripts/keamanan-test.sh`.
 Contoh situs framework: `examples/situs/` (routing berbasis
 berkas `app/`, alat `tools/kerangka.dzeck` mode buat/bangun/dev).
 Tutorialnya: `docs/TUTORIAL_KERANGKA.md`, tesnya:
 `sh scripts/kerangka-test.sh`.
+
+- `antrean.dzeck` — antrean pekerjaan SQLite persisten:
+  `buka(db)` (galat Indonesia bila path jelek),
+  `tambah(&q, jenis, payload, prioritas, tunda_detik,
+  maks_percobaan)` -> `Hasil{id, galat}`,
+  `ambil(&q, jenis_filter)` klaim atomik flock
+  (prioritas tertinggi yang siap dulu) -> `Pekerjaan`,
+  `selesai`/`gagal(id, pesan, tunda_ulang)` (negatif =
+  jeda eksponensial 5..3600 detik; percobaan habis =
+  status `gagal` dead-letter), `batalkan`, `pekerjaan`,
+  `pulihkan_terbengkalai(batas_detik)`, `jumlah(status)`,
+  `statistik()` (field `jumlah_*`), `bersihkan_riwayat`.
+  Jenis/payload/galat ter-hex (utuh walau ada `|`/baris
+  baru); tulis diverifikasi SELECT.
+- `cache.dzeck` — cache memori TTL + eviksi LRU:
+  `baru(maks_entri)` (<= 0 tanpa batas),
+  `taruh(kunci, nilai, ttl_detik)` (0 = tanpa
+  kedaluwarsa, negatif ditolak), `taruh_ms`,
+  `ambil(kunci)` -> `Hasil{ada, nilai}` (hit/miss +
+  segarkan LRU), `ada`, `sisa_ttl_ms`, `hapus`,
+  `bersihkan_kedaluwarsa`, `bersihkan_semua`, `jumlah`,
+  `hit`/`miss`/`reset_statistik`. Satu proses, pencarian
+  linear, kunci pemanggil untuk thread.
+- `email.dzeck` — klien SMTP: `konfig_bawaan(host, port)`
+  / `konfig_dari_env()` (`DZECK_SMTP_HOST/PORT/PENGGUNA/
+  KATA_SANDI/TLS=polos|starttls|implisit/NAMA_LOKAL`),
+  `kirim(&konfig, &pesan)` -> `Hasil{terkirim, kode,
+  galat, respons}`. EHLO/HELO, STARTTLS + TLS implisit
+  OpenSSL dlopen (verifikasi CA+host, bisa dimatikan
+  untuk lokal), AUTH PLAIN/LOGIN, ke/cc/balas_ke, subjek
+  UTF-8 RFC 2047, MIME teks/HTML base64
+  multipart/alternative, `pesan_mentah` pratinjau,
+  `alamat_sah`/`validasi` anti injeksi header. Penerima
+  ditolak = seluruh kiriman batal bergalat Indonesia.
+  Belum lampiran; IPv4 gethostbyname.
+- `webhook.dzeck` — verifikasi HMAC-SHA256 tingkat byte
+  (cocok Python `hmac`, termasuk kunci > 64 byte dan
+  ipad berbyte 0x00): `hmac_sha256_hex(kunci, pesan)`,
+  `tanda_tangan(kunci, timestamp, body)` ->
+  `t=...,v1=...`, `verifikasi`/`verifikasi_pada`
+  (toleransi anti-replay, banding waktu konstan, v1
+  ganda rotasi kunci, kunci kosong ditolak),
+  `verifikasi_hex` skema `sha256=<hex>`, contoh
+  pembayaran `urai_pembayaran` (kunci Inggris/Indonesia,
+  bungkus `data`, jumlah satuan terkecil positif, mata
+  uang 3 huruf), `kunci_idempotensi`,
+  `tangani_pembayaran` -> respons HTTP 200/400/422 JSON
+  Indonesia siap kirim.
+- `metrik.dzeck` — observability: `baru()` ->
+  `Metrik` dengan `bantuan(nama, teks)`,
+  `counter`/`counter_label` (delta negatif ditolak),
+  `gauge_taruh`/`gauge_label`/`gauge_tambah`,
+  `ambil`/`ada`/`jumlah_sampel`/`uptime_detik`/`reset`,
+  `teks_prometheus`/`respons_metrik` format eksposisi
+  0.0.4 (HELP/TYPE sekali per nama, label ter-escape);
+  kesehatan `kesehatan_baru()` + `tambah(Pemeriksaan)`,
+  `periksa_db_sqlite`/`periksa_berkas`/`periksa_env`
+  (nilai env tidak ditampilkan), `json_kesehatan`,
+  `respons_kesehatan` 200/503. Nilai i64, belum
+  histogram.
+- `migrasi.dzeck` — migrasi SQLite berversi produksi:
+  `buat(versi, nama, sql, sql_turun)`,
+  `terapkan(db, daftar)` -> `HasilMigrasi` (transaksi
+  per migrasi + catatan riwayat `_migrasi_dzeck`,
+  checksum SHA-256 nama/SQL, ulang no-op),
+  `status(db, daftar)` -> `StatusMigrasi{versi_tercatat,
+  diterapkan, tertunda, galat}`,
+  `turunkan(db, daftar, target)` (SQL turun kosong =
+  berhenti jujur), `versi_saat_ini`, `checksum`.
+  Isi migrasi lama berubah / basis data lebih baru dari
+  kode / daftar tidak menaik ditolak Indonesia; SQL
+  gagal rollback total. Pengganti produksi
+  `db::migrasi` (tabel riwayat berbeda).
+
+Contoh stdlib produksi lengkap (migrasi + antrean +
+cache + webhook + metrik/health, mode `email` untuk
+SMTP dari env): `examples/produksi.dzeck`, panduan
+`docs/PRODUKSI.md`, tesnya `sh scripts/produksi2-test.sh`
+(49/49, server SMTP Python lokal + integrasi HTTP curl).
+
+- `uji.dzeck` — kerangka pengujian: `buat(nama)` ->
+  `Penguji` dengan `benar/salah`, `sama_bulat/sama_panjang(usize)/
+  tidak_sama_bulat`, `sama_teks/tidak_sama_teks`,
+  `sama_bool`, `dekat_angka` (toleransi), `berisi_teks`,
+  `mulai_dengan/berakhir_dengan`, `kelompok(nama)` awalan
+  label, `ringkasan()`, `kode_keluar()`, dan
+  `selesai_atau_keluar()` (cetak ringkasan, exit 0/1).
+  Satu baris `LULUS:`/`GAGAL:` per pengujian beserta
+  diharapkan/didapat. Env `DZECK_UJI_DIAM=1` menyembunyikan
+  LULUS, `DZECK_UJI_SARING=<teks>` hanya menjalankan
+  pengujian berpesan itu (sisanya dilewati). Pemeriksaan
+  cepat `pastikan/pastikan_sama_bulat/pastikan_sama_teks`
+  panic Indonesia (exit 101) bila gagal. Runner-nya
+  `tools/uji.dzeck`.
+- `bench.dzeck` — benchmark: `ukur(nama, fungsi)` otomatis
+  (warmup + gandakan iterasi sampai sasaran
+  `DZECK_BENCH_MS`, bawaan 50 ms) dan
+  `ukur_sebanyak(nama, iterasi, fungsi)` persis, untuk
+  fungsi `fn(i64) -> i64` (nilai kembali dijumlahkan ke
+  `ceksum`). `Hasil { iterasi, total_ns, ns_per_iterasi,
+  operasi_per_detik, ceksum }` dengan `teks()`/`cetak()`;
+  waktu `clock_gettime(CLOCK_MONOTONIC)` FFI nanodetik
+  (cadangan `time_ms()`), `sekarang_ns()`,
+  `format_durasi(ns)` (`950 ns`, `12.345 us`, `50.331 ms`),
+  `rangkaian_baru()` + `tambah/ukur/cetak_semua/tercepat`,
+  dan `banding(lama, baru)` persen lebih cepat/lambat.
+  Batas: satu thread, tanpa statistik sebaran.
+
+Contoh pengujian + benchmark: `examples/pengujian.dzeck`,
+tesnya `sh scripts/tools-produksi-test.sh`.

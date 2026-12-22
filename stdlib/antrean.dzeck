@@ -1,0 +1,799 @@
+// stdlib/antrean.dzeck — antrean pekerjaan (job queue)
+// persisten di SQLite untuk produksi: pekerjaan bertahan
+// sesudah proses restart, bisa dibagi antar proses/pekerja
+// yang membuka berkas basis data sama, dicoba ulang dengan
+// jeda (backoff) bila gagal, dan berhenti di status "gagal"
+// sesudah percobaan maksimum (dead-letter sederhana).
+//
+//     use stdlib::antrean;
+//     fn main() {
+//         let q: antrean::Antrean = antrean::buka("kerja.db");
+//         let hasil: antrean::Hasil = antrean::tambah(&q,
+//             "kirim_email", "{\"ke\":\"ani@contoh.id\"}",
+//             0, 0, 3);
+//         println(hasil.id);
+//         // Di proses pekerja:
+//         let kerja: antrean::Pekerjaan =
+//             antrean::ambil(&q, "kirim_email");
+//         if kerja.ada {
+//             // ... kerjakan kerja.payload ...
+//             antrean::selesai(&q, kerja.id);
+//             // atau antrean::gagal(&q, kerja.id,
+//             //     "SMTP menolak", 0 - 1);
+//         }
+//     }
+//
+// Siklus status: menunggu -> berjalan -> selesai, atau
+// berjalan -> menunggu (gagal, dicoba lagi sesudah jeda),
+// berjalan -> gagal (percobaan habis), menunggu -> batal.
+// ambil() mengklaim pekerjaan menunggu yang sudah waktunya
+// (tersedia_ms <= sekarang) dengan prioritas tertinggi dulu,
+// lalu yang paling lama menunggu. percobaan naik saat
+// diklaim, jadi pekerjaan yang pekerja-nya mati di tengah
+// tetap terhitung satu percobaan; pulihkan_terbengkalai()
+// mengembalikan pekerjaan berjalan yang terlalu lama ke
+// antrean (atau ke "gagal" bila percobaannya habis).
+//
+// Jenis, payload, dan pesan galat disimpan ter-hex dari byte
+// UTF-8-nya supaya teks yang mengandung "|" atau baris baru
+// tidak merusak format hasil sqlite_exec (kolom dipisah "|",
+// baris dipisah "\n"), pola yang sama dengan
+// stdlib/session.dzeck. Semua operasi diserialisasi dengan
+// flock(2) pada berkas "<db>.lock" (satu fd per operasi,
+// berlaku antar-thread dan antar-proses); klaim ambil()
+// karena itu atomik terhadap pemakai antrean lain. Operasi
+// antrean yang bersamaan dengan pemanggilan sqlite_exec/db::
+// langsung dari handler lain tetap bisa balapan di buffer
+// hasil global builtin itu — serialisasi akses SQLite lain
+// (mis. mutex_lock) bila servermu concurrent. Bila berkas
+// lock tidak bisa dibuat (direktori hanya-baca), operasi
+// diteruskan tanpa lock sebisa mungkin.
+//
+// Batas jujur: sqlite_exec tidak melaporkan error SQL, jadi
+// setiap tulis diverifikasi dengan SELECT sesudahnya dan
+// kegagalan dilaporkan lewat field galat berbahasa
+// Indonesia. Payload adalah String berakhir NUL (byte sesudah
+// NUL pertama tidak ikut tersimpan); untuk payload biner
+// encode dulu, mis. base64 dari stdlib::base64. Tidak ada
+// penjadwalan cron/berulang dan tidak ada batas laju per
+// jenis — pekerjaan berulang dibuat lagi oleh pekerja-nya
+// sesudah selesai.
+
+extern "C" {
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    // Tipe kembali sengaja fn seperti di session.dzeck;
+    // hasilnya tidak dipakai, hanya efek menyalin byte-nya.
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    fn open(path: String, flags: i32, mode: i32) -> i32;
+    fn flock(fd: i32, operasi: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+// Pegangan antrean: path berkas SQLite + galat pembukaan
+// ("" berarti siap; buka() sudah membuat skemanya).
+pub struct Antrean {
+    pub db_path: String,
+    pub galat: String
+}
+
+// Hasil tambah(): id pekerjaan baru (> 0) atau galat.
+pub struct Hasil {
+    pub id: i64,
+    pub galat: String
+}
+
+// Satu pekerjaan. ada=false berarti tidak ada pekerjaan yang
+// bisa diambil/ditemukan; galat membedakan "antrean kosong"
+// (galat "") dari kegagalan sungguhan.
+pub struct Pekerjaan {
+    pub ada: bool,
+    pub id: i64,
+    pub jenis: String,
+    pub payload: String,
+    pub status: String,
+    pub prioritas: i64,
+    pub percobaan: i64,
+    pub maks_percobaan: i64,
+    pub dibuat_ms: i64,
+    pub tersedia_ms: i64,
+    pub galat_terakhir: String,
+    pub galat: String
+}
+
+// Hasil gagal(): status baru pekerjaan ("menunggu" untuk
+// coba lagi, "gagal" bila percobaan habis) atau galat.
+pub struct HasilGagal {
+    pub status: String,
+    pub tersedia_ms: i64,
+    pub galat: String
+}
+
+// Hitungan pekerjaan per status.
+pub struct Statistik {
+    pub jumlah_menunggu: i64,
+    pub jumlah_berjalan: i64,
+    pub jumlah_selesai: i64,
+    pub jumlah_gagal: i64,
+    pub jumlah_batal: i64,
+    pub jumlah_total: i64,
+    pub galat: String
+}
+
+// --- Util teks/byte internal (pola session.dzeck) --------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn hex2(n: i64) -> String {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut hasil: String = to_string(cs[n / 16]);
+    hasil.push_str(to_string(cs[n % 16]));
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Byte UTF-8 dari teks (pola stdlib/http.dzeck).
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if n > 0 {
+        strncpy(&mut buf[0], s, n);
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+fn teks_dari_byte(byte: Vec<i64>) -> String {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < byte.len() {
+        if n % 8 == 0 {
+            buf.push(0);
+        }
+        let mut pengali: i64 = 1;
+        let mut geser: i64 = 0;
+        while geser < n % 8 {
+            pengali = pengali * 256;
+            geser = geser + 1;
+        }
+        let lama: i64 = buf[n / 8];
+        buf.set(n / 8, lama + byte[i] * pengali);
+        i = i + 1;
+        n = n + 1;
+    }
+    if buf.len() == 0 {
+        buf.push(0);
+    }
+    return strndup(&mut buf[0], n);
+}
+
+fn hex_dari_teks(s: String) -> String {
+    let byte: Vec<i64> = byte_teks(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < byte.len() {
+        hasil.push_str(hex2(byte[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// "" bila hex tidak sah (panjang ganjil / digit bukan hex).
+fn teks_dari_hex(hex: String) -> String {
+    let cs: Vec<char> = chars(hex.clone());
+    if cs.len() % 2 != 0 {
+        return "";
+    }
+    let mut byte: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let tinggi: i64 = nilai_hex(cs[i]);
+        let rendah: i64 = nilai_hex(cs[i + 1]);
+        if tinggi < 0 || rendah < 0 {
+            return "";
+        }
+        byte.push(tinggi * 16 + rendah);
+        i = i + 2;
+    }
+    return teks_dari_byte(byte);
+}
+
+// --- Kunci + SQL --------------------------------------------------------
+
+// Ambil flock eksklusif "<db>.lock"; fd >= 0 wajib ditutup
+// dengan kunci_lepas, -1 berarti jalan tanpa lock.
+fn kunci_ambil(db_path: String) -> i32 {
+    // O_RDWR (2) | O_CREAT (64), mode 0600 (384).
+    let fd: i32 = open(db_path + ".lock", 66, 384);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    // LOCK_EX (2); memblokir sampai pemegang lain lepas.
+    flock(fd, 2);
+    return fd;
+}
+
+fn kunci_lepas(fd: i32) {
+    if fd >= 0 {
+        // LOCK_UN (8), lalu tutup fd-nya.
+        flock(fd, 8);
+        close(fd);
+    }
+}
+
+fn sql_skema() -> String {
+    return "PRAGMA busy_timeout=5000; "
+        + "CREATE TABLE IF NOT EXISTS antrean_pekerjaan ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "jenis_hex TEXT NOT NULL, payload_hex TEXT NOT NULL, "
+        + "status TEXT NOT NULL, prioritas INTEGER NOT NULL, "
+        + "percobaan INTEGER NOT NULL, "
+        + "maks_percobaan INTEGER NOT NULL, "
+        + "dibuat_ms INTEGER NOT NULL, "
+        + "tersedia_ms INTEGER NOT NULL, "
+        + "diambil_ms INTEGER NOT NULL DEFAULT 0, "
+        + "diperbarui_ms INTEGER NOT NULL, "
+        + "galat_hex TEXT NOT NULL DEFAULT ''); "
+        + "CREATE INDEX IF NOT EXISTS antrean_siap "
+        + "ON antrean_pekerjaan (status, tersedia_ms, "
+        + "prioritas); "
+        + "CREATE INDEX IF NOT EXISTS antrean_jenis "
+        + "ON antrean_pekerjaan (jenis_hex, status); ";
+}
+
+// Baris hasil berpenanda "ANTRE|..." (tanpa penandanya);
+// "" bila tidak ada baris berpenanda.
+fn baris_antre(hasil: String) -> String {
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if bersih.starts_with("ANTRE|") {
+            return potong(&bersih, 6, jumlah_karakter(&bersih));
+        }
+        if bersih == "ANTRE" {
+            return "";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn ada_penanda(hasil: String) -> bool {
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if bersih == "ANTRE" || bersih.starts_with("ANTRE|") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pekerjaan_kosong(galat: String) -> Pekerjaan {
+    return Pekerjaan {
+        ada: false, id: 0, jenis: "", payload: "",
+        status: "", prioritas: 0, percobaan: 0,
+        maks_percobaan: 0, dibuat_ms: 0, tersedia_ms: 0,
+        galat_terakhir: "", galat: galat
+    };
+}
+
+// Urai baris "id|jenis_hex|payload_hex|status|prioritas|
+// percobaan|maks|dibuat|tersedia|galat_hex".
+fn urai_pekerjaan(baris: String) -> Pekerjaan {
+    let kolom: Vec<String> = split(baris, "|");
+    if kolom.len() < 10 {
+        return pekerjaan_kosong(
+            "baris pekerjaan dari basis data tidak lengkap");
+    }
+    return Pekerjaan {
+        ada: true,
+        id: parse_i64(kolom[0].clone()).unwrap_or(0),
+        jenis: teks_dari_hex(kolom[1].clone()),
+        payload: teks_dari_hex(kolom[2].clone()),
+        status: kolom[3].clone(),
+        prioritas: parse_i64(kolom[4].clone()).unwrap_or(0),
+        percobaan: parse_i64(kolom[5].clone()).unwrap_or(0),
+        maks_percobaan: parse_i64(kolom[6].clone())
+            .unwrap_or(0),
+        dibuat_ms: parse_i64(kolom[7].clone()).unwrap_or(0),
+        tersedia_ms: parse_i64(kolom[8].clone()).unwrap_or(0),
+        galat_terakhir: teks_dari_hex(kolom[9].clone()),
+        galat: ""
+    };
+}
+
+fn kolom_pekerjaan() -> String {
+    return "id, jenis_hex, payload_hex, status, prioritas, "
+        + "percobaan, maks_percobaan, dibuat_ms, tersedia_ms, "
+        + "galat_hex";
+}
+
+fn status_sah(status: String) -> bool {
+    return status == "menunggu" || status == "berjalan"
+        || status == "selesai" || status == "gagal"
+        || status == "batal";
+}
+
+// --- API -----------------------------------------------------------------
+
+// Buka antrean di berkas SQLite db_path dan buat skemanya
+// bila belum ada. galat terisi bila path kosong atau skema
+// tidak terbukti terbentuk (mis. direktori tidak ada).
+pub fn buka(db_path: String) -> Antrean {
+    if trim(db_path.clone()) == "" {
+        return Antrean { db_path: db_path,
+            galat: "path basis data antrean kosong" };
+    }
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let keluaran: String = sqlite_exec(db_path.clone(),
+        sql_skema()
+        + "SELECT 'ANTRE', COUNT(*) FROM antrean_pekerjaan;");
+    kunci_lepas(kunci);
+    if !ada_penanda(keluaran) {
+        return Antrean { db_path: db_path,
+            galat: "tidak bisa membuka/membuat basis data "
+                + "antrean (periksa path dan izin direktori)" };
+    }
+    return Antrean { db_path: db_path, galat: "" };
+}
+
+// Masukkan pekerjaan baru berstatus menunggu. prioritas
+// lebih besar diambil lebih dulu. tunda_detik menunda
+// ketersediaan (0 = langsung siap). maks_percobaan minimal
+// 1; sesudah percobaan sebanyak itu gagal, pekerjaan
+// berhenti di status gagal.
+pub fn tambah(q: &Antrean, jenis: String, payload: String,
+        prioritas: i64, tunda_detik: i64,
+        maks_percobaan: i64) -> Hasil {
+    if q.galat.clone() != "" {
+        return Hasil { id: 0, galat: q.galat.clone() };
+    }
+    if trim(jenis.clone()) == "" {
+        return Hasil { id: 0,
+            galat: "jenis pekerjaan tidak boleh kosong" };
+    }
+    if tunda_detik < 0 {
+        return Hasil { id: 0,
+            galat: "tunda pekerjaan tidak boleh negatif" };
+    }
+    if maks_percobaan < 1 {
+        return Hasil { id: 0,
+            galat: "maks_percobaan minimal 1" };
+    }
+    let sekarang: i64 = time_ms();
+    let tersedia: i64 = sekarang + tunda_detik * 1000;
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "INSERT INTO antrean_pekerjaan (jenis_hex, "
+        + "payload_hex, status, prioritas, percobaan, "
+        + "maks_percobaan, dibuat_ms, tersedia_ms, "
+        + "diperbarui_ms) VALUES ('"
+        + hex_dari_teks(jenis) + "', '"
+        + hex_dari_teks(payload) + "', 'menunggu', "
+        + to_string(prioritas) + ", 0, "
+        + to_string(maks_percobaan) + ", "
+        + to_string(sekarang) + ", " + to_string(tersedia)
+        + ", " + to_string(sekarang) + "); "
+        + "SELECT 'ANTRE', last_insert_rowid();");
+    kunci_lepas(kunci);
+    let id: i64 = parse_i64(baris_antre(keluaran))
+        .unwrap_or(0);
+    if id <= 0 {
+        return Hasil { id: 0,
+            galat: "pekerjaan tidak terbukti tersimpan "
+                + "di basis data antrean" };
+    }
+    return Hasil { id: id, galat: "" };
+}
+
+// Klaim satu pekerjaan menunggu yang sudah waktunya dan
+// ubah statusnya jadi berjalan (percobaan naik satu).
+// jenis_filter "" mengambil jenis apa pun; selain itu hanya
+// jenis itu. ada=false + galat "" berarti antrean siap
+// kosong (pekerja boleh tidur lalu coba lagi).
+pub fn ambil(q: &Antrean, jenis_filter: String) -> Pekerjaan {
+    if q.galat.clone() != "" {
+        return pekerjaan_kosong(q.galat.clone());
+    }
+    let sekarang: i64 = time_ms();
+    let mut syarat_jenis: String = "";
+    if jenis_filter.clone() != "" {
+        syarat_jenis = " AND jenis_hex = '"
+            + hex_dari_teks(jenis_filter) + "'";
+    }
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    // Di dalam flock: pilih calon, klaim, lalu baca ulang
+    // barisnya sebagai bukti klaim. Pekerja lain yang memakai
+    // modul ini menunggu flock, jadi tidak ada klaim ganda.
+    let calon: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "SELECT 'ANTRE', id FROM antrean_pekerjaan "
+        + "WHERE status = 'menunggu' AND tersedia_ms <= "
+        + to_string(sekarang) + syarat_jenis.clone()
+        + " ORDER BY prioritas DESC, tersedia_ms ASC, id ASC "
+        + "LIMIT 1;");
+    let id: i64 = parse_i64(baris_antre(calon)).unwrap_or(0);
+    if id <= 0 {
+        // Bedakan antrean kosong dari basis data tidak
+        // terbaca: kueri hitung sederhana harus berpenanda.
+        let terbaca: bool = ada_penanda(sqlite_exec(
+            q.db_path.clone(),
+            sql_skema()
+            + "SELECT 'ANTRE', COUNT(*) "
+            + "FROM antrean_pekerjaan;"));
+        kunci_lepas(kunci);
+        if !terbaca {
+            return pekerjaan_kosong(
+                "tidak bisa membaca basis data antrean");
+        }
+        return pekerjaan_kosong("");
+    }
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "UPDATE antrean_pekerjaan SET status = 'berjalan', "
+        + "percobaan = percobaan + 1, diambil_ms = "
+        + to_string(sekarang) + ", diperbarui_ms = "
+        + to_string(sekarang) + " WHERE id = " + to_string(id)
+        + " AND status = 'menunggu'; "
+        + "SELECT 'ANTRE', " + kolom_pekerjaan()
+        + " FROM antrean_pekerjaan WHERE id = "
+        + to_string(id) + " AND status = 'berjalan';");
+    kunci_lepas(kunci);
+    let baris: String = baris_antre(keluaran);
+    if baris == "" {
+        return pekerjaan_kosong(
+            "klaim pekerjaan tidak terbukti di basis data");
+    }
+    return urai_pekerjaan(baris);
+}
+
+// Tandai pekerjaan berjalan sebagai selesai. true hanya
+// bila pekerjaan itu memang sedang berjalan.
+pub fn selesai(q: &Antrean, id: i64) -> bool {
+    if q.galat.clone() != "" || id <= 0 {
+        return false;
+    }
+    let sekarang: i64 = time_ms();
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "UPDATE antrean_pekerjaan SET status = 'selesai', "
+        + "diperbarui_ms = " + to_string(sekarang)
+        + " WHERE id = " + to_string(id)
+        + " AND status = 'berjalan'; "
+        // changes(): baris yang benar-benar berubah, jadi
+        // selesai() kedua kali pada pekerjaan yang sama
+        // mengembalikan false.
+        + "SELECT 'ANTRE', changes();");
+    kunci_lepas(kunci);
+    return baris_antre(keluaran) == "1";
+}
+
+// Catat kegagalan pekerjaan berjalan. Bila percobaan masih
+// di bawah maksimum, pekerjaan kembali menunggu dan siap
+// lagi sesudah jeda: tunda_ulang_detik >= 0 memakai jeda
+// itu, nilai negatif berarti jeda otomatis eksponensial
+// (5, 10, 20, ... detik, maksimum 3600). Bila percobaan
+// habis, status jadi gagal dan tidak dicoba lagi.
+pub fn gagal(q: &Antrean, id: i64, pesan_galat: String,
+        tunda_ulang_detik: i64) -> HasilGagal {
+    if q.galat.clone() != "" {
+        return HasilGagal { status: "", tersedia_ms: 0,
+            galat: q.galat.clone() };
+    }
+    if id <= 0 {
+        return HasilGagal { status: "", tersedia_ms: 0,
+            galat: "id pekerjaan tidak sah" };
+    }
+    let sekarang: i64 = time_ms();
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let sekarang_baris: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "SELECT 'ANTRE', percobaan, maks_percobaan, status "
+        + "FROM antrean_pekerjaan WHERE id = "
+        + to_string(id) + ";");
+    let kolom: Vec<String> = split(
+        baris_antre(sekarang_baris), "|");
+    if kolom.len() < 3 {
+        kunci_lepas(kunci);
+        return HasilGagal { status: "", tersedia_ms: 0,
+            galat: "pekerjaan tidak ditemukan" };
+    }
+    if kolom[2].clone() != "berjalan" {
+        kunci_lepas(kunci);
+        return HasilGagal { status: kolom[2].clone(),
+            tersedia_ms: 0,
+            galat: "pekerjaan tidak sedang berjalan "
+                + "(status: " + kolom[2].clone() + ")" };
+    }
+    let percobaan: i64 = parse_i64(kolom[0].clone())
+        .unwrap_or(0);
+    let maks: i64 = parse_i64(kolom[1].clone()).unwrap_or(1);
+    let mut status_baru: String = "menunggu";
+    let mut tersedia: i64 = sekarang;
+    if percobaan >= maks {
+        status_baru = "gagal";
+    } else {
+        let mut jeda_detik: i64 = tunda_ulang_detik;
+        if jeda_detik < 0 {
+            // 5 * 2^(percobaan-1), dibatasi 3600 detik.
+            jeda_detik = 5;
+            let mut i: i64 = 1;
+            while i < percobaan && jeda_detik < 3600 {
+                jeda_detik = jeda_detik * 2;
+                i = i + 1;
+            }
+            if jeda_detik > 3600 {
+                jeda_detik = 3600;
+            }
+        }
+        tersedia = sekarang + jeda_detik * 1000;
+    }
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "UPDATE antrean_pekerjaan SET status = '"
+        + status_baru.clone() + "', tersedia_ms = "
+        + to_string(tersedia) + ", diperbarui_ms = "
+        + to_string(sekarang) + ", galat_hex = '"
+        + hex_dari_teks(pesan_galat) + "' WHERE id = "
+        + to_string(id) + " AND status = 'berjalan'; "
+        + "SELECT 'ANTRE', status, tersedia_ms "
+        + "FROM antrean_pekerjaan WHERE id = "
+        + to_string(id) + ";");
+    kunci_lepas(kunci);
+    let hasil_kolom: Vec<String> = split(
+        baris_antre(keluaran), "|");
+    if hasil_kolom.len() < 2
+            || hasil_kolom[0].clone() != status_baru {
+        return HasilGagal { status: "", tersedia_ms: 0,
+            galat: "pencatatan kegagalan tidak terbukti "
+                + "di basis data" };
+    }
+    return HasilGagal {
+        status: status_baru,
+        tersedia_ms: parse_i64(hasil_kolom[1].clone())
+            .unwrap_or(tersedia),
+        galat: ""
+    };
+}
+
+// Batalkan pekerjaan yang masih menunggu. Pekerjaan yang
+// sudah berjalan tidak bisa dibatalkan dari sini (pekerja
+// yang memegangnya yang memutuskan selesai/gagal).
+pub fn batalkan(q: &Antrean, id: i64) -> bool {
+    if q.galat.clone() != "" || id <= 0 {
+        return false;
+    }
+    let sekarang: i64 = time_ms();
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "UPDATE antrean_pekerjaan SET status = 'batal', "
+        + "diperbarui_ms = " + to_string(sekarang)
+        + " WHERE id = " + to_string(id)
+        + " AND status = 'menunggu'; "
+        + "SELECT 'ANTRE', changes();");
+    kunci_lepas(kunci);
+    return baris_antre(keluaran) == "1";
+}
+
+// Baca satu pekerjaan menurut id (status apa pun).
+pub fn pekerjaan(q: &Antrean, id: i64) -> Pekerjaan {
+    if q.galat.clone() != "" {
+        return pekerjaan_kosong(q.galat.clone());
+    }
+    if id <= 0 {
+        return pekerjaan_kosong("id pekerjaan tidak sah");
+    }
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "SELECT 'ANTRE', " + kolom_pekerjaan()
+        + " FROM antrean_pekerjaan WHERE id = "
+        + to_string(id) + ";");
+    kunci_lepas(kunci);
+    let baris: String = baris_antre(keluaran);
+    if baris == "" {
+        return pekerjaan_kosong("");
+    }
+    return urai_pekerjaan(baris);
+}
+
+// Kembalikan pekerjaan berjalan yang diambil lebih dari
+// batas_detik lalu (pekerja-nya diduga mati) ke menunggu
+// siap-sekarang, atau ke gagal bila percobaannya habis.
+// Mengembalikan jumlah pekerjaan yang dipulihkan; panggil
+// berkala dari pekerja/supervisor. batas_detik <= 0
+// memulihkan semua yang berjalan.
+pub fn pulihkan_terbengkalai(q: &Antrean,
+        batas_detik: i64) -> i64 {
+    if q.galat.clone() != "" {
+        return 0;
+    }
+    let sekarang: i64 = time_ms();
+    let mut ambang: i64 = sekarang;
+    if batas_detik > 0 {
+        ambang = sekarang - batas_detik * 1000;
+    }
+    let syarat: String = "status = 'berjalan' "
+        + "AND diambil_ms <= " + to_string(ambang);
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "SELECT 'ANTRE', COUNT(*) FROM antrean_pekerjaan "
+        + "WHERE " + syarat.clone() + "; "
+        + "UPDATE antrean_pekerjaan SET status = 'gagal', "
+        + "diperbarui_ms = " + to_string(sekarang)
+        + ", galat_hex = '"
+        + hex_dari_teks("pekerja terbengkalai dan "
+            + "percobaan habis")
+        + "' WHERE " + syarat.clone()
+        + " AND percobaan >= maks_percobaan; "
+        + "UPDATE antrean_pekerjaan SET status = 'menunggu', "
+        + "tersedia_ms = " + to_string(sekarang)
+        + ", diperbarui_ms = " + to_string(sekarang)
+        + ", galat_hex = '"
+        + hex_dari_teks("pekerja terbengkalai, "
+            + "dikembalikan ke antrean")
+        + "' WHERE " + syarat + ";");
+    kunci_lepas(kunci);
+    return parse_i64(baris_antre(keluaran)).unwrap_or(0);
+}
+
+// Jumlah pekerjaan berstatus tertentu; status "" berarti
+// semua. -1 bila status tidak dikenal atau basis data
+// tidak terbaca.
+pub fn jumlah(q: &Antrean, status: String) -> i64 {
+    if q.galat.clone() != "" {
+        return 0 - 1;
+    }
+    let mut syarat: String = "";
+    if status.clone() != "" {
+        if !status_sah(status.clone()) {
+            return 0 - 1;
+        }
+        syarat = " WHERE status = '" + status + "'";
+    }
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "SELECT 'ANTRE', COUNT(*) FROM antrean_pekerjaan"
+        + syarat + ";");
+    kunci_lepas(kunci);
+    if !ada_penanda(keluaran.clone()) {
+        return 0 - 1;
+    }
+    return parse_i64(baris_antre(keluaran)).unwrap_or(0 - 1);
+}
+
+// Hitungan semua status sekaligus (untuk metrik/health).
+pub fn statistik(q: &Antrean) -> Statistik {
+    if q.galat.clone() != "" {
+        return Statistik { jumlah_menunggu: 0, jumlah_berjalan: 0,
+            jumlah_selesai: 0, jumlah_gagal: 0, jumlah_batal: 0, jumlah_total: 0,
+            galat: q.galat.clone() };
+    }
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "SELECT 'ANTRE', "
+        + "SUM(CASE WHEN status='menunggu' THEN 1 ELSE 0 END), "
+        + "SUM(CASE WHEN status='berjalan' THEN 1 ELSE 0 END), "
+        + "SUM(CASE WHEN status='selesai' THEN 1 ELSE 0 END), "
+        + "SUM(CASE WHEN status='gagal' THEN 1 ELSE 0 END), "
+        + "SUM(CASE WHEN status='batal' THEN 1 ELSE 0 END), "
+        + "COUNT(*) FROM antrean_pekerjaan;");
+    kunci_lepas(kunci);
+    let kolom: Vec<String> = split(baris_antre(keluaran), "|");
+    if kolom.len() < 6 {
+        return Statistik { jumlah_menunggu: 0, jumlah_berjalan: 0,
+            jumlah_selesai: 0, jumlah_gagal: 0, jumlah_batal: 0, jumlah_total: 0,
+            galat: "tidak bisa membaca statistik antrean" };
+    }
+    return Statistik {
+        jumlah_menunggu: parse_i64(kolom[0].clone()).unwrap_or(0),
+        jumlah_berjalan: parse_i64(kolom[1].clone()).unwrap_or(0),
+        jumlah_selesai: parse_i64(kolom[2].clone()).unwrap_or(0),
+        jumlah_gagal: parse_i64(kolom[3].clone()).unwrap_or(0),
+        jumlah_batal: parse_i64(kolom[4].clone()).unwrap_or(0),
+        jumlah_total: parse_i64(kolom[5].clone()).unwrap_or(0),
+        galat: ""
+    };
+}
+
+// Hapus pekerjaan selesai/gagal/batal yang terakhir
+// diperbarui lebih dari umur_detik lalu (retensi riwayat).
+// umur_detik <= 0 menghapus semua riwayat akhir itu.
+// Mengembalikan jumlah yang dihapus.
+pub fn bersihkan_riwayat(q: &Antrean, umur_detik: i64) -> i64 {
+    if q.galat.clone() != "" {
+        return 0;
+    }
+    let sekarang: i64 = time_ms();
+    let mut ambang: i64 = sekarang + 1;
+    if umur_detik > 0 {
+        ambang = sekarang - umur_detik * 1000;
+    }
+    let syarat: String = "status IN ('selesai', 'gagal', "
+        + "'batal') AND diperbarui_ms < " + to_string(ambang);
+    let kunci: i32 = kunci_ambil(q.db_path.clone());
+    let keluaran: String = sqlite_exec(q.db_path.clone(),
+        sql_skema()
+        + "SELECT 'ANTRE', COUNT(*) FROM antrean_pekerjaan "
+        + "WHERE " + syarat.clone() + "; "
+        + "DELETE FROM antrean_pekerjaan WHERE "
+        + syarat + ";");
+    kunci_lepas(kunci);
+    return parse_i64(baris_antre(keluaran)).unwrap_or(0);
+}

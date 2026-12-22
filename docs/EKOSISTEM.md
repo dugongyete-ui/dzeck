@@ -38,17 +38,41 @@ terkonfirmasi, catatan di atas tetap berlaku.
 
 ## Pasang DZECK
 
+Dari checkout/tarball terekstrak:
+
 ```sh
 sh install.sh
-export PATH="$HOME/.local/dzeck/bin:$PATH"
 dzeckc contoh.dzeck -o contoh && ./contoh
 ```
 
-`install.sh` memasang rantai bootstrap + `stdlib/` + tools
-(`pkg`, `doc`, `fmt` dibangun dari sumber `.dzeck`) ke
-`~/.local/dzeck` (ganti dengan `DZECK_HOME=/path/lain`).
-Binary bootstrap Linux x86-64 glibc; hash diverifikasi dari
-`bootstrap/SHA256SUMS`.
+Satu perintah dari internet (kanal main, terbukti bekerja;
+hash tarball tidak di-pin karena berubah tiap push,
+kepercayaan pada HTTPS GitHub + hash bibit di dalam arsip):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dugongyete-ui/dzeck/main/install.sh | DZECK_CHANNEL=main sh
+```
+
+Perintah bawaan tanpa `DZECK_CHANNEL` mengunduh aset rilis
+`dzeck-2.1.0.tar.gz` dari GitHub Releases dan memverifikasi
+SHA-256 yang di-pin di `install.sh`; aset itu **belum
+terbit** (404 saat dicek 2026-12-22), jadi jalur bawaan baru
+hidup sesudah aset diunggah. Tarball sendiri bisa dipasang
+dengan `DZECK_TARBALL_URL`/`DZECK_TARBALL_FILE` yang wajib
+disertai `DZECK_TARBALL_SHA256` (fail-closed).
+
+`install.sh` memasang rantai bootstrap + `stdlib/` + contoh
+(termasuk `examples/toko/`) + tools (`pkg`, `doc`, `fmt`
+dibangun dari sumber `.dzeck`) ke `~/.local/dzeck` (ganti
+dengan `DZECK_HOME=/path/lain`), dibangun di staging lalu
+ditukar utuh, dengan uji asap hello sebelum tukar. Binary
+bootstrap Linux x86-64 glibc; hash bibit selalu
+diverifikasi dari `bootstrap/SHA256SUMS` (installer
+berhenti bila tidak ada alat SHA-256). PATH ditambah
+idempoten ke `~/.profile` (dan `~/.bashrc`/`~/.zshrc` yang
+ada); matikan dengan `DZECK_NO_MODIFY_PATH=1`. Tes offline:
+`sh scripts/installer-test.sh`. Ini fase 80 di
+[FASE_100.md](FASE_100.md).
 
 ## Jalankan registry sendiri (lokal)
 

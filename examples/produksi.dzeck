@@ -1,0 +1,162 @@
+// Contoh stdlib produksi DZECK: migrasi skema, antrean
+// pekerjaan SQLite, cache TTL, metrik/health, verifikasi
+// webhook pembayaran, dan email SMTP dalam satu program.
+//
+//   ./produksi            demo lokal (basis data
+//                         DZECK_PRODUKSI_DB atau produksi.db)
+//   ./produksi email      kirim email uji lewat SMTP dari
+//                         variabel DZECK_SMTP_* (lihat
+//                         stdlib/email.dzeck)
+//
+// Demo menjalankan migrasi, memasukkan pekerjaan
+// "kirim_email" ke antrean lalu mengambil dan
+// menyelesaikannya seperti pekerja, menyimpan hasil di
+// cache TTL, memverifikasi webhook pembayaran bertanda
+// tangan HMAC, dan mencetak metrik Prometheus + JSON
+// kesehatan. Aman dijalankan berulang: migrasi no-op dan
+// pekerjaan demo baru dibuat tiap jalan.
+
+use stdlib::antrean;
+use stdlib::cache;
+use stdlib::email;
+use stdlib::metrik;
+use stdlib::migrasi;
+use stdlib::webhook;
+
+fn daftar_migrasi() -> Vec<migrasi::Migrasi> {
+    return [
+        migrasi::buat(1, "buat_pesanan",
+            "CREATE TABLE IF NOT EXISTS pesanan ("
+            + "id INTEGER PRIMARY KEY, "
+            + "referensi TEXT NOT NULL, "
+            + "jumlah INTEGER NOT NULL, "
+            + "status TEXT NOT NULL DEFAULT 'menunggu');",
+            "DROP TABLE pesanan;"),
+        migrasi::buat(2, "indeks_referensi",
+            "CREATE INDEX IF NOT EXISTS pesanan_referensi "
+            + "ON pesanan (referensi);",
+            "DROP INDEX pesanan_referensi;")
+    ];
+}
+
+fn demo(db_path: String) {
+    // 1. Migrasi skema berversi (idempoten).
+    let hasil_migrasi: migrasi::HasilMigrasi =
+        migrasi::terapkan(db_path.clone(), daftar_migrasi());
+    if !hasil_migrasi.berhasil {
+        println("migrasi gagal: " + hasil_migrasi.galat);
+        exit(1);
+    }
+    println("versi migrasi: "
+        + to_string(hasil_migrasi.versi_akhir));
+
+    // 2. Antrean pekerjaan persisten: masukkan, klaim,
+    //    selesaikan seperti proses pekerja.
+    let q: antrean::Antrean = antrean::buka(db_path.clone());
+    if q.galat.clone() != "" {
+        println("antrean gagal: " + q.galat);
+        exit(1);
+    }
+    let masuk: antrean::Hasil = antrean::tambah(&q,
+        "kirim_email",
+        "{\"ke\":\"ani@contoh.id\",\"subjek\":\"Halo\"}",
+        0, 0, 3);
+    println("pekerjaan masuk: id=" + to_string(masuk.id));
+    let kerja: antrean::Pekerjaan =
+        antrean::ambil(&q, "kirim_email");
+    if kerja.ada {
+        println("pekerja mengambil: " + kerja.jenis
+            + " percobaan=" + to_string(kerja.percobaan)
+            + " payload=" + kerja.payload);
+        antrean::selesai(&q, kerja.id);
+        println("pekerjaan selesai: id="
+            + to_string(kerja.id));
+    }
+    let stat: antrean::Statistik = antrean::statistik(&q);
+    println("antrean menunggu="
+        + to_string(stat.jumlah_menunggu) + " selesai="
+        + to_string(stat.jumlah_selesai));
+
+    // 3. Cache TTL untuk hasil yang mahal dihitung.
+    let mut c: cache::Cache = cache::baru(1000);
+    c.taruh("pesanan:INV-1", "{\"status\":\"lunas\"}", 60);
+    let dari_cache: cache::Hasil = c.ambil("pesanan:INV-1");
+    println("cache pesanan:INV-1=" + dari_cache.nilai
+        + " hit=" + to_string(c.hit()));
+
+    // 4. Webhook pembayaran bertanda tangan HMAC-SHA256.
+    //    Di produksi kunci dari variabel lingkungan dan
+    //    header/body mentah dari permintaan HTTP.
+    let kunci: String = env_var("WEBHOOK_KUNCI")
+        .unwrap_or("kunci-demo-jangan-dipakai-produksi");
+    let body: String = "{\"id\":\"pay_demo\","
+        + "\"event\":\"payment.paid\",\"status\":\"paid\","
+        + "\"amount\":150000,\"currency\":\"IDR\","
+        + "\"reference\":\"INV-1\"}";
+    let tanda: String = webhook::tanda_tangan(kunci.clone(),
+        time_ms() / 1000, body.clone());
+    let hasil_webhook: webhook::HasilPembayaran =
+        webhook::tangani_pembayaran(kunci, tanda, body, 300);
+    println("webhook pembayaran: status_http="
+        + to_string(hasil_webhook.status_http) + " id="
+        + hasil_webhook.pembayaran.id + " jumlah="
+        + to_string(hasil_webhook.pembayaran.jumlah) + " "
+        + hasil_webhook.pembayaran.mata_uang);
+
+    // 5. Metrik Prometheus + kesehatan JSON.
+    let mut m: metrik::Metrik = metrik::baru();
+    m.bantuan("antrean_menunggu",
+        "Pekerjaan menunggu di antrean");
+    m.gauge_taruh("antrean_menunggu", stat.jumlah_menunggu);
+    m.counter_label("webhook_total", ["hasil"], ["sah"], 1);
+    print(metrik::teks_prometheus(&m));
+    let mut k: metrik::Kesehatan = metrik::kesehatan_baru();
+    k.tambah(metrik::periksa_db_sqlite("basis_data",
+        db_path));
+    println(metrik::json_kesehatan(&k));
+}
+
+fn kirim_email_uji() {
+    let konfig: email::Konfig = email::konfig_dari_env();
+    let tujuan: String = env_var("DZECK_EMAIL_TUJUAN")
+        .unwrap_or("ani@contoh.id");
+    let dari: String = env_var("DZECK_EMAIL_DARI")
+        .unwrap_or("noreply@contoh.id");
+    let pesan: email::Pesan = email::Pesan {
+        dari: dari,
+        ke: [tujuan],
+        cc: [],
+        subjek: "Email uji dari DZECK",
+        isi_teks: "Halo,\nini email uji stdlib::email DZECK.",
+        isi_html: "<p>Halo, ini email uji "
+            + "<b>stdlib::email</b> DZECK.</p>",
+        balas_ke: ""
+    };
+    let hasil: email::Hasil = email::kirim(&konfig, &pesan);
+    if hasil.terkirim {
+        println("email terkirim: kode="
+            + to_string(hasil.kode));
+    } else {
+        println("email gagal: " + hasil.galat);
+        exit(1);
+    }
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut mode_email: bool = false;
+    let mut i: usize = 0;
+    while i < argumen.len() {
+        if argumen[i] == "email" {
+            mode_email = true;
+        }
+        i = i + 1;
+    }
+    if mode_email {
+        kirim_email_uji();
+        return;
+    }
+    let db_path: String = env_var("DZECK_PRODUKSI_DB")
+        .unwrap_or("produksi.db");
+    demo(db_path);
+}

@@ -2459,8 +2459,244 @@ fn sem_error(code: String, pesan: String) {
     exit(1);
 }
 
-fn sem_is_builtin(nama: &String) -> bool {
-    let daftar: Vec<String> = [
+// ---------- Saran perbaikan nama mirip (did-you-mean) ----------
+// Untuk error nama tidak terdefinisi / field / metode / varian
+// tidak ada, compiler menyarankan nama terdekat yang memang
+// ada: "; maksud Anda 'println'?" Jarak dihitung Damerau
+// (sisip/hapus/ganti/tukar dua huruf bersebelahan, tidak
+// peka huruf besar-kecil). Saran hanya muncul bila jarak
+// <= 2 (atau satu nama adalah awalan nama lain dengan selisih
+// <= 3 huruf) supaya tidak menyesatkan. Ini murni jalur
+// error: program yang sah tidak berubah sama sekali.
+
+fn jarak_nama(a: &String, b: &String) -> i64 {
+    let ca: Vec<char> = chars(lower(a.clone()));
+    let cb: Vec<char> = chars(lower(b.clone()));
+    let na: usize = ca.len();
+    let nb: usize = cb.len();
+    let lebar: usize = nb + 1;
+    let mut d: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i <= na {
+        let mut j: usize = 0;
+        while j <= nb {
+            if i == 0 {
+                d.push(to_i64(j));
+            } else if j == 0 {
+                d.push(to_i64(i));
+            } else {
+                d.push(0);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 1;
+    while i <= na {
+        let mut j: usize = 1;
+        while j <= nb {
+            let mut biaya: i64 = 1;
+            if ca[i - 1] == cb[j - 1] { biaya = 0; }
+            let mut terbaik: i64 = d[(i - 1) * lebar + j] + 1;
+            if d[i * lebar + j - 1] + 1 < terbaik {
+                terbaik = d[i * lebar + j - 1] + 1;
+            }
+            if d[(i - 1) * lebar + j - 1] + biaya < terbaik {
+                terbaik = d[(i - 1) * lebar + j - 1] + biaya;
+            }
+            // Transposisi dua huruf bersebelahan: pritn -> print.
+            if i > 1 && j > 1 && ca[i - 1] == cb[j - 2]
+                && ca[i - 2] == cb[j - 1]
+                && d[(i - 2) * lebar + j - 2] + 1 < terbaik {
+                terbaik = d[(i - 2) * lebar + j - 2] + 1;
+            }
+            d[i * lebar + j] = terbaik;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return d[na * lebar + nb];
+}
+
+// "; maksud Anda 'x'?" atau "" bila tidak ada yang cukup mirip.
+fn saran_nama(nama: &String, kandidat: &Vec<String>) -> String {
+    let panjang_nama: i64 = to_i64(chars(nama.clone()).len());
+    let mut terbaik: String = "";
+    let mut skor_terbaik: i64 = 1000000;
+    let mut i: usize = 0;
+    while i < kandidat.len() {
+        let k: String = kandidat[i].clone();
+        if k != "" && k != nama.clone() {
+            let mut skor: i64 = jarak_nama(nama, &k);
+            let panjang_k: i64 = to_i64(chars(k.clone()).len());
+            let mut selisih: i64 = panjang_nama - panjang_k;
+            if selisih < 0 { selisih = 0 - selisih; }
+            let awalan: bool = k.starts_with(nama.clone())
+                || nama.starts_with(k.clone());
+            if awalan && selisih <= 3 && skor > 2 {
+                skor = 2;
+            }
+            if skor < skor_terbaik {
+                skor_terbaik = skor;
+                terbaik = k;
+            }
+        }
+        i = i + 1;
+    }
+    if terbaik != "" && skor_terbaik <= 2
+        && (skor_terbaik == 0 || skor_terbaik < panjang_nama
+            || panjang_nama >= 4) {
+        return "; maksud Anda '" + terbaik + "'?";
+    }
+    return "";
+}
+
+fn kandidat_variabel(g: &Gen, s: &mut Sem) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.vars.len() {
+        hasil.push(s.vars[i].name.clone());
+        i = i + 1;
+    }
+    i = 0;
+    while i < g.consts.len() {
+        hasil.push(g.consts[i].name.clone());
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Nama fungsi sebagaimana ditulis pengguna: awalan @ extern
+// dibuang, mangle modul __ dikembalikan menjadi ::.
+fn nama_tampil_fungsi(nama: String) -> String {
+    let mut hasil: String = nama;
+    if hasil.starts_with("@") {
+        let cs: Vec<char> = chars(hasil.clone());
+        hasil = "";
+        let mut i: usize = 1;
+        while i < cs.len() {
+            hasil.push_str(to_string(cs[i]));
+            i = i + 1;
+        }
+    }
+    let dua_garis: String = "__";
+    let dua_titik: String = "::";
+    return ganti_teks(&hasil, &dua_garis, &dua_titik);
+}
+
+fn kandidat_fungsi(g: &Gen) -> Vec<String> {
+    let mut hasil: Vec<String> = sem_builtin_daftar();
+    let mut i: usize = 0;
+    while i < g.fns.len() {
+        hasil.push(nama_tampil_fungsi(g.fns[i].name.clone()));
+        i = i + 1;
+    }
+    i = 0;
+    while i < g.templates.len() {
+        let nama_template: String = g.templates[i].name.clone();
+        let dasar: String = generic_base(&nama_template);
+        hasil.push(nama_tampil_fungsi(dasar));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn kandidat_tipe(g: &Gen) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < g.structs.len() {
+        hasil.push(nama_tampil_fungsi(g.structs[i].name.clone()));
+        i = i + 1;
+    }
+    i = 0;
+    while i < g.enums.len() {
+        hasil.push(nama_tampil_fungsi(g.enums[i].name.clone()));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn kandidat_trait(g: &Gen) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < g.traits.len() {
+        hasil.push(nama_tampil_fungsi(g.traits[i].name.clone()));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn kandidat_metode(g: &Gen, owner: &String) -> Vec<String> {
+    let mut hasil: Vec<String> = ["clone"];
+    let mut i: usize = 0;
+    while i < g.methods.len() {
+        if g.methods[i].owner == owner.clone() {
+            hasil.push(g.methods[i].name.clone());
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Metode trait tertentu; trait_name "" berarti semua trait.
+fn kandidat_metode_trait(g: &Gen, trait_name: &String)
+        -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < g.traits.len() {
+        if trait_name.clone() == ""
+            || g.traits[i].name == trait_name.clone() {
+            let mut j: usize = 0;
+            while j < g.traits[i].sigs.len() {
+                let sig: String = g.traits[i].sigs[j].clone();
+                hasil.push(sig_part(&sig, 0));
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn kandidat_varian(g: &Gen, enum_nama: &String) -> Vec<String> {
+    let ei: i32 = find_enum(g, enum_nama);
+    if ei < 0 {
+        return Vec::new();
+    }
+    return g.enums[to_usize(ei)].variants.clone();
+}
+
+// Kandidat panggilan jalur a::b: fungsi modul, fungsi terkait,
+// varian enum, dan konstruktor bawaan.
+fn kandidat_jalur(g: &Gen) -> Vec<String> {
+    let mut hasil: Vec<String> = kandidat_fungsi(g);
+    hasil.push("Vec::new");
+    hasil.push("Map::new");
+    hasil.push("Option::Some");
+    hasil.push("Option::None");
+    let mut i: usize = 0;
+    while i < g.methods.len() {
+        if g.methods[i].has_self == 0 {
+            hasil.push(nama_tampil_fungsi(g.methods[i].owner.clone())
+                + "::" + g.methods[i].name.clone());
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < g.enums.len() {
+        let mut j: usize = 0;
+        while j < g.enums[i].variants.len() {
+            hasil.push(nama_tampil_fungsi(g.enums[i].name.clone())
+                + "::" + g.enums[i].variants[j].clone());
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn sem_builtin_daftar() -> Vec<String> {
+    return [
         "print", "println", "args", "read_file", "write_file",
         "append_file", "file_exists", "read_line", "exit", "parse_i64",
         "parse_f64", "to_string", "env_var", "abs_i64", "min_i64",
@@ -2472,6 +2708,10 @@ fn sem_is_builtin(nama: &String) -> bool {
         "time_ms", "mutex_lock", "mutex_unlock", "panic", "assert",
         "http_serve", "http_response", "sqlite_exec"
     ];
+}
+
+fn sem_is_builtin(nama: &String) -> bool {
+    let daftar: Vec<String> = sem_builtin_daftar();
     let mut i: usize = 0;
     while i < daftar.len() {
         if daftar[i] == nama.clone() { return true; }
@@ -3194,9 +3434,11 @@ fn sem_check_dyn_coerce(g: &Gen, dari: &String, ke: &String) {
     }
     let trait_name: String = dyn_trait_of(ke);
     if find_trait(g, &trait_name) < 0 {
+        let kandidat_tr: Vec<String> = kandidat_trait(g);
         sem_error("E0204", "trait '" + trait_name.clone()
             + "' tidak terdefinisi (dipakai sebagai &dyn "
-            + trait_name.clone() + ")");
+            + trait_name.clone() + ")"
+            + saran_nama(&trait_name, &kandidat_tr));
     }
     if dari.clone() == ke.clone() { return; }
     if dari.starts_with("&") && !is_dyn_ty(dari) {
@@ -3505,15 +3747,27 @@ fn sem_pattern(g: &Gen, s: &mut Sem, pat: &Node, ty: String) {
             if varian == "Some" {
                 payloads.push(inner_part(&ty, 0));
             } else if varian != "None" {
+                let kandidat_opt: Vec<String> = ["Some", "None"];
                 sem_error("E0201", "Option tidak memiliki varian '"
-                    + varian + "'");
+                    + varian.clone() + "'"
+                    + saran_nama(&varian, &kandidat_opt));
             }
         } else {
             let ei: i32 = find_enum(g, &enum_nama);
             let vi: i32 = variant_index(g, &enum_nama, &varian);
             if ei < 0 || vi < 0 {
+                let mut saran: String = "";
+                if ei >= 0 {
+                    let kandidat_v: Vec<String> =
+                        kandidat_varian(g, &enum_nama);
+                    saran = saran_nama(&varian, &kandidat_v);
+                } else {
+                    let kandidat_t: Vec<String> = kandidat_tipe(g);
+                    saran = saran_nama(&enum_nama, &kandidat_t);
+                }
                 sem_error("E0201", "enum '" + enum_nama
-                    + "' tidak memiliki varian '" + varian + "'");
+                    + "' tidak memiliki varian '" + varian + "'"
+                    + saran);
             }
             let daftar: String =
                 g.enums[to_usize(ei)].payloads[to_usize(vi)].clone();
@@ -3685,8 +3939,11 @@ fn sem_assign(g: &Gen, s: &mut Sem, n: &Node) -> String {
                 sem_error("E0206", "tidak dapat menugaskan nilai ke fungsi '"
                     + target.name.clone() + "'");
             }
+            let kandidat_v: Vec<String> = kandidat_variabel(g, s);
+            let nama_salah: String = target.name.clone();
             sem_error("E0201", "variabel '" + target.name.clone()
-                + "' tidak terdefinisi");
+                + "' tidak terdefinisi"
+                + saran_nama(&nama_salah, &kandidat_v));
         }
         let ty: String = s.vars[to_usize(vi)].ty.clone();
         let mutable: i32 = s.vars[to_usize(vi)].mutable;
@@ -3826,8 +4083,11 @@ fn sem_field_ty(g: &Gen, s: &Sem, bty: &String, field: &String) -> String {
     if si >= 0 {
         let fi: i32 = field_index(g, &b, field);
         if fi < 0 {
-            sem_error("E0201", "struct '" + b + "' tidak memiliki field '"
-                + field.clone() + "'");
+            let kandidat_f: Vec<String> =
+                g.structs[to_usize(si)].fields.clone();
+            sem_error("E0201", "struct '" + b.clone()
+                + "' tidak memiliki field '" + field.clone() + "'"
+                + saran_nama(field, &kandidat_f));
         }
         let mentah: String = g.structs[to_usize(si)].ftys[to_usize(fi)].clone();
         let tp_teks: String = g.structs[to_usize(si)].tparams.clone();
@@ -4066,7 +4326,10 @@ fn sem_call(g: &Gen, s: &mut Sem, n: &Node) -> String {
     if vi >= 0 {
         sem_error("E0202", "'" + nama + "' adalah variabel, bukan fungsi");
     }
-    sem_error("E0202", "fungsi '" + nama + "' tidak terdefinisi");
+    let kandidat_fn: Vec<String> = kandidat_fungsi(g);
+    sem_error("E0202", "fungsi '" + nama.clone()
+        + "' tidak terdefinisi"
+        + saran_nama(&nama, &kandidat_fn));
     return "!";
 }
 
@@ -4354,9 +4617,12 @@ fn sem_trait_method(g: &Gen, s: &mut Sem, n: &Node,
         i = i + 1;
     }
     if ada_bound {
+        let kosong_nama: String = "";
+        let kandidat_mt: Vec<String> =
+            kandidat_metode_trait(g, &kosong_nama);
         sem_error("E0201", "parameter generik '" + rty.clone()
             + "' dengan bound trait-nya tidak memiliki metode '"
-            + m.clone() + "'");
+            + m.clone() + "'" + saran_nama(m, &kandidat_mt));
     }
     return "";
 }
@@ -4373,9 +4639,11 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         let trait_name: String = dyn_trait_of(&recv_raw);
         let ti: i32 = find_trait(g, &trait_name);
         if ti < 0 {
+            let kandidat_tr: Vec<String> = kandidat_trait(g);
             sem_error("E0204", "trait '" + trait_name.clone()
                 + "' tidak terdefinisi (dipakai sebagai &dyn "
-                + trait_name.clone() + ")");
+                + trait_name.clone() + ")"
+                + saran_nama(&trait_name, &kandidat_tr));
         }
         let mut k: usize = 0;
         while k < g.traits[to_usize(ti)].sigs.len() {
@@ -4416,9 +4684,12 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             }
             k = k + 1;
         }
+        let kandidat_mt: Vec<String> =
+            kandidat_metode_trait(g, &trait_name);
         sem_error("E0201", "trait '" + trait_name.clone()
             + "' tidak memiliki metode '" + m.clone()
-            + "' (dipanggil lewat &dyn " + trait_name + ")");
+            + "' (dipanggil lewat &dyn " + trait_name.clone() + ")"
+            + saran_nama(&m, &kandidat_mt));
         return "!";
     }
     if m == "clone" {
@@ -4445,7 +4716,12 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             sem_args(g, s, n, 1, &ptys, "metode 'push_str'", 1, false);
             return "String";
         }
-        sem_error("E0201", "String tidak memiliki metode '" + m + "'");
+        let kandidat_str: Vec<String> = [
+            "len", "is_empty", "contains", "starts_with",
+            "push_str", "clone"
+        ];
+        sem_error("E0201", "String tidak memiliki metode '"
+            + m.clone() + "'" + saran_nama(&m, &kandidat_str));
     }
     if rty.starts_with("Vec<") {
         let ety: String = elem_ty(&rty);
@@ -4494,7 +4770,12 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             sem_args(g, s, n, 1, &ptys, "metode 'contains'", 0, false);
             return "bool";
         }
-        sem_error("E0201", "Vec tidak memiliki metode '" + m + "'");
+        let kandidat_vec: Vec<String> = [
+            "push", "pop", "len", "is_empty", "get", "set",
+            "contains", "clone"
+        ];
+        sem_error("E0201", "Vec tidak memiliki metode '"
+            + m.clone() + "'" + saran_nama(&m, &kandidat_vec));
     }
     if rty.starts_with("Map<") {
         let kty: String = map_key_ty(&rty);
@@ -4536,7 +4817,12 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             if m == "len" { return "usize"; }
             return "bool";
         }
-        sem_error("E0201", "Map tidak memiliki metode '" + m + "'");
+        let kandidat_map: Vec<String> = [
+            "insert", "get", "contains_key", "remove", "len",
+            "is_empty", "clone"
+        ];
+        sem_error("E0201", "Map tidak memiliki metode '"
+            + m.clone() + "'" + saran_nama(&m, &kandidat_map));
     }
     if rty.starts_with("Option<") {
         let ety: String = inner_part(&rty, 0);
@@ -4551,7 +4837,11 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
             sem_args(g, s, n, 1, &ptys, "metode 'unwrap_or'", 1, false);
             return ety;
         }
-        sem_error("E0201", "Option tidak memiliki metode '" + m + "'");
+        let kandidat_option: Vec<String> = [
+            "is_some", "is_none", "unwrap_or", "clone"
+        ];
+        sem_error("E0201", "Option tidak memiliki metode '"
+            + m.clone() + "'" + saran_nama(&m, &kandidat_option));
     }
     let b: String = ty_base(&rty);
     let mi: i32 = find_method(g, &b, &m);
@@ -4615,7 +4905,10 @@ fn sem_method(g: &Gen, s: &mut Sem, n: &Node) -> String {
         }
         return "!";
     }
-    sem_error("E0201", "tipe " + rty + " tidak memiliki metode '" + m + "'");
+    let kandidat_m: Vec<String> = kandidat_metode(g, &b);
+    sem_error("E0201", "tipe " + rty.clone()
+        + " tidak memiliki metode '" + m.clone() + "'"
+        + saran_nama(&m, &kandidat_m));
     return "!";
 }
 
@@ -4657,8 +4950,11 @@ fn sem_pathcall(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
     if ei >= 0 {
         let vi: i32 = variant_index(g, &kiri, &kanan);
         if vi < 0 {
-            sem_error("E0201", "enum '" + kiri
-                + "' tidak memiliki varian '" + kanan + "'");
+            let kandidat_v: Vec<String> =
+                kandidat_varian(g, &kiri);
+            sem_error("E0201", "enum '" + kiri.clone()
+                + "' tidak memiliki varian '" + kanan.clone() + "'"
+                + saran_nama(&kanan, &kandidat_v));
         }
         let tp_teks: String = g.enums[to_usize(ei)].tparams.clone();
         let tparams: Vec<String> = split_csv(&tp_teks);
@@ -4738,7 +5034,11 @@ fn sem_pathcall(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
         sem_expr(g, s, &n.kids[i], "");
         i = i + 1;
     }
-    sem_error("E0202", "fungsi '" + n.name.clone() + "' tidak terdefinisi");
+    let kandidat_j: Vec<String> = kandidat_jalur(g);
+    let nama_salah: String = nama_tampil_fungsi(n.name.clone());
+    sem_error("E0202", "fungsi '" + nama_salah.clone()
+        + "' tidak terdefinisi"
+        + saran_nama(&nama_salah, &kandidat_j));
     return "!";
 }
 fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
@@ -4836,8 +5136,18 @@ fn sem_expr(g: &Gen, s: &mut Sem, n: &Node, expected: String) -> String {
             sem_error("E0202", "'" + n.name.clone()
                 + "' adalah fungsi bawaan dan tidak dapat dipakai sebagai nilai");
         }
+        let mut kandidat_var: Vec<String> =
+            kandidat_variabel(g, s);
+        let kandidat_fn: Vec<String> = kandidat_fungsi(g);
+        let mut ki: usize = 0;
+        while ki < kandidat_fn.len() {
+            kandidat_var.push(kandidat_fn[ki].clone());
+            ki = ki + 1;
+        }
+        let nama_salah: String = n.name.clone();
         sem_error("E0201", "variabel '" + n.name.clone()
-            + "' tidak terdefinisi");
+            + "' tidak terdefinisi"
+            + saran_nama(&nama_salah, &kandidat_var));
         return "!";
     }
     if n.kind == k_block() {
@@ -5314,8 +5624,11 @@ fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
             sem_expr(g, s, &n.kids[i].kids[0], "");
             i = i + 1;
         }
+        let kandidat_t: Vec<String> = kandidat_tipe(g);
+        let nama_salah: String = n.name.clone();
         sem_error("E0204", "struct '" + n.name.clone()
-            + "' tidak terdefinisi");
+            + "' tidak terdefinisi"
+            + saran_nama(&nama_salah, &kandidat_t));
         return "!";
     }
     let tp_teks: String = g.structs[to_usize(si)].tparams.clone();
@@ -5346,8 +5659,11 @@ fn sem_structlit(g: &Gen, s: &mut Sem, n: &Node,
         let fi: i32 = field_index(g, &n.name, &fname);
         if fi < 0 {
             sem_expr(g, s, &n.kids[i].kids[0], "");
+            let kandidat_f: Vec<String> =
+                g.structs[to_usize(si)].fields.clone();
             sem_error("E0201", "struct '" + n.name.clone()
-                + "' tidak memiliki field '" + fname + "'");
+                + "' tidak memiliki field '" + fname.clone() + "'"
+                + saran_nama(&fname, &kandidat_f));
         }
         let mentah: String = g.structs[to_usize(si)].ftys[to_usize(fi)].clone();
         let fty: String = subst_all(&mentah, &tparams, &exp_args);
@@ -5507,8 +5823,10 @@ fn sem_check_traits(g: &Gen, prog: &Node) {
             let trait_name: String = impl_trait_of(item);
             let ti: i32 = find_trait(g, &trait_name);
             if ti < 0 {
+                let kandidat_tr: Vec<String> = kandidat_trait(g);
                 sem_error("E0204", "trait '" + trait_name.clone()
-                    + "' tidak terdefinisi");
+                    + "' tidak terdefinisi"
+                    + saran_nama(&trait_name, &kandidat_tr));
             }
             let mut j: usize = 0;
             let mut hitung: i32 = 0;

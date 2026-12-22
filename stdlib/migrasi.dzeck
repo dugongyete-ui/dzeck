@@ -1,0 +1,712 @@
+// stdlib/migrasi.dzeck — migrasi skema basis data SQLite
+// berversi untuk produksi: daftar migrasi bernama dengan
+// checksum, diterapkan berurutan dalam transaksi, bisa
+// diturunkan (rollback) ke versi target, dan menolak jalan
+// bila riwayat di basis data tidak cocok dengan daftar
+// kode (migrasi lama diubah isinya, atau basis data lebih
+// baru dari kode). Ini pengganti produksi untuk migrasi
+// sederhana stdlib/db.dzeck (db::migrasi daftar SQL polos);
+// tabel riwayatnya berbeda (_migrasi_dzeck) dan keduanya
+// tidak saling membaca — pilih satu untuk satu basis data.
+//
+//     use stdlib::migrasi;
+//     fn daftar() -> Vec<migrasi::Migrasi> {
+//         return [
+//             migrasi::buat(1, "buat_produk",
+//                 "CREATE TABLE produk (id INTEGER PRIMARY KEY,"
+//                 + " nama TEXT NOT NULL);",
+//                 "DROP TABLE produk;"),
+//             migrasi::buat(2, "harga_produk",
+//                 "ALTER TABLE produk ADD COLUMN harga "
+//                 + "INTEGER NOT NULL DEFAULT 0;",
+//                 // SQLite lama tidak mendukung DROP COLUMN
+//                 // di semua versi; kosong = tidak bisa turun.
+//                 "")
+//         ];
+//     }
+//     fn main() {
+//         let hasil: migrasi::HasilMigrasi =
+//             migrasi::terapkan("aplikasi.db", daftar());
+//         if !hasil.berhasil {
+//             println("migrasi gagal: " + hasil.galat);
+//             exit(1);
+//         }
+//         println(hasil.versi_akhir);
+//     }
+//
+// Aturan daftar: versi bilangan positif, unik, dan menaik
+// ketat mengikuti urutan daftar (boleh berlubang, mis.
+// cap tanggal 2026122201). Nama tidak boleh kosong. SQL
+// naik tidak boleh kosong; SQL turun boleh kosong yang
+// berarti migrasi itu tidak bisa diturunkan. Jangan membuka
+// transaksi sendiri di dalam SQL migrasi (BEGIN/COMMIT/
+// ROLLBACK): modul ini membungkus tiap migrasi dengan
+// BEGIN IMMEDIATE ... COMMIT bersama pencatatan riwayatnya,
+// jadi migrasi yang gagal di tengah tidak meninggalkan
+// perubahan separuh maupun catatan versi.
+//
+// Cara kegagalan dideteksi: sqlite_exec tidak melaporkan
+// error SQL, tetapi berhenti di pernyataan pertama yang
+// gagal dan koneksi yang tertutup membatalkan transaksi
+// yang masih terbuka (terbukti di tes produksi2). Sesudah
+// COMMIT modul ini membaca ulang catatan riwayatnya;
+// migrasi hanya dianggap berhasil bila catatannya terbukti
+// ada dengan checksum yang sama.
+//
+// Checksum adalah SHA-256 atas "versi|nama|sql_naik" dari
+// stdlib::sha256. Mengubah nama/SQL migrasi yang sudah
+// diterapkan di basis data mana pun membuat terapkan()/
+// status() menolak dengan galat Indonesia — buat migrasi
+// baru, jangan sunting yang lama. Nama disimpan ter-hex
+// supaya "|" dan baris baru tidak merusak format hasil
+// sqlite_exec. Semua operasi diserialisasi flock(2) pada
+// "<db>.lock" seperti stdlib/session.dzeck, jadi dua proses
+// yang start bersamaan tidak menerapkan migrasi yang sama
+// dua kali; akses sqlite_exec langsung bersamaan dari
+// handler lain tetap bisa balapan di buffer global builtin
+// itu (serialisasi sendiri, mis. mutex_lock).
+//
+// Batas jujur: satu berkas SQLite saja; SQL migrasi adalah
+// teks String berakhir NUL; penurunan berhenti di migrasi
+// pertama yang SQL turunnya kosong/gagal dan penurunan yang
+// sudah terlanjur berhasil dalam panggilan yang sama tidak
+// dibatalkan (tiap migrasi transaksinya sendiri) — hasil
+// melaporkan versi akhir yang sebenarnya.
+
+use stdlib::sha256;
+
+extern "C" {
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    fn open(path: String, flags: i32, mode: i32) -> i32;
+    fn flock(fd: i32, operasi: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+// Satu migrasi: versi + nama + SQL naik + SQL turun
+// ("" = tidak bisa diturunkan).
+pub struct Migrasi {
+    pub versi: i64,
+    pub nama: String,
+    pub sql: String,
+    pub sql_turun: String
+}
+
+// Hasil terapkan()/turunkan(). diterapkan berisi versi yang
+// baru diterapkan (terapkan) atau baru diturunkan
+// (turunkan, urutan menurun) dalam panggilan ini.
+pub struct HasilMigrasi {
+    pub berhasil: bool,
+    pub versi_awal: i64,
+    pub versi_akhir: i64,
+    pub diterapkan: Vec<i64>,
+    pub galat: String
+}
+
+// Keadaan basis data terhadap daftar migrasi kode.
+pub struct StatusMigrasi {
+    pub versi_tercatat: i64,
+    pub diterapkan: Vec<i64>,
+    pub tertunda: Vec<i64>,
+    pub galat: String
+}
+
+// Buat satu migrasi untuk daftar migrasi aplikasi.
+pub fn buat(versi: i64, nama: String, sql: String,
+        sql_turun: String) -> Migrasi {
+    return Migrasi { versi: versi, nama: nama, sql: sql,
+        sql_turun: sql_turun };
+}
+
+// Checksum isi migrasi seperti yang dicatat di riwayat.
+pub fn checksum(m: &Migrasi) -> String {
+    return sha256::hex(to_string(m.versi) + "|" + m.nama.clone()
+        + "|" + m.sql.clone());
+}
+
+// --- Util teks/byte internal (pola session.dzeck) --------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn hex2(n: i64) -> String {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut hasil: String = to_string(cs[n / 16]);
+    hasil.push_str(to_string(cs[n % 16]));
+    return hasil;
+}
+
+fn nilai_hex(c: char) -> i64 {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if cs[i] == c { return n; }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if n > 0 {
+        strncpy(&mut buf[0], s, n);
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+fn teks_dari_byte(byte: Vec<i64>) -> String {
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < byte.len() {
+        if n % 8 == 0 {
+            buf.push(0);
+        }
+        let mut pengali: i64 = 1;
+        let mut geser: i64 = 0;
+        while geser < n % 8 {
+            pengali = pengali * 256;
+            geser = geser + 1;
+        }
+        let lama: i64 = buf[n / 8];
+        buf.set(n / 8, lama + byte[i] * pengali);
+        i = i + 1;
+        n = n + 1;
+    }
+    if buf.len() == 0 {
+        buf.push(0);
+    }
+    return strndup(&mut buf[0], n);
+}
+
+fn hex_dari_teks(s: String) -> String {
+    let byte: Vec<i64> = byte_teks(s);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < byte.len() {
+        hasil.push_str(hex2(byte[i]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn teks_dari_hex(hex: String) -> String {
+    let cs: Vec<char> = chars(hex.clone());
+    if cs.len() % 2 != 0 {
+        return "";
+    }
+    let mut byte: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let tinggi: i64 = nilai_hex(cs[i]);
+        let rendah: i64 = nilai_hex(cs[i + 1]);
+        if tinggi < 0 || rendah < 0 {
+            return "";
+        }
+        byte.push(tinggi * 16 + rendah);
+        i = i + 2;
+    }
+    return teks_dari_byte(byte);
+}
+
+// --- Kunci + SQL ---------------------------------------------------------
+
+fn kunci_ambil(db_path: String) -> i32 {
+    // O_RDWR (2) | O_CREAT (64), mode 0600 (384).
+    let fd: i32 = open(db_path + ".lock", 66, 384);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    // LOCK_EX (2).
+    flock(fd, 2);
+    return fd;
+}
+
+fn kunci_lepas(fd: i32) {
+    if fd >= 0 {
+        // LOCK_UN (8), lalu tutup fd-nya.
+        flock(fd, 8);
+        close(fd);
+    }
+}
+
+fn sql_skema() -> String {
+    return "PRAGMA busy_timeout=5000; "
+        + "CREATE TABLE IF NOT EXISTS _migrasi_dzeck ("
+        + "versi INTEGER PRIMARY KEY, "
+        + "nama_hex TEXT NOT NULL, "
+        + "checksum TEXT NOT NULL, "
+        + "diterapkan_ms INTEGER NOT NULL); ";
+}
+
+// Semua baris berpenanda "MIGRASI|..." tanpa penandanya.
+fn baris_migrasi(hasil: String) -> Vec<String> {
+    let mut daftar: Vec<String> = Vec::new();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if bersih.starts_with("MIGRASI|") {
+            daftar.push(potong(&bersih, 8,
+                jumlah_karakter(&bersih)));
+        }
+        i = i + 1;
+    }
+    return daftar;
+}
+
+// Riwayat tercatat: versi/checksum/nama sejajar indeks,
+// urut versi menaik. galat terisi bila tidak terbaca.
+struct Riwayat {
+    versi: Vec<i64>,
+    checksum: Vec<String>,
+    nama: Vec<String>,
+    galat: String
+}
+
+// Baca riwayat; pemanggil memegang flock.
+fn baca_riwayat(db_path: String) -> Riwayat {
+    let v: Vec<i64> = Vec::new();
+    let c: Vec<String> = Vec::new();
+    let n: Vec<String> = Vec::new();
+    let keluaran: String = sqlite_exec(db_path.clone(),
+        sql_skema()
+        + "SELECT 'MIGRASI', versi, checksum, nama_hex "
+        + "FROM _migrasi_dzeck ORDER BY versi ASC;");
+    // Penanda kesiapan: skema harus terbukti ada. Bila path
+    // tidak bisa dibuka, keluaran kosong sama sekali.
+    let siap: String = sqlite_exec(db_path,
+        sql_skema()
+        + "SELECT 'MIGRASI', COUNT(*) FROM _migrasi_dzeck;");
+    if baris_migrasi(siap.clone()).len() == 0 {
+        return Riwayat { versi: v, checksum: c, nama: n,
+            galat: "tidak bisa membuka/membuat basis data "
+                + "migrasi (periksa path dan izin direktori)" };
+    }
+    let mut hasil: Riwayat = Riwayat { versi: v, checksum: c,
+        nama: n, galat: "" };
+    let baris: Vec<String> = baris_migrasi(keluaran);
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let kolom: Vec<String> = split(baris[i].clone(), "|");
+        if kolom.len() >= 3 {
+            hasil.versi.push(
+                parse_i64(kolom[0].clone()).unwrap_or(0));
+            hasil.checksum.push(kolom[1].clone());
+            hasil.nama.push(teks_dari_hex(kolom[2].clone()));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn versi_tertinggi(daftar: &Vec<i64>) -> i64 {
+    let mut maks: i64 = 0;
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if daftar[i] > maks {
+            maks = daftar[i];
+        }
+        i = i + 1;
+    }
+    return maks;
+}
+
+// Indeks versi di daftar riwayat, atau -1.
+fn indeks_riwayat(r: &Riwayat, versi: i64) -> i64 {
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < r.versi.len() {
+        if r.versi[i] == versi {
+            return n;
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+// Validasi daftar migrasi kode; "" bila sah.
+fn validasi_daftar(daftar: &Vec<Migrasi>) -> String {
+    let mut sebelumnya: i64 = 0;
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        let m: Migrasi = daftar[i].clone();
+        if m.versi <= 0 {
+            return "versi migrasi harus positif (dapat "
+                + to_string(m.versi) + ")";
+        }
+        if m.versi <= sebelumnya {
+            return "versi migrasi harus unik dan menaik "
+                + "ketat: versi " + to_string(m.versi)
+                + " sesudah " + to_string(sebelumnya);
+        }
+        if trim(m.nama.clone()) == "" {
+            return "nama migrasi versi " + to_string(m.versi)
+                + " tidak boleh kosong";
+        }
+        if trim(m.sql.clone()) == "" {
+            return "SQL migrasi versi " + to_string(m.versi)
+                + " (" + m.nama.clone()
+                + ") tidak boleh kosong";
+        }
+        sebelumnya = m.versi;
+        i = i + 1;
+    }
+    return "";
+}
+
+// Cocokkan riwayat basis data dengan daftar kode: setiap
+// versi tercatat harus ada di daftar dengan checksum sama.
+// "" bila cocok.
+fn cocokkan(r: &Riwayat, daftar: &Vec<Migrasi>) -> String {
+    let mut i: usize = 0;
+    while i < r.versi.len() {
+        let versi: i64 = r.versi[i];
+        let mut ketemu: bool = false;
+        let mut j: usize = 0;
+        while j < daftar.len() {
+            if daftar[j].versi == versi {
+                ketemu = true;
+                if checksum(&daftar[j]) != r.checksum[i] {
+                    return "migrasi versi " + to_string(versi)
+                        + " (" + r.nama[i].clone()
+                        + ") sudah diterapkan tetapi isinya "
+                        + "berubah (checksum tidak cocok); "
+                        + "buat migrasi baru, jangan sunting "
+                        + "yang lama";
+                }
+            }
+            j = j + 1;
+        }
+        if !ketemu {
+            return "basis data punya migrasi versi "
+                + to_string(versi) + " (" + r.nama[i].clone()
+                + ") yang tidak ada di daftar kode; kode "
+                + "lebih lama dari basis data atau daftar "
+                + "migrasi terpotong";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// SQL migrasi pemakai boleh tanpa titik koma akhir.
+fn sql_berakhir(sql: String) -> String {
+    let bersih: String = trim(sql);
+    if bersih.clone() == "" {
+        return bersih;
+    }
+    let n: i64 = jumlah_karakter(&bersih);
+    if potong(&bersih, n - 1, n) == ";" {
+        return bersih + " ";
+    }
+    return bersih + "; ";
+}
+
+// Baris penanda terakhir (SQL pemakai boleh SELECT sendiri).
+fn baris_terakhir(baris: &Vec<String>) -> String {
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < baris.len() {
+        hasil = baris[i].clone();
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn hasil_gagal(awal: i64, akhir: i64, diterapkan: Vec<i64>,
+        galat: String) -> HasilMigrasi {
+    return HasilMigrasi { berhasil: false, versi_awal: awal,
+        versi_akhir: akhir, diterapkan: diterapkan,
+        galat: galat };
+}
+
+// --- API ------------------------------------------------------------------
+
+// Versi migrasi tertinggi yang tercatat; 0 bila belum ada
+// migrasi atau basis data tidak terbaca (pakai status()
+// untuk membedakannya).
+pub fn versi_saat_ini(db_path: String) -> i64 {
+    if trim(db_path.clone()) == "" {
+        return 0;
+    }
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let r: Riwayat = baca_riwayat(db_path);
+    kunci_lepas(kunci);
+    if r.galat.clone() != "" {
+        return 0;
+    }
+    return versi_tertinggi(&r.versi);
+}
+
+// Keadaan basis data terhadap daftar kode: versi saat ini,
+// yang sudah diterapkan, yang tertunda, dan galat
+// ketidakcocokan (checksum berubah / basis data lebih baru
+// / daftar tidak sah). Tidak menerapkan apa pun.
+pub fn status(db_path: String,
+        daftar: Vec<Migrasi>) -> StatusMigrasi {
+    let kosong: Vec<i64> = Vec::new();
+    if trim(db_path.clone()) == "" {
+        return StatusMigrasi { versi_tercatat: 0,
+            diterapkan: kosong.clone(), tertunda: kosong,
+            galat: "path basis data migrasi kosong" };
+    }
+    let galat_daftar: String = validasi_daftar(&daftar);
+    if galat_daftar != "" {
+        return StatusMigrasi { versi_tercatat: 0,
+            diterapkan: kosong.clone(), tertunda: kosong,
+            galat: galat_daftar };
+    }
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let r: Riwayat = baca_riwayat(db_path);
+    kunci_lepas(kunci);
+    if r.galat.clone() != "" {
+        return StatusMigrasi { versi_tercatat: 0,
+            diterapkan: kosong.clone(), tertunda: kosong,
+            galat: r.galat.clone() };
+    }
+    let mut tertunda: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if indeks_riwayat(&r, daftar[i].versi) < 0 {
+            tertunda.push(daftar[i].versi);
+        }
+        i = i + 1;
+    }
+    return StatusMigrasi {
+        versi_tercatat: versi_tertinggi(&r.versi),
+        diterapkan: r.versi.clone(),
+        tertunda: tertunda,
+        galat: cocokkan(&r, &daftar)
+    };
+}
+
+// Terapkan semua migrasi tertunda berurutan, tiap migrasi
+// dalam transaksinya sendiri. Berhenti di migrasi pertama
+// yang gagal (transaksinya batal, versi tidak tercatat)
+// dan melaporkan galat Indonesia; migrasi sebelumnya dalam
+// panggilan yang sama tetap diterapkan. Memanggil lagi
+// dengan daftar sama adalah no-op berhasil.
+pub fn terapkan(db_path: String,
+        daftar: Vec<Migrasi>) -> HasilMigrasi {
+    let mut diterapkan: Vec<i64> = Vec::new();
+    if trim(db_path.clone()) == "" {
+        return hasil_gagal(0, 0, diterapkan,
+            "path basis data migrasi kosong");
+    }
+    let galat_daftar: String = validasi_daftar(&daftar);
+    if galat_daftar != "" {
+        return hasil_gagal(0, 0, diterapkan, galat_daftar);
+    }
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let mut r: Riwayat = baca_riwayat(db_path.clone());
+    if r.galat.clone() != "" {
+        kunci_lepas(kunci);
+        return hasil_gagal(0, 0, diterapkan, r.galat.clone());
+    }
+    let versi_awal: i64 = versi_tertinggi(&r.versi);
+    let galat_cocok: String = cocokkan(&r, &daftar);
+    if galat_cocok != "" {
+        kunci_lepas(kunci);
+        return hasil_gagal(versi_awal, versi_awal, diterapkan,
+            galat_cocok);
+    }
+    let mut versi_akhir: i64 = versi_awal;
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        let m: Migrasi = daftar[i].clone();
+        if indeks_riwayat(&r, m.versi) < 0 {
+            let jumlah: String = checksum(&m);
+            let keluaran: String = sqlite_exec(db_path.clone(),
+                sql_skema()
+                + "BEGIN IMMEDIATE; " + sql_berakhir(m.sql.clone())
+                + "INSERT INTO _migrasi_dzeck (versi, "
+                + "nama_hex, checksum, diterapkan_ms) VALUES ("
+                + to_string(m.versi) + ", '"
+                + hex_dari_teks(m.nama.clone()) + "', '"
+                + jumlah.clone() + "', "
+                + to_string(time_ms()) + "); COMMIT; "
+                + "SELECT 'MIGRASI', checksum "
+                + "FROM _migrasi_dzeck WHERE versi = "
+                + to_string(m.versi) + ";");
+            let baris: Vec<String> = baris_migrasi(keluaran);
+            let terbukti: bool = baris.len() > 0
+                && baris_terakhir(&baris) == jumlah;
+            if !terbukti {
+                kunci_lepas(kunci);
+                return hasil_gagal(versi_awal, versi_akhir,
+                    diterapkan,
+                    "migrasi versi " + to_string(m.versi)
+                    + " (" + m.nama.clone()
+                    + ") gagal diterapkan; transaksinya "
+                    + "dibatalkan dan versi tidak tercatat "
+                    + "(periksa SQL-nya)");
+            }
+            diterapkan.push(m.versi);
+            versi_akhir = m.versi;
+            r = baca_riwayat(db_path.clone());
+        }
+        i = i + 1;
+    }
+    kunci_lepas(kunci);
+    return HasilMigrasi { berhasil: true,
+        versi_awal: versi_awal, versi_akhir: versi_akhir,
+        diterapkan: diterapkan, galat: "" };
+}
+
+// Turunkan basis data ke target_versi: jalankan SQL turun
+// migrasi tercatat yang versinya di atas target, dari yang
+// tertinggi, tiap migrasi dalam transaksinya sendiri
+// bersama penghapusan catatan riwayatnya. target 0 berarti
+// turunkan semua. Berhenti di migrasi pertama yang SQL
+// turunnya kosong atau gagal; penurunan yang sudah berhasil
+// tidak dibatalkan dan versi_akhir melaporkan keadaan
+// sebenarnya.
+pub fn turunkan(db_path: String, daftar: Vec<Migrasi>,
+        target_versi: i64) -> HasilMigrasi {
+    let mut diturunkan: Vec<i64> = Vec::new();
+    if trim(db_path.clone()) == "" {
+        return hasil_gagal(0, 0, diturunkan,
+            "path basis data migrasi kosong");
+    }
+    if target_versi < 0 {
+        return hasil_gagal(0, 0, diturunkan,
+            "target versi migrasi tidak boleh negatif");
+    }
+    let galat_daftar: String = validasi_daftar(&daftar);
+    if galat_daftar != "" {
+        return hasil_gagal(0, 0, diturunkan, galat_daftar);
+    }
+    let kunci: i32 = kunci_ambil(db_path.clone());
+    let mut r: Riwayat = baca_riwayat(db_path.clone());
+    if r.galat.clone() != "" {
+        kunci_lepas(kunci);
+        return hasil_gagal(0, 0, diturunkan, r.galat.clone());
+    }
+    let versi_awal: i64 = versi_tertinggi(&r.versi);
+    if target_versi > versi_awal {
+        kunci_lepas(kunci);
+        return hasil_gagal(versi_awal, versi_awal, diturunkan,
+            "target versi " + to_string(target_versi)
+            + " di atas versi basis data saat ini "
+            + to_string(versi_awal)
+            + "; pakai terapkan() untuk naik");
+    }
+    let galat_cocok: String = cocokkan(&r, &daftar);
+    if galat_cocok != "" {
+        kunci_lepas(kunci);
+        return hasil_gagal(versi_awal, versi_awal, diturunkan,
+            galat_cocok);
+    }
+    // Turun dari migrasi tertinggi di daftar ke terendah.
+    let mut versi_akhir: i64 = versi_awal;
+    let mut idx: i64 = 0;
+    let mut hitung: usize = 0;
+    while hitung < daftar.len() {
+        idx = idx + 1;
+        hitung = hitung + 1;
+    }
+    while idx > 0 {
+        idx = idx - 1;
+        let m: Migrasi = daftar[idx].clone();
+        if m.versi > target_versi
+                && indeks_riwayat(&r, m.versi) >= 0 {
+            if trim(m.sql_turun.clone()) == "" {
+                kunci_lepas(kunci);
+                return hasil_gagal(versi_awal, versi_akhir,
+                    diturunkan,
+                    "migrasi versi " + to_string(m.versi)
+                    + " (" + m.nama.clone()
+                    + ") tidak punya SQL turun; penurunan "
+                    + "berhenti di versi "
+                    + to_string(versi_akhir));
+            }
+            let keluaran: String = sqlite_exec(db_path.clone(),
+                sql_skema()
+                + "BEGIN IMMEDIATE; " + sql_berakhir(m.sql_turun.clone())
+                + "DELETE FROM _migrasi_dzeck WHERE versi = "
+                + to_string(m.versi) + "; COMMIT; "
+                + "SELECT 'MIGRASI', COUNT(*) "
+                + "FROM _migrasi_dzeck WHERE versi = "
+                + to_string(m.versi) + ";");
+            let baris: Vec<String> = baris_migrasi(keluaran);
+            let terbukti: bool = baris.len() > 0
+                && baris_terakhir(&baris) == "0";
+            if !terbukti {
+                kunci_lepas(kunci);
+                return hasil_gagal(versi_awal, versi_akhir,
+                    diturunkan,
+                    "penurunan migrasi versi "
+                    + to_string(m.versi) + " (" + m.nama.clone()
+                    + ") gagal; transaksinya dibatalkan "
+                    + "(periksa SQL turunnya)");
+            }
+            diturunkan.push(m.versi);
+            r = baca_riwayat(db_path.clone());
+            versi_akhir = versi_tertinggi(&r.versi);
+        }
+    }
+    kunci_lepas(kunci);
+    return HasilMigrasi { berhasil: true,
+        versi_awal: versi_awal, versi_akhir: versi_akhir,
+        diterapkan: diturunkan, galat: "" };
+}

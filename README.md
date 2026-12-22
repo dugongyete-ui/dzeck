@@ -46,7 +46,7 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > assembler, linker, standard library lapisan atas, dan tools
 > kini ditulis dalam DZECK sendiri dan rantai kompilasinya
 > berjalan **tanpa `cc` dan tanpa Rust**:
-> `selfhost/dzeckc.dzeck` (12.899 baris; enum/match, impl, Map,
+> `selfhost/dzeckc.dzeck` (13.217 baris; enum/match, impl, Map,
 > generik, modul, FFI, closure, async, HTTP, SQLite, cek
 > semantik/type checker, ownership/borrowing, drop otomatis),
 > `tools/asm.dzeck` (assembler x86-64), `tools/link.dzeck`
@@ -142,6 +142,36 @@ Roadmap lengkap: [docs/ROADMAP.md](docs/ROADMAP.md).
 > (`scripts/support-all2-test.sh` 19/19). Compiler tidak
 > berubah; katalog 280 entri tetap visi, bukan 280 bahasa
 > jalan.
+> Stdlib produksi tahap 2 (belum dirilis):
+> `stdlib/antrean.dzeck` antrean pekerjaan SQLite
+> (prioritas/tunda/coba ulang/dead-letter/pulihkan
+> terbengkalai), `cache.dzeck` TTL + eviksi LRU,
+> `email.dzeck` klien SMTP AUTH PLAIN/LOGIN + STARTTLS/
+> TLS implisit + MIME teks/HTML, `webhook.dzeck`
+> verifikasi HMAC-SHA256 anti-replay + contoh pembayaran,
+> `metrik.dzeck` counter/gauge Prometheus + health JSON
+> 200/503, `migrasi.dzeck` migrasi berversi checksum +
+> rollback, contoh `examples/produksi.dzeck`, panduan
+> `docs/PRODUKSI.md` (`scripts/produksi2-test.sh` 49/49,
+> server SMTP Python lokal + integrasi HTTP curl).
+> Compiler tidak berubah.
+> Tools produksi (belum dirilis): `tools/fmt.dzeck`
+> formatter penuh token-aware (indentasi + spasi operator/
+> koma, generik/uner rapat, idempoten, `-i`/`--check`),
+> `stdlib/uji.dzeck` kerangka pengujian (Penguji
+> sama_bulat/sama_teks/dekat_angka/dll, saring/diam env,
+> ringkasan exit 0/1) + runner `tools/uji.dzeck`
+> (berkas/direktori, --saring/--diam/--timeout, argumen
+> sesudah `--`), `stdlib/bench.dzeck` benchmark
+> (ukur otomatis/ukur_sebanyak, ns/iterasi +
+> operasi/detik + ceksum, rangkaian/banding), contoh
+> `examples/pengujian.dzeck`. Error compiler nama tak
+> terdefinisi/field/metode/varian kini menyarankan nama
+> mirip ("; maksud Anda 'println'?", jarak Damerau <= 2);
+> bibit `bootstrap/dzeckc-dzeck` dibangun ulang gen1=gen2
+> identik (829.016 -> 845.400 byte, `c7857d3c...` ->
+> `02dcf4c4...`; asm/link identik). Tesnya
+> `scripts/tools-produksi-test.sh` 52/52.
 >
 > **Batch F integrasi (belum dirilis):** semua
 > `scripts/*-test.sh` + `scripts/lsp-test.py` berurutan
@@ -352,6 +382,8 @@ error[E0102]: diduga ';' untuk menutup 'let', ditemukan 'let'
 ## Dokumentasi
 
 - [Roadmap murni + universal](docs/ROADMAP.md)
+- [100 fase sisa](docs/FASE_100.md)
+- [Contoh toko nyata](examples/toko/README.md)
 - [Katalog Kompatibilitas](docs/KATALOG_KOMPATIBILITAS.md)
 - [Grammar resmi (EBNF) + aturan semantik](docs/GRAMMAR.md)
 - [Laporan Fase 1](docs/LAPORAN_FASE1.md)

@@ -1,0 +1,140 @@
+#!/bin/sh
+# Tes installer satu perintah (install.sh), sepenuhnya
+# offline: mode checkout lokal, mode pipa stdin (simulasi
+# curl|sh dengan DZECK_SOURCE_DIR), mode tarball lokal +
+# hash, hash salah ditolak, PATH idempoten, dan
+# DZECK_NO_MODIFY_PATH. Unduhan https sungguhan tidak diuji
+# di sini (butuh aset rilis terbit; lihat docs/FASE_100.md
+# fase 80).
+#
+# Keluar non-nol bila ada satu pun yang gagal.
+set -u
+
+cd "$(dirname "$0")/.." || exit 1
+AKAR="$(pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+LULUS=0
+TOTAL=0
+catat() {
+    TOTAL=$((TOTAL + 1))
+    if [ "$2" -eq 0 ]; then
+        LULUS=$((LULUS + 1))
+        echo "LULUS: $1"
+    else
+        echo "GAGAL: $1"
+    fi
+}
+
+# --- 1. Mode checkout lokal -------------------------------------
+mkdir -p "$TMP/home1"
+if HOME="$TMP/home1" sh install.sh >"$TMP/install1.log" 2>&1 \
+        && [ -x "$TMP/home1/.local/dzeck/bin/dzeckc" ] \
+        && [ -x "$TMP/home1/.local/dzeck/bin/pkg" ] \
+        && [ -x "$TMP/home1/.local/dzeck/bin/doc" ] \
+        && [ -x "$TMP/home1/.local/dzeck/bin/fmt" ] \
+        && [ -f "$TMP/home1/.local/dzeck/examples/toko/main.dzeck" ] \
+        && grep -q "SHA-256 bibit bootstrap/dzeckc-dzeck cocok" \
+            "$TMP/install1.log" \
+        && grep -q "uji asap hello jalan" "$TMP/install1.log"; then
+    catat "installer lokal: rantai+tools+contoh toko, hash bibit, uji asap" 0
+else
+    catat "installer lokal: rantai+tools+contoh toko, hash bibit, uji asap" 1
+    tail -n 10 "$TMP/install1.log"
+fi
+
+# PATH: satu baris di .profile, pasang ulang tidak menggandakan.
+HOME="$TMP/home1" sh install.sh >"$TMP/install1b.log" 2>&1
+JUMLAH_PATH=$(grep -c ".local/dzeck/bin" "$TMP/home1/.profile" \
+    2>/dev/null || echo 0)
+[ "$JUMLAH_PATH" = "1" ] \
+    && grep -q "PATH sudah ada" "$TMP/install1b.log"
+catat "installer lokal: PATH idempoten (1 baris sesudah 2x pasang)" $?
+
+# Hello dari hasil install benar-benar jalan.
+if "$TMP/home1/.local/dzeck/bin/dzeckc" \
+        "$TMP/home1/.local/dzeck/examples/hello.dzeck" \
+        -o "$TMP/hello" >"$TMP/hello.log" 2>&1 \
+        && [ "$("$TMP/hello")" = "Hello from DZECKAdult" ]; then
+    catat "installer lokal: hello hasil install jalan" 0
+else
+    catat "installer lokal: hello hasil install jalan" 1
+    tail -n 5 "$TMP/hello.log"
+fi
+
+# --- 2. Mode pipa stdin (simulasi curl|sh) -----------------------
+# $0 menjadi nama shell, jadi installer tidak boleh mengira
+# direktori kerja sebagai checkout; sumber diberi eksplisit.
+mkdir -p "$TMP/home2" "$TMP/kerja"
+if (cd "$TMP/kerja" && HOME="$TMP/home2" \
+        DZECK_SOURCE_DIR="$AKAR" sh <"$AKAR/install.sh") \
+        >"$TMP/install2.log" 2>&1 \
+        && [ -x "$TMP/home2/.local/dzeck/bin/dzeckc" ]; then
+    catat "installer pipa stdin (curl|sh): terpasang dari sumber eksplisit" 0
+else
+    catat "installer pipa stdin (curl|sh): terpasang dari sumber eksplisit" 1
+    tail -n 10 "$TMP/install2.log"
+fi
+
+# --- 3. Tarball lokal + hash benar -------------------------------
+mkdir -p "$TMP/paket/dzeck-uji"
+(cd "$AKAR" && tar cf - bootstrap stdlib tools examples \
+    scripts/rantai-dzeck.sh install.sh) \
+    | (cd "$TMP/paket/dzeck-uji" && tar xf -)
+tar czf "$TMP/dzeck-uji.tar.gz" -C "$TMP/paket" dzeck-uji
+HASH_BENAR=$(sha256sum "$TMP/dzeck-uji.tar.gz" | awk '{print $1}')
+mkdir -p "$TMP/home3"
+if HOME="$TMP/home3" DZECK_NO_MODIFY_PATH=1 \
+        DZECK_TARBALL_FILE="$TMP/dzeck-uji.tar.gz" \
+        DZECK_TARBALL_SHA256="$HASH_BENAR" \
+        sh install.sh >"$TMP/install3.log" 2>&1 \
+        && [ -x "$TMP/home3/.local/dzeck/bin/dzeckc" ] \
+        && grep -q "SHA-256 tarball lokal cocok" \
+            "$TMP/install3.log" \
+        && [ ! -f "$TMP/home3/.profile" ]; then
+    catat "installer tarball: hash benar terpasang, PATH tidak disentuh" 0
+else
+    catat "installer tarball: hash benar terpasang, PATH tidak disentuh" 1
+    tail -n 10 "$TMP/install3.log"
+fi
+
+# --- 4. Hash salah ditolak, tidak ada yang terpasang -------------
+mkdir -p "$TMP/home4"
+if HOME="$TMP/home4" \
+        DZECK_TARBALL_FILE="$TMP/dzeck-uji.tar.gz" \
+        DZECK_TARBALL_SHA256="0000000000000000000000000000000000000000000000000000000000000000" \
+        sh install.sh >"$TMP/install4.log" 2>&1; then
+    catat "installer tarball: hash salah ditolak" 1
+else
+    [ ! -e "$TMP/home4/.local/dzeck" ] \
+        && grep -q "tidak cocok" "$TMP/install4.log"
+    catat "installer tarball: hash salah ditolak, tidak terpasang" $?
+fi
+
+# --- 5. Tarball tanpa hash ditolak (fail-closed) -----------------
+mkdir -p "$TMP/home5"
+if HOME="$TMP/home5" \
+        DZECK_TARBALL_FILE="$TMP/dzeck-uji.tar.gz" \
+        sh install.sh >"$TMP/install5.log" 2>&1; then
+    catat "installer tarball: tanpa hash ditolak" 1
+else
+    grep -q "wajib disertai DZECK_TARBALL_SHA256" \
+        "$TMP/install5.log"
+    catat "installer tarball: tanpa hash ditolak (fail-closed)" $?
+fi
+
+# --- 6. URL http (bukan https) ditolak sebelum unduh -------------
+mkdir -p "$TMP/home6"
+if (cd "$TMP/kerja" && HOME="$TMP/home6" \
+        DZECK_TARBALL_URL="http://contoh.invalid/dzeck.tar.gz" \
+        DZECK_TARBALL_SHA256="$HASH_BENAR" \
+        sh <"$AKAR/install.sh") >"$TMP/install6.log" 2>&1; then
+    catat "installer URL: http ditolak" 1
+else
+    grep -q "harus https" "$TMP/install6.log"
+    catat "installer URL: http ditolak, hanya https" $?
+fi
+
+echo "RINGKASAN INSTALLER: $LULUS/$TOTAL lulus (offline; unduhan rilis belum diuji)"
+[ "$LULUS" -eq "$TOTAL" ]

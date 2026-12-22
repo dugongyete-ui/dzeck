@@ -1,30 +1,78 @@
-// tools/fmt.dzeck — formatter DZECK sederhana, ditulis dalam DZECK.
+// tools/fmt.dzeck — formatter DZECK penuh, ditulis dalam DZECK.
 //
 // Pakai:
 //     fmt <berkas.dzeck>              hasil rapi ke stdout
 //     fmt <berkas.dzeck> <keluaran>   hasil rapi ke berkas keluaran
+//     fmt -i <berkas.dzeck>...        rapikan di tempat
+//     fmt --check <berkas.dzeck>...   exit 1 bila ada yang belum rapi
+//     fmt --help                      bantuan ini
 //
-// Yang dirapikan: indentasi 4 spasi per tingkat kurung kurawal,
-// spasi/tab di awal dan akhir baris dibuang, baris kosong beruntun
-// diciutkan jadi satu. Kurung di dalam string, literal char, dan
-// komentar // tidak dihitung. Isi baris selain indentasi tidak
-// diubah, jadi hasil format tetap program yang sama.
+// Yang dirapikan:
+//   - indentasi 4 spasi per tingkat kurung ({, (, [), termasuk
+//     baris lanjutan ekspresi dan rantai metode;
+//   - spasi operator biner (a + b, x == y, a && b, x = y,
+//     a += 1, fn f() -> i64, pola => nilai), tanpa spasi untuk
+//     operator uner (!x, -1, &x, &mut x, *p) dan rentang (0..n);
+//   - koma dan titik koma: tidak ada spasi sebelumnya, satu
+//     spasi sesudahnya (f(a, b), [1, 2, 3]);
+//   - titik dua anotasi (x: i64), tanpa spasi di sekitar
+//     :: dan . (modul::fungsi, nilai.metode());
+//   - generik tanpa spasi di dalam kurung sudut
+//     (Vec<Map<String, i64>>), dibedakan dari perbandingan
+//     (a < b) lewat heuristik nama tipe;
+//   - baris kosong beruntun diciutkan jadi satu, spasi/tab di
+//     akhir baris dibuang, berkas berakhir tepat satu newline.
+//
+// Yang TIDAK diubah: isi string (termasuk string mentah
+// r#"..."#), literal char, lifetime ('a), angka, dan isi
+// komentar (selain satu spasi sesudah // bila belum ada).
+// Token tidak ditambah, dibuang, atau diurut ulang, dan baris
+// tidak digabung/dipecah, jadi hasil format adalah program
+// yang sama. Formatter idempoten: memformat hasil format
+// menghasilkan teks yang persis sama.
 
-// Lewat chars(): len() String adalah byte, indeksnya karakter,
-// jadi teks unicode (mis. komentar ber-em-dash) tidak meledak.
-fn potong(s: &String) -> String {
-    let cs: Vec<char> = chars(s.clone());
-    let mut awal: usize = 0;
-    let mut akhir: usize = cs.len();
-    while awal < akhir
-            && (cs[awal] == ' ' || cs[awal] == '\t' || cs[awal] == '\r') {
-        awal = awal + 1;
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn ke_stderr(pesan: String) {
+    write(2, pesan.clone() + "\n", pesan.len() + 1);
+}
+
+// jenis token: 1 ident/kata kunci, 2 angka, 3 string,
+// 4 char, 5 simbol, 6 komentar, 7 lifetime.
+struct TokenFmt {
+    jenis: i64,
+    teks: String,
+    baris_baru: i64
+}
+
+fn apakah_digit(c: char) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+fn apakah_alpha(c: char) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || c == '_';
+}
+
+// Karakter non-ASCII (di luar daftar simbol) dianggap bagian
+// ident supaya teks unicode di luar string/komentar tidak
+// terpecah.
+fn apakah_simbol(c: char) -> bool {
+    let daftar: String = "(){}[]<>=!+-*/%&|^.,:;?#@$~`'\"\\";
+    let cs: Vec<char> = chars(daftar);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == c {
+            return true;
+        }
+        i = i + 1;
     }
-    while akhir > awal
-            && (cs[akhir - 1] == ' ' || cs[akhir - 1] == '\t'
-                || cs[akhir - 1] == '\r') {
-        akhir = akhir - 1;
-    }
+    return false;
+}
+
+fn potong(cs: &Vec<char>, awal: usize, akhir: usize) -> String {
     let mut hasil: String = "";
     let mut i: usize = awal;
     while i < akhir {
@@ -34,41 +82,512 @@ fn potong(s: &String) -> String {
     return hasil;
 }
 
-// Selisih kurung kurawal satu baris: '{' menambah, '}' mengurangi,
-// di luar string/char/komentar.
-fn selisih_kurung(s: &String) -> i64 {
-    let mut delta: i64 = 0;
-    let mut dalam_string: bool = false;
-    let mut dalam_char: bool = false;
-    let mut lolos: bool = false;
-    let cs: Vec<char> = chars(s.clone());
+// Komentar baris: spasi akhir dibuang, "//teks" menjadi
+// "// teks". Dokumentasi (///, //!) dan garis hias
+// (//---, //===) dibiarkan apa adanya.
+fn rapikan_komentar(teks: String) -> String {
+    let mut hasil: String = trim(teks);
+    if hasil.starts_with("//") && !hasil.starts_with("///")
+        && !hasil.starts_with("//!") {
+        let cs: Vec<char> = chars(hasil.clone());
+        if cs.len() > 2 && cs[2] != ' ' && cs[2] != '\t'
+            && cs[2] != '-' && cs[2] != '=' && cs[2] != '*'
+            && cs[2] != '/' {
+            hasil = "// " + potong(&cs, 2, cs.len());
+        }
+    }
+    return hasil;
+}
+
+fn tokenisasi(isi: &String) -> Vec<TokenFmt> {
+    let cs: Vec<char> = chars(isi.clone());
+    let n: usize = cs.len();
+    let mut toks: Vec<TokenFmt> = Vec::new();
     let mut i: usize = 0;
-    while i < cs.len() {
+    let mut baris_baru: i64 = 0;
+    if n >= 2 && cs[0] == '#' && cs[1] == '!' {
+        let mut j: usize = 0;
+        while j < n && cs[j] != '\n' {
+            j = j + 1;
+        }
+        toks.push(TokenFmt {
+            jenis: 6, teks: trim(potong(&cs, 0, j)), baris_baru: 0
+        });
+        i = j;
+    }
+    while i < n {
         let c: char = cs[i];
-        if lolos {
-            lolos = false;
-        } else if dalam_string || dalam_char {
-            if c == '\\' {
-                lolos = true;
-            } else if dalam_string && c == '"' {
-                dalam_string = false;
-            } else if dalam_char && c == '\'' {
-                dalam_char = false;
+        if c == '\n' {
+            baris_baru = baris_baru + 1;
+            i = i + 1;
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            i = i + 1;
+        } else if c == '/' && i + 1 < n && cs[i + 1] == '/' {
+            let awal: usize = i;
+            while i < n && cs[i] != '\n' {
+                i = i + 1;
             }
-        } else if c == '/' && i + 1 < cs.len() && cs[i + 1] == '/' {
-            return delta;
+            toks.push(TokenFmt {
+                jenis: 6,
+                teks: rapikan_komentar(potong(&cs, awal, i)),
+                baris_baru: baris_baru
+            });
+            baris_baru = 0;
+        } else if c == '/' && i + 1 < n && cs[i + 1] == '*' {
+            // Komentar blok bersarang, isi dipertahankan persis.
+            let awal: usize = i;
+            let mut dalam: i64 = 0;
+            while i < n {
+                if cs[i] == '/' && i + 1 < n && cs[i + 1] == '*' {
+                    dalam = dalam + 1;
+                    i = i + 2;
+                } else if cs[i] == '*' && i + 1 < n
+                    && cs[i + 1] == '/' {
+                    dalam = dalam - 1;
+                    i = i + 2;
+                    if dalam == 0 {
+                        break;
+                    }
+                } else {
+                    i = i + 1;
+                }
+            }
+            toks.push(TokenFmt {
+                jenis: 6, teks: potong(&cs, awal, i),
+                baris_baru: baris_baru
+            });
+            baris_baru = 0;
+        } else if c == 'r' && i + 1 < n
+            && (cs[i + 1] == '"' || cs[i + 1] == '#') {
+            // String mentah r"..." / r#"..."# / r##"..."##.
+            let awal: usize = i;
+            i = i + 1;
+            let mut pagar: usize = 0;
+            while i < n && cs[i] == '#' {
+                pagar = pagar + 1;
+                i = i + 1;
+            }
+            if i < n && cs[i] == '"' {
+                i = i + 1;
+                let mut selesai: bool = false;
+                while i < n && !selesai {
+                    if cs[i] == '"' {
+                        let mut cocok: bool = true;
+                        let mut j: usize = 0;
+                        while j < pagar {
+                            if i + 1 + j >= n
+                                || cs[i + 1 + j] != '#' {
+                                cocok = false;
+                            }
+                            j = j + 1;
+                        }
+                        if cocok {
+                            i = i + 1 + pagar;
+                            selesai = true;
+                        } else {
+                            i = i + 1;
+                        }
+                    } else {
+                        i = i + 1;
+                    }
+                }
+                toks.push(TokenFmt {
+                    jenis: 3, teks: potong(&cs, awal, i),
+                    baris_baru: baris_baru
+                });
+                baris_baru = 0;
+            } else {
+                i = awal;
+                toks.push(TokenFmt {
+                    jenis: 1, teks: "r", baris_baru: baris_baru
+                });
+                baris_baru = 0;
+                i = i + 1;
+            }
         } else if c == '"' {
-            dalam_string = true;
+            let awal: usize = i;
+            i = i + 1;
+            while i < n && cs[i] != '"' && cs[i] != '\n' {
+                if cs[i] == '\\' && i + 1 < n {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if i < n && cs[i] == '"' {
+                i = i + 1;
+            }
+            toks.push(TokenFmt {
+                jenis: 3, teks: potong(&cs, awal, i),
+                baris_baru: baris_baru
+            });
+            baris_baru = 0;
+        } else if c == '\'' && i + 1 < n && apakah_alpha(cs[i + 1])
+            && !(i + 2 < n && cs[i + 2] == '\'') {
+            // Lifetime 'a / 'static, bukan literal char.
+            let awal: usize = i;
+            i = i + 1;
+            while i < n && (apakah_alpha(cs[i])
+                || apakah_digit(cs[i])) {
+                i = i + 1;
+            }
+            toks.push(TokenFmt {
+                jenis: 7, teks: potong(&cs, awal, i),
+                baris_baru: baris_baru
+            });
+            baris_baru = 0;
         } else if c == '\'' {
-            dalam_char = true;
-        } else if c == '{' {
-            delta = delta + 1;
-        } else if c == '}' {
-            delta = delta - 1;
+            let awal: usize = i;
+            i = i + 1;
+            if i < n && cs[i] == '\\' {
+                i = i + 1;
+                if i < n && cs[i] == 'u' && i + 1 < n
+                    && cs[i + 1] == '{' {
+                    while i < n && cs[i] != '}' {
+                        i = i + 1;
+                    }
+                    if i < n {
+                        i = i + 1;
+                    }
+                } else if i < n {
+                    i = i + 1;
+                }
+            } else if i < n {
+                i = i + 1;
+            }
+            if i < n && cs[i] == '\'' {
+                i = i + 1;
+            }
+            toks.push(TokenFmt {
+                jenis: 4, teks: potong(&cs, awal, i),
+                baris_baru: baris_baru
+            });
+            baris_baru = 0;
+        } else if apakah_digit(c) {
+            let awal: usize = i;
+            let mut ada_titik: bool = false;
+            while i < n {
+                let d: char = cs[i];
+                if apakah_digit(d) || d == '_' || apakah_alpha(d) {
+                    if (d == 'e' || d == 'E') && i + 2 < n
+                        && (cs[i + 1] == '+' || cs[i + 1] == '-')
+                        && apakah_digit(cs[i + 2]) {
+                        i = i + 2;
+                    } else {
+                        i = i + 1;
+                    }
+                } else if d == '.' && !ada_titik && i + 1 < n
+                    && apakah_digit(cs[i + 1]) {
+                    ada_titik = true;
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+            toks.push(TokenFmt {
+                jenis: 2, teks: potong(&cs, awal, i),
+                baris_baru: baris_baru
+            });
+            baris_baru = 0;
+        } else if apakah_alpha(c) || !apakah_simbol(c) {
+            let awal: usize = i;
+            while i < n && !apakah_simbol(cs[i]) && cs[i] != ' '
+                && cs[i] != '\t' && cs[i] != '\n' && cs[i] != '\r' {
+                i = i + 1;
+            }
+            toks.push(TokenFmt {
+                jenis: 1, teks: potong(&cs, awal, i),
+                baris_baru: baris_baru
+            });
+            baris_baru = 0;
+        } else {
+            let sisa3: String = potong(&cs, i,
+                if i + 3 <= n { i + 3 } else { n });
+            let sisa2: String = potong(&cs, i,
+                if i + 2 <= n { i + 2 } else { n });
+            let mut teks: String = to_string(c);
+            if sisa3 == "..." || sisa3 == "..=" {
+                teks = sisa3;
+                i = i + 3;
+            } else if sisa2 == "::" || sisa2 == "->" || sisa2 == "=>"
+                || sisa2 == "==" || sisa2 == "!=" || sisa2 == "<="
+                || sisa2 == ">=" || sisa2 == "&&" || sisa2 == "||"
+                || sisa2 == ".." || sisa2 == "+=" || sisa2 == "-="
+                || sisa2 == "*=" || sisa2 == "/=" || sisa2 == "%=" {
+                teks = sisa2;
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+            toks.push(TokenFmt {
+                jenis: 5, teks: teks, baris_baru: baris_baru
+            });
+            baris_baru = 0;
+        }
+    }
+    return toks;
+}
+
+fn apakah_kata_kunci(teks: &String) -> bool {
+    let daftar: Vec<String> = [
+        "fn", "let", "mut", "const", "if", "else", "while",
+        "loop", "for", "in", "break", "continue", "return",
+        "struct", "enum", "impl", "trait", "match", "pub",
+        "use", "mod", "as", "dyn", "where", "async", "await",
+        "move", "ref", "type", "unsafe", "extern", "crate",
+        "super", "box", "union"
+    ];
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if daftar[i] == teks.clone() {
+            return true;
         }
         i = i + 1;
     }
-    return delta;
+    return false;
+}
+
+// Token mengakhiri sebuah nilai (sesudahnya operator adalah
+// biner, [ adalah indeks, ( adalah panggilan).
+fn akhir_nilai(toks: &Vec<TokenFmt>, idx: usize,
+    peran: &Vec<i64>) -> bool {
+    let t: &TokenFmt = &toks[idx];
+    if t.jenis == 2 || t.jenis == 3 || t.jenis == 4 {
+        return true;
+    }
+    if t.jenis == 1 {
+        return !apakah_kata_kunci(&t.teks) || t.teks == "self";
+    }
+    if t.jenis == 5 {
+        if t.teks == ")" || t.teks == "]" || t.teks == "}"
+            || t.teks == "?" {
+            return true;
+        }
+        if peran[idx] == 4 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn huruf_awal_besar(teks: &String) -> bool {
+    let cs: Vec<char> = chars(teks.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    return cs[0] >= 'A' && cs[0] <= 'Z';
+}
+
+// Peran token: 0 biasa, 1 uner, 2 biner, 3 buka generik,
+// 4 tutup generik, 5 buka closure, 6 tutup closure,
+// 7 closure kosong (||).
+fn hitung_peran(toks: &Vec<TokenFmt>) -> Vec<i64> {
+    let mut peran: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < toks.len() {
+        peran.push(0);
+        i = i + 1;
+    }
+    let mut dalam_generik: i64 = 0;
+    let mut dalam_closure: bool = false;
+    i = 0;
+    while i < toks.len() {
+        let teks: String = toks[i].teks.clone();
+        let jenis: i64 = toks[i].jenis;
+        let ada_prev: bool = i > 0;
+        let mut prev_teks: String = "";
+        let mut prev_jenis: i64 = 0;
+        if ada_prev {
+            prev_teks = toks[i - 1].teks.clone();
+            prev_jenis = toks[i - 1].jenis;
+        }
+        let prev_nilai: bool = ada_prev
+            && akhir_nilai(toks, i - 1, &peran);
+        if jenis == 5 && teks == "<" {
+            // Generik bila sesudah nama tipe (huruf besar),
+            // sesudah fn/impl/struct/enum/trait + nama,
+            // sesudah :: (turbofish), atau sesudah tutup
+            // generik. Selain itu perbandingan.
+            let mut generik: bool = false;
+            if ada_prev && prev_jenis == 1
+                && huruf_awal_besar(&prev_teks) {
+                generik = true;
+            }
+            if ada_prev && prev_teks == "::" {
+                generik = true;
+            }
+            if ada_prev && peran[i - 1] == 4 {
+                generik = true;
+            }
+            if i >= 2 && prev_jenis == 1 {
+                let pp: String = toks[i - 2].teks.clone();
+                if pp == "fn" || pp == "struct" || pp == "enum"
+                    || pp == "trait" || pp == "impl"
+                    || pp == "type" {
+                    generik = true;
+                }
+            }
+            if ada_prev && (prev_teks == "impl"
+                || prev_teks == "struct" || prev_teks == "enum") {
+                generik = true;
+            }
+            if generik {
+                peran[i] = 3;
+                dalam_generik = dalam_generik + 1;
+            } else {
+                peran[i] = 2;
+            }
+        } else if jenis == 5 && teks == ">" {
+            if dalam_generik > 0 {
+                peran[i] = 4;
+                dalam_generik = dalam_generik - 1;
+            } else {
+                peran[i] = 2;
+            }
+        } else if jenis == 5 && (teks == "&" || teks == "*"
+            || teks == "-" || teks == "+") {
+            if prev_nilai {
+                peran[i] = 2;
+            } else {
+                peran[i] = 1;
+            }
+        } else if jenis == 5 && (teks == "!" || teks == "~") {
+            peran[i] = 1;
+        } else if jenis == 5 && teks == "|" {
+            if dalam_closure {
+                peran[i] = 6;
+                dalam_closure = false;
+            } else if !ada_prev || prev_teks == "="
+                || prev_teks == "(" || prev_teks == ","
+                || prev_teks == ":" || prev_teks == ";"
+                || prev_teks == "{" || prev_teks == "["
+                || prev_teks == "=>" || prev_teks == "return"
+                || prev_teks == "move"
+                || (ada_prev && peran[i - 1] == 2) {
+                peran[i] = 5;
+                dalam_closure = true;
+            } else {
+                peran[i] = 2;
+            }
+        } else if jenis == 5 && teks == "||" {
+            if !ada_prev || prev_teks == "=" || prev_teks == "("
+                || prev_teks == "," || prev_teks == ":"
+                || prev_teks == "=>" || prev_teks == "return"
+                || prev_teks == "move" {
+                peran[i] = 7;
+            } else {
+                peran[i] = 2;
+            }
+        } else if jenis == 5 && (teks == "=" || teks == "=="
+            || teks == "!=" || teks == "<=" || teks == ">="
+            || teks == "&&" || teks == "/" || teks == "%"
+            || teks == "+=" || teks == "-=" || teks == "*="
+            || teks == "/=" || teks == "%=" || teks == "^"
+            || teks == "->" || teks == "=>") {
+            peran[i] = 2;
+        }
+        i = i + 1;
+    }
+    return peran;
+}
+
+// Perlukah spasi antara token prev (indeks i-1) dan cur (i),
+// yang berada di baris yang sama?
+fn perlu_spasi(toks: &Vec<TokenFmt>, peran: &Vec<i64>,
+    i: usize) -> bool {
+    let prev: &TokenFmt = &toks[i - 1];
+    let cur: &TokenFmt = &toks[i];
+    let p: String = prev.teks.clone();
+    let c: String = cur.teks.clone();
+    if cur.jenis == 6 {
+        return true;
+    }
+    // Cegah penggabungan token: & &x bukan &&x, | |x| bukan
+    // closure kosong.
+    if p == c && (p == "&" || p == "|") {
+        return true;
+    }
+    if c == ".." || c == "..=" {
+        // 0..n rapat, tetapi in ..3 / = ..3 / , ..3 berjarak.
+        return peran[i - 1] == 2 || p == "," || p == ":"
+            || p == ";" || (prev.jenis == 1
+            && apakah_kata_kunci(&p));
+    }
+    if c == "," || c == ";" || c == ")" || c == "]"
+        || c == "." || c == "::" || c == "?" {
+        return false;
+    }
+    if c == ":" {
+        return false;
+    }
+    if p == "(" || p == "[" || p == "." || p == "::"
+        || p == ".." || p == "..=" || p == "#" || p == "$" {
+        return false;
+    }
+    if peran[i] == 3 || peran[i] == 4 || peran[i - 1] == 3 {
+        return false;
+    }
+    if peran[i] == 6 || peran[i - 1] == 5 {
+        return false;
+    }
+    // Operator uner rapat ke operandnya: !x, -1, &x, *p.
+    // &mut / &dyn / *mut / *const juga rapat.
+    if peran[i - 1] == 1 {
+        return false;
+    }
+    // Kurung buka: panggilan/indeks rapat, kata kunci dan
+    // operator biner berjarak.
+    if c == "(" || c == "[" {
+        if p == "fn" && c == "(" {
+            return false;
+        }
+        if akhir_nilai(toks, i - 1, peran) {
+            return false;
+        }
+        if p == "," || p == ";" || p == ":" {
+            return true;
+        }
+        if peran[i - 1] == 2 {
+            return true;
+        }
+        if prev.jenis == 1 {
+            return true;
+        }
+        return false;
+    }
+    if c == "{" {
+        if p == "(" || p == "[" || p == "," {
+            return false;
+        }
+        return true;
+    }
+    if p == "{" {
+        if c == "}" {
+            return false;
+        }
+        return true;
+    }
+    if c == "}" {
+        return true;
+    }
+    if p == "," || p == ";" || p == ":" {
+        return true;
+    }
+    if peran[i] == 2 || peran[i - 1] == 2 {
+        return true;
+    }
+    if peran[i - 1] == 6 || peran[i - 1] == 7 {
+        return true;
+    }
+    if cur.jenis == 7 {
+        return p == "," || p == ":";
+    }
+    if c == "#" || c == "@" || p == "@" {
+        return true;
+    }
+    // Dua kata/nilai berurutan selalu berjarak:
+    // let mut x, pub fn, extern "C", return nilai, x as i64.
+    return true;
 }
 
 fn indentasi(tingkat: i64) -> String {
@@ -81,67 +600,265 @@ fn indentasi(tingkat: i64) -> String {
     return hasil;
 }
 
-fn rapikan(isi: &String) -> String {
-    let mut baris: Vec<String> = split(isi.clone(), "\n");
-    // Buang baris kosong di ekor: hasil berakhir tepat satu \n.
-    while baris.len() > 0 {
-        let terakhir: String = potong(&baris[baris.len() - 1]);
-        if terakhir != "" {
-            break;
-        }
-        baris.pop();
-    }
-    let mut hasil: String = "";
+// Tingkat indentasi dari tumpukan kurung: kurung yang dibuka
+// berurutan pada baris yang sama (mis. push(Opsi {) dihitung
+// satu tingkat, supaya isi struct literal di dalam panggilan
+// tidak menjorok ganda.
+fn tingkat_tumpukan(baris_buka: &Vec<i64>, jumlah: usize) -> i64 {
     let mut tingkat: i64 = 0;
-    let mut kosong_sebelumnya: bool = true;
     let mut i: usize = 0;
-    while i < baris.len() {
-        let bersih: String = potong(&baris[i]);
-        if bersih == "" {
-            if !kosong_sebelumnya {
-                hasil.push_str("\n");
-                kosong_sebelumnya = true;
-            }
-        } else {
-            kosong_sebelumnya = false;
-            let mut tampil: i64 = tingkat;
-            if bersih.starts_with("}") && tampil > 0 {
-                tampil = tampil - 1;
-            }
-            hasil.push_str(indentasi(tampil));
-            hasil.push_str(bersih.clone());
-            hasil.push_str("\n");
-            tingkat = tingkat + selisih_kurung(&bersih);
-            if tingkat < 0 {
-                tingkat = 0;
-            }
+    while i < jumlah {
+        if i == 0 || baris_buka[i] != baris_buka[i - 1] {
+            tingkat = tingkat + 1;
         }
         i = i + 1;
     }
+    return tingkat;
+}
+
+fn rapikan(isi: &String) -> String {
+    let toks: Vec<TokenFmt> = tokenisasi(isi);
+    if toks.len() == 0 {
+        return "";
+    }
+    let peran: Vec<i64> = hitung_peran(&toks);
+    let mut baris_hasil: Vec<String> = Vec::new();
+    let mut tumpukan: Vec<String> = Vec::new();
+    let mut tumpukan_baris: Vec<i64> = Vec::new();
+    let mut nomor_baris: i64 = 0;
+    let mut i: usize = 0;
+    let mut prev_akhir: String = "";
+    let mut prev_akhir_peran: i64 = 0;
+    let mut baris_pertama: bool = true;
+    while i < toks.len() {
+        let awal_baris: usize = i;
+        let kosong_sebelum: i64 = toks[i].baris_baru;
+        i = i + 1;
+        while i < toks.len() && toks[i].baris_baru == 0 {
+            i = i + 1;
+        }
+        let akhir_baris: usize = i;
+        if !baris_pertama && kosong_sebelum >= 2 {
+            baris_hasil.push("");
+        }
+        baris_pertama = false;
+        nomor_baris = nomor_baris + 1;
+        // Penutup di awal baris menurunkan tingkat tampil.
+        let mut penutup_awal: usize = 0;
+        while awal_baris + penutup_awal < akhir_baris
+            && (toks[awal_baris + penutup_awal].teks == "}"
+            || toks[awal_baris + penutup_awal].teks == ")"
+            || toks[awal_baris + penutup_awal].teks == "]") {
+            penutup_awal = penutup_awal + 1;
+        }
+        let mut sisa_tumpukan: usize = tumpukan.len();
+        if penutup_awal <= sisa_tumpukan {
+            sisa_tumpukan = sisa_tumpukan - penutup_awal;
+        } else {
+            sisa_tumpukan = 0;
+        }
+        let mut tampil: i64 =
+            tingkat_tumpukan(&tumpukan_baris, sisa_tumpukan);
+        // Baris lanjutan ekspresi menjorok satu tingkat ekstra,
+        // kecuali di dalam kurung ()/[] yang tingkatnya sudah
+        // mencakup lanjutan itu.
+        let mut atas: String = "";
+        if tumpukan.len() > 0 {
+            atas = tumpukan[tumpukan.len() - 1].clone();
+        }
+        let pertama: String = toks[awal_baris].teks.clone();
+        let mut lanjutan: bool = false;
+        if prev_akhir != "" && penutup_awal == 0
+            && (atas == "{" || atas == "") {
+            if prev_akhir != ";" && prev_akhir != "{"
+                && prev_akhir != "}"
+                && (pertama == "." || pertama == "&&"
+                || pertama == "||" || pertama == "+"
+                || pertama == "-" || pertama == "*"
+                || pertama == "/" || pertama == "%"
+                || pertama == "==" || pertama == "!="
+                || pertama == "<=" || pertama == ">="
+                || pertama == "<" || pertama == ">"
+                || pertama == "|" || pertama == "&"
+                || pertama == "->" || pertama == "=>") {
+                lanjutan = true;
+            }
+            if prev_akhir_peran == 2 || prev_akhir == "."
+                || prev_akhir == "::" || prev_akhir == ":" {
+                lanjutan = true;
+            }
+        }
+        if lanjutan {
+            tampil = tampil + 1;
+        }
+        if tampil < 0 {
+            tampil = 0;
+        }
+        let mut baris: String = indentasi(tampil);
+        let mut j: usize = awal_baris;
+        while j < akhir_baris {
+            if j > awal_baris && perlu_spasi(&toks, &peran, j) {
+                baris.push_str(" ");
+            }
+            baris.push_str(toks[j].teks.clone());
+            j = j + 1;
+        }
+        baris_hasil.push(baris);
+        j = awal_baris;
+        while j < akhir_baris {
+            let t: String = toks[j].teks.clone();
+            if toks[j].jenis == 5 && (t == "{" || t == "("
+                || t == "[") {
+                tumpukan.push(t);
+                tumpukan_baris.push(nomor_baris);
+            } else if toks[j].jenis == 5 && (t == "}"
+                || t == ")" || t == "]") {
+                if tumpukan.len() > 0 {
+                    tumpukan.pop();
+                    tumpukan_baris.pop();
+                }
+            }
+            j = j + 1;
+        }
+        prev_akhir = toks[akhir_baris - 1].teks.clone();
+        prev_akhir_peran = peran[akhir_baris - 1];
+    }
+    return join(baris_hasil, "\n") + "\n";
+}
+
+fn bantuan() {
+    println("pakai: fmt <berkas.dzeck> [keluaran.dzeck]");
+    println("       fmt -i <berkas.dzeck>...      rapikan di tempat");
+    println("       fmt --check <berkas.dzeck>... periksa kerapian");
+    println("       fmt --help                    bantuan ini");
+    println("Formatter DZECK: indentasi 4 spasi, spasi operator");
+    println("dan koma dirapikan, hasil idempoten.");
+}
+
+// Mengembalikan [isi_asli, hasil_format, galat].
+fn format_berkas(path: String) -> Vec<String> {
+    let isi_opt: Option<String> = read_file(path.clone());
+    let mut hasil: Vec<String> = Vec::new();
+    if isi_opt.is_none() {
+        hasil.push("");
+        hasil.push("");
+        hasil.push("error: tidak dapat membaca berkas: " + path);
+        return hasil;
+    }
+    let isi: String = isi_opt.unwrap_or("");
+    hasil.push(isi.clone());
+    hasil.push(rapikan(&isi));
+    hasil.push("");
     return hasil;
 }
 
 fn main() {
     let a: Vec<String> = args();
     if a.len() < 2 {
-        println("pakai: fmt <berkas.dzeck> [keluaran.dzeck]");
+        bantuan();
         exit(2);
     }
-    let isi_opt: Option<String> = read_file(a[1].clone());
-    if isi_opt.is_none() {
-        println("error: tidak dapat membaca berkas: " + a[1].clone());
-        exit(1);
-    }
-    let isi: String = isi_opt.unwrap_or("");
-    let hasil: String = rapikan(&isi);
-    if a.len() > 2 {
-        if write_file(a[2].clone(), hasil) {
-            println("OK: hasil format ditulis ke " + a[2].clone());
+    let mut mode: String = "stdout";
+    let mut berkas: Vec<String> = Vec::new();
+    let mut i: usize = 1;
+    let mut sesudah_strip: bool = false;
+    while i < a.len() {
+        let arg: String = a[i].clone();
+        if !sesudah_strip && arg == "--" {
+            sesudah_strip = true;
+        } else if !sesudah_strip
+            && (arg == "--help" || arg == "-h") {
+            bantuan();
+            exit(0);
+        } else if !sesudah_strip
+            && (arg == "-i" || arg == "--in-place") {
+            mode = "tempat";
+        } else if !sesudah_strip && arg == "--check" {
+            mode = "periksa";
+        } else if !sesudah_strip && arg.starts_with("-")
+            && arg != "-" {
+            ke_stderr("error: opsi tidak dikenal: " + arg);
+            bantuan();
+            exit(2);
         } else {
-            println("error: tidak dapat menulis berkas: " + a[2].clone());
+            berkas.push(arg);
+        }
+        i = i + 1;
+    }
+    if berkas.len() == 0 {
+        ke_stderr("error: tidak ada berkas yang diberikan");
+        bantuan();
+        exit(2);
+    }
+    if mode == "stdout" && berkas.len() == 1 {
+        let hasil: Vec<String> = format_berkas(berkas[0].clone());
+        if hasil[2] != "" {
+            ke_stderr(hasil[2].clone());
             exit(1);
         }
-    } else {
-        print(hasil);
+        print(hasil[1].clone());
+        return;
+    }
+    if mode == "stdout" && berkas.len() == 2 {
+        // Bentuk lama: fmt masukan keluaran.
+        let hasil: Vec<String> = format_berkas(berkas[0].clone());
+        if hasil[2] != "" {
+            ke_stderr(hasil[2].clone());
+            exit(1);
+        }
+        if write_file(berkas[1].clone(), hasil[1].clone()) {
+            println("OK: hasil format ditulis ke "
+                + berkas[1].clone());
+        } else {
+            ke_stderr("error: tidak dapat menulis berkas: "
+                + berkas[1].clone());
+            exit(1);
+        }
+        return;
+    }
+    if mode == "stdout" {
+        ke_stderr("error: terlalu banyak berkas; gunakan -i "
+            + "untuk merapikan banyak berkas di tempat");
+        bantuan();
+        exit(2);
+    }
+    let mut gagal: i64 = 0;
+    let mut belum_rapi: i64 = 0;
+    i = 0;
+    while i < berkas.len() {
+        let hasil: Vec<String> = format_berkas(berkas[i].clone());
+        if hasil[2] != "" {
+            ke_stderr(hasil[2].clone());
+            gagal = gagal + 1;
+        } else if mode == "periksa" {
+            if hasil[0] != hasil[1] {
+                println("belum rapi: " + berkas[i].clone());
+                belum_rapi = belum_rapi + 1;
+            } else {
+                println("sudah rapi: " + berkas[i].clone());
+            }
+        } else if hasil[0] == hasil[1] {
+            println("sudah rapi: " + berkas[i].clone());
+        } else if write_file(berkas[i].clone(), hasil[1].clone()) {
+            println("OK: " + berkas[i].clone() + " dirapikan");
+        } else {
+            ke_stderr("error: tidak dapat menulis berkas: "
+                + berkas[i].clone());
+            gagal = gagal + 1;
+        }
+        i = i + 1;
+    }
+    if gagal > 0 {
+        exit(1);
+    }
+    if mode == "periksa" && belum_rapi > 0 {
+        println(to_string(belum_rapi) + " dari "
+            + to_string(berkas.len())
+            + " berkas belum rapi; jalankan fmt -i untuk merapikan");
+        exit(1);
+    }
+    if mode == "periksa" {
+        println("OK: semua " + to_string(berkas.len())
+            + " berkas sudah rapi");
     }
 }

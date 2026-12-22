@@ -1,0 +1,201 @@
+// stdlib/peran.dzeck — otorisasi peran (RBAC) murni DZECK:
+// hierarki peran + izin, gagal-tertutup (peran/izin tak
+// dikenal selalu ditolak).
+//
+//     use stdlib::peran;
+//     // Di handler, sesudah autentikasi (auth/session):
+//     let tolak: String = peran::tolak(peran_pengguna,
+//         "kelola_pengguna");
+//     if tolak != "" {
+//         return kerangka::json(403, ...tolak...);
+//     }
+//     // atau langsung:
+//     if peran::boleh(peran_pengguna, "tulis") { ... }
+//
+// Peran (level naik, peran di atas mewarisi izin bawahnya):
+//     tamu (0) < pengguna (10) < moderator (20)
+//         < admin (30) < pemilik (40)
+// Izin dan level minimumnya:
+//     baca             tamu       (melihat konten publik)
+//     tulis            pengguna   (membuat/mengubah miliknya)
+//     moderasi         moderator  (menyembunyi/menyetujui)
+//     hapus            moderator  (menghapus milik orang lain;
+//                                  milik sendiri lewat
+//                                  boleh_atau_pemilik)
+//     kelola_pengguna  admin      (atur peran, reset token)
+//     kelola_sistem    pemilik    (backup/restore, konfigurasi)
+//
+// Pengguna boleh punya beberapa peran sekaligus sebagai
+// daftar koma, mis. "pengguna,moderator": pakai bentuk
+// *_dari_daftar(). Nama peran/izin tidak peka huruf besar
+// dan spasi tepi. Modul ini hanya memutuskan; autentikasi
+// (siapa penggunanya) urusan stdlib/auth.dzeck + session,
+// dan menyimpan peran pengguna urusan aplikasi.
+
+fn bersih(nama: &String) -> String {
+    return lower(trim(nama.clone()));
+}
+
+/// Level peran: tamu 0, pengguna 10, moderator 20,
+/// admin 30, pemilik 40. -1 bila tidak dikenal.
+pub fn level(peran: String) -> i64 {
+    let p: String = bersih(&peran);
+    if p == "tamu" { return 0; }
+    if p == "pengguna" { return 10; }
+    if p == "moderator" { return 20; }
+    if p == "admin" { return 30; }
+    if p == "pemilik" { return 40; }
+    return 0 - 1;
+}
+
+/// Nama peran dari level (level di antara dibulatkan ke
+/// peran tertinggi yang tidak melewatinya); "" bila
+/// level negatif.
+pub fn nama_level(level_peran: i64) -> String {
+    if level_peran < 0 { return ""; }
+    if level_peran >= 40 { return "pemilik"; }
+    if level_peran >= 30 { return "admin"; }
+    if level_peran >= 20 { return "moderator"; }
+    if level_peran >= 10 { return "pengguna"; }
+    return "tamu";
+}
+
+/// True bila nama peran dikenal.
+pub fn peran_sah(peran: String) -> bool {
+    return level(peran) >= 0;
+}
+
+/// Semua nama peran, dari terendah ke tertinggi.
+pub fn daftar_peran() -> Vec<String> {
+    return ["tamu", "pengguna", "moderator", "admin",
+        "pemilik"];
+}
+
+/// Level minimum untuk izin; -1 bila izin tidak dikenal.
+pub fn level_izin(izin: String) -> i64 {
+    let i: String = bersih(&izin);
+    if i == "baca" { return 0; }
+    if i == "tulis" { return 10; }
+    if i == "moderasi" { return 20; }
+    if i == "hapus" { return 20; }
+    if i == "kelola_pengguna" { return 30; }
+    if i == "kelola_sistem" { return 40; }
+    return 0 - 1;
+}
+
+/// Semua nama izin, dari level terendah ke tertinggi.
+pub fn daftar_semua_izin() -> Vec<String> {
+    return ["baca", "tulis", "moderasi", "hapus",
+        "kelola_pengguna", "kelola_sistem"];
+}
+
+/// True bila peran mencapai level peran minimum.
+/// Peran/minimum tidak dikenal -> false.
+pub fn punya_peran(peran: String, minimum: String) -> bool {
+    let lp: i64 = level(peran);
+    let lm: i64 = level(minimum);
+    return lp >= 0 && lm >= 0 && lp >= lm;
+}
+
+/// True bila peran punya izin itu (mewarisi izin peran
+/// di bawahnya). Peran/izin tidak dikenal -> false.
+pub fn boleh(peran: String, izin: String) -> bool {
+    let lp: i64 = level(peran);
+    let li: i64 = level_izin(izin);
+    return lp >= 0 && li >= 0 && lp >= li;
+}
+
+/// Semua izin yang dimiliki peran; kosong bila peran
+/// tidak dikenal.
+pub fn daftar_izin(peran: String) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    let lp: i64 = level(peran);
+    if lp < 0 {
+        return hasil;
+    }
+    let semua: Vec<String> = daftar_semua_izin();
+    let mut i: usize = 0;
+    while i < semua.len() {
+        if level_izin(semua[i].clone()) <= lp {
+            hasil.push(semua[i].clone());
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+/// Level tertinggi dari daftar peran koma
+/// ("pengguna,moderator"); -1 bila tidak ada yang sah.
+pub fn level_tertinggi(daftar: String) -> i64 {
+    let bagian: Vec<String> = split(daftar, ",");
+    let mut tertinggi: i64 = 0 - 1;
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let l: i64 = level(bagian[i].clone());
+        if l > tertinggi {
+            tertinggi = l;
+        }
+        i = i + 1;
+    }
+    return tertinggi;
+}
+
+/// Nama peran tertinggi dari daftar peran koma;
+/// "" bila tidak ada yang sah.
+pub fn peran_tertinggi(daftar: String) -> String {
+    return nama_level(level_tertinggi(daftar));
+}
+
+/// True bila salah satu peran di daftar koma punya izin.
+pub fn boleh_dari_daftar(daftar: String, izin: String) -> bool {
+    let li: i64 = level_izin(izin);
+    if li < 0 {
+        return false;
+    }
+    return level_tertinggi(daftar) >= li;
+}
+
+/// True bila pengguna adalah pemilik sumber daya itu
+/// sendiri (nama sama, keduanya tidak kosong) atau
+/// perannya punya izin. Untuk aturan "boleh ubah milik
+/// sendiri, moderator boleh ubah milik siapa pun".
+pub fn boleh_atau_pemilik(peran: String, izin: String,
+        nama_pengguna: String, pemilik_sumber: String) -> bool {
+    if nama_pengguna.clone() != ""
+            && nama_pengguna == pemilik_sumber {
+        return true;
+    }
+    return boleh(peran, izin);
+}
+
+/// Pesan penolakan berbahasa Indonesia; "" bila boleh.
+/// Siap dimasukkan ke respons 403 handler.
+pub fn tolak(peran: String, izin: String) -> String {
+    if level_izin(izin.clone()) < 0 {
+        return "akses ditolak: izin '" + bersih(&izin)
+            + "' tidak dikenal";
+    }
+    if level(peran.clone()) < 0 {
+        return "akses ditolak: peran '" + bersih(&peran)
+            + "' tidak dikenal";
+    }
+    if boleh(peran.clone(), izin.clone()) {
+        return "";
+    }
+    return "akses ditolak: peran " + bersih(&peran)
+        + " tidak punya izin " + bersih(&izin)
+        + " (minimal " + nama_level(level_izin(izin)) + ")";
+}
+
+/// Status HTTP untuk keputusan akses: 0 bila boleh,
+/// 401 bila peran tidak dikenal (belum terautentikasi),
+/// 403 bila peran dikenal tetapi izin kurang/tidak sah.
+pub fn status_akses(peran: String, izin: String) -> i64 {
+    if boleh(peran.clone(), izin) {
+        return 0;
+    }
+    if level(peran) < 0 {
+        return 401;
+    }
+    return 403;
+}

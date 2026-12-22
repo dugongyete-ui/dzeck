@@ -1,0 +1,611 @@
+// stdlib/metrik.dzeck — observability produksi: metrik
+// counter/gauge format teks Prometheus dan pemeriksaan
+// kesehatan (health check) JSON untuk endpoint /metrics
+// dan /healthz.
+//
+//     use stdlib::metrik;
+//     fn handler(request: String) -> String {
+//         if request.contains("/metrics") {
+//             let mut m: metrik::Metrik = metrik::baru();
+//             m.bantuan("permintaan_total",
+//                 "Total permintaan HTTP");
+//             m.counter("permintaan_total", 1);
+//             m.gauge_taruh("antrean_menunggu", 3);
+//             return metrik::respons_metrik(&m);
+//         }
+//         let mut k: metrik::Kesehatan =
+//             metrik::kesehatan_baru();
+//         k.tambah(metrik::periksa_db_sqlite(
+//             "basis_data", "aplikasi.db"));
+//         return metrik::respons_kesehatan(&k);
+//     }
+//
+// Metrik disimpan di memori proses yang membuatnya. Untuk
+// server concurrent, pegang satu Metrik bersama dan
+// serialisasi aksesnya (mis. mutex_lock) — Vec di dalamnya
+// diubah di tempat, sama seperti stdlib/cache.dzeck.
+// Nilai metrik bilangan bulat i64 (counter tidak pernah
+// negatif; gauge boleh). Nama metrik mengikuti aturan
+// Prometheus [a-zA-Z_:][a-zA-Z0-9_:]*, nama label
+// [a-zA-Z_][a-zA-Z0-9_]*; nama tidak sah, label tidak
+// sepasang, delta counter negatif, atau nama yang sama
+// dipakai sebagai counter dan gauge ditolak (false) tanpa
+// mengubah apa pun. Nilai label di-escape (\\, \", baris
+// baru) sesuai format eksposisi Prometheus. Urutan sampel
+// adalah urutan pertama kali dicatat, jadi keluaran
+// deterministik untuk tes.
+//
+// Kesehatan: daftar pemeriksaan bernama; sehat hanya bila
+// ada minimal satu pemeriksaan dan semuanya sehat.
+// respons_kesehatan() memberi 200 JSON bila sehat, 503
+// bila tidak — cocok untuk load balancer/uptime checker.
+// Pemeriksaan bawaan: periksa_db_sqlite (SELECT 1),
+// periksa_berkas (berkas ada), periksa_env (variabel
+// lingkungan terisi; nilainya tidak pernah ditampilkan).
+//
+// Batas jujur: belum ada histogram/summary dan nilai
+// pecahan; ukur latensi sebagai counter jumlah + counter
+// total milidetik lalu hitung rata-rata di Prometheus.
+// Tidak ada push gateway — endpoint /metrics di-scrape.
+
+extern "C" {
+    fn open(path: String, flags: i32, mode: i32) -> i32;
+    fn flock(fd: i32, operasi: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+// Kumpulan metrik. Sampel sejajar indeks: nama/jenis/
+// label/nilai; bantuan per nama metrik (HELP).
+pub struct Metrik {
+    pub nama: Vec<String>,
+    pub jenis: Vec<String>,
+    pub label: Vec<String>,
+    pub nilai: Vec<i64>,
+    pub bantuan_nama: Vec<String>,
+    pub bantuan_teks: Vec<String>,
+    pub mulai_ms: i64
+}
+
+// Satu pemeriksaan kesehatan.
+pub struct Pemeriksaan {
+    pub nama: String,
+    pub sehat: bool,
+    pub pesan: String,
+    pub durasi_ms: i64
+}
+
+// Daftar pemeriksaan kesehatan.
+pub struct Kesehatan {
+    pub pemeriksaan: Vec<Pemeriksaan>
+}
+
+// Metrik kosong; mulai_ms dicatat untuk uptime_detik().
+pub fn baru() -> Metrik {
+    let a: Vec<String> = Vec::new();
+    let b: Vec<String> = Vec::new();
+    let c: Vec<String> = Vec::new();
+    let d: Vec<i64> = Vec::new();
+    let e: Vec<String> = Vec::new();
+    let f: Vec<String> = Vec::new();
+    return Metrik { nama: a, jenis: b, label: c, nilai: d,
+        bantuan_nama: e, bantuan_teks: f, mulai_ms: time_ms() };
+}
+
+// Daftar kesehatan kosong (belum sehat sampai ada
+// pemeriksaan yang lulus).
+pub fn kesehatan_baru() -> Kesehatan {
+    let p: Vec<Pemeriksaan> = Vec::new();
+    return Kesehatan { pemeriksaan: p };
+}
+
+// --- Validasi + label -----------------------------------------------------
+
+fn nama_metrik_sah(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || c == '_';
+        let digit: bool = c >= '0' && c <= '9';
+        if i == 0 && !huruf && c != ':' {
+            return false;
+        }
+        if !huruf && !digit && c != ':' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn nama_label_sah(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || c == '_';
+        let digit: bool = c >= '0' && c <= '9';
+        if i == 0 && !huruf {
+            return false;
+        }
+        if !huruf && !digit {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Escape nilai label Prometheus: \ -> \\, " -> \",
+// baris baru -> \n.
+fn escape_label(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '\\' {
+            hasil.push_str("\\\\");
+        } else if c == '"' {
+            hasil.push_str("\\\"");
+        } else if c == '\n' {
+            hasil.push_str("\\n");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Escape teks HELP Prometheus: \ -> \\, baris baru -> \n.
+fn escape_bantuan(s: &String) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if c == '\\' {
+            hasil.push_str("\\\\");
+        } else if c == '\n' {
+            hasil.push_str("\\n");
+        } else {
+            hasil.push_str(to_string(c));
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Label kanonik "{k=\"v\",k2=\"v2\"}" atau "" tanpa label.
+// "" juga dikembalikan bila pasangan tidak sah — pemanggil
+// membedakannya lewat label_sah().
+fn label_kanonik(kunci: &Vec<String>,
+        nilai: &Vec<String>) -> String {
+    if kunci.len() == 0 {
+        return "";
+    }
+    let mut hasil: String = "{";
+    let mut i: usize = 0;
+    while i < kunci.len() {
+        if i > 0 {
+            hasil.push_str(",");
+        }
+        hasil.push_str(kunci[i].clone());
+        hasil.push_str("=\"");
+        hasil.push_str(escape_label(&nilai[i]));
+        hasil.push_str("\"");
+        i = i + 1;
+    }
+    hasil.push_str("}");
+    return hasil;
+}
+
+fn label_sah(kunci: &Vec<String>, nilai: &Vec<String>) -> bool {
+    if kunci.len() != nilai.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < kunci.len() {
+        if !nama_label_sah(&kunci[i]) {
+            return false;
+        }
+        // Nama label ganda membuat sampel ambigu.
+        let mut j: usize = 0;
+        while j < kunci.len() {
+            if j != i && kunci[j] == kunci[i] {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+impl Metrik {
+    // Jenis tercatat untuk nama ini, "" bila belum ada.
+    fn jenis_nama(&self, nama: &String) -> String {
+        let mut i: usize = 0;
+        while i < self.nama.len() {
+            if self.nama[i] == nama.clone() {
+                return self.jenis[i].clone();
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    // Indeks sampel persis (nama+label), atau -1.
+    fn indeks_sampel(&self, nama: &String,
+            label: &String) -> i64 {
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.nama.len() {
+            if self.nama[i] == nama.clone()
+                    && self.label[i] == label.clone() {
+                return n;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        return 0 - 1;
+    }
+
+    // Inti catat: mode 0 = tambah delta, 1 = taruh nilai.
+    fn catat(&mut self, jenis: String, nama: String,
+            kunci: Vec<String>, nilai_label: Vec<String>,
+            nilai: i64, mode: i64) -> bool {
+        if !nama_metrik_sah(&nama)
+                || !label_sah(&kunci, &nilai_label) {
+            return false;
+        }
+        let jenis_ada: String = self.jenis_nama(&nama);
+        if jenis_ada != "" && jenis_ada != jenis {
+            return false;
+        }
+        let label: String = label_kanonik(&kunci, &nilai_label);
+        let idx: i64 = self.indeks_sampel(&nama, &label);
+        if idx >= 0 {
+            if mode == 1 {
+                self.nilai.set(idx, nilai);
+            } else {
+                self.nilai.set(idx, self.nilai[idx] + nilai);
+            }
+            return true;
+        }
+        self.nama.push(nama);
+        self.jenis.push(jenis);
+        self.label.push(label);
+        self.nilai.push(nilai);
+        return true;
+    }
+
+    // Teks HELP untuk satu nama metrik (dicetak sekali di
+    // teks_prometheus). Nama tidak sah ditolak.
+    pub fn bantuan(&mut self, nama: String,
+            teks: String) -> bool {
+        if !nama_metrik_sah(&nama) {
+            return false;
+        }
+        let mut i: usize = 0;
+        let mut n: i64 = 0;
+        while i < self.bantuan_nama.len() {
+            if self.bantuan_nama[i] == nama.clone() {
+                self.bantuan_teks.set(n, teks);
+                return true;
+            }
+            i = i + 1;
+            n = n + 1;
+        }
+        self.bantuan_nama.push(nama);
+        self.bantuan_teks.push(teks);
+        return true;
+    }
+
+    // Tambah counter tanpa label sebesar delta (>= 0).
+    pub fn counter(&mut self, nama: String, delta: i64) -> bool {
+        let k: Vec<String> = Vec::new();
+        let v: Vec<String> = Vec::new();
+        return self.counter_label(nama, k, v, delta);
+    }
+
+    // Tambah counter berlabel sebesar delta (>= 0). Delta
+    // negatif ditolak: counter Prometheus hanya naik
+    // (reset hanya karena proses restart).
+    pub fn counter_label(&mut self, nama: String,
+            kunci: Vec<String>, nilai_label: Vec<String>,
+            delta: i64) -> bool {
+        if delta < 0 {
+            return false;
+        }
+        return self.catat("counter", nama, kunci, nilai_label,
+            delta, 0);
+    }
+
+    // Taruh nilai gauge tanpa label (boleh negatif).
+    pub fn gauge_taruh(&mut self, nama: String,
+            nilai: i64) -> bool {
+        let k: Vec<String> = Vec::new();
+        let v: Vec<String> = Vec::new();
+        return self.gauge_label(nama, k, v, nilai);
+    }
+
+    // Taruh nilai gauge berlabel.
+    pub fn gauge_label(&mut self, nama: String,
+            kunci: Vec<String>, nilai_label: Vec<String>,
+            nilai: i64) -> bool {
+        return self.catat("gauge", nama, kunci, nilai_label,
+            nilai, 1);
+    }
+
+    // Naik/turunkan gauge tanpa label sebesar delta
+    // (bertanda). Sampel baru mulai dari delta.
+    pub fn gauge_tambah(&mut self, nama: String,
+            delta: i64) -> bool {
+        let k: Vec<String> = Vec::new();
+        let v: Vec<String> = Vec::new();
+        return self.catat("gauge", nama, k, v, delta, 0);
+    }
+
+    // Ada sampel persis nama+label ini?
+    pub fn ada(&self, nama: String, kunci: Vec<String>,
+            nilai_label: Vec<String>) -> bool {
+        if !label_sah(&kunci, &nilai_label) {
+            return false;
+        }
+        let label: String = label_kanonik(&kunci, &nilai_label);
+        return self.indeks_sampel(&nama, &label) >= 0;
+    }
+
+    // Nilai sampel persis nama+label; -1 bila tidak ada
+    // (gauge sah bisa bernilai -1 — bedakan dengan ada()).
+    pub fn ambil(&self, nama: String, kunci: Vec<String>,
+            nilai_label: Vec<String>) -> i64 {
+        if !label_sah(&kunci, &nilai_label) {
+            return 0 - 1;
+        }
+        let label: String = label_kanonik(&kunci, &nilai_label);
+        let idx: i64 = self.indeks_sampel(&nama, &label);
+        if idx < 0 {
+            return 0 - 1;
+        }
+        return self.nilai[idx];
+    }
+
+    // Jumlah sampel tercatat.
+    pub fn jumlah_sampel(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.nama.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // Detik sejak Metrik ini dibuat.
+    pub fn uptime_detik(&self) -> i64 {
+        let selisih: i64 = time_ms() - self.mulai_ms;
+        if selisih < 0 {
+            return 0;
+        }
+        return selisih / 1000;
+    }
+
+    // Hapus semua sampel dan bantuan (mulai_ms tetap).
+    pub fn reset(&mut self) {
+        let a: Vec<String> = Vec::new();
+        let b: Vec<String> = Vec::new();
+        let c: Vec<String> = Vec::new();
+        let d: Vec<i64> = Vec::new();
+        let e: Vec<String> = Vec::new();
+        let f: Vec<String> = Vec::new();
+        self.nama = a;
+        self.jenis = b;
+        self.label = c;
+        self.nilai = d;
+        self.bantuan_nama = e;
+        self.bantuan_teks = f;
+    }
+}
+
+// Format eksposisi teks Prometheus 0.0.4: blok HELP/TYPE
+// sekali per nama (pada sampel pertamanya), lalu sampel
+// "nama{label} nilai" per baris.
+pub fn teks_prometheus(m: &Metrik) -> String {
+    let mut hasil: String = "";
+    let mut sudah: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < m.nama.len() {
+        let nama: String = m.nama[i].clone();
+        let mut pertama: bool = true;
+        let mut j: usize = 0;
+        while j < sudah.len() {
+            if sudah[j] == nama.clone() {
+                pertama = false;
+            }
+            j = j + 1;
+        }
+        if pertama {
+            sudah.push(nama.clone());
+            let mut k: usize = 0;
+            while k < m.bantuan_nama.len() {
+                if m.bantuan_nama[k] == nama.clone() {
+                    hasil.push_str("# HELP " + nama.clone()
+                        + " "
+                        + escape_bantuan(&m.bantuan_teks[k])
+                        + "\n");
+                }
+                k = k + 1;
+            }
+            hasil.push_str("# TYPE " + nama.clone() + " "
+                + m.jenis[i].clone() + "\n");
+        }
+        hasil.push_str(nama + m.label[i].clone() + " "
+            + to_string(m.nilai[i]) + "\n");
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Respons HTTP 200 siap kirim untuk GET /metrics.
+pub fn respons_metrik(m: &Metrik) -> String {
+    return http_response(200,
+        "text/plain; version=0.0.4; charset=utf-8",
+        teks_prometheus(m));
+}
+
+// --- Kesehatan --------------------------------------------------------------
+
+impl Kesehatan {
+    // Tambah satu hasil pemeriksaan.
+    pub fn tambah(&mut self, p: Pemeriksaan) {
+        self.pemeriksaan.push(p);
+    }
+
+    // Sehat hanya bila ada pemeriksaan dan semuanya sehat.
+    pub fn sehat(&self) -> bool {
+        if self.pemeriksaan.len() == 0 {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.pemeriksaan.len() {
+            if !self.pemeriksaan[i].sehat {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    // Jumlah pemeriksaan tercatat.
+    pub fn jumlah(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.pemeriksaan.len() {
+            n = n + 1;
+            i = i + 1;
+        }
+        return n;
+    }
+}
+
+// Buat hasil pemeriksaan sendiri (untuk cek buatan aplikasi).
+pub fn pemeriksaan(nama: String, sehat: bool, pesan: String,
+        durasi_ms: i64) -> Pemeriksaan {
+    return Pemeriksaan { nama: nama, sehat: sehat,
+        pesan: pesan, durasi_ms: durasi_ms };
+}
+
+// Cek basis data SQLite bisa dijawab SELECT 1. Diserialisasi
+// flock "<db>.lock" yang sama dengan antrean/session/
+// migrasi supaya tidak balapan buffer hasil sqlite_exec
+// dengan operasi modul-modul itu.
+pub fn periksa_db_sqlite(nama: String,
+        db_path: String) -> Pemeriksaan {
+    let mulai: i64 = time_ms();
+    if trim(db_path.clone()) == "" {
+        return pemeriksaan(nama, false,
+            "path basis data kosong", time_ms() - mulai);
+    }
+    // O_RDWR (2) | O_CREAT (64), mode 0600 (384); LOCK_EX (2).
+    let fd: i32 = open(db_path.clone() + ".lock", 66, 384);
+    if fd >= 0 {
+        flock(fd, 2);
+    }
+    let keluaran: String = sqlite_exec(db_path,
+        "PRAGMA busy_timeout=5000; SELECT 'SEHAT', 1;");
+    if fd >= 0 {
+        flock(fd, 8);
+        close(fd);
+    }
+    let durasi: i64 = time_ms() - mulai;
+    if keluaran.contains("SEHAT|1") {
+        return pemeriksaan(nama, true,
+            "basis data menjawab", durasi);
+    }
+    return pemeriksaan(nama, false,
+        "basis data tidak menjawab SELECT 1", durasi);
+}
+
+// Cek berkas ada (mis. sertifikat TLS, berkas konfigurasi).
+pub fn periksa_berkas(nama: String,
+        path: String) -> Pemeriksaan {
+    let mulai: i64 = time_ms();
+    if file_exists(path.clone()) {
+        return pemeriksaan(nama, true, "berkas ada: " + path,
+            time_ms() - mulai);
+    }
+    return pemeriksaan(nama, false,
+        "berkas tidak ada: " + path, time_ms() - mulai);
+}
+
+// Cek variabel lingkungan terisi dan tidak kosong. Nilai
+// variabel tidak pernah masuk pesan (aman untuk rahasia).
+pub fn periksa_env(nama: String,
+        variabel: String) -> Pemeriksaan {
+    let mulai: i64 = time_ms();
+    let nilai: String = env_var(variabel.clone())
+        .unwrap_or("");
+    if nilai != "" {
+        return pemeriksaan(nama, true,
+            "variabel " + variabel + " terisi",
+            time_ms() - mulai);
+    }
+    return pemeriksaan(nama, false,
+        "variabel " + variabel + " belum terisi",
+        time_ms() - mulai);
+}
+
+// JSON kesehatan:
+// {"status":"sehat","pemeriksaan":[{"nama":...,
+// "status":"sehat","pesan":...,"durasi_ms":0},...]}
+// Status keseluruhan "tidak_sehat" bila ada yang gagal
+// atau belum ada pemeriksaan sama sekali.
+pub fn json_kesehatan(k: &Kesehatan) -> String {
+    let mut status: String = "tidak_sehat";
+    if k.sehat() {
+        status = "sehat";
+    }
+    let mut hasil: String = "{\"status\":\"" + status
+        + "\",\"pemeriksaan\":[";
+    let mut i: usize = 0;
+    while i < k.pemeriksaan.len() {
+        if i > 0 {
+            hasil.push_str(",");
+        }
+        let p: Pemeriksaan = k.pemeriksaan[i].clone();
+        let mut status_p: String = "tidak_sehat";
+        if p.sehat {
+            status_p = "sehat";
+        }
+        hasil.push_str("{\"nama\":\"" + json_escape(p.nama.clone())
+            + "\",\"status\":\"" + status_p
+            + "\",\"pesan\":\"" + json_escape(p.pesan.clone())
+            + "\",\"durasi_ms\":" + to_string(p.durasi_ms)
+            + "}");
+        i = i + 1;
+    }
+    hasil.push_str("]}");
+    return hasil;
+}
+
+// Respons HTTP siap kirim untuk GET /healthz: 200 bila
+// sehat, 503 bila tidak, body JSON json_kesehatan().
+pub fn respons_kesehatan(k: &Kesehatan) -> String {
+    let mut kode: i64 = 503;
+    if k.sehat() {
+        kode = 200;
+    }
+    return http_response(kode, "application/json",
+        json_kesehatan(k));
+}

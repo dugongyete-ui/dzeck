@@ -4,7 +4,7 @@ Direktori ini berisi tiga binary Linux x86-64:
 
 | Berkas | Sumber DZECK | Peran |
 |--------|--------------|-------|
-| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (12.899 baris) | compiler DZECK |
+| `dzeckc-dzeck` | `selfhost/dzeckc.dzeck` (13.217 baris) | compiler DZECK |
 | `asm-dzeck` | `tools/asm.dzeck` (2.574 baris) | assembler x86-64 DZECK |
 | `link-dzeck` | `tools/link.dzeck` (1.239 baris) | linker ELF DZECK |
 
@@ -24,7 +24,14 @@ sh scripts/rantai-dzeck.sh examples/hello.dzeck hello
 ./hello
 ```
 
-Bibit diperbarui pada Batch C data/biner (perbaikan modul
+Bibit diperbarui pada tools produksi (saran nama mirip
+did-you-mean pada pesan error compiler): compiler lama
+mengompilasi sumber baru (genA), genA mengompilasi sumber
+yang sama (genB), binary dan assembly genA/genB identik
+byte-per-byte (845.400 byte, assembly 4.009.734 byte), dan
+rantai dari genB membangun ulang asm/link identik dengan
+bibit sebelumnya. Sebelumnya bibit diperbarui pada Batch C data/biner
+(perbaikan modul
 bersarang: item modul yang diimpor modul lain, mis.
 stdlib::base64 mengimpor stdlib::bytes, tidak lagi dimangle
 ulang menjadi base64__bytes__Bytes dan salinan gandanya
@@ -69,7 +76,7 @@ sha256sum -c SHA256SUMS
 
 Hash yang diharapkan juga tercatat di `SHA256SUMS`:
 
-- `dzeckc-dzeck` — `c7857d3cd78c2f8f56af9bf77d9d2e2632527797257f14d4a3875cca5a5ccf65`
+- `dzeckc-dzeck` — `02dcf4c49bf8d1a8a1d27c43a48184001ee1c73f6b0fc58ad190207b22c926b0`
 - `asm-dzeck` — `f19bac2ba0421011a99e29659184aa1f5c07898beeed37ab65856d49385b5990`
 - `link-dzeck` — `a25ad840e27fcfc29fdbca42ee733815ecf8d7d5de624da62227ca1438fa56a4`
 

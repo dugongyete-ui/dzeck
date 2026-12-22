@@ -27,7 +27,15 @@
 //                                https://api.github.com.
 //                                Panduan: docs/OAUTH_GITHUB.md
 //   GET  /saya                   Authorization: Bearer <token>
-//                                -> {"nama":"alice"} / 401
+//                                -> {"nama":"alice",
+//                                "peran":"pengguna"} / 401
+//   POST /akun/reset-token       Authorization: Bearer <token
+//                                lama> -> token baru; token lama
+//                                langsung tidak sah (rotasi)
+//   POST /admin/reset-token      {"nama":"alice"} + token admin
+//                                -> token baru akun itu (jalur
+//                                pemulihan operator bila token
+//                                pengguna hilang; lihat bawah)
 //   POST /publish                body payload pkg + header
 //                                Authorization untuk paket
 //                                ber-namespace; 201/401/403/409
@@ -72,15 +80,36 @@
 // luar bentuk kanonik; pkg memverifikasi checksum dengan
 // membangun ulang bentuk kanonik dari field-field itu.
 //
+// Rate limit per IP klien (jendela tetap 60 detik, dicatat
+// di tabel batas_rate SQLite jadi bertahan restart): umum
+// DZECK_REGISTRY_RATE request/menit (bawaan 600), endpoint
+// sensitif (POST /akun, /login/github, /publish,
+// /deprecate, /akun/reset-token, /admin/*)
+// DZECK_REGISTRY_RATE_SENSITIF (bawaan 60); 0 = mati.
+// Kelebihan -> 429 + Retry-After. IP adalah alamat peer
+// TCP; di belakang proxy tepercaya semua klien terlihat
+// satu IP, jadi set DZECK_REGISTRY_PERCAYA_XFF=1 HANYA
+// bila proxy di depan registry menimpa X-Forwarded-For
+// (header itu bisa dipalsukan klien langsung).
+//
+// Reset token: pemilik token bisa memutar tokennya sendiri
+// (POST /akun/reset-token). Bila token hilang, tidak ada
+// reset mandiri yang aman tanpa email/verifikasi identitas,
+// jadi pemulihannya lewat operator: POST /admin/reset-token
+// dengan token admin (peran pemilik, izin kelola_pengguna
+// stdlib/peran) menerbitkan token baru untuk akun itu dan
+// token lama langsung tidak sah. Token baru hanya
+// ditampilkan sekali, yang disimpan hash SHA256-nya.
+//
 // Batas jujur auth: akun lokal nama+token dan login GitHub
 // (device flow di pkg, token GitHub diverifikasi di sini lalu
 // ditukar token registry; token GitHub tidak disimpan).
 // Namespace GitHub yang sudah didaftarkan lokal ditolak 409
 // (tidak bisa diambil alih lewat GitHub), login ulang GitHub
 // memutar token registry (token lama langsung tidak sah).
-// Belum verifikasi email, belum reset token lokal, belum
-// rate-limit. Siapa pun bisa mendaftarkan nama lokal yang belum
-// dipakai. Token salah 401, token pemilik lain 403. Paket lama
+// Belum verifikasi email. Siapa pun bisa mendaftarkan nama
+// lokal yang belum dipakai (dibatasi rate limit sensitif).
+// Token salah 401, token pemilik lain 403. Paket lama
 // tanpa namespace (pemilik "") masih bisa diterbitkan tanpa
 // token demi kompatibilitas v1 dan TIDAK dimiliki siapa pun;
 // paket ber-namespace selalu wajib token pemiliknya. Berkas
@@ -112,9 +141,10 @@ use stdlib::json;
 use stdlib::db;
 use stdlib::sha256;
 use stdlib::dok;
+use stdlib::auth;
+use stdlib::peran;
 
 extern "C" {
-    fn getrandom(buf: *mut i64, len: i64, flags: i32) -> i64;
     // Pintu masuk client GitHub di bawah. stdlib::http sudah
     // mendeklarasikan socket/connect/send/recv/dlopen/dlsym
     // dsb. dan nama extern yang sama tidak boleh dideklarasikan
@@ -395,48 +425,21 @@ fn error_json(status: i64, pesan: String) -> String {
 
 // --- Akun & token ------------------------------------------------------
 
+// Token registry 24 byte acak (48 digit hex) dari
+// stdlib/auth (getrandom); "" bila getrandom gagal.
 fn token_baru() -> String {
-    let mut buf: Vec<i64> = [0, 0, 0];
-    let terbaca: i64 = getrandom(&mut buf[0], 24, 0);
-    if terbaca != 24 {
-        return "";
-    }
-    let digit: String = "0123456789abcdef";
-    let dcs: Vec<char> = chars(digit);
-    let mut token: String = "";
-    let mut offset: i64 = 0;
-    while offset < 24 {
-        let mut kata: i64 = buf[offset / 8];
-        let mut geser: i64 = 0;
-        while geser < offset % 8 {
-            let sisa: i64 = kata % 256;
-            if kata >= 0 {
-                kata = (kata - sisa) / 256;
-            } else if sisa < 0 {
-                kata = kata / 256 - 1 + 72057594037927936;
-            } else {
-                kata = kata / 256 + 72057594037927936;
-            }
-            geser = geser + 1;
-        }
-        let mut b: i64 = kata % 256;
-        if b < 0 {
-            b = b + 256;
-        }
-        token.push_str(to_string(dcs[b / 16]));
-        token.push_str(to_string(dcs[b % 16]));
-        offset = offset + 1;
-    }
-    return token;
+    return auth::token_acak(24);
 }
 
 // Nama pemilik token Bearer pada request; "" bila tidak sah.
 fn pemilik_token(req: &http::Permintaan) -> String {
-    let auth: String = http::header(req, "authorization");
-    if !auth.starts_with("Bearer ") {
+    let otorisasi: String = http::header(req,
+        "authorization");
+    if !otorisasi.starts_with("Bearer ") {
         return "";
     }
-    let token: String = trim(potong(&auth, 7, jumlah_karakter(&auth)));
+    let token: String = trim(potong(&otorisasi, 7,
+        jumlah_karakter(&otorisasi)));
     if token == "" {
         return "";
     }
@@ -1651,31 +1654,38 @@ fn migrasi_registry() {
         // (POST /login/github). Namespace lokal tidak bisa
         // diambil alih login GitHub (409).
         "ALTER TABLE akun ADD COLUMN sumber TEXT NOT NULL "
-        + "DEFAULT 'lokal';"
+        + "DEFAULT 'lokal';",
+        // Rate limit per IP (lihat kepala berkas): satu
+        // baris per kunci "ember|ip", jendela tetap 60
+        // detik. Bertahan restart; baris lama dibersihkan
+        // di bawah tiap migrasi (start/restore).
+        "CREATE TABLE IF NOT EXISTS batas_rate ("
+        + "kunci TEXT PRIMARY KEY, "
+        + "jendela_mulai_ms INTEGER NOT NULL, "
+        + "jumlah INTEGER NOT NULL);"
     ]);
+    // Jaga-jaga backup lama/cacat yang _migrasi-nya
+    // mengaku sudah versi kini tetapi tabelnya tidak ada.
+    db::jalankan(&b, "CREATE TABLE IF NOT EXISTS batas_rate ("
+        + "kunci TEXT PRIMARY KEY, "
+        + "jendela_mulai_ms INTEGER NOT NULL, "
+        + "jumlah INTEGER NOT NULL);");
+    db::jalankan(&b, "DELETE FROM batas_rate WHERE "
+        + "jendela_mulai_ms < " + to_string(time_ms() - 3600000)
+        + ";");
 }
 
-// Perbandingan token tanpa berhenti di beda pertama
-// (mengurangi bocor waktu; panjang tetap terlihat dari waktu).
+// Perbandingan token waktu-konstan dari stdlib/auth
+// (mengurangi bocor waktu; panjang tetap terlihat).
 fn sama_rahasia(a: &String, b: &String) -> bool {
-    let acs: Vec<char> = chars(a.clone());
-    let bcs: Vec<char> = chars(b.clone());
-    let mut beda: i64 = 0;
-    if acs.len() != bcs.len() {
-        beda = 1;
-    }
-    let mut i: usize = 0;
-    while i < acs.len() || i < bcs.len() {
-        let mut ca: char = '\0';
-        let mut cb: char = '\0';
-        if i < acs.len() { ca = acs[i]; }
-        if i < bcs.len() { cb = bcs[i]; }
-        if ca != cb {
-            beda = beda + 1;
-        }
-        i = i + 1;
-    }
-    return beda == 0;
+    return auth::sama_konstan(a, b);
+}
+
+// Peran token admin operator: pemilik (izin
+// kelola_sistem untuk backup/restore, kelola_pengguna
+// untuk reset token akun, lihat stdlib/peran).
+fn peran_token_admin() -> String {
+    return "pemilik";
 }
 
 // 0 = terotorisasi, 404 = endpoint nonaktif (env token
@@ -1687,13 +1697,17 @@ fn status_admin(req: &http::Permintaan) -> i64 {
     if token_env == "" {
         return 404;
     }
-    let auth: String = http::header(req, "authorization");
-    if !auth.starts_with("Bearer ") {
+    let otorisasi: String = http::header(req,
+        "authorization");
+    if !otorisasi.starts_with("Bearer ") {
         return 401;
     }
-    let token: String = trim(potong(&auth, 7,
-        jumlah_karakter(&auth)));
+    let token: String = trim(potong(&otorisasi, 7,
+        jumlah_karakter(&otorisasi)));
     if token == "" || !sama_rahasia(&token, &token_env) {
+        return 401;
+    }
+    if !peran::boleh(peran_token_admin(), "kelola_sistem") {
         return 401;
     }
     return 0;
@@ -2107,10 +2121,221 @@ fn tangani_restore(req: &http::Permintaan) -> String {
     return http::respon_json(200, json::stringify(ok));
 }
 
+// --- Rate limit per IP + reset token -------------------------------------
+//
+// Lihat catatan di kepala berkas. Handler berjalan di dalam
+// mutex global server, jadi cek-lalu-naikkan hitungan di
+// SQLite ini tidak balapan antar-request.
+
+fn env_bulat(nama: String, bawaan: i64) -> i64 {
+    let nilai: Option<String> = env_var(nama);
+    if nilai.is_some() {
+        let isi: String = trim(nilai.unwrap_or(""));
+        if isi != "" {
+            return parse_i64(isi).unwrap_or(bawaan);
+        }
+    }
+    return bawaan;
+}
+
+// Endpoint yang lebih ketat dibatasi: yang membuat akun/
+// token, menerbitkan paket, atau menyentuh admin.
+fn endpoint_sensitif(req: &http::Permintaan) -> bool {
+    if req.path.starts_with("/admin/") {
+        return true;
+    }
+    if req.method != "POST" {
+        return false;
+    }
+    return req.path == "/akun" || req.path == "/login/github"
+        || req.path == "/publish" || req.path == "/deprecate"
+        || req.path == "/akun/reset-token";
+}
+
+// Klien untuk kunci rate: IP peer TCP, atau entri pertama
+// X-Forwarded-For bila operator menyatakan proxy di depan
+// tepercaya (env DZECK_REGISTRY_PERCAYA_XFF=1). Nilai XFF
+// yang bentuknya tidak seperti IP diabaikan.
+fn klien_rate(req: &http::Permintaan, ip_peer: String) -> String {
+    if env_bulat("DZECK_REGISTRY_PERCAYA_XFF", 0) != 1 {
+        return ip_peer;
+    }
+    let xff: String = http::header(req, "x-forwarded-for");
+    if xff == "" {
+        return ip_peer;
+    }
+    let bagian: Vec<String> = split(xff, ",");
+    let pertama: String = trim(bagian[0].clone());
+    let cs: Vec<char> = chars(pertama.clone());
+    if cs.len() == 0 || cs.len() > 45 {
+        return ip_peer;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let boleh: bool = (c >= '0' && c <= '9')
+            || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            || c == '.' || c == ':';
+        if !boleh {
+            return ip_peer;
+        }
+        i = i + 1;
+    }
+    return lower(pertama);
+}
+
+fn respon_rate(retry_detik: i64) -> String {
+    let badan: String = "{\"error\":\"terlalu banyak "
+        + "permintaan; coba lagi sesudah "
+        + to_string(retry_detik) + " detik\"}";
+    // Badan ASCII murni, jadi jumlah karakter = byte.
+    return "HTTP/1.1 429 Too Many Requests\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Retry-After: " + to_string(retry_detik) + "\r\n"
+        + "Content-Length: " + to_string(jumlah_karakter(&badan))
+        + "\r\nConnection: close\r\n\r\n" + badan;
+}
+
+// "" bila request boleh jalan; selain itu respons 429.
+// Jendela tetap 60 detik per (ember, klien). Batas <= 0
+// berarti mati. Basis data yang tidak terbaca membuat
+// request diteruskan (fail-open): registry-nya sendiri
+// sedang rusak dan endpoint lain akan gagal juga.
+fn periksa_rate(req: &http::Permintaan,
+        ip_peer: String) -> String {
+    let sensitif: bool = endpoint_sensitif(req);
+    let mut batas: i64 = env_bulat("DZECK_REGISTRY_RATE", 600);
+    let mut ember: String = "umum";
+    if sensitif {
+        batas = env_bulat("DZECK_REGISTRY_RATE_SENSITIF", 60);
+        ember = "sensitif";
+    }
+    if batas <= 0 {
+        return "";
+    }
+    let kunci: String = ember + "|" + klien_rate(req, ip_peer);
+    let sekarang: i64 = time_ms();
+    let b: db::Db = basis();
+    let baris: String = db::nilai_tunggal(&b,
+        "SELECT jendela_mulai_ms || '|' || jumlah "
+        + "FROM batas_rate WHERE kunci = " + db::kutip(&kunci)
+        + ";");
+    if baris != "" {
+        let bagian: Vec<String> = split(baris, "|");
+        if bagian.len() == 2 {
+            let mulai: i64 =
+                parse_i64(bagian[0].clone()).unwrap_or(0);
+            let jumlah: i64 =
+                parse_i64(bagian[1].clone()).unwrap_or(0);
+            if sekarang - mulai < 60000 {
+                if jumlah >= batas {
+                    let sisa_ms: i64 = mulai + 60000 - sekarang;
+                    let mut retry: i64 = sisa_ms / 1000;
+                    if sisa_ms % 1000 != 0 {
+                        retry = retry + 1;
+                    }
+                    if retry < 1 {
+                        retry = 1;
+                    }
+                    return respon_rate(retry);
+                }
+                db::jalankan(&b, "UPDATE batas_rate SET "
+                    + "jumlah = jumlah + 1 WHERE kunci = "
+                    + db::kutip(&kunci) + ";");
+                return "";
+            }
+        }
+    }
+    db::jalankan(&b, "INSERT OR REPLACE INTO batas_rate "
+        + "(kunci, jendela_mulai_ms, jumlah) VALUES ("
+        + db::kutip(&kunci) + ", " + to_string(sekarang)
+        + ", 1);");
+    return "";
+}
+
+// Putar token akun nama: token baru diterbitkan, hash-nya
+// disimpan, token lama langsung tidak sah. ""-respons
+// galat bila gagal; selain itu JSON {nama, token, catatan}.
+fn putar_token(nama: String) -> String {
+    let token: String = token_baru();
+    if token == "" {
+        return error_json(500, "gagal membuat token acak");
+    }
+    let hash: String = sha256::hex(token.clone());
+    let b: db::Db = basis();
+    db::jalankan(&b, "UPDATE akun SET token_hash = "
+        + db::kutip(&hash) + " WHERE nama = "
+        + db::kutip(&nama) + ";");
+    let bukti: String = db::nilai_tunggal(&b,
+        "SELECT token_hash FROM akun WHERE nama = "
+        + db::kutip(&nama) + ";");
+    if bukti != hash {
+        return error_json(500, "gagal menyimpan token baru");
+    }
+    let mut ok: json::Json = json::objek_kosong();
+    ok = json::tambah_field(ok, "nama", json::dari_teks(nama));
+    ok = json::tambah_field(ok, "token", json::dari_teks(token));
+    ok = json::tambah_field(ok, "catatan", json::dari_teks(
+        "token lama langsung tidak sah; simpan token baru "
+        + "ini, hanya ditampilkan sekali"));
+    return http::respon_json(200, json::stringify(ok));
+}
+
+// POST /akun/reset-token: pemilik token memutar tokennya
+// sendiri (mis. token lama diduga bocor).
+fn tangani_reset_token(req: &http::Permintaan) -> String {
+    let siapa: String = pemilik_token(req);
+    if siapa == "" {
+        return error_json(401, "token tidak ada atau tidak sah");
+    }
+    return putar_token(siapa);
+}
+
+// POST /admin/reset-token {"nama": ...}: operator (token
+// admin, peran pemilik) menerbitkan token baru untuk akun
+// yang tokennya hilang. Tanpa token admin env, endpoint
+// ini 404 seperti admin backup/restore.
+fn tangani_admin_reset_token(req: &http::Permintaan) -> String {
+    let status: i64 = status_admin(req);
+    if status != 0 {
+        return tolak_admin(status);
+    }
+    if req.method != "POST" {
+        return error_json(405, "pakai POST /admin/reset-token");
+    }
+    if !peran::boleh(peran_token_admin(), "kelola_pengguna") {
+        return error_json(403, peran::tolak(peran_token_admin(),
+            "kelola_pengguna"));
+    }
+    if !json::valid(&req.body) {
+        return error_json(400, "body bukan JSON yang sah");
+    }
+    let data: json::Json = json::parse(&req.body);
+    let nama: String = lower(trim(json::sebagai_teks(
+        json::field(&data, "nama"))));
+    if !nama_akun_valid(&nama) {
+        return error_json(400, "nama akun tidak sah: '" + nama
+            + "'");
+    }
+    let b: db::Db = basis();
+    let ada: String = db::nilai_tunggal(&b,
+        "SELECT COUNT(*) FROM akun WHERE nama = "
+        + db::kutip(&nama) + ";");
+    if ada != "1" {
+        return error_json(404, "akun " + nama
+            + " tidak ditemukan");
+    }
+    return putar_token(nama);
+}
+
 // --- Router --------------------------------------------------------------
 
-fn handler(request: String) -> String {
+fn handler(request: String, ip_peer: String) -> String {
     let req: http::Permintaan = http::parse(&request);
+    let tolak_rate: String = periksa_rate(&req, ip_peer);
+    if tolak_rate != "" {
+        return tolak_rate;
+    }
     if req.path == "/" {
         if req.method != "GET" {
             return error_json(405, "metode tidak didukung");
@@ -2143,7 +2368,19 @@ fn handler(request: String) -> String {
         }
         let mut ok: json::Json = json::objek_kosong();
         ok = json::tambah_field(ok, "nama", json::dari_teks(siapa));
+        ok = json::tambah_field(ok, "peran",
+            json::dari_teks("pengguna"));
         return http::respon_json(200, json::stringify(ok));
+    }
+    if req.path == "/akun/reset-token" {
+        if req.method != "POST" {
+            return error_json(405,
+                "pakai POST /akun/reset-token");
+        }
+        return tangani_reset_token(&req);
+    }
+    if req.path == "/admin/reset-token" {
+        return tangani_admin_reset_token(&req);
     }
     if req.path == "/publish" {
         if req.method != "POST" {
@@ -2425,7 +2662,7 @@ fn kirim_semua(kirim: fn(i64, i64, i64, i64) -> i64,
 // Layani satu koneksi: keep-alive sampai klien menutup,
 // meminta close, idle 10 detik, atau 100 request. Membaca
 // request di luar mutex; handler di dalam mutex.
-fn layani_koneksi(fd: i64) {
+fn layani_koneksi(fd: i64, ip_peer: String) {
     let alamat_dlsym: i64 = gh_alamat_dlsym();
     if alamat_dlsym == 0 {
         return;
@@ -2593,7 +2830,8 @@ fn layani_koneksi(fd: i64) {
             // Handler + SQLite terserialisasi (lihat kepala
             // berkas); membaca koneksi lain tetap paralel.
             mutex_lock();
-            let respons: String = handler(request_teks);
+            let respons: String = handler(request_teks,
+                ip_peer.clone());
             mutex_unlock();
             let respons_akhir: String = sesuaikan_respons(
                 respons, tetap, 100 - jumlah_request);
@@ -2671,9 +2909,21 @@ fn antrean_terima(antrean: i64) -> i64 {
     return fd;
 }
 
+// Slot antrean mengemas fd + IPv4 peer: fd di 32 bit
+// bawah, alamat IPv4 (a*2^24+b*2^16+c*2^8+d) di atasnya,
+// supaya rate limit per IP tahu kliennya.
+fn ip_teks_dari_packed(ip: i64) -> String {
+    return to_string(ip / 16777216 % 256) + "."
+        + to_string(ip / 65536 % 256) + "."
+        + to_string(ip / 256 % 256) + "."
+        + to_string(ip % 256);
+}
+
 fn pekerja_koneksi(antrean: i64) -> i64 {
     loop {
-        layani_koneksi(antrean_terima(antrean));
+        let slot: i64 = antrean_terima(antrean);
+        layani_koneksi(slot % 4294967296,
+            ip_teks_dari_packed(slot / 4294967296));
     }
     return 0;
 }
@@ -2735,11 +2985,21 @@ fn layani_registry(port: i64) {
         pekerja = pekerja + 1;
     }
     loop {
-        let klien: i64 = accept(fd, null, null);
+        // sockaddr_in klien untuk IP peer (rate limit):
+        // byte 4..7 adalah alamat IPv4-nya.
+        let mut alamat_klien: Vec<i64> = [0, 0];
+        let mut panjang_alamat: Vec<i64> = [16];
+        let klien: i64 = accept(fd, &mut alamat_klien[0],
+            &mut panjang_alamat[0]);
         if klien < 0 || klien > 1048576 {
             sleep_ms(10);
         } else {
-            antrean_kirim(antrean, klien);
+            let ip: i64 = byte_dari_kata(&alamat_klien, 4)
+                * 16777216
+                + byte_dari_kata(&alamat_klien, 5) * 65536
+                + byte_dari_kata(&alamat_klien, 6) * 256
+                + byte_dari_kata(&alamat_klien, 7);
+            antrean_kirim(antrean, klien + ip * 4294967296);
         }
     }
 }

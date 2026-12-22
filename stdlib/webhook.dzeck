@@ -1,0 +1,699 @@
+// stdlib/webhook.dzeck — verifikasi tanda tangan webhook
+// HMAC-SHA256 dan contoh penanganan webhook pembayaran
+// untuk produksi. Webhook adalah endpoint publik: tanpa
+// verifikasi tanda tangan, siapa pun bisa berpura-pura
+// menjadi penyedia pembayaran dan mengaku "sudah dibayar".
+//
+// Skema utama (gaya Stripe): penyedia mengirim header
+//     X-Tanda-Tangan: t=1735689600,v1=<hex hmac>
+// dengan hmac = HMAC-SHA256(kunci_rahasia,
+// "<timestamp>.<body mentah>"). Handler memverifikasi
+// terhadap body MENTAH persis seperti diterima (jangan
+// parse lalu stringify ulang — urutan kunci/spasi berubah
+// dan tanda tangan tidak akan cocok), menolak timestamp
+// yang terlalu jauh dari sekarang (anti replay), dan
+// membandingkan hex dengan waktu konstan.
+//
+//     use stdlib::webhook;
+//     fn handler(request: String) -> String {
+//         // Ambil header + body mentah dengan stdlib::http:
+//         // let req = http::parse(&request);
+//         // let tanda = http::header(&req, "x-tanda-tangan");
+//         let hasil: webhook::HasilPembayaran =
+//             webhook::tangani_pembayaran(
+//                 env_var("WEBHOOK_KUNCI").unwrap_or(""),
+//                 tanda, req.body.clone(), 300);
+//         return hasil.respons;  // 200/400/422 JSON Indonesia
+//     }
+//
+// Skema sederhana juga didukung untuk penyedia yang hanya
+// mengirim hex HMAC atas body (header "sha256=<hex>" atau
+// hex polos): verifikasi_hex().
+//
+// Contoh payload pembayaran yang diurai
+// urai_pembayaran()/tangani_pembayaran():
+//     {"id":"pay_123","event":"payment.paid",
+//      "status":"paid","amount":150000,"currency":"IDR",
+//      "reference":"INV-2026-001"}
+// Kunci berbahasa Indonesia juga diterima (kejadian,
+// jumlah, mata_uang, referensi), dan payload boleh
+// dibungkus {"data": {...}}. jumlah adalah bilangan bulat
+// satuan terkecil mata uang (sen); harus positif, mata
+// uang tepat 3 huruf. Sesudah sah, aplikasi WAJIB
+// idempoten: penyedia mengirim ulang webhook yang sama
+// bila respons bukan 2xx, jadi catat kunci_idempotensi()
+// (id+kejadian) dan abaikan pengiriman yang sudah diproses
+// sebelum mengubah status pesanan/saldo.
+//
+// HMAC dihitung di tingkat byte (SHA-256 murni DZECK di
+// berkas ini, algoritma sama dengan stdlib/sha256.dzeck)
+// karena bantalan ipad/opad bisa menghasilkan byte 0x00
+// yang tidak bisa dibawa String berakhir NUL — memakai
+// sha256::hex atas String bantalan akan salah untuk kunci
+// tertentu. Benar tetapi tidak cepat untuk body megabita;
+// body webhook pembayaran kecil. Kunci dan body String
+// berakhir NUL: byte sesudah NUL pertama tidak ikut.
+// Kunci rahasia ambil dari variabel lingkungan/secret
+// manager, jangan tulis di kode.
+
+use stdlib::json;
+
+extern "C" {
+    fn strlen(s: String) -> i64;
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+}
+
+// Hasil verifikasi tanda tangan. timestamp adalah epoch
+// detik dari header (0 untuk skema hex polos/gagal urai).
+pub struct HasilVerifikasi {
+    pub sah: bool,
+    pub timestamp: i64,
+    pub galat: String
+}
+
+// Pembayaran terurai dari payload webhook contoh.
+// galat terisi bila payload tidak sah.
+pub struct Pembayaran {
+    pub id: String,
+    pub kejadian: String,
+    pub status: String,
+    pub jumlah: i64,
+    pub mata_uang: String,
+    pub referensi: String,
+    pub galat: String
+}
+
+// Hasil tangani_pembayaran(): sah = tanda tangan cocok,
+// pembayaran terurai, respons = respons HTTP lengkap siap
+// kirim (200 ok / 400 tanda tangan / 422 payload), dan
+// status_http kode yang sama untuk pencatatan/metrik.
+pub struct HasilPembayaran {
+    pub sah: bool,
+    pub pembayaran: Pembayaran,
+    pub status_http: i64,
+    pub respons: String,
+    pub galat: String
+}
+
+// --- Byte teks ------------------------------------------------------------
+
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if n > 0 {
+        strncpy(&mut buf[0], s, n);
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+fn panjang_byte(v: &Vec<i64>) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn hex_dari_byte(byte: &Vec<i64>) -> String {
+    let digit: String = "0123456789abcdef";
+    let cs: Vec<char> = chars(digit);
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < byte.len() {
+        hasil.push_str(to_string(cs[byte[i] / 16]));
+        hasil.push_str(to_string(cs[byte[i] % 16]));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// XOR dua byte (0..255) aritmetika per bit: DZECK belum
+// punya operator bitwise.
+fn xor_byte(a: i64, b: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 8 {
+        if x % 2 != y % 2 {
+            hasil = hasil + pangkat;
+        }
+        x = x / 2;
+        y = y / 2;
+        pangkat = pangkat * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- SHA-256 atas byte (FIPS 180-4, pola sha256.dzeck) -------------------
+
+fn pangkat_dua(n: i64) -> i64 {
+    let mut hasil: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        hasil = hasil * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// mode: 0 = AND, 2 = XOR, pada kata 32-bit.
+fn bit32(a: i64, b: i64, mode: i64) -> i64 {
+    let mut hasil: i64 = 0;
+    let mut pangkat: i64 = 1;
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut i: i64 = 0;
+    while i < 32 {
+        let ba: i64 = x % 2;
+        let bb: i64 = y % 2;
+        let mut bit: i64 = 0;
+        if mode == 0 && ba == 1 && bb == 1 {
+            bit = 1;
+        }
+        if mode == 2 && ba != bb {
+            bit = 1;
+        }
+        hasil = hasil + bit * pangkat;
+        x = x / 2;
+        y = y / 2;
+        pangkat = pangkat * 2;
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn dan32(a: i64, b: i64) -> i64 { return bit32(a, b, 0); }
+fn xor32(a: i64, b: i64) -> i64 { return bit32(a, b, 2); }
+fn bukan32(a: i64) -> i64 { return 4294967295 - a; }
+
+fn rotr32(a: i64, n: i64) -> i64 {
+    return a / pangkat_dua(n)
+        + (a % pangkat_dua(n)) * pangkat_dua(32 - n);
+}
+
+fn shr32(a: i64, n: i64) -> i64 {
+    return a / pangkat_dua(n);
+}
+
+fn tambah32(a: i64, b: i64) -> i64 {
+    return (a + b) % 4294967296;
+}
+
+fn konstanta_k() -> Vec<i64> {
+    return [
+        1116352408, 1899447441, 3049323471, 3921009573,
+        961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628,
+        770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877,
+        958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+    ];
+}
+
+// Digest SHA-256 (32 byte) dari daftar byte masukan.
+fn sha256_byte(masukan: Vec<i64>) -> Vec<i64> {
+    let mut pesan: Vec<i64> = masukan.clone();
+    let panjang_bit: i64 = panjang_byte(&pesan) * 8;
+    pesan.push(128);
+    while panjang_byte(&pesan) % 64 != 56 {
+        pesan.push(0);
+    }
+    let mut sisa_bit: i64 = panjang_bit;
+    let mut ekor: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut e: i64 = 7;
+    while e >= 0 {
+        ekor.set(e, sisa_bit % 256);
+        sisa_bit = sisa_bit / 256;
+        e = e - 1;
+    }
+    let mut j: usize = 0;
+    while j < ekor.len() {
+        pesan.push(ekor[j]);
+        j = j + 1;
+    }
+
+    let k: Vec<i64> = konstanta_k();
+    let mut h: Vec<i64> = [
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225
+    ];
+    let mut blok: i64 = 0;
+    while blok * 64 < panjang_byte(&pesan) {
+        let mut w: Vec<i64> = Vec::new();
+        let mut t: i64 = 0;
+        while t < 16 {
+            let dasar: i64 = blok * 64 + t * 4;
+            w.push(pesan[dasar] * 16777216
+                + pesan[dasar + 1] * 65536
+                + pesan[dasar + 2] * 256 + pesan[dasar + 3]);
+            t = t + 1;
+        }
+        while t < 64 {
+            let s0: i64 = xor32(xor32(rotr32(w[t - 15], 7),
+                rotr32(w[t - 15], 18)), shr32(w[t - 15], 3));
+            let s1: i64 = xor32(xor32(rotr32(w[t - 2], 17),
+                rotr32(w[t - 2], 19)), shr32(w[t - 2], 10));
+            let mut nilai: i64 = tambah32(w[t - 16], s0);
+            nilai = tambah32(nilai, w[t - 7]);
+            nilai = tambah32(nilai, s1);
+            w.push(nilai);
+            t = t + 1;
+        }
+        let mut a: i64 = h[0];
+        let mut b: i64 = h[1];
+        let mut c: i64 = h[2];
+        let mut d: i64 = h[3];
+        let mut e2: i64 = h[4];
+        let mut f: i64 = h[5];
+        let mut g: i64 = h[6];
+        let mut hh: i64 = h[7];
+        t = 0;
+        while t < 64 {
+            let besar_s1: i64 = xor32(xor32(rotr32(e2, 6),
+                rotr32(e2, 11)), rotr32(e2, 25));
+            let ch: i64 = xor32(dan32(e2, f),
+                dan32(bukan32(e2), g));
+            let mut temp1: i64 = tambah32(hh, besar_s1);
+            temp1 = tambah32(temp1, ch);
+            temp1 = tambah32(temp1, k[t]);
+            temp1 = tambah32(temp1, w[t]);
+            let besar_s0: i64 = xor32(xor32(rotr32(a, 2),
+                rotr32(a, 13)), rotr32(a, 22));
+            let maj: i64 = xor32(xor32(dan32(a, b),
+                dan32(a, c)), dan32(b, c));
+            let temp2: i64 = tambah32(besar_s0, maj);
+            hh = g;
+            g = f;
+            f = e2;
+            e2 = tambah32(d, temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = tambah32(temp1, temp2);
+            t = t + 1;
+        }
+        h.set(0, tambah32(h[0], a));
+        h.set(1, tambah32(h[1], b));
+        h.set(2, tambah32(h[2], c));
+        h.set(3, tambah32(h[3], d));
+        h.set(4, tambah32(h[4], e2));
+        h.set(5, tambah32(h[5], f));
+        h.set(6, tambah32(h[6], g));
+        h.set(7, tambah32(h[7], hh));
+        blok = blok + 1;
+    }
+    let mut digest: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < h.len() {
+        digest.push(h[i] / 16777216);
+        digest.push((h[i] / 65536) % 256);
+        digest.push((h[i] / 256) % 256);
+        digest.push(h[i] % 256);
+        i = i + 1;
+    }
+    return digest;
+}
+
+// --- HMAC -------------------------------------------------------------------
+
+// HMAC-SHA256 (RFC 2104) atas byte kunci dan pesan.
+fn hmac_byte(kunci: Vec<i64>, pesan: Vec<i64>) -> Vec<i64> {
+    let mut k: Vec<i64> = kunci.clone();
+    if panjang_byte(&k) > 64 {
+        k = sha256_byte(k);
+    }
+    while panjang_byte(&k) < 64 {
+        k.push(0);
+    }
+    let mut dalam: Vec<i64> = Vec::new();
+    let mut luar: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < k.len() {
+        // ipad 0x36 = 54, opad 0x5c = 92.
+        dalam.push(xor_byte(k[i], 54));
+        luar.push(xor_byte(k[i], 92));
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < pesan.len() {
+        dalam.push(pesan[j]);
+        j = j + 1;
+    }
+    let hash_dalam: Vec<i64> = sha256_byte(dalam);
+    let mut q: usize = 0;
+    while q < hash_dalam.len() {
+        luar.push(hash_dalam[q]);
+        q = q + 1;
+    }
+    return sha256_byte(luar);
+}
+
+// HMAC-SHA256 kunci+pesan sebagai 64 digit hex huruf kecil.
+// Cocok dengan hmac.new(kunci, pesan, hashlib.sha256)
+// Python, termasuk kunci lebih panjang dari 64 byte.
+pub fn hmac_sha256_hex(kunci: String, pesan: String) -> String {
+    let digest: Vec<i64> = hmac_byte(byte_teks(kunci),
+        byte_teks(pesan));
+    return hex_dari_byte(&digest);
+}
+
+// Bandingkan dua teks dengan waktu konstan terhadap isi
+// (panjang berbeda langsung tidak sama, tetapi isi tetap
+// dibandingkan sampai akhir teks terpanjang supaya posisi
+// beda pertama tidak bocor lewat waktu).
+pub fn sama_konstan(a: String, b: String) -> bool {
+    let ca: Vec<char> = chars(a.clone());
+    let cb: Vec<char> = chars(b.clone());
+    let mut beda: i64 = 0;
+    if ca.len() != cb.len() {
+        beda = 1;
+    }
+    let mut i: usize = 0;
+    while i < ca.len() || i < cb.len() {
+        let mut xa: char = ' ';
+        let mut xb: char = ' ';
+        if i < ca.len() {
+            xa = ca[i];
+        }
+        if i < cb.len() {
+            xb = cb[i];
+        }
+        if xa != xb {
+            beda = beda + 1;
+        }
+        i = i + 1;
+    }
+    return beda == 0;
+}
+
+// Nilai header tanda tangan untuk pengirim webhook:
+// "t=<epoch detik>,v1=<hex>" atas "<timestamp>.<body>".
+pub fn tanda_tangan(kunci: String, timestamp_detik: i64,
+        body: String) -> String {
+    let pesan: String = to_string(timestamp_detik) + "."
+        + body;
+    return "t=" + to_string(timestamp_detik) + ",v1="
+        + hmac_sha256_hex(kunci, pesan);
+}
+
+fn hasil_verifikasi_gagal(timestamp: i64,
+        galat: String) -> HasilVerifikasi {
+    return HasilVerifikasi { sah: false,
+        timestamp: timestamp, galat: galat };
+}
+
+// Verifikasi header "t=...,v1=..." pada waktu eksplisit
+// (bentuk murni untuk tes). toleransi_detik > 0 menolak
+// timestamp yang selisihnya dari sekarang_detik melebihi
+// toleransi (anti replay); toleransi <= 0 melewati cek
+// waktu. Beberapa v1= diterima bila salah satu cocok
+// (rotasi kunci penyedia). Kunci kosong selalu ditolak:
+// webhook tanpa kunci rahasia tidak boleh dianggap sah.
+pub fn verifikasi_pada(kunci: String, header: String,
+        body: String, toleransi_detik: i64,
+        sekarang_detik: i64) -> HasilVerifikasi {
+    if kunci.clone() == "" {
+        return hasil_verifikasi_gagal(0,
+            "kunci rahasia webhook kosong; atur variabel "
+            + "lingkungan kunci webhook dulu");
+    }
+    if trim(header.clone()) == "" {
+        return hasil_verifikasi_gagal(0,
+            "header tanda tangan webhook kosong");
+    }
+    let mut timestamp: i64 = 0 - 1;
+    let mut kandidat: Vec<String> = Vec::new();
+    let bagian: Vec<String> = split(header, ",");
+    let mut i: usize = 0;
+    while i < bagian.len() {
+        let pasangan: String = trim(bagian[i].clone());
+        if pasangan.starts_with("t=") {
+            let nilai: String = pasangan[2..];
+            timestamp = parse_i64(trim(nilai)).unwrap_or(0 - 1);
+        } else if pasangan.starts_with("v1=") {
+            kandidat.push(lower(trim(pasangan[3..])));
+        }
+        i = i + 1;
+    }
+    if timestamp < 0 {
+        return hasil_verifikasi_gagal(0,
+            "header tanda tangan webhook tidak punya "
+            + "timestamp t= yang sah");
+    }
+    if kandidat.len() == 0 {
+        return hasil_verifikasi_gagal(timestamp,
+            "header tanda tangan webhook tidak punya "
+            + "tanda tangan v1=");
+    }
+    if toleransi_detik > 0 {
+        let mut selisih: i64 = sekarang_detik - timestamp;
+        if selisih < 0 {
+            selisih = 0 - selisih;
+        }
+        if selisih > toleransi_detik {
+            return hasil_verifikasi_gagal(timestamp,
+                "timestamp webhook di luar toleransi "
+                + to_string(toleransi_detik)
+                + " detik (kemungkinan replay atau jam "
+                + "server meleset)");
+        }
+    }
+    let diharapkan: String = hmac_sha256_hex(kunci,
+        to_string(timestamp) + "." + body);
+    let mut cocok: bool = false;
+    let mut j: usize = 0;
+    while j < kandidat.len() {
+        if sama_konstan(kandidat[j].clone(),
+                diharapkan.clone()) {
+            cocok = true;
+        }
+        j = j + 1;
+    }
+    if !cocok {
+        return hasil_verifikasi_gagal(timestamp,
+            "tanda tangan webhook tidak cocok");
+    }
+    return HasilVerifikasi { sah: true,
+        timestamp: timestamp, galat: "" };
+}
+
+// Verifikasi header "t=...,v1=..." terhadap waktu sekarang.
+pub fn verifikasi(kunci: String, header: String,
+        body: String, toleransi_detik: i64) -> HasilVerifikasi {
+    return verifikasi_pada(kunci, header, body,
+        toleransi_detik, time_ms() / 1000);
+}
+
+// Verifikasi skema sederhana: hex HMAC-SHA256 atas body
+// mentah saja, boleh berawalan "sha256=". Tanpa timestamp,
+// jadi tidak ada perlindungan replay — utamakan
+// verifikasi() bila penyedia mendukungnya.
+pub fn verifikasi_hex(kunci: String, header: String,
+        body: String) -> HasilVerifikasi {
+    if kunci.clone() == "" {
+        return hasil_verifikasi_gagal(0,
+            "kunci rahasia webhook kosong; atur variabel "
+            + "lingkungan kunci webhook dulu");
+    }
+    let mut diberikan: String = lower(trim(header));
+    if diberikan.starts_with("sha256=") {
+        diberikan = diberikan[7..];
+    }
+    if diberikan.clone() == "" {
+        return hasil_verifikasi_gagal(0,
+            "header tanda tangan webhook kosong");
+    }
+    let diharapkan: String = hmac_sha256_hex(kunci, body);
+    if !sama_konstan(diberikan, diharapkan) {
+        return hasil_verifikasi_gagal(0,
+            "tanda tangan webhook tidak cocok");
+    }
+    return HasilVerifikasi { sah: true, timestamp: 0,
+        galat: "" };
+}
+
+// --- Contoh payload pembayaran ----------------------------------------------
+
+fn pembayaran_kosong(galat: String) -> Pembayaran {
+    return Pembayaran { id: "", kejadian: "", status: "",
+        jumlah: 0, mata_uang: "", referensi: "",
+        galat: galat };
+}
+
+// Field teks pertama yang terisi dari beberapa nama kunci.
+fn field_teks(data: &json::Json, nama1: String,
+        nama2: String) -> String {
+    let satu: String = json::sebagai_teks(
+        json::field(data, nama1));
+    if satu.clone() != "" {
+        return satu;
+    }
+    return json::sebagai_teks(json::field(data, nama2));
+}
+
+fn mata_uang_sah(s: &String) -> bool {
+    let cs: Vec<char> = chars(s.clone());
+    if cs.len() != 3 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        if !(c >= 'A' && c <= 'Z') {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Urai payload pembayaran contoh (lihat kepala berkas).
+// Tidak memeriksa tanda tangan — pakai tangani_pembayaran()
+// untuk jalur lengkap, atau verifikasi() dulu baru ini.
+pub fn urai_pembayaran(body: String) -> Pembayaran {
+    if !json::valid(&body) {
+        return pembayaran_kosong(
+            "body webhook bukan JSON yang sah");
+    }
+    let akar: json::Json = json::parse(&body);
+    if json::jenis(&akar) != "objek" {
+        return pembayaran_kosong(
+            "payload webhook harus objek JSON");
+    }
+    // Payload boleh dibungkus {"data": {...}}.
+    let mut data: json::Json = akar.clone();
+    let bungkus: json::Json = json::field(&akar, "data");
+    if json::jenis(&bungkus) == "objek" {
+        data = bungkus;
+    }
+    let id: String = field_teks(&data, "id", "payment_id");
+    let kejadian: String = field_teks(&data, "event",
+        "kejadian");
+    let status: String = field_teks(&data, "status",
+        "keadaan");
+    let mut jumlah: i64 = json::sebagai_bulat(
+        json::field(&data, "amount"));
+    if jumlah == 0 {
+        jumlah = json::sebagai_bulat(
+            json::field(&data, "jumlah"));
+    }
+    let mata_uang: String = upper(field_teks(&data,
+        "currency", "mata_uang"));
+    let referensi: String = field_teks(&data, "reference",
+        "referensi");
+    if id.clone() == "" {
+        return pembayaran_kosong(
+            "payload pembayaran tidak punya id");
+    }
+    if kejadian.clone() == "" && status.clone() == "" {
+        return pembayaran_kosong(
+            "payload pembayaran tidak punya event/status");
+    }
+    if jumlah <= 0 {
+        return pembayaran_kosong(
+            "jumlah pembayaran harus bilangan bulat positif "
+            + "(satuan terkecil mata uang)");
+    }
+    if !mata_uang_sah(&mata_uang) {
+        return pembayaran_kosong(
+            "mata uang pembayaran harus tepat 3 huruf, "
+            + "mis. IDR");
+    }
+    return Pembayaran { id: id, kejadian: kejadian,
+        status: status, jumlah: jumlah,
+        mata_uang: mata_uang, referensi: referensi,
+        galat: "" };
+}
+
+// Kunci idempotensi untuk dicatat aplikasi sebelum
+// memproses: pengiriman ulang id+kejadian yang sama harus
+// diabaikan.
+pub fn kunci_idempotensi(p: &Pembayaran) -> String {
+    return "webhook:" + p.id.clone() + ":" + p.kejadian.clone()
+        + ":" + p.status.clone();
+}
+
+fn respons_galat(kode: i64, pesan: String) -> String {
+    return http_response(kode, "application/json",
+        "{\"status\":\"galat\",\"pesan\":\""
+        + json_escape(pesan) + "\"}");
+}
+
+// Jalur lengkap contoh webhook pembayaran: verifikasi
+// tanda tangan t=/v1= atas body mentah, urai payload, dan
+// siapkan respons HTTP-nya. Aplikasi tetap wajib memeriksa
+// kunci_idempotensi() dan mencocokkan jumlah/referensi
+// dengan pesanan sebelum menganggap pembayaran lunas —
+// tanda tangan sah hanya membuktikan pengirimnya penyedia.
+pub fn tangani_pembayaran(kunci: String, header: String,
+        body: String, toleransi_detik: i64) -> HasilPembayaran {
+    let cek: HasilVerifikasi = verifikasi(kunci, header,
+        body.clone(), toleransi_detik);
+    if !cek.sah {
+        return HasilPembayaran { sah: false,
+            pembayaran: pembayaran_kosong(cek.galat.clone()),
+            status_http: 400,
+            respons: respons_galat(400, cek.galat.clone()),
+            galat: cek.galat.clone() };
+    }
+    let p: Pembayaran = urai_pembayaran(body);
+    if p.galat.clone() != "" {
+        return HasilPembayaran { sah: true,
+            pembayaran: p.clone(), status_http: 422,
+            respons: respons_galat(422, p.galat.clone()),
+            galat: p.galat.clone() };
+    }
+    let isi: String = "{\"status\":\"ok\",\"id\":\""
+        + json_escape(p.id.clone()) + "\",\"kejadian\":\""
+        + json_escape(p.kejadian.clone())
+        + "\",\"referensi\":\""
+        + json_escape(p.referensi.clone()) + "\"}";
+    return HasilPembayaran { sah: true, pembayaran: p,
+        status_http: 200,
+        respons: http_response(200, "application/json", isi),
+        galat: "" };
+}

@@ -10,11 +10,24 @@ LINK_DZECK=bootstrap/link-dzeck \
 sh scripts/rantai-dzeck.sh tools/fmt.dzeck /tmp/fmt
 ```
 
-- `fmt.dzeck` — formatter sederhana: indentasi 4 spasi per
-  tingkat kurung kurawal (kurung di string/char/komentar tidak
-  dihitung), baris kosong beruntun diciutkan.
-  `fmt <berkas.dzeck> [keluaran.dzeck]`; tanpa keluaran, hasil
-  ke stdout.
+- `fmt.dzeck` — formatter penuh token-aware: indentasi
+  4 spasi per tingkat kurung (termasuk baris lanjutan dan
+  rantai metode), spasi operator biner/koma/titik dua,
+  uner dan generik rapat (`!x`, `&mut x`, `Vec<Map<..>>`),
+  `::`/`.`/rentang rapat, baris kosong beruntun diciutkan,
+  string mentah/char/lifetime/komentar tidak diubah isi.
+  Idempoten dan tidak menggabung/memecah baris.
+  `fmt <berkas.dzeck> [keluaran.dzeck]` (stdout/bentuk lama),
+  `fmt -i <berkas>...` di tempat, `fmt --check <berkas>...`
+  exit 1 bila belum rapi.
+- `uji.dzeck` — runner pengujian: `uji <berkas_uji.dzeck>...`
+  atau `uji <direktori>` (menemukan `*_uji.dzeck`,
+  `uji_*.dzeck`, `*_test.dzeck` rekursif), kompilasi tiap
+  berkas lewat rantai DZECK lalu jalankan, ringkasan
+  LULUS/GAGAL per berkas + total, exit 1 bila ada gagal.
+  `--saring <teks>`/`--diam` diteruskan ke `stdlib::uji`
+  lewat env, `--timeout <detik>`, argumen program uji
+  sesudah `--`. Tesnya `scripts/tools-produksi-test.sh`.
 - `pkg.dzeck` — package manager: `pkg new <nama>` membuat
   `<nama>/dzeck.toml` + `<nama>/src/main.dzeck` (format dzeck.toml), `pkg add <nama> <versi>` menambah
   dependensi ke `./dzeck.toml`, `pkg list` mendaftarnya.

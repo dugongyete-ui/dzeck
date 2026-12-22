@@ -1,0 +1,463 @@
+// Contoh login aman DZECK produksi: daftar + masuk dengan
+// kata sandi ter-hash PBKDF2-HMAC-SHA256 (stdlib/auth),
+// session persisten SQLite (stdlib/session), otorisasi
+// peran (stdlib/peran), di atas kerangka + server
+// concurrent/rate-limit (stdlib/kerangka + stdlib/server).
+//
+// Jalankan:  ./login_aman [port]     (bawaan 18085)
+// Env:
+//   DZECK_LOGIN_DB     berkas SQLite (login.db)
+//   DZECK_LOGIN_TTL    umur session detik (3600)
+//   DZECK_AUTH_ITERASI iterasi PBKDF2 (bawaan
+//                      auth::iterasi_bawaan(); turunkan
+//                      hanya untuk tes, jangan produksi)
+//   DZECK_RATE         batas request/menit per IP (300,
+//                      0 mati; menahan tebak kata sandi)
+//   DZECK_ADMIN_NAMA   nama admin awal (opsional)
+//   DZECK_ADMIN_SANDI  kata sandi admin awal; admin dibuat
+//                      sekali saat start bila belum ada,
+//                      kata sandi aslinya tidak disimpan
+//   DZECK_TLS_SERTIFIKAT / DZECK_TLS_KUNCI
+//                      PEM untuk HTTPS (cookie jadi Secure)
+//
+//   GET  /              halaman + form daftar/masuk
+//   POST /daftar        form nama, sandi -> 201 {nama, peran}
+//   POST /masuk         form nama, sandi -> Set-Cookie sesi
+//   GET  /profil        {nama, peran} / 401
+//   POST /ganti-sandi   form sandi_lama, sandi_baru (sesi)
+//   GET  /admin         daftar pengguna (peran >= admin)
+//   POST /admin/peran   form nama, peran (peran >= admin)
+//   POST /keluar        hapus session + cookie
+//
+// Keamanan yang ditunjukkan: kata sandi hanya disimpan
+// sebagai hash PBKDF2 salt acak; pesan gagal masuk sama
+// untuk nama tak dikenal dan sandi salah, dan nama tak
+// dikenal tetap diverifikasi ke hash samar supaya lama
+// respons tidak membocorkan nama terdaftar; peran dibaca
+// segar dari basis data tiap request (perubahan peran
+// langsung berlaku); admin tidak bisa menurunkan
+// perannya sendiri sampai terkunci keluar.
+
+use stdlib::auth;
+use stdlib::db;
+use stdlib::kerangka;
+use stdlib::peran;
+use stdlib::server;
+use stdlib::session;
+use stdlib::web;
+
+fn env_atau(nama: String, bawaan: String) -> String {
+    let nilai: Option<String> = env_var(nama);
+    if nilai.is_some() {
+        let isi: String = nilai.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return bawaan;
+}
+
+fn db_path() -> String {
+    return env_atau("DZECK_LOGIN_DB", "login.db");
+}
+
+fn ttl_sesi() -> i64 {
+    return parse_i64(env_atau("DZECK_LOGIN_TTL", "3600"))
+        .unwrap_or(3600);
+}
+
+fn iterasi() -> i64 {
+    let n: i64 = parse_i64(env_atau("DZECK_AUTH_ITERASI",
+        to_string(auth::iterasi_bawaan())))
+        .unwrap_or(auth::iterasi_bawaan());
+    if n < 1 {
+        return auth::iterasi_bawaan();
+    }
+    return n;
+}
+
+// Semua akses SQLite (pengguna + session) diserialisasi
+// mutex global builtin: sqlite_exec memakai buffer hasil
+// global yang tidak aman serentak. PBKDF2 sengaja di luar
+// mutex supaya login lain tidak ikut menunggu.
+fn db_nilai(sql: String) -> String {
+    mutex_lock();
+    let b: db::Db = db::buka(db_path());
+    let hasil: String = db::nilai_tunggal(&b, sql);
+    mutex_unlock();
+    return hasil;
+}
+
+fn db_jalankan(sql: String) {
+    mutex_lock();
+    let b: db::Db = db::buka(db_path());
+    db::jalankan(&b, sql);
+    mutex_unlock();
+}
+
+fn sesi_buat(nama: String) -> String {
+    mutex_lock();
+    let token: String = session::buat(db_path(), nama,
+        ttl_sesi());
+    mutex_unlock();
+    return token;
+}
+
+fn sesi_nama(token: String) -> String {
+    mutex_lock();
+    let nama: String = session::nama(db_path(), token);
+    mutex_unlock();
+    return nama;
+}
+
+fn skema() {
+    db_jalankan("CREATE TABLE IF NOT EXISTS pengguna ("
+        + "nama TEXT PRIMARY KEY, hash_sandi TEXT NOT NULL, "
+        + "peran TEXT NOT NULL, dibuat INTEGER NOT NULL);");
+}
+
+fn nama_sah(nama: &String) -> bool {
+    let cs: Vec<char> = chars(nama.clone());
+    if cs.len() < 2 || cs.len() > 32 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let huruf: bool = c >= 'a' && c <= 'z';
+        let angka: bool = c >= '0' && c <= '9';
+        if i == 0 && !huruf {
+            return false;
+        }
+        if !huruf && !angka && c != '-' && c != '_' {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn galat_json(status: i64, pesan: String) -> String {
+    return kerangka::json(status,
+        "{\"error\":\"" + json_escape(pesan) + "\"}");
+}
+
+// "hash|peran" pengguna; "" bila tidak ada.
+fn ambil_pengguna(nama: &String) -> String {
+    return db_nilai("SELECT hash_sandi || '|' || peran "
+        + "FROM pengguna WHERE nama = " + db::kutip(nama) + ";");
+}
+
+fn peran_pengguna(nama: &String) -> String {
+    return db_nilai("SELECT peran FROM pengguna WHERE nama = "
+        + db::kutip(nama) + ";");
+}
+
+// Nama dari cookie sesi; "" bila belum masuk/kedaluwarsa.
+fn siapa(ctx: &kerangka::Konteks) -> String {
+    return sesi_nama(kerangka::cookie(ctx, "sesi"));
+}
+
+fn beranda(ctx: kerangka::Konteks) -> String {
+    return kerangka::html(200,
+        "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\"><title>Login Aman DZECK"
+        + "</title></head><body>"
+        + "<h1>Login aman DZECK</h1>"
+        + "<p>Kata sandi ter-hash PBKDF2-HMAC-SHA256, "
+        + "session persisten, peran pengguna/moderator/"
+        + "admin/pemilik.</p>"
+        + "<h2>Daftar</h2><form method=\"post\" "
+        + "action=\"/daftar\"><label>Nama <input name=\"nama\">"
+        + "</label> <label>Kata sandi <input name=\"sandi\" "
+        + "type=\"password\"></label> "
+        + "<button type=\"submit\">Daftar</button></form>"
+        + "<h2>Masuk</h2><form method=\"post\" "
+        + "action=\"/masuk\"><label>Nama <input name=\"nama\">"
+        + "</label> <label>Kata sandi <input name=\"sandi\" "
+        + "type=\"password\"></label> "
+        + "<button type=\"submit\">Masuk</button></form>"
+        + "</body></html>");
+}
+
+fn daftar(ctx: kerangka::Konteks) -> String {
+    let nama: String = lower(trim(kerangka::form(&ctx, "nama")));
+    let sandi: String = kerangka::form(&ctx, "sandi");
+    if !nama_sah(&nama) {
+        return galat_json(400, "nama harus 2-32 karakter "
+            + "[a-z][a-z0-9_-]");
+    }
+    let galat: String = auth::galat_password(&sandi);
+    if galat != "" {
+        return galat_json(400, galat);
+    }
+    if ambil_pengguna(&nama) != "" {
+        return galat_json(409, "nama " + nama + " sudah "
+            + "terdaftar; silakan masuk");
+    }
+    let hash: String = auth::hash_password_dengan_iterasi(
+        sandi, iterasi());
+    if hash == "" {
+        return galat_json(500, "gagal membuat hash kata sandi");
+    }
+    db_jalankan("INSERT OR IGNORE INTO pengguna "
+        + "(nama, hash_sandi, peran, dibuat) VALUES ("
+        + db::kutip(&nama) + ", " + db::kutip(&hash)
+        + ", 'pengguna', " + to_string(time_ms()) + ");");
+    if ambil_pengguna(&nama) == "" {
+        return galat_json(500, "gagal menyimpan pengguna");
+    }
+    return kerangka::json(201, "{\"nama\":\""
+        + json_escape(nama) + "\",\"peran\":\"pengguna\"}");
+}
+
+fn masuk(ctx: kerangka::Konteks) -> String {
+    let nama: String = lower(trim(kerangka::form(&ctx, "nama")));
+    let sandi: String = kerangka::form(&ctx, "sandi");
+    let baris: String = ambil_pengguna(&nama);
+    let mut hash: String = auth::hash_samar_dengan_iterasi(
+        iterasi());
+    if baris.clone() != "" {
+        let bagian: Vec<String> = split(baris, "|");
+        hash = bagian[0].clone();
+    }
+    // Nama tak dikenal pun melewati verifikasi penuh ke
+    // hash samar; pesan gagalnya sama persis.
+    let cocok: bool = auth::verifikasi(sandi.clone(), hash.clone());
+    if baris == "" || !cocok {
+        return galat_json(401, "nama atau kata sandi salah");
+    }
+    if auth::perlu_hash_ulang(hash) {
+        let baru: String = auth::hash_password_dengan_iterasi(
+            sandi, iterasi());
+        if baru != "" {
+            db_jalankan("UPDATE pengguna SET hash_sandi = "
+                + db::kutip(&baru) + " WHERE nama = "
+                + db::kutip(&nama) + ";");
+        }
+    }
+    let token: String = sesi_buat(nama.clone());
+    if token == "" {
+        return galat_json(500, "gagal membuat sesi");
+    }
+    let aman: bool = env_atau("DZECK_TLS_SERTIFIKAT", "") != "";
+    return web::respon_cookie(200, "application/json",
+        "{\"status\":\"ok\",\"nama\":\"" + json_escape(nama)
+        + "\"}", session::cookie(token, ttl_sesi(), aman));
+}
+
+fn profil(ctx: kerangka::Konteks) -> String {
+    let nama: String = siapa(&ctx);
+    if nama.clone() == "" {
+        return galat_json(401, "belum masuk atau sesi "
+            + "kedaluwarsa");
+    }
+    let peran_saya: String = peran_pengguna(&nama);
+    if peran_saya.clone() == "" {
+        return galat_json(401, "pengguna tidak ditemukan");
+    }
+    return kerangka::json(200, "{\"nama\":\""
+        + json_escape(nama) + "\",\"peran\":\""
+        + json_escape(peran_saya) + "\"}");
+}
+
+fn ganti_sandi(ctx: kerangka::Konteks) -> String {
+    let nama: String = siapa(&ctx);
+    if nama.clone() == "" {
+        return galat_json(401, "belum masuk atau sesi "
+            + "kedaluwarsa");
+    }
+    let lama: String = kerangka::form(&ctx, "sandi_lama");
+    let baru_sandi: String = kerangka::form(&ctx, "sandi_baru");
+    let galat: String = auth::galat_password(&baru_sandi);
+    if galat != "" {
+        return galat_json(400, galat);
+    }
+    let baris: String = ambil_pengguna(&nama);
+    if baris.clone() == "" {
+        return galat_json(401, "pengguna tidak ditemukan");
+    }
+    let bagian: Vec<String> = split(baris, "|");
+    if !auth::verifikasi(lama, bagian[0].clone()) {
+        return galat_json(401, "kata sandi lama salah");
+    }
+    let hash: String = auth::hash_password_dengan_iterasi(
+        baru_sandi, iterasi());
+    if hash == "" {
+        return galat_json(500, "gagal membuat hash kata sandi");
+    }
+    db_jalankan("UPDATE pengguna SET hash_sandi = "
+        + db::kutip(&hash) + " WHERE nama = "
+        + db::kutip(&nama) + ";");
+    return kerangka::json(200, "{\"status\":\"kata sandi "
+        + "diganti\"}");
+}
+
+// "" bila boleh kelola pengguna; selain itu respons galat.
+fn wajib_admin(ctx: &kerangka::Konteks) -> String {
+    let nama: String = siapa(ctx);
+    if nama.clone() == "" {
+        return galat_json(401, "belum masuk atau sesi "
+            + "kedaluwarsa");
+    }
+    let peran_saya: String = peran_pengguna(&nama);
+    let tolak: String = peran::tolak(peran_saya,
+        "kelola_pengguna");
+    if tolak != "" {
+        return galat_json(403, tolak);
+    }
+    return "";
+}
+
+fn admin(ctx: kerangka::Konteks) -> String {
+    let tolak: String = wajib_admin(&ctx);
+    if tolak != "" {
+        return tolak;
+    }
+    mutex_lock();
+    let b: db::Db = db::buka(db_path());
+    let hasil: String = db::jalankan(&b,
+        "SELECT nama || '|' || peran FROM pengguna "
+        + "ORDER BY nama;");
+    mutex_unlock();
+    let mut isi: String = "{\"pengguna\":[";
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut pertama: bool = true;
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if bersih.clone() != "" {
+            let bagian: Vec<String> = split(bersih, "|");
+            if bagian.len() == 2 {
+                if !pertama {
+                    isi.push_str(",");
+                }
+                pertama = false;
+                isi.push_str("{\"nama\":\""
+                    + json_escape(bagian[0].clone())
+                    + "\",\"peran\":\""
+                    + json_escape(bagian[1].clone()) + "\"}");
+            }
+        }
+        i = i + 1;
+    }
+    isi.push_str("]}");
+    return kerangka::json(200, isi);
+}
+
+fn admin_peran(ctx: kerangka::Konteks) -> String {
+    let tolak: String = wajib_admin(&ctx);
+    if tolak != "" {
+        return tolak;
+    }
+    let saya: String = siapa(&ctx);
+    let nama: String = lower(trim(kerangka::form(&ctx, "nama")));
+    let peran_baru: String = lower(trim(
+        kerangka::form(&ctx, "peran")));
+    if !peran::peran_sah(peran_baru.clone()) {
+        return galat_json(400, "peran '" + peran_baru
+            + "' tidak dikenal; pilihan: tamu, pengguna, "
+            + "moderator, admin, pemilik");
+    }
+    if ambil_pengguna(&nama) == "" {
+        return galat_json(404, "pengguna " + nama
+            + " tidak ditemukan");
+    }
+    if nama.clone() == saya
+            && !peran::boleh(peran_baru.clone(),
+                "kelola_pengguna") {
+        return galat_json(400, "tidak bisa menurunkan peran "
+            + "sendiri sampai kehilangan kelola_pengguna");
+    }
+    db_jalankan("UPDATE pengguna SET peran = "
+        + db::kutip(&peran_baru) + " WHERE nama = "
+        + db::kutip(&nama) + ";");
+    return kerangka::json(200, "{\"nama\":\""
+        + json_escape(nama) + "\",\"peran\":\""
+        + json_escape(peran_baru) + "\"}");
+}
+
+fn keluar(ctx: kerangka::Konteks) -> String {
+    mutex_lock();
+    session::hapus(db_path(), kerangka::cookie(&ctx, "sesi"));
+    mutex_unlock();
+    return web::respon_cookie(200, "application/json",
+        "{\"status\":\"keluar\"}", session::cookie_hapus());
+}
+
+fn handler(request: String) -> String {
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.get("/", beranda);
+    app.post("/daftar", daftar);
+    app.post("/masuk", masuk);
+    app.get("/profil", profil);
+    app.post("/ganti-sandi", ganti_sandi);
+    app.get("/admin", admin);
+    app.post("/admin/peran", admin_peran);
+    app.post("/keluar", keluar);
+    return app.tangani(request);
+}
+
+fn buat_admin_awal() {
+    let nama: String = lower(trim(env_atau(
+        "DZECK_ADMIN_NAMA", "")));
+    let sandi: String = env_atau("DZECK_ADMIN_SANDI", "");
+    if nama.clone() == "" || sandi.clone() == "" {
+        return;
+    }
+    if !nama_sah(&nama) {
+        println("peringatan: DZECK_ADMIN_NAMA tidak sah, "
+            + "admin awal tidak dibuat");
+        return;
+    }
+    if ambil_pengguna(&nama) != "" {
+        return;
+    }
+    let galat: String = auth::galat_password(&sandi);
+    if galat != "" {
+        println("peringatan: DZECK_ADMIN_SANDI ditolak: "
+            + galat);
+        return;
+    }
+    let hash: String = auth::hash_password_dengan_iterasi(
+        sandi, iterasi());
+    if hash == "" {
+        println("peringatan: gagal membuat hash admin awal");
+        return;
+    }
+    db_jalankan("INSERT OR IGNORE INTO pengguna "
+        + "(nama, hash_sandi, peran, dibuat) VALUES ("
+        + db::kutip(&nama) + ", " + db::kutip(&hash)
+        + ", 'admin', " + to_string(time_ms()) + ");");
+    println("admin awal dibuat: " + nama);
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18085;
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(18085);
+    }
+    skema();
+    buat_admin_awal();
+    let mut konfig: server::Konfig = server::konfig_bawaan(port);
+    konfig.batas_rate =
+        parse_i64(env_atau("DZECK_RATE", "300")).unwrap_or(300);
+    let sertifikat: String =
+        env_atau("DZECK_TLS_SERTIFIKAT", "");
+    let kunci: String = env_atau("DZECK_TLS_KUNCI", "");
+    if sertifikat.clone() != "" {
+        println("Login aman DZECK di https://127.0.0.1:"
+            + to_string(port));
+        if !server::layani_tls_konfig(konfig, sertifikat,
+                kunci, handler) {
+            exit(1);
+        }
+    } else {
+        println("Login aman DZECK di http://127.0.0.1:"
+            + to_string(port));
+        if !server::layani_konfig(konfig, handler) {
+            exit(1);
+        }
+    }
+}

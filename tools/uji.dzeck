@@ -1,0 +1,403 @@
+// tools/uji.dzeck — runner pengujian DZECK, ditulis dalam DZECK.
+//
+// Pakai:
+//     uji <berkas_uji.dzeck>...        kompilasi + jalankan tiap berkas
+//     uji <direktori>                  semua *_uji.dzeck, uji_*.dzeck,
+//                                      dan *_test.dzeck di dalamnya
+//     uji --saring <teks> <berkas>...  hanya pengujian yang pesannya
+//                                      mengandung <teks>
+//     uji --diam <berkas>...           sembunyikan baris LULUS
+//     uji --timeout <detik> <berkas>.. batas waktu tiap berkas uji
+//     uji <berkas>... -- <argumen>...  argumen diteruskan ke program uji
+//     uji --help
+//
+// Tiap berkas uji adalah program DZECK biasa dengan fn main()
+// yang memakai stdlib::uji dan diakhiri selesai_atau_keluar()
+// (exit 0 = lulus, exit 1 = ada yang gagal). Berkas tanpa
+// stdlib::uji pun bisa: exit code-nya yang menentukan.
+// Runner mengompilasi tiap berkas lewat rantai DZECK tanpa cc
+// (dzeckc-dzeck -> asm-dzeck -> link-dzeck), menjalankannya,
+// mencetak keluarannya, lalu ringkasan per berkas:
+//
+//     LULUS: uji_matematika.dzeck (0.42 detik)
+//     GAGAL: uji_teks.dzeck (exit 1, 0.40 detik)
+//     Hasil: 1 dari 2 berkas uji lulus.
+//
+// Exit runner 0 bila semua berkas lulus, 1 bila ada yang
+// gagal (termasuk gagal kompilasi dan timeout), 2 untuk
+// kesalahan pemakaian.
+//
+// Rantai dicari dari env DZECKC_DZECK/ASM_DZECK/LINK_DZECK,
+// lalu bootstrap/ relatif cwd, lalu folder executable ini
+// (../bootstrap dan folder yang sama), terakhir nama di PATH.
+// DZECK_STDLIB diteruskan apa adanya; bila belum disetel dan
+// stdlib/ ditemukan dekat bootstrap/cwd/executable, runner
+// menyetelnya untuk kompilasi supaya use stdlib::uji; jalan
+// dari direktori mana pun.
+//
+// --saring dan --diam diteruskan ke program uji lewat env
+// DZECK_UJI_SARING dan DZECK_UJI_DIAM (dibaca stdlib::uji).
+
+extern "C" {
+    fn write(fd: i32, buf: String, n: usize) -> i64;
+}
+
+fn ke_stderr(pesan: String) {
+    write(2, pesan.clone() + "\n", pesan.len() + 1);
+}
+
+fn kutip(s: String) -> String {
+    let mut hasil: String = "'";
+    let cs: Vec<char> = chars(s);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if cs[i] == '\'' {
+            hasil.push_str("'\\''");
+        } else {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+    }
+    hasil.push_str("'");
+    return hasil;
+}
+
+fn dir_dari(path: String) -> String {
+    let cs: Vec<char> = chars(path.clone());
+    let mut i: usize = cs.len();
+    while i > 0 {
+        i = i - 1;
+        if cs[i] == '/' {
+            let mut hasil: String = "";
+            let mut j: usize = 0;
+            while j < i {
+                hasil.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            if hasil == "" {
+                return "/";
+            }
+            return hasil;
+        }
+    }
+    return "";
+}
+
+fn cari_alat(env_nama: String, nama: String,
+    dir_exe: String) -> String {
+    let dari_env: Option<String> = env_var(env_nama);
+    if dari_env.is_some() {
+        let v: String = dari_env.unwrap_or("");
+        if v != "" {
+            return v;
+        }
+    }
+    if file_exists("bootstrap/" + nama.clone()) {
+        return "bootstrap/" + nama;
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/../bootstrap/"
+        + nama.clone()) {
+        return dir_exe + "/../bootstrap/" + nama;
+    }
+    if dir_exe != ""
+        && file_exists(dir_exe.clone() + "/" + nama.clone()) {
+        return dir_exe + "/" + nama;
+    }
+    return nama;
+}
+
+// Folder stdlib untuk DZECK_STDLIB; "" bila env sudah disetel
+// atau tidak ditemukan (compiler mencari sendiri).
+fn cari_stdlib(dir_exe: String, dzeckc: String) -> String {
+    let dari_env: Option<String> = env_var("DZECK_STDLIB");
+    if dari_env.is_some() && dari_env.unwrap_or("") != "" {
+        return "";
+    }
+    let dir_dzeckc: String = dir_dari(dzeckc);
+    let kandidat: Vec<String> = [
+        "stdlib",
+        dir_dzeckc.clone() + "/../stdlib",
+        dir_exe.clone() + "/../stdlib",
+        dir_exe.clone() + "/stdlib"
+    ];
+    let mut i: usize = 0;
+    while i < kandidat.len() {
+        if file_exists(kandidat[i].clone() + "/uji.dzeck") {
+            return kandidat[i].clone();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Jalankan perintah shell, kembalikan [keluaran, kode_exit].
+fn jalan(perintah: String, tmp: String) -> Vec<String> {
+    let log: String = tmp.clone() + "/keluaran.log";
+    let kode: String = tmp.clone() + "/kode.txt";
+    run_command(perintah + " > " + kutip(log.clone())
+        + " 2>&1; echo $? > " + kutip(kode.clone()));
+    let mut hasil: Vec<String> = Vec::new();
+    hasil.push(read_file(log).unwrap_or(""));
+    hasil.push(trim(read_file(kode).unwrap_or("-1")));
+    return hasil;
+}
+
+fn adalah_direktori(path: String) -> bool {
+    let hasil: String = trim(run_command(
+        "test -d " + kutip(path) + " && echo ya || echo tidak"));
+    return hasil == "ya";
+}
+
+// Berkas uji di direktori: *_uji.dzeck, uji_*.dzeck,
+// *_test.dzeck, terurut nama. Dicari rekursif.
+fn temukan_uji(dir: String) -> Vec<String> {
+    let perintah: String = "find " + kutip(dir)
+        + " -type f \\( -name '*_uji.dzeck'"
+        + " -o -name 'uji_*.dzeck'"
+        + " -o -name '*_test.dzeck' \\) | sort";
+    let keluaran: String = run_command(perintah);
+    let mut hasil: Vec<String> = Vec::new();
+    let baris: Vec<String> = split(keluaran, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        let bersih: String = trim(baris[i].clone());
+        if bersih != "" {
+            hasil.push(bersih);
+        }
+        i = i + 1;
+    }
+    return hasil;
+}
+
+fn format_detik(ms: i64) -> String {
+    let utuh: i64 = ms / 1000;
+    let mut sisa: i64 = ms % 1000;
+    if sisa < 0 {
+        sisa = 0 - sisa;
+    }
+    let mut pecahan: String = to_string(sisa / 10);
+    while pecahan.len() < 2 {
+        pecahan = "0" + pecahan;
+    }
+    return to_string(utuh) + "." + pecahan + " detik";
+}
+
+fn bantuan() {
+    println("pakai: uji <berkas_uji.dzeck>... [opsi]");
+    println("       uji <direktori> [opsi]");
+    println("  --saring <teks>   hanya pengujian berpesan <teks>");
+    println("  --diam            sembunyikan baris LULUS");
+    println("  --timeout <detik> batas waktu tiap berkas uji");
+    println("  -- <argumen>...   argumen untuk program uji");
+    println("  --help            bantuan ini");
+    println("Tiap berkas uji dikompilasi rantai DZECK lalu");
+    println("dijalankan; exit 0 = lulus. Ringkasan di akhir,");
+    println("exit runner 1 bila ada berkas yang gagal.");
+}
+
+fn main() {
+    let a: Vec<String> = args();
+    let mut masukan: Vec<String> = Vec::new();
+    let mut argumen_program: Vec<String> = Vec::new();
+    let mut saring: String = "";
+    let mut diam: bool = false;
+    let mut timeout_detik: i64 = 0;
+    let mut i: usize = 1;
+    let mut sesudah_strip: bool = false;
+    while i < a.len() {
+        let arg: String = a[i].clone();
+        if sesudah_strip {
+            argumen_program.push(arg);
+        } else if arg == "--" {
+            sesudah_strip = true;
+        } else if arg == "--help" || arg == "-h" {
+            bantuan();
+            exit(0);
+        } else if arg == "--diam" {
+            diam = true;
+        } else if arg == "--saring" {
+            if i + 1 >= a.len() {
+                ke_stderr("error: --saring butuh teks saringan");
+                exit(2);
+            }
+            i = i + 1;
+            saring = a[i].clone();
+        } else if arg.starts_with("--saring=") {
+            let cs: Vec<char> = chars(arg.clone());
+            let mut nilai: String = "";
+            let mut j: usize = 9;
+            while j < cs.len() {
+                nilai.push_str(to_string(cs[j]));
+                j = j + 1;
+            }
+            saring = nilai;
+        } else if arg == "--timeout" {
+            if i + 1 >= a.len() {
+                ke_stderr("error: --timeout butuh jumlah detik");
+                exit(2);
+            }
+            i = i + 1;
+            let nilai: i64 = parse_i64(a[i].clone()).unwrap_or(0);
+            if nilai <= 0 {
+                ke_stderr("error: --timeout harus bilangan "
+                    + "positif, dapat: " + a[i].clone());
+                exit(2);
+            }
+            timeout_detik = nilai;
+        } else if arg.starts_with("-") && arg != "-" {
+            ke_stderr("error: opsi tidak dikenal: " + arg);
+            bantuan();
+            exit(2);
+        } else {
+            masukan.push(arg);
+        }
+        i = i + 1;
+    }
+    if masukan.len() == 0 {
+        bantuan();
+        exit(2);
+    }
+    // Perluas direktori menjadi daftar berkas uji.
+    let mut berkas: Vec<String> = Vec::new();
+    i = 0;
+    while i < masukan.len() {
+        if adalah_direktori(masukan[i].clone()) {
+            let ditemukan: Vec<String> =
+                temukan_uji(masukan[i].clone());
+            if ditemukan.len() == 0 {
+                ke_stderr("error: tidak ada berkas uji "
+                    + "(*_uji.dzeck, uji_*.dzeck, *_test.dzeck) "
+                    + "di " + masukan[i].clone());
+                exit(1);
+            }
+            let mut j: usize = 0;
+            while j < ditemukan.len() {
+                berkas.push(ditemukan[j].clone());
+                j = j + 1;
+            }
+        } else if file_exists(masukan[i].clone()) {
+            berkas.push(masukan[i].clone());
+        } else {
+            ke_stderr("error: berkas tidak ditemukan: "
+                + masukan[i].clone());
+            exit(1);
+        }
+        i = i + 1;
+    }
+
+    let dir_exe: String = dir_dari(a[0].clone());
+    let dzeckc: String = cari_alat("DZECKC_DZECK", "dzeckc-dzeck",
+        dir_exe.clone());
+    let asm: String = cari_alat("ASM_DZECK", "asm-dzeck",
+        dir_exe.clone());
+    let link: String = cari_alat("LINK_DZECK", "link-dzeck",
+        dir_exe.clone());
+    let stdlib: String = cari_stdlib(dir_exe, dzeckc.clone());
+    let mut awalan_env: String = "";
+    if stdlib != "" {
+        awalan_env = "DZECK_STDLIB=" + kutip(stdlib) + " ";
+    }
+    if saring != "" {
+        awalan_env = awalan_env + "DZECK_UJI_SARING="
+            + kutip(saring.clone()) + " ";
+    }
+    if diam {
+        awalan_env = awalan_env + "DZECK_UJI_DIAM=1 ";
+    }
+    let mut argumen_teks: String = "";
+    i = 0;
+    while i < argumen_program.len() {
+        argumen_teks = argumen_teks + " "
+            + kutip(argumen_program[i].clone());
+        i = i + 1;
+    }
+
+    let tmp: String = trim(run_command("mktemp -d"));
+    if tmp == "" {
+        ke_stderr("error: tidak dapat membuat direktori sementara");
+        exit(1);
+    }
+    let mut lulus: i64 = 0;
+    let mut gagal: i64 = 0;
+    i = 0;
+    while i < berkas.len() {
+        let path: String = berkas[i].clone();
+        let mulai: i64 = time_ms();
+        println("=== uji: " + path.clone() + " ===");
+        let tahap1: Vec<String> = jalan(awalan_env.clone()
+            + kutip(dzeckc.clone()) + " " + kutip(path.clone())
+            + " " + kutip(tmp.clone() + "/program.s"), tmp.clone());
+        let mut kode: i64 = parse_i64(tahap1[1].clone())
+            .unwrap_or(-1);
+        let mut tahap: String = "kompilasi";
+        if kode == 0 {
+            let tahap2: Vec<String> = jalan(kutip(asm.clone())
+                + " " + kutip(tmp.clone() + "/program.s") + " "
+                + kutip(tmp.clone() + "/program.o"), tmp.clone());
+            kode = parse_i64(tahap2[1].clone()).unwrap_or(-1);
+            tahap = "rakit";
+            if kode != 0 {
+                print(tahap2[0].clone());
+            }
+        } else {
+            print(tahap1[0].clone());
+        }
+        if kode == 0 {
+            let tahap3: Vec<String> = jalan(kutip(link.clone())
+                + " " + kutip(tmp.clone() + "/program.o") + " "
+                + kutip(tmp.clone() + "/program"), tmp.clone());
+            kode = parse_i64(tahap3[1].clone()).unwrap_or(-1);
+            tahap = "taut";
+            if kode != 0 {
+                print(tahap3[0].clone());
+            }
+        }
+        if kode == 0 {
+            run_command("chmod +x " + kutip(tmp.clone()
+                + "/program"));
+            let mut perintah: String = awalan_env.clone();
+            if timeout_detik > 0 {
+                perintah = perintah + "timeout "
+                    + to_string(timeout_detik) + "s ";
+            }
+            perintah = perintah + kutip(tmp.clone() + "/program")
+                + argumen_teks.clone();
+            let hasil: Vec<String> = jalan(perintah, tmp.clone());
+            print(hasil[0].clone());
+            kode = parse_i64(hasil[1].clone()).unwrap_or(-1);
+            tahap = "jalan";
+        }
+        let lama: String = format_detik(time_ms() - mulai);
+        if kode == 0 {
+            lulus = lulus + 1;
+            println("LULUS: " + path.clone() + " (" + lama + ")");
+        } else {
+            gagal = gagal + 1;
+            if tahap == "jalan" && timeout_detik > 0
+                && kode == 124 {
+                println("GAGAL: " + path.clone() + " (timeout "
+                    + to_string(timeout_detik) + " detik, "
+                    + lama + ")");
+            } else if tahap == "jalan" && kode == 101 {
+                println("GAGAL: " + path.clone() + " (panic, exit 101, "
+                    + lama + ")");
+            } else if tahap == "jalan" {
+                println("GAGAL: " + path.clone() + " (exit "
+                    + to_string(kode) + ", " + lama + ")");
+            } else {
+                println("GAGAL: " + path.clone() + " (gagal " + tahap
+                    + ", exit " + to_string(kode) + ", "
+                    + lama + ")");
+            }
+        }
+        i = i + 1;
+    }
+    run_command("rm -rf " + kutip(tmp));
+    println("Hasil: " + to_string(lulus) + " dari "
+        + to_string(lulus + gagal) + " berkas uji lulus.");
+    if gagal > 0 {
+        exit(1);
+    }
+    exit(0);
+}

@@ -1,0 +1,54 @@
+// Contoh pengujian + benchmark DZECK: stdlib::uji,
+// stdlib::bench, dan runner tools/uji.dzeck.
+//
+// Jalankan langsung:
+//   rantai-dzeck.sh examples/pengujian.dzeck /tmp/pengujian
+//   /tmp/pengujian
+// Atau lewat runner (kompilasi + jalankan + ringkasan):
+//   rantai-dzeck.sh tools/uji.dzeck /tmp/uji
+//   /tmp/uji examples/pengujian.dzeck
+//   /tmp/uji --saring faktorial examples/pengujian.dzeck
+//   /tmp/uji --diam examples/pengujian.dzeck
+
+use stdlib::bench;
+use stdlib::matematika;
+use stdlib::teks;
+use stdlib::uji;
+
+fn fib_kerja(i: i64) -> i64 {
+    return matematika::fib(15) + i % 2;
+}
+
+fn balik_kerja(i: i64) -> i64 {
+    let s: String = "DZECK";
+    let terbalik: String = teks::balik(&s);
+    return teks::hitung_huruf(&terbalik, 'D') + i % 2;
+}
+
+fn main() {
+    let mut t: uji::Penguji = uji::buat("pengujian");
+    t.kelompok("matematika");
+    t.sama_bulat(matematika::faktorial(5), 120, "faktorial 5");
+    t.sama_bulat(matematika::fib(15), 610, "fib 15");
+    t.sama_bulat(matematika::gcd(48, 36), 12, "gcd 48 36");
+    t.benar(matematika::prima(97), "97 prima");
+    t.salah(matematika::prima(91), "91 bukan prima");
+    t.kelompok("teks");
+    let nama: String = "DZECK";
+    t.sama_teks(teks::balik(&nama), "KCEZD", "balik DZECK");
+    let kalimat: String = "halo dunia DZECK";
+    t.sama_bulat(teks::hitung_kata(&kalimat), 3,
+        "hitung kata");
+    t.berisi_teks("bahasa DZECK", "DZECK", "mengandung DZECK");
+    t.kelompok("");
+    println(t.ringkasan());
+
+    let mut rangkaian: bench::Rangkaian = bench::rangkaian_baru();
+    rangkaian.tambah(bench::ukur_sebanyak("fib(15)", 10000,
+        fib_kerja));
+    rangkaian.tambah(bench::ukur("balik teks", balik_kerja));
+    rangkaian.cetak_semua();
+    println("tercepat: " + rangkaian.tercepat());
+
+    t.selesai_atau_keluar();
+}

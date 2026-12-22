@@ -1,0 +1,266 @@
+// stdlib/bench.dzeck — benchmark murni DZECK.
+//
+//     use stdlib::bench;
+//
+//     fn kerja(i: i64) -> i64 { return i * i; }
+//
+//     fn main() {
+//         let hasil: bench::Hasil = bench::ukur("kuadrat", kerja);
+//         hasil.cetak();
+//         // kuadrat: 8388608 iterasi, 6 ns/iterasi,
+//         // 166666666 operasi/detik (total 50.331 ms)
+//     }
+//
+// Fungsi yang diukur bertipe fn(i64) -> i64: menerima nomor
+// iterasi dan mengembalikan i64 apa pun. Nilai kembali semua
+// iterasi dijumlahkan ke Hasil.ceksum dan dicetak, supaya
+// pekerjaan tidak bisa dianggap tidak terpakai dan hasil
+// benchmark bisa diverifikasi kebenarannya.
+//
+// ukur() memanaskan dulu (warmup), lalu menggandakan jumlah
+// iterasi sampai total waktu mencapai sasaran (bawaan
+// 50 ms, ubah lewat env DZECK_BENCH_MS) atau batas iterasi
+// maksimum. ukur_sebanyak() menjalankan jumlah iterasi persis
+// yang diminta. Waktu diukur clock_gettime(CLOCK_MONOTONIC)
+// lewat FFI, resolusi nanodetik; bila FFI gagal, jatuh ke
+// builtin time_ms() (resolusi milidetik).
+//
+// Batas jujur: satu proses, satu thread, tanpa isolasi CPU
+// dan tanpa statistik sebaran (persentil dsb). Angka berguna
+// untuk membandingkan dua versi di mesin yang sama, bukan
+// sebagai klaim absolut antar-mesin.
+
+extern "C" {
+    // Tanda tangan sama persis dengan stdlib lain yang memakai
+    // calloc/free/wmemcpy/wmemmove (saluran/bytes/server),
+    // supaya modul bisa diimpor bersama tanpa E0203.
+    fn calloc(n: i64, ukuran: i64) -> *mut i64;
+    fn free(p: *mut i64);
+    fn wmemcpy(dst: *mut i64, src: *mut i64, n: i64) -> i64;
+    fn wmemmove(dst: i64, src: i64, n: i64) -> *mut i64;
+    fn clock_gettime(jam: i32, ts: *mut i64) -> i32;
+}
+
+pub struct Hasil {
+    pub nama: String,
+    pub iterasi: i64,
+    pub total_ns: i64,
+    pub ns_per_iterasi: i64,
+    pub operasi_per_detik: i64,
+    pub ceksum: i64
+}
+
+// Nanodetik monotonik sekarang (CLOCK_MONOTONIC = 1 di Linux).
+pub fn sekarang_ns() -> i64 {
+    let ts: *mut i64 = calloc(2, 8);
+    if ts == null {
+        return time_ms() * 1000000;
+    }
+    let kode: i32 = clock_gettime(1, ts);
+    if kode != 0 {
+        free(ts);
+        return time_ms() * 1000000;
+    }
+    let alamat: i64 = wmemcpy(ts, null, 0);
+    let detik: i64 = *ts;
+    let p_nano: *mut i64 = wmemmove(alamat + 8, 0, 0);
+    let nano: i64 = *p_nano;
+    free(ts);
+    return detik * 1000000000 + nano;
+}
+
+// Format durasi nanodetik yang mudah dibaca:
+// 950 -> "950 ns", 12345 -> "12.345 us", 50331000 ->
+// "50.331 ms", 2500000000 -> "2.500 detik".
+pub fn format_durasi(ns: i64) -> String {
+    if ns < 1000 {
+        return to_string(ns) + " ns";
+    }
+    if ns < 1000000 {
+        return bagi_teks(ns, 1000) + " us";
+    }
+    if ns < 1000000000 {
+        return bagi_teks(ns, 1000000) + " ms";
+    }
+    return bagi_teks(ns, 1000000000) + " detik";
+}
+
+// ns/pembagi dengan tepat tiga digit di belakang titik.
+fn bagi_teks(ns: i64, pembagi: i64) -> String {
+    let utuh: i64 = ns / pembagi;
+    let mut sisa: i64 = (ns % pembagi) * 1000 / pembagi;
+    let mut pecahan: String = to_string(sisa);
+    while pecahan.len() < 3 {
+        pecahan = "0" + pecahan;
+    }
+    return to_string(utuh) + "." + pecahan;
+}
+
+fn buat_hasil(nama: String, iterasi: i64, total_ns: i64,
+    ceksum: i64) -> Hasil {
+    let mut ns_per: i64 = 0;
+    let mut ops: i64 = 0;
+    if iterasi > 0 {
+        ns_per = total_ns / iterasi;
+    }
+    if total_ns > 0 {
+        ops = iterasi * 1000000000 / total_ns;
+    }
+    return Hasil {
+        nama: nama,
+        iterasi: iterasi,
+        total_ns: total_ns,
+        ns_per_iterasi: ns_per,
+        operasi_per_detik: ops,
+        ceksum: ceksum
+    };
+}
+
+impl Hasil {
+    pub fn teks(&self) -> String {
+        return self.nama.clone() + ": "
+            + to_string(self.iterasi) + " iterasi, "
+            + to_string(self.ns_per_iterasi) + " ns/iterasi, "
+            + to_string(self.operasi_per_detik)
+            + " operasi/detik (total "
+            + format_durasi(self.total_ns) + ", ceksum "
+            + to_string(self.ceksum) + ")";
+    }
+
+    pub fn cetak(&self) {
+        println(self.teks());
+    }
+}
+
+// Jalankan fungsi sebanyak iterasi persis (tanpa warmup).
+// iterasi <= 0 diperlakukan sebagai 1.
+pub fn ukur_sebanyak(nama: String, iterasi: i64,
+    fungsi: fn(i64) -> i64) -> Hasil {
+    let mut jumlah: i64 = iterasi;
+    if jumlah <= 0 {
+        jumlah = 1;
+    }
+    let mut ceksum: i64 = 0;
+    let mulai: i64 = sekarang_ns();
+    let mut i: i64 = 0;
+    while i < jumlah {
+        ceksum = ceksum + fungsi(i);
+        i = i + 1;
+    }
+    let total: i64 = sekarang_ns() - mulai;
+    return buat_hasil(nama, jumlah, total, ceksum);
+}
+
+// Sasaran total waktu ukur() dalam milidetik:
+// env DZECK_BENCH_MS, bawaan 50, dijepit 1..60000.
+pub fn sasaran_ms() -> i64 {
+    let teks: String = env_var("DZECK_BENCH_MS").unwrap_or("");
+    if teks == "" {
+        return 50;
+    }
+    let nilai: i64 = parse_i64(teks).unwrap_or(50);
+    if nilai < 1 {
+        return 1;
+    }
+    if nilai > 60000 {
+        return 60000;
+    }
+    return nilai;
+}
+
+// Ukur otomatis: warmup singkat, lalu gandakan iterasi
+// sampai total >= sasaran_ms() atau 268435456 iterasi.
+// Hasil yang dilaporkan adalah putaran terakhir saja
+// (bukan gabungan), supaya ns/iterasi tidak tercemar
+// putaran pendek di awal.
+pub fn ukur(nama: String, fungsi: fn(i64) -> i64) -> Hasil {
+    // Warmup: 1000 iterasi tidak dihitung.
+    let mut buang: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 1000 {
+        buang = buang + fungsi(i);
+        i = i + 1;
+    }
+    if buang == 424242424242 {
+        println("(ceksum warmup tidak mungkin: "
+            + to_string(buang) + ")");
+    }
+    let sasaran_ns: i64 = sasaran_ms() * 1000000;
+    let mut iterasi: i64 = 1;
+    let mut hasil: Hasil = ukur_sebanyak(nama.clone(), iterasi, fungsi);
+    while hasil.total_ns < sasaran_ns && iterasi < 268435456 {
+        iterasi = iterasi * 2;
+        hasil = ukur_sebanyak(nama.clone(), iterasi, fungsi);
+    }
+    return hasil;
+}
+
+// Rangkaian beberapa hasil benchmark untuk dicetak sekaligus
+// dan dibandingkan.
+pub struct Rangkaian {
+    pub daftar: Vec<Hasil>
+}
+
+pub fn rangkaian_baru() -> Rangkaian {
+    return Rangkaian { daftar: Vec::new() };
+}
+
+impl Rangkaian {
+    pub fn tambah(&mut self, hasil: Hasil) {
+        self.daftar.push(hasil);
+    }
+
+    pub fn ukur(&mut self, nama: String, fungsi: fn(i64) -> i64) {
+        self.daftar.push(ukur(nama, fungsi));
+    }
+
+    pub fn cetak_semua(&self) {
+        let mut i: usize = 0;
+        while i < self.daftar.len() {
+            println(self.daftar[i].teks());
+            i = i + 1;
+        }
+    }
+
+    // Nama hasil dengan ns/iterasi terkecil; "" bila kosong.
+    pub fn tercepat(&self) -> String {
+        let mut terbaik: String = "";
+        let mut terbaik_ns: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.daftar.len() {
+            if terbaik == ""
+                || self.daftar[i].ns_per_iterasi < terbaik_ns {
+                terbaik = self.daftar[i].nama.clone();
+                terbaik_ns = self.daftar[i].ns_per_iterasi;
+            }
+            i = i + 1;
+        }
+        return terbaik;
+    }
+}
+
+// Perbandingan dua hasil dalam persen: positif berarti
+// 'baru' lebih cepat dari 'lama' (ns/iterasi lebih kecil).
+// Mengembalikan teks siap cetak berbahasa Indonesia.
+pub fn banding(lama: &Hasil, baru: &Hasil) -> String {
+    if lama.ns_per_iterasi <= 0 || baru.ns_per_iterasi <= 0 {
+        return "perbandingan tidak tersedia (ns/iterasi nol)";
+    }
+    let selisih: i64 = lama.ns_per_iterasi - baru.ns_per_iterasi;
+    let persen: i64 = selisih * 100 / lama.ns_per_iterasi;
+    if persen > 0 {
+        return baru.nama.clone() + " " + to_string(persen)
+            + "% lebih cepat dari " + lama.nama.clone()
+            + " (" + to_string(baru.ns_per_iterasi) + " vs "
+            + to_string(lama.ns_per_iterasi) + " ns/iterasi)";
+    }
+    if persen < 0 {
+        return baru.nama.clone() + " " + to_string(0 - persen)
+            + "% lebih lambat dari " + lama.nama.clone()
+            + " (" + to_string(baru.ns_per_iterasi) + " vs "
+            + to_string(lama.ns_per_iterasi) + " ns/iterasi)";
+    }
+    return baru.nama.clone() + " sama cepat dengan "
+        + lama.nama.clone() + " ("
+        + to_string(baru.ns_per_iterasi) + " ns/iterasi)";
+}

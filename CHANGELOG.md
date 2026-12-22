@@ -8,41 +8,182 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
 Naik minor dari 2.1.0 karena Batch A-E menambah fitur
 (backend produksi, CLI/tools, data/biner, GUI/game dasar,
-support all lanjutan). Belum dirilis: artefak `dist/` masih
+support all lanjutan), dilanjutkan empat batch paralel
+2026-12-22 (FASE_100+installer+toko, keamanan
+auth/peran/registry, produksi2 antrean/cache/email/
+webhook/metrik/migrasi, tools fmt/uji/bench/did-you-mean
++ bibit baru). Belum dirilis: artefak `dist/` masih
 2.1.0 dan batch ini belum diunggah/dibuktikan CI saat
 catatan ini ditulis.
 
-### Diverifikasi (Batch F integrasi)
+### Diverifikasi (integrasi empat batch paralel)
 
-- Semua `scripts/*-test.sh` (22 skrip) +
+- Semua `scripts/*-test.sh` (27 skrip) +
   `scripts/lsp-test.py` dijalankan berurutan dalam satu
-  putaran: async 4/4, backend-produksi 17/17, backend 12/12,
-backend2 15/15, bootstrap gen1=gen2 identik, cli 35/35,
-data-biner 132/132, ekosistem 23/23, keandalan-registry
-25/25, kematangan2 15/15, kematangan3 28/28, kerangka
-19/19, oauth-github 13/13 (mock lokal), paritas 39/39,
-proxy-https 5/5, registry 15/15, support-all 24/24,
-support-all2 19/19, target-native 14/14, target 20/20,
-tui 24/24, website OK, lsp 50/50 — semua exit 0 pada putaran
-  pertama, tanpa regresi dan tanpa perbaikan kode di
-  Batch F (548 pemeriksaan bernama lulus, ditambah bukti
-  bootstrap dan website). Kemantangan2/3 dan lsp cepat
-  karena tes periksa-saja; ringkasan tiap skrip tercatat
-  di log putaran integrasi.
+  putaran sesudah empat batch paralel: async 4/4,
+  backend-produksi 17/17, backend 12/12, backend2 15/15,
+  bootstrap gen1=gen2 identik, cli 35/35, data-biner
+  132/132, ekosistem 23/23, installer 8/8 (offline),
+  keamanan 41/41, keandalan-registry 25/25, kematangan2
+  15/15, kematangan3 28/28, kerangka 19/19, oauth-github
+  13/13 (mock lokal), paritas 39/39, produksi2 49/49,
+  proxy-https 5/5, registry 15/15, support-all 24/24,
+  support-all2 19/19, target-native 14/14, target 20/20,
+  toko 22/22, tools-produksi 52/52, tui 24/24, website
+  OK, lsp 50/50 — semua exit 0 pada putaran pertama,
+  tanpa regresi/konflik antar batch dan tanpa perbaikan
+  kode di integrasi ini (720 pemeriksaan bernama lulus,
+  ditambah bukti bootstrap dan website).
 - Bibit bootstrap diverifikasi: `sha256sum -c SHA256SUMS`
   di `bootstrap/` cocok ketiganya; assembly gen1=gen2
-  identik byte-per-byte (3.928.490 byte, dibuktikan
-  `bootstrap-test.sh` dan `paritas-test.sh` 39/39).
-  Dibanding 2.1.0 hanya `dzeckc-dzeck` yang berubah
-  (824.920 -> 829.016 byte, hash
-  `1357a164...` -> `c7857d3c...`, perbaikan modul
-  bersarang Batch C); `asm-dzeck` (`f19bac2b...`) dan
-  `link-dzeck` (`a25ad840...`) identik dengan 2.1.0.
-- Dokumentasi diselaraskan: README (Batch B dan E yang
-  belum tercatat, status 2.2.0 belum dirilis), katalog
-  kompatibilitas (XML/YAML/TOML/Base64 kini terbukti
-  subset, bukan "belum"), ROADMAP, `docs/index.html`,
-  dan `docs/llms.txt` disamakan dengan `llms.txt` akar.
+  identik byte-per-byte (4.009.734 byte, dibuktikan
+  `bootstrap-test.sh`, `paritas-test.sh` 39/39, dan
+  `tools-produksi-test.sh` yang juga membuktikan binary
+  compiler gen1=gen2 identik). Dibanding 2.1.0 hanya
+  `dzeckc-dzeck` yang berubah (824.920 -> 845.400 byte,
+  hash `1357a164...` -> `02dcf4c4...`, modul bersarang
+  Batch C + saran nama mirip batch tools); `asm-dzeck`
+  (`f19bac2b...`) dan `link-dzeck` (`a25ad840...`)
+  identik dengan 2.1.0.
+- `docs/FASE_100.md` diselaraskan dengan batch lain:
+  fase 17, 29, 36, 38, 40, 48, 82, 92 diperbarui
+  buktinya (36 naik belum -> selesai sebagian); hitungan
+  60 selesai sebagian, 33 belum, 7 butuh perangkat;
+  fase 39 CSRF tetap belum.
+
+### Ditambah (keamanan auth/peran/registry, belum dirilis)
+
+- `stdlib/auth.dzeck` — PBKDF2-HMAC-SHA256 murni DZECK
+  di atas `stdlib/sha256.dzeck` (vektor RFC 4231/8018),
+  salt acak getrandom, verifikasi waktu-konstan, hash
+  samar anti-enumerasi, token acak, `perlu_hash_ulang`.
+  Batas jujur: iterasi bawaan 4096, di bawah rekomendasi
+  OWASP 600.000 untuk PBKDF2 native, karena SHA-256
+  DZECK lambat; format menyimpan iterasi jadi bisa
+  dinaikkan tanpa mematahkan hash lama.
+- `stdlib/peran.dzeck` — RBAC gagal-tertutup
+  (tamu < pengguna < moderator < admin < pemilik, izin
+  berlevel minimum, daftar peran koma).
+- `examples/login_aman.dzeck` — daftar/masuk/ganti
+  sandi/keluar + halaman admin peran lewat HTTP, session
+  persisten SQLite, pesan gagal masuk seragam.
+- `examples/registry.dzeck` — rate limit per IP
+  (429 + Retry-After, X-Forwarded-For opt-in) dan reset
+  token akun (sendiri + admin, token lama langsung tidak
+  sah). Sisa: verifikasi email, pencabutan token tanpa
+  pengganti, reset mandiri saat token hilang.
+- Tes `scripts/keamanan-test.sh` 41/41. Token CSRF
+  (FASE_100 fase 39) belum dikerjakan batch ini.
+
+### Ditambah (installer + toko + FASE_100, belum dirilis)
+
+- `docs/FASE_100.md` — daftar 100 fase sisa konkret
+  dengan bukti selesai dan status jujur per fase.
+- `install.sh` — installer satu perintah ke
+  `~/.local/dzeck` tanpa sudo/cc/Rust: unduhan https
+  saja, hash tarball di-pin/wajib (fail-closed), path
+  traversal ditolak, staging atomik, PATH. Tes
+  `scripts/installer-test.sh` 8/8 offline; kanal main
+  terbukti unduh nyata, tetapi aset rilis
+  `dzeck-2.1.0.tar.gz` belum terbit di GitHub Releases
+  (404 saat dicek 2026-12-22) jadi perintah bawaan belum
+  hidup sampai aset diunggah.
+- `examples/toko/` — toko satu berkas DZECK: produk
+  SQLite, keranjang session persisten, checkout form ->
+  pesanan + stok berkurang. Tes `scripts/toko-test.sh`
+  22/22 (curl + cookie jar). Sisa: akun, pembayaran,
+  admin.
+
+### Ditambah (tools produksi, belum dirilis)
+
+- `tools/fmt.dzeck` ditulis ulang jadi formatter penuh
+  token-aware: indentasi 4 spasi per tingkat kurung
+  (baris lanjutan ekspresi/rantai metode, kurung sebaris
+  `push(Opsi {` satu tingkat), spasi operator biner
+  (`a + b`, `x == y`, `a && b`, `+=`, `->`, `=>`), koma/
+  titik koma/titik dua rapi, uner dan generik rapat
+  (`!x`, `-1`, `&mut x`, `Vec<Map<String, i64>>`
+  dibedakan dari `a < b`), `::`/`.`/rentang rapat,
+  string mentah/char/lifetime/isi komentar tidak diubah,
+  baris tidak digabung/dipecah. Idempoten (terbukti di
+  semua berkas `.dzeck` repo; assembly
+  `selfhost/dzeckc.dzeck` terformat identik dengan asli).
+  CLI lama `fmt berkas [keluaran]` tetap, ditambah
+  `fmt -i berkas...` dan `fmt --check berkas...`
+  (exit 1 bila belum rapi), `--help`, error Indonesia.
+- `stdlib/uji.dzeck` — kerangka pengujian `Penguji`
+  (`benar/salah`, `sama_bulat/tidak_sama_bulat`,
+  `sama_teks/tidak_sama_teks`, `sama_bool`,
+  `dekat_angka`, `berisi_teks`, `mulai_dengan/
+  berakhir_dengan`, `kelompok`, `ringkasan`,
+  `selesai_atau_keluar` exit 0/1), env
+  `DZECK_UJI_DIAM`/`DZECK_UJI_SARING`, dan
+  `pastikan*` panic Indonesia exit 101.
+- `tools/uji.dzeck` — runner pengujian: berkas atau
+  direktori (`*_uji.dzeck`/`uji_*.dzeck`/`*_test.dzeck`
+  rekursif), kompilasi rantai DZECK per berkas,
+  `--saring`/`--diam`/`--timeout`, argumen sesudah `--`,
+  ringkasan LULUS/GAGAL per berkas + total, exit 1 bila
+  ada gagal termasuk gagal kompilasi/timeout/panic.
+- `stdlib/bench.dzeck` — benchmark `ukur` otomatis
+  (warmup + gandakan iterasi sampai `DZECK_BENCH_MS`,
+  bawaan 50 ms) dan `ukur_sebanyak` persis untuk
+  `fn(i64) -> i64`, hasil ns/iterasi + operasi/detik +
+  ceksum, `format_durasi`, `Rangkaian`
+  (tambah/cetak_semua/tercepat), `banding` persen;
+  waktu `clock_gettime(CLOCK_MONOTONIC)` FFI.
+- Pesan error compiler menyarankan perbaikan nama mirip
+  ("; maksud Anda 'println'?") untuk fungsi/variabel
+  tak terdefinisi, field/metode/varian tidak ada, dan
+  trait/struct tak terdefinisi: jarak Damerau <= 2
+  (transposisi + awalan), kandidat dari lingkup nyata
+  (variabel/konstanta, fungsi + builtin, field struct,
+  metode pemilik/tipe bawaan, varian enum, jalur modul
+  `matematika::faktorial`). Nama jauh tidak diberi
+  saran. Murni jalur error; bibit
+  `bootstrap/dzeckc-dzeck` dibangun ulang gen1=gen2
+  identik (asm/link tidak berubah).
+- Contoh `examples/pengujian.dzeck`, tes
+  `scripts/tools-produksi-test.sh` 52/52. Bibit
+  `dzeckc-dzeck` 829.016 -> 845.400 byte
+  (`c7857d3c...` -> `02dcf4c4...`), assembly gen1=gen2
+  4.009.734 byte identik, asm/link bangun ulang identik.
+
+### Ditambah (stdlib produksi tahap 2, belum dirilis)
+
+- `stdlib/antrean.dzeck` — antrean pekerjaan SQLite
+  persisten: prioritas, tunda ketersediaan, klaim atomik
+  flock, coba ulang jeda eksponensial, dead-letter
+  sesudah percobaan habis, pulihkan terbengkalai,
+  statistik + retensi riwayat; payload ter-hex utuh.
+- `stdlib/cache.dzeck` — cache memori TTL per entri
+  (detik/milidetik, 0 = tanpa kedaluwarsa) + eviksi LRU
+  (kedaluwarsa dibuang dulu) + hit/miss.
+- `stdlib/email.dzeck` — klien SMTP EHLO/HELO, AUTH
+  PLAIN/LOGIN, STARTTLS + TLS implisit OpenSSL dlopen
+  terverifikasi, ke/cc/balas-ke, subjek UTF-8 RFC 2047,
+  MIME teks/HTML base64, konfig dari `DZECK_SMTP_*`;
+  penerima ditolak membatalkan kiriman bergalat
+  Indonesia. Teruji lawan server SMTP Python lokal
+  (polos/LOGIN/STARTTLS/implisit/550/535/self-signed
+  ditolak saat verifikasi menyala).
+- `stdlib/webhook.dzeck` — HMAC-SHA256 tingkat byte
+  (cocok Python `hmac`, kunci > 64 byte), verifikasi
+  `t=/v1=` anti-replay waktu konstan + rotasi kunci,
+  skema hex polos, contoh webhook pembayaran
+  (urai + kunci idempotensi + respons 200/400/422).
+- `stdlib/metrik.dzeck` — counter/gauge berlabel format
+  Prometheus + health check JSON 200/503 (cek DB
+  SQLite/berkas/env).
+- `stdlib/migrasi.dzeck` — migrasi berversi checksum
+  SHA-256, transaksi per migrasi (SQL gagal rollback
+  total), status/tertunda, rollback ke target, penolakan
+  isi lama berubah/basis data lebih baru dari kode.
+- Contoh `examples/produksi.dzeck`, panduan
+  `docs/PRODUKSI.md`, tes `scripts/produksi2-test.sh`
+  49/49 (unit + SMTP lokal + integrasi HTTP
+  webhook->antrean/`/metrics`/`/healthz` via curl).
+  Compiler/bootstrap tidak berubah.
 
 ### Batas yang diketahui (2.2.0 belum dirilis)
 
@@ -84,8 +225,14 @@ tui 24/24, website OK, lsp 50/50 — semua exit 0 pada putaran
   redeploy/restart belum terbukti (DB pernah hilang saat
   redeploy; backup berkala + restore adalah pengaman,
   bukan bukti persistensi), handler serial satu mutex,
-  belum verifikasi email/reset token/rate-limit/
-  pencabutan token.
+  belum verifikasi email dan pencabutan token tanpa
+  pengganti (rate limit + reset token kini ada).
+- Auth: iterasi PBKDF2 bawaan 4096 di bawah rekomendasi
+  OWASP karena SHA-256 DZECK lambat; belum token CSRF,
+  reset kata sandi via email, dan verifikasi email.
+- Installer: aset rilis `dzeck-2.1.0.tar.gz` belum terbit
+  di GitHub Releases (404), perintah `curl | sh` bawaan
+  belum hidup; yang terbukti kanal main + offline.
 
 ### Ditambah (Batch E support all lanjutan)
 

@@ -37,7 +37,7 @@ sudah memakai DZECK.
 Total tetap 11 fase. Koreksi jujur: pada Fase 6 kemurnian inti
 **belum** tercapai penuh — compiler DZECK saat itu baru subset
 inti. Itu sudah dikerjakan pada Tahap 2: compiler DZECK
-(`selfhost/dzeckc.dzeck`, kini 12.899 baris) setara bahasa inti
+(`selfhost/dzeckc.dzeck`, kini 13.217 baris) setara bahasa inti
 dengan bootstrap Rust (enum/match/impl/generik/Map/modul/FFI/
 closure/async/HTTP/SQLite, cek semantik/type checker,
 ownership/borrowing, drop otomatis), ditambah assembler

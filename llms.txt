@@ -92,6 +92,19 @@ use stdlib::toml; toml::parse(&teks)/parse_berkas(jalur) -> Dokumen{akar,galat}
   subset: tabel/kunci bertitik/string/bulat 0x/pecahan/bool/array/komentar.
 use stdlib::log; log::buat(nama) env DZECK_LOG_LEVEL/DZECK_LOG_FORMAT=json;
   pencatat.debug/info/warn/error(pesan) -> bool, ke stderr, timestamp ISO8601 UTC.
+use stdlib::uji; uji::buat(nama) -> Penguji: benar/salah/sama_bulat/sama_panjang/sama_teks/
+  sama_bool/dekat_angka/berisi_teks/kelompok/ringkasan/selesai_atau_keluar()
+  (exit 0/1); env DZECK_UJI_DIAM=1, DZECK_UJI_SARING=teks; pastikan* panic 101.
+  Runner tools/uji.dzeck: uji <berkas_uji.dzeck>...|uji <direktori>
+  [--saring teks] [--diam] [--timeout detik] [-- argumen...].
+use stdlib::bench; bench::ukur(nama,fn(i64)->i64) otomatis /
+  ukur_sebanyak(nama,iterasi,fungsi) -> Hasil{iterasi,total_ns,ns_per_iterasi,
+  operasi_per_detik,ceksum}; format_durasi(ns); rangkaian_baru/tambah/
+  cetak_semua/tercepat; banding(lama,baru). Env DZECK_BENCH_MS sasaran.
+tools/fmt.dzeck formatter penuh idempoten (indentasi+spasi operator/koma):
+  fmt berkas [keluaran] | fmt -i berkas... | fmt --check berkas...
+Error compiler nama tak terdefinisi/field/metode/varian menyarankan nama
+  mirip: "; maksud Anda 'println'?" (jarak Damerau <= 2).
 use stdlib::bytes; bytes::baru()/dari_string(&s)/dari_hex(&s)/baca_berkas(jalur)
   -> Bytes{data,len,cap}/Hasil{data,galat}; b.push(0..255)/ambil/potong/sama/hex/
   ke_string_utuh()->Option<String>/tulis_ke_berkas(jalur)/salin()/bebas()
@@ -119,6 +132,12 @@ use stdlib::sdl; sdl::tersedia()/versi(); buka(judul,w,h)->Jendela{galat}
   (j,x,y,...,r,g,b); atur_warna/bersihkan/tampilkan(j); kejadian_berikutnya()
   -> Kejadian{jenis,tombol,x,y} jenis kejadian_keluar()/tombol_turun()/klik_mouse();
   tombol_q()/escape()/atas()...; tunda(ms); tutup(&mut j). Contoh ular/jendela_sdl.
+use stdlib::antrean; antrean::buka(db) -> Antrean{galat}; tambah(&q,jenis,payload,prioritas,tunda_detik,maks_percobaan) -> Hasil{id,galat}; ambil(&q,jenis_filter) klaim atomik -> Pekerjaan{ada,id,payload,status,percobaan}; selesai(&q,id)/gagal(&q,id,pesan,tunda_ulang_detik) (negatif=jeda eksponensial, habis=dead-letter)/batalkan/pulihkan_terbengkalai(&q,batas_detik)/statistik(&q) field jumlah_*/bersihkan_riwayat — antrean pekerjaan SQLite persisten.
+use stdlib::cache; cache::baru(maks_entri) (<=0 tanpa batas); c.taruh(kunci,nilai,ttl_detik) 0=tanpa kedaluwarsa / taruh_ms; c.ambil(kunci) -> Hasil{ada,nilai} hit/miss+LRU; ada/sisa_ttl_ms/hapus/bersihkan_kedaluwarsa/jumlah/hit/miss — cache TTL eviksi LRU satu proses.
+use stdlib::email; email::konfig_bawaan(host,port)/konfig_dari_env() DZECK_SMTP_HOST/PORT/PENGGUNA/KATA_SANDI/TLS=polos|starttls|implisit; Konfig{mode_tls: mode_polos()/mode_starttls()/mode_implisit(), verifikasi_tls, pengguna, kata_sandi}; Pesan{dari,ke,cc,subjek,isi_teks,isi_html,balas_ke}; kirim(&konfig,&pesan) -> Hasil{terkirim,kode,galat,respons} SMTP AUTH PLAIN/LOGIN+STARTTLS/TLS implisit+MIME; alamat_sah/validasi/pesan_mentah.
+use stdlib::webhook; webhook::hmac_sha256_hex(kunci,pesan); tanda_tangan(kunci,timestamp_detik,body) -> "t=...,v1=..."; verifikasi(kunci,header,body_mentah,toleransi_detik)/verifikasi_pada(...,sekarang_detik)/verifikasi_hex(kunci,"sha256=hex",body) -> HasilVerifikasi{sah,timestamp,galat}; urai_pembayaran(body) -> Pembayaran{id,kejadian,status,jumlah,mata_uang,referensi,galat}; kunci_idempotensi(&p); tangani_pembayaran(kunci,header,body,toleransi) -> HasilPembayaran{sah,pembayaran,status_http,respons,galat} 200/400/422.
+use stdlib::metrik; metrik::baru() -> Metrik: bantuan(nama,teks)/counter(nama,delta)/counter_label(nama,[kunci],[nilai],delta)/gauge_taruh/gauge_label/gauge_tambah/ambil/ada; teks_prometheus(&m)/respons_metrik(&m) Prometheus 0.0.4; kesehatan_baru() + tambah(periksa_db_sqlite(nama,db)/periksa_berkas/periksa_env/pemeriksaan(nama,sehat,pesan,ms)); json_kesehatan(&k)/respons_kesehatan(&k) 200 sehat 503 tidak.
+use stdlib::migrasi; migrasi::buat(versi,nama,sql,sql_turun); terapkan(db,daftar) -> HasilMigrasi{berhasil,versi_awal,versi_akhir,diterapkan,galat} checksum+transaksi per migrasi; status(db,daftar) -> StatusMigrasi{versi_tercatat,diterapkan,tertunda,galat}; turunkan(db,daftar,target); versi_saat_ini(db); checksum(&m). Isi lama berubah/DB lebih baru ditolak.
 http_response(status, content_type, body) String;
 sqlite_exec(db_path, sql) String — baris hasil, kolom dipisah |.
 

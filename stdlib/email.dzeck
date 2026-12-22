@@ -1,0 +1,1205 @@
+// stdlib/email.dzeck — klien SMTP untuk email transaksional
+// produksi (reset kata sandi, kwitansi, notifikasi):
+// EHLO/HELO, STARTTLS dan TLS implisit lewat OpenSSL sistem
+// (dlopen libssl.so.3, pola stdlib/http.dzeck), AUTH PLAIN/
+// LOGIN, banyak penerima + Cc, subjek UTF-8 (RFC 2047),
+// badan teks dan/atau HTML sebagai MIME base64.
+//
+//     use stdlib::email;
+//     fn main() {
+//         let mut konfig: email::Konfig =
+//             email::konfig_bawaan("smtp.contoh.id", 587);
+//         konfig.mode_tls = email::mode_starttls();
+//         konfig.pengguna = env_var("SMTP_PENGGUNA")
+//             .unwrap_or("");
+//         konfig.kata_sandi = env_var("SMTP_KATA_SANDI")
+//             .unwrap_or("");
+//         let pesan: email::Pesan = email::Pesan {
+//             dari: "noreply@contoh.id",
+//             ke: ["ani@contoh.id"], cc: [],
+//             subjek: "Atur ulang kata sandi",
+//             isi_teks: "Halo Ani,\n...",
+//             isi_html: "", balas_ke: ""
+//         };
+//         let hasil: email::Hasil =
+//             email::kirim(&konfig, &pesan);
+//         if !hasil.terkirim {
+//             println("email gagal: " + hasil.galat);
+//         }
+//     }
+//
+// Atau konfig_dari_env(): DZECK_SMTP_HOST, DZECK_SMTP_PORT,
+// DZECK_SMTP_PENGGUNA, DZECK_SMTP_KATA_SANDI,
+// DZECK_SMTP_TLS (polos|starttls|implisit),
+// DZECK_SMTP_NAMA_LOKAL. Kata sandi jangan pernah ditulis
+// di kode — variabel lingkungan/secret manager saja.
+//
+// Mode TLS: polos (tanpa enkripsi, hanya relay tepercaya/
+// jaringan lokal — AUTH di mode ini mengirim kata sandi
+// yang hanya ter-base64, bukan terenkripsi), starttls
+// (port 587 umumnya; gagal bila server tidak menawarkan
+// STARTTLS), implisit (port 465, TLS sejak byte pertama).
+// Sertifikat diverifikasi terhadap CA sistem + nama host
+// kecuali verifikasi_tls dimatikan (hanya untuk server
+// lokal self-signed saat pengembangan/tes).
+//
+// Alamat divalidasi sederhana (satu @, tanpa spasi/kontrol,
+// domain berlabel sah) dan header menolak CR/LF, jadi
+// injeksi header lewat subjek/alamat tidak bisa. Bila satu
+// penerima ditolak server, seluruh pengiriman dibatalkan
+// dengan galat yang menyebut penerima dan kode SMTP-nya,
+// supaya tidak ada kiriman separuh yang tidak tercatat.
+// Antrekan pengiriman lewat stdlib::antrean bila email
+// tidak boleh hilang saat SMTP sedang turun.
+//
+// Batas jujur: IPv4 lewat gethostbyname (pola http.dzeck);
+// belum ada lampiran, DKIM/SPF adalah urusan server
+// pengirim, dan batas tunggu socket per operasi
+// (batas_detik, bawaan 30) bukan batas total. Isi/subjek
+// String berakhir NUL.
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn connect(fd: i32, addr: *mut i64, len: i32) -> i32;
+    fn send(fd: i32, buf: String, len: i64, flags: i32) -> i64;
+    fn recv(fd: i32, buf: *mut i64, len: i64, flags: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn strlen(s: String) -> i64;
+    fn strndup(s: *mut i64, n: i64) -> String;
+    fn gethostbyname(nama: String) -> *mut i64;
+    // Tipe kembali sengaja fn seperti di http.dzeck untuk
+    // mengubah alamat env closure [ptr_fungsi, 0] hasil
+    // dlsym menjadi nilai fungsi bertipe.
+    fn memcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, i64, i64, i64) -> i64;
+    fn strncpy(dst: *mut i64, src: String, n: i64)
+        -> fn(i64, i64, i64, String) -> i64;
+    fn memmove(dst: *mut i64, src: i64, n: i64)
+        -> fn(i64, String, i64, i64) -> i64;
+    fn mempcpy(dst: *mut i64, src: *mut i64, n: i64)
+        -> fn(i64, *mut i64, i64, i64) -> i64;
+    fn memset(dst: *mut i64, c: i32, n: i64)
+        -> fn(i64, i32, i64, i64) -> i64;
+    fn setsockopt(fd: i32, level: i32, nama: i32,
+        nilai: *mut i64, len: i32) -> i32;
+    fn dlopen(nama: String, flags: i32) -> *mut i64;
+    fn dlsym(handle: *mut i64, nama: String) -> i64;
+}
+
+// Konfigurasi server SMTP.
+pub struct Konfig {
+    pub host: String,
+    pub port: i64,
+    // Nama yang dikenalkan di EHLO/HELO.
+    pub nama_lokal: String,
+    pub pengguna: String,
+    pub kata_sandi: String,
+    // mode_polos() | mode_starttls() | mode_implisit().
+    pub mode_tls: i64,
+    pub verifikasi_tls: bool,
+    // Batas tunggu kirim/terima per operasi; <= 0 = 30.
+    pub batas_detik: i64
+}
+
+// Satu email. isi_html kosong berarti teks saja; keduanya
+// terisi berarti multipart/alternative (teks + HTML).
+pub struct Pesan {
+    pub dari: String,
+    pub ke: Vec<String>,
+    pub cc: Vec<String>,
+    pub subjek: String,
+    pub isi_teks: String,
+    pub isi_html: String,
+    pub balas_ke: String
+}
+
+// Hasil kirim(): terkirim true hanya bila server menerima
+// badan email (250 sesudah DATA). kode/respons adalah
+// jawaban SMTP terakhir; galat Indonesia bila gagal.
+pub struct Hasil {
+    pub terkirim: bool,
+    pub kode: i64,
+    pub galat: String,
+    pub respons: String
+}
+
+pub fn mode_polos() -> i64 { return 0; }
+pub fn mode_starttls() -> i64 { return 1; }
+pub fn mode_implisit() -> i64 { return 2; }
+
+// Konfig bawaan: EHLO "localhost", tanpa AUTH, TLS polos,
+// verifikasi menyala, batas 30 detik. Ubah field-nya
+// sebelum kirim().
+pub fn konfig_bawaan(host: String, port: i64) -> Konfig {
+    return Konfig { host: host, port: port,
+        nama_lokal: "localhost", pengguna: "",
+        kata_sandi: "", mode_tls: 0, verifikasi_tls: true,
+        batas_detik: 30 };
+}
+
+// Konfig dari variabel lingkungan DZECK_SMTP_* (lihat
+// kepala berkas). Port bawaan mengikuti mode TLS bila
+// DZECK_SMTP_PORT tidak terisi: implisit 465, selain itu
+// 587. Host kosong berarti belum dikonfigurasi dan kirim()
+// akan menolak dengan galat jelas.
+pub fn konfig_dari_env() -> Konfig {
+    let mode_teks: String = lower(trim(
+        env_var("DZECK_SMTP_TLS").unwrap_or("starttls")));
+    let mut mode: i64 = mode_starttls();
+    if mode_teks == "polos" || mode_teks == "plain"
+            || mode_teks == "none" {
+        mode = mode_polos();
+    } else if mode_teks == "implisit"
+            || mode_teks == "implicit" || mode_teks == "ssl" {
+        mode = mode_implisit();
+    }
+    let mut port_bawaan: i64 = 587;
+    if mode == mode_implisit() {
+        port_bawaan = 465;
+    }
+    let port: i64 = parse_i64(trim(
+        env_var("DZECK_SMTP_PORT").unwrap_or("")))
+        .unwrap_or(port_bawaan);
+    let mut nama_lokal: String = trim(
+        env_var("DZECK_SMTP_NAMA_LOKAL").unwrap_or(""));
+    if nama_lokal == "" {
+        nama_lokal = "localhost";
+    }
+    return Konfig {
+        host: trim(env_var("DZECK_SMTP_HOST").unwrap_or("")),
+        port: port,
+        nama_lokal: nama_lokal,
+        pengguna: env_var("DZECK_SMTP_PENGGUNA")
+            .unwrap_or(""),
+        kata_sandi: env_var("DZECK_SMTP_KATA_SANDI")
+            .unwrap_or(""),
+        mode_tls: mode,
+        verifikasi_tls: true,
+        batas_detik: 30
+    };
+}
+
+// --- Util teks/byte ---------------------------------------------------------
+
+fn jumlah_karakter(s: &String) -> i64 {
+    let cs: Vec<char> = chars(s.clone());
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < cs.len() {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn potong(s: &String, mulai: i64, akhir: i64) -> String {
+    let cs: Vec<char> = chars(s.clone());
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    let mut n: i64 = 0;
+    while i < cs.len() {
+        if n >= mulai && n < akhir {
+            hasil.push_str(to_string(cs[i]));
+        }
+        i = i + 1;
+        n = n + 1;
+    }
+    return hasil;
+}
+
+fn byte_teks(s: String) -> Vec<i64> {
+    let n: i64 = strlen(s.clone());
+    let mut buf: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i * 8 < n + 8 {
+        buf.push(0);
+        i = i + 1;
+    }
+    if n > 0 {
+        strncpy(&mut buf[0], s, n);
+    }
+    let mut hasil: Vec<i64> = Vec::new();
+    let mut q: i64 = 0;
+    while q < n {
+        let mut kata: i64 = buf[q / 8];
+        let mut geser: i64 = 0;
+        while geser < q % 8 {
+            let sisa: i64 = kata % 256;
+            if kata >= 0 {
+                kata = (kata - sisa) / 256;
+            } else if sisa < 0 {
+                kata = kata / 256 - 1 + 72057594037927936;
+            } else {
+                kata = kata / 256 + 72057594037927936;
+            }
+            geser = geser + 1;
+        }
+        let mut b: i64 = kata % 256;
+        if b < 0 {
+            b = b + 256;
+        }
+        hasil.push(b);
+        q = q + 1;
+    }
+    return hasil;
+}
+
+// Base64 baku atas daftar byte (termasuk byte 0 untuk
+// AUTH PLAIN), baris dipotong tiap lebar_baris karakter
+// bila lebar_baris > 0 (MIME: 76).
+fn base64_byte(byte: &Vec<i64>, lebar_baris: i64) -> String {
+    let abjad: String =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let acs: Vec<char> = chars(abjad);
+    let mut hasil: String = "";
+    let mut kolom: i64 = 0;
+    let mut i: usize = 0;
+    while i < byte.len() {
+        let b0: i64 = byte[i];
+        let mut b1: i64 = 0;
+        let mut b2: i64 = 0;
+        let mut ada1: bool = false;
+        let mut ada2: bool = false;
+        if i + 1 < byte.len() { b1 = byte[i + 1]; ada1 = true; }
+        if i + 2 < byte.len() { b2 = byte[i + 2]; ada2 = true; }
+        hasil.push_str(to_string(acs[b0 / 4]));
+        hasil.push_str(to_string(acs[(b0 % 4) * 16 + b1 / 16]));
+        kolom = kolom + 2;
+        if ada1 {
+            hasil.push_str(to_string(
+                acs[(b1 % 16) * 4 + b2 / 64]));
+        } else {
+            hasil.push_str("=");
+        }
+        kolom = kolom + 1;
+        if ada2 {
+            hasil.push_str(to_string(acs[b2 % 64]));
+        } else {
+            hasil.push_str("=");
+        }
+        kolom = kolom + 1;
+        if lebar_baris > 0 && kolom >= lebar_baris
+                && i + 3 < byte.len() {
+            hasil.push_str("\r\n");
+            kolom = 0;
+        }
+        i = i + 3;
+    }
+    return hasil;
+}
+
+// Base64 teks UTF-8 dengan lebar baris MIME (0 = satu baris).
+fn base64_teks(s: String, lebar_baris: i64) -> String {
+    let byte: Vec<i64> = byte_teks(s);
+    return base64_byte(&byte, lebar_baris);
+}
+
+fn ada_kontrol(s: &String) -> bool {
+    let byte: Vec<i64> = byte_teks(s.clone());
+    let mut i: usize = 0;
+    while i < byte.len() {
+        if byte[i] < 32 || byte[i] == 127 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// --- Validasi -----------------------------------------------------------------
+
+// Alamat email sederhana yang sah untuk SMTP: satu @,
+// bagian lokal tanpa spasi/kontrol dan tidak diawali/
+// diakhiri titik, domain berlabel alfanumerik/tanda hubung
+// (boleh "localhost" untuk pengembangan).
+pub fn alamat_sah(alamat: String) -> bool {
+    let a: String = trim(alamat);
+    if a.clone() == "" || ada_kontrol(&a)
+            || a.contains(" ") || a.contains("<")
+            || a.contains(">") || a.contains("\"") {
+        return false;
+    }
+    let bagian: Vec<String> = split(a.clone(), "@");
+    if bagian.len() != 2 {
+        return false;
+    }
+    let lokal: String = bagian[0].clone();
+    let domain: String = bagian[1].clone();
+    if lokal.clone() == "" || domain.clone() == ""
+            || lokal.starts_with(".")
+            || potong(&lokal, jumlah_karakter(&lokal) - 1,
+                jumlah_karakter(&lokal)) == "."
+            || lokal.contains("..") {
+        return false;
+    }
+    let lcs: Vec<char> = chars(lokal);
+    let mut i: usize = 0;
+    while i < lcs.len() {
+        let c: char = lcs[i];
+        let boleh: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '-' || c == '+'
+            || c == '%' || c == '!' || c == '#' || c == '$'
+            || c == '\'' || c == '*' || c == '/' || c == '='
+            || c == '?' || c == '^' || c == '`' || c == '{'
+            || c == '|' || c == '}' || c == '~';
+        if !boleh {
+            return false;
+        }
+        i = i + 1;
+    }
+    if lower(domain.clone()) == "localhost" {
+        return true;
+    }
+    let label: Vec<String> = split(domain, ".");
+    if label.len() < 2 {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < label.len() {
+        let satu: String = label[j].clone();
+        if satu.clone() == "" || satu.starts_with("-")
+                || potong(&satu, jumlah_karakter(&satu) - 1,
+                    jumlah_karakter(&satu)) == "-" {
+            return false;
+        }
+        let dcs: Vec<char> = chars(satu);
+        let mut k: usize = 0;
+        while k < dcs.len() {
+            let c: char = dcs[k];
+            let boleh: bool = (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '-';
+            if !boleh {
+                return false;
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn nama_host_sah(nama: &String) -> bool {
+    if nama.clone() == "" || ada_kontrol(nama)
+            || nama.contains(" ") {
+        return false;
+    }
+    let cs: Vec<char> = chars(nama.clone());
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c: char = cs[i];
+        let boleh: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '-' || c == '_';
+        if !boleh {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Galat validasi konfig+pesan, "" bila siap kirim.
+pub fn validasi(konfig: &Konfig, pesan: &Pesan) -> String {
+    if trim(konfig.host.clone()) == "" {
+        return "host SMTP kosong; atur DZECK_SMTP_HOST "
+            + "atau konfig.host";
+    }
+    if !nama_host_sah(&konfig.host) {
+        return "host SMTP tidak sah: " + konfig.host.clone();
+    }
+    if konfig.port < 1 || konfig.port > 65535 {
+        return "port SMTP di luar rentang 1..65535: "
+            + to_string(konfig.port);
+    }
+    if konfig.mode_tls < 0 || konfig.mode_tls > 2 {
+        return "mode TLS SMTP tidak dikenal; pakai "
+            + "mode_polos()/mode_starttls()/mode_implisit()";
+    }
+    if konfig.nama_lokal.clone() != ""
+            && !nama_host_sah(&konfig.nama_lokal) {
+        return "nama lokal EHLO tidak sah: "
+            + konfig.nama_lokal.clone();
+    }
+    if konfig.pengguna.clone() == ""
+            && konfig.kata_sandi.clone() != "" {
+        return "kata sandi SMTP terisi tetapi pengguna "
+            + "kosong";
+    }
+    if ada_kontrol(&konfig.pengguna) {
+        return "pengguna SMTP mengandung karakter kontrol";
+    }
+    if !alamat_sah(pesan.dari.clone()) {
+        return "alamat pengirim tidak sah: "
+            + pesan.dari.clone();
+    }
+    if pesan.ke.len() == 0 {
+        return "email tidak punya penerima (ke kosong)";
+    }
+    let mut i: usize = 0;
+    while i < pesan.ke.len() {
+        if !alamat_sah(pesan.ke[i].clone()) {
+            return "alamat penerima tidak sah: "
+                + pesan.ke[i].clone();
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < pesan.cc.len() {
+        if !alamat_sah(pesan.cc[i].clone()) {
+            return "alamat Cc tidak sah: "
+                + pesan.cc[i].clone();
+        }
+        i = i + 1;
+    }
+    if pesan.balas_ke.clone() != ""
+            && !alamat_sah(pesan.balas_ke.clone()) {
+        return "alamat balas-ke tidak sah: "
+            + pesan.balas_ke.clone();
+    }
+    if pesan.subjek.contains("\r")
+            || pesan.subjek.contains("\n") {
+        return "subjek email tidak boleh mengandung "
+            + "baris baru";
+    }
+    if pesan.isi_teks.clone() == ""
+            && pesan.isi_html.clone() == "" {
+        return "isi email kosong (isi_teks dan isi_html "
+            + "keduanya kosong)";
+    }
+    return "";
+}
+
+// --- Bangun pesan MIME --------------------------------------------------------
+
+// Subjek header: ASCII polos apa adanya; non-ASCII (atau
+// mengandung "=?") di-encode RFC 2047 =?UTF-8?B?...?=
+// per potong <= 45 byte supaya tiap encoded-word <= 75
+// karakter dan tidak membelah karakter UTF-8.
+fn subjek_header(subjek: String) -> String {
+    let byte: Vec<i64> = byte_teks(subjek.clone());
+    let mut perlu: bool = subjek.contains("=?");
+    let mut i: usize = 0;
+    while i < byte.len() {
+        if byte[i] >= 128 {
+            perlu = true;
+        }
+        i = i + 1;
+    }
+    if !perlu {
+        return subjek;
+    }
+    let cs: Vec<char> = chars(subjek);
+    let mut hasil: String = "";
+    let mut potong_teks: String = "";
+    let mut potong_byte: i64 = 0;
+    let mut pertama: bool = true;
+    i = 0;
+    while i < cs.len() {
+        let satu: String = to_string(cs[i]);
+        let n: i64 = strlen(satu.clone());
+        if potong_byte > 0 && potong_byte + n > 45 {
+            if !pertama {
+                hasil.push_str("\r\n ");
+            }
+            hasil.push_str("=?UTF-8?B?"
+                + base64_teks(potong_teks, 0)
+                + "?=");
+            pertama = false;
+            potong_teks = "";
+            potong_byte = 0;
+        }
+        potong_teks.push_str(satu);
+        potong_byte = potong_byte + n;
+        i = i + 1;
+    }
+    if potong_teks.clone() != "" || pertama {
+        if !pertama {
+            hasil.push_str("\r\n ");
+        }
+        hasil.push_str("=?UTF-8?B?"
+            + base64_teks(potong_teks, 0) + "?=");
+    }
+    return hasil;
+}
+
+fn gabung_alamat(daftar: &Vec<String>) -> String {
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < daftar.len() {
+        if i > 0 {
+            hasil.push_str(", ");
+        }
+        hasil.push_str(trim(daftar[i].clone()));
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// Pesan email mentah (header + MIME) seperti yang dikirim
+// sesudah DATA, tanpa dot-stuffing dan tanpa penutup ".".
+// Berguna untuk pratinjau/tes; kirim() memakainya juga.
+pub fn pesan_mentah(pesan: &Pesan) -> String {
+    let mut hasil: String = "From: "
+        + trim(pesan.dari.clone()) + "\r\n";
+    hasil.push_str("To: " + gabung_alamat(&pesan.ke) + "\r\n");
+    if pesan.cc.len() > 0 {
+        hasil.push_str("Cc: " + gabung_alamat(&pesan.cc)
+            + "\r\n");
+    }
+    if pesan.balas_ke.clone() != "" {
+        hasil.push_str("Reply-To: "
+            + trim(pesan.balas_ke.clone()) + "\r\n");
+    }
+    hasil.push_str("Subject: "
+        + subjek_header(pesan.subjek.clone()) + "\r\n");
+    hasil.push_str("MIME-Version: 1.0\r\n");
+    let ada_teks: bool = pesan.isi_teks.clone() != "";
+    let ada_html: bool = pesan.isi_html.clone() != "";
+    if ada_teks && ada_html {
+        let mut batas: String = "dzeck-"
+            + to_string(time_ms()) + "-"
+            + to_string(strlen(pesan.isi_teks.clone())
+                + strlen(pesan.isi_html.clone()));
+        while pesan.isi_teks.contains(batas.clone())
+                || pesan.isi_html.contains(batas.clone()) {
+            batas.push_str("x");
+        }
+        hasil.push_str("Content-Type: multipart/alternative; "
+            + "boundary=\"" + batas.clone() + "\"\r\n\r\n");
+        hasil.push_str("--" + batas.clone() + "\r\n");
+        hasil.push_str("Content-Type: text/plain; "
+            + "charset=utf-8\r\n");
+        hasil.push_str("Content-Transfer-Encoding: "
+            + "base64\r\n\r\n");
+        hasil.push_str(base64_teks(
+            pesan.isi_teks.clone(), 76));
+        hasil.push_str("\r\n--" + batas.clone() + "\r\n");
+        hasil.push_str("Content-Type: text/html; "
+            + "charset=utf-8\r\n");
+        hasil.push_str("Content-Transfer-Encoding: "
+            + "base64\r\n\r\n");
+        hasil.push_str(base64_teks(
+            pesan.isi_html.clone(), 76));
+        hasil.push_str("\r\n--" + batas + "--\r\n");
+        return hasil;
+    }
+    if ada_html {
+        hasil.push_str("Content-Type: text/html; "
+            + "charset=utf-8\r\n");
+        hasil.push_str("Content-Transfer-Encoding: "
+            + "base64\r\n\r\n");
+        hasil.push_str(base64_teks(
+            pesan.isi_html.clone(), 76));
+        hasil.push_str("\r\n");
+        return hasil;
+    }
+    hasil.push_str("Content-Type: text/plain; "
+        + "charset=utf-8\r\n");
+    hasil.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+    hasil.push_str(base64_teks(pesan.isi_teks.clone(), 76));
+    hasil.push_str("\r\n");
+    return hasil;
+}
+
+// Dot-stuffing DATA: baris yang diawali "." digandakan
+// titiknya supaya tidak dikira penutup DATA.
+fn dot_stuff(teks: String) -> String {
+    let baris: Vec<String> = split(teks, "\r\n");
+    let mut hasil: String = "";
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if i > 0 {
+            hasil.push_str("\r\n");
+        }
+        if baris[i].starts_with(".") {
+            hasil.push_str(".");
+        }
+        hasil.push_str(baris[i].clone());
+        i = i + 1;
+    }
+    return hasil;
+}
+
+// --- Socket + TLS ---------------------------------------------------------------
+
+// Sambung TCP IPv4 ke host:port (pola http.dzeck);
+// fd >= 0 atau -1. Batas tunggu per operasi dipasang.
+fn sambung(host: String, port: i64, batas_detik: i64) -> i32 {
+    let h: *mut i64 = gethostbyname(host);
+    if h == null {
+        return 0 - 1;
+    }
+    let mut ent: Vec<i64> = [0, 0, 0, 0];
+    memcpy(&mut ent[0], h, 32);
+    let mut daftar: Vec<i64> = [0, 0];
+    memmove(&mut daftar[0], ent[3], 16);
+    let mut alamat_ip: Vec<i64> = [0];
+    memmove(&mut alamat_ip[0], daftar[0], 4);
+    let port_be: i64 = (port % 256) * 256 + port / 256;
+    let mut alamat: Vec<i64> = [
+        2 + port_be * 65536 + alamat_ip[0] * 4294967296, 0
+    ];
+    let fd: i32 = socket(2, 1, 0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if connect(fd, &mut alamat[0], 16) != 0 {
+        close(fd);
+        return 0 - 1;
+    }
+    // SOL_SOCKET=1, SO_RCVTIMEO=20, SO_SNDTIMEO=21.
+    let mut batas: Vec<i64> = [batas_detik, 0];
+    setsockopt(fd, 1, 20, &mut batas[0], 16);
+    setsockopt(fd, 1, 21, &mut batas[0], 16);
+    return fd;
+}
+
+// Fungsi OpenSSL hasil dlsym sebagai nilai fn DZECK.
+// Env closure-nya hidup di kirim() selama pemanggilan.
+struct TlsFn {
+    metode: fn(i64, i64, i64, i64) -> i64,
+    ctx_baru: fn(i64, i64, i64, i64) -> i64,
+    ctx_ca: fn(i64, i64, i64, i64) -> i64,
+    ssl_baru: fn(i64, i64, i64, i64) -> i64,
+    set_fd: fn(i64, i32, i64, i64) -> i64,
+    ctrl: fn(i64, i64, i64, String) -> i64,
+    set_verify: fn(i64, i64, i64, i64) -> i64,
+    set_host: fn(i64, String, i64, i64) -> i64,
+    sambung_tls: fn(i64, i64, i64, i64) -> i64,
+    hasil_verify: fn(i64, i64, i64, i64) -> i64,
+    tulis: fn(i64, String, i64, i64) -> i64,
+    baca: fn(i64, *mut i64, i64, i64) -> i64,
+    shutdown: fn(i64, i64, i64, i64) -> i64,
+    ssl_bebas: fn(i64, i64, i64, i64) -> i64,
+    ctx_bebas: fn(i64, i64, i64, i64) -> i64,
+    ada: bool
+}
+
+struct HasilTls {
+    ssl: i64,
+    ctx: i64,
+    galat: String
+}
+
+// Jabat tangan TLS di atas fd yang sudah tersambung.
+fn mulai_tls(fd: i32, host: String, verifikasi: bool,
+        f: &TlsFn) -> HasilTls {
+    if !f.ada {
+        return HasilTls { ssl: 0, ctx: 0,
+            galat: "pustaka OpenSSL (libssl.so.3) tidak "
+                + "ditemukan untuk TLS SMTP" };
+    }
+    let metode: fn(i64, i64, i64, i64) -> i64 = f.metode;
+    let ctx_baru: fn(i64, i64, i64, i64) -> i64 = f.ctx_baru;
+    let ctx_ca: fn(i64, i64, i64, i64) -> i64 = f.ctx_ca;
+    let ssl_baru: fn(i64, i64, i64, i64) -> i64 = f.ssl_baru;
+    let set_fd: fn(i64, i32, i64, i64) -> i64 = f.set_fd;
+    let ctrl: fn(i64, i64, i64, String) -> i64 = f.ctrl;
+    let set_verify: fn(i64, i64, i64, i64) -> i64 =
+        f.set_verify;
+    let set_host: fn(i64, String, i64, i64) -> i64 =
+        f.set_host;
+    let sambung_tls: fn(i64, i64, i64, i64) -> i64 =
+        f.sambung_tls;
+    let hasil_verify: fn(i64, i64, i64, i64) -> i64 =
+        f.hasil_verify;
+    let shutdown: fn(i64, i64, i64, i64) -> i64 = f.shutdown;
+    let ssl_bebas: fn(i64, i64, i64, i64) -> i64 = f.ssl_bebas;
+    let ctx_bebas: fn(i64, i64, i64, i64) -> i64 = f.ctx_bebas;
+    let ctx: i64 = ctx_baru(metode(0, 0, 0, 0), 0, 0, 0);
+    if ctx == 0 {
+        return HasilTls { ssl: 0, ctx: 0,
+            galat: "gagal membuat konteks TLS SMTP" };
+    }
+    if verifikasi {
+        ctx_ca(ctx, 0, 0, 0);
+    }
+    let ssl: i64 = ssl_baru(ctx, 0, 0, 0);
+    if ssl == 0 {
+        ctx_bebas(ctx, 0, 0, 0);
+        return HasilTls { ssl: 0, ctx: 0,
+            galat: "gagal membuat sesi TLS SMTP" };
+    }
+    set_fd(ssl, fd, 0, 0);
+    // SNI: SSL_set_tlsext_host_name = SSL_ctrl(ssl,55,0,host).
+    ctrl(ssl, 55, 0, host.clone());
+    if verifikasi {
+        // SSL_VERIFY_PEER = 1; nama host diperiksa juga.
+        set_verify(ssl, 1, 0, 0);
+        set_host(ssl, host, 0, 0);
+    }
+    if sambung_tls(ssl, 0, 0, 0) != 1 {
+        ssl_bebas(ssl, 0, 0, 0);
+        ctx_bebas(ctx, 0, 0, 0);
+        return HasilTls { ssl: 0, ctx: 0,
+            galat: "jabat tangan TLS SMTP gagal "
+                + "(sertifikat tidak tepercaya atau server "
+                + "bukan TLS)" };
+    }
+    if verifikasi && hasil_verify(ssl, 0, 0, 0) != 0 {
+        shutdown(ssl, 0, 0, 0);
+        ssl_bebas(ssl, 0, 0, 0);
+        ctx_bebas(ctx, 0, 0, 0);
+        return HasilTls { ssl: 0, ctx: 0,
+            galat: "sertifikat TLS server SMTP tidak "
+                + "tepercaya" };
+    }
+    return HasilTls { ssl: ssl, ctx: ctx, galat: "" };
+}
+
+fn tutup_koneksi(fd: i32, ssl: i64, ctx: i64, f: &TlsFn) {
+    if ssl != 0 && f.ada {
+        let shutdown: fn(i64, i64, i64, i64) -> i64 =
+            f.shutdown;
+        let ssl_bebas: fn(i64, i64, i64, i64) -> i64 =
+            f.ssl_bebas;
+        let ctx_bebas: fn(i64, i64, i64, i64) -> i64 =
+            f.ctx_bebas;
+        shutdown(ssl, 0, 0, 0);
+        // SSL_free ikut menutup fd (BIO_CLOSE SSL_set_fd).
+        ssl_bebas(ssl, 0, 0, 0);
+        if ctx != 0 {
+            ctx_bebas(ctx, 0, 0, 0);
+        }
+        return;
+    }
+    if fd >= 0 {
+        close(fd);
+    }
+}
+
+// Tulis semua teks (ASCII: perintah/base64) ke socket/TLS.
+fn tulis_semua(fd: i32, ssl: i64, f: &TlsFn,
+        teks: String) -> bool {
+    let total: i64 = strlen(teks.clone());
+    let mut terkirim: i64 = 0;
+    while terkirim < total {
+        let sisa: String = potong(&teks, terkirim,
+            jumlah_karakter(&teks));
+        let mut n: i64 = 0;
+        if ssl != 0 {
+            let tulis: fn(i64, String, i64, i64) -> i64 =
+                f.tulis;
+            n = tulis(ssl, sisa.clone(), strlen(sisa), 0);
+        } else {
+            n = send(fd, sisa.clone(), strlen(sisa), 0);
+        }
+        if n <= 0 {
+            return false;
+        }
+        terkirim = terkirim + n;
+    }
+    return true;
+}
+
+// Baca satu baris (tanpa CRLF) byte demi byte supaya
+// tidak mengonsumsi jawaban berikutnya. "" + gagal=true
+// bila koneksi putus/timeout di tengah baris.
+struct BarisBaca {
+    teks: String,
+    gagal: bool
+}
+
+fn baca_baris(fd: i32, ssl: i64, f: &TlsFn) -> BarisBaca {
+    let mut hasil: String = "";
+    loop {
+        let mut buf: Vec<i64> = [0, 0];
+        let mut n: i64 = 0;
+        if ssl != 0 {
+            let baca: fn(i64, *mut i64, i64, i64) -> i64 =
+                f.baca;
+            n = baca(ssl, &mut buf[0], 1, 0);
+        } else {
+            n = recv(fd, &mut buf[0], 1, 0);
+        }
+        if n <= 0 {
+            return BarisBaca { teks: hasil, gagal: true };
+        }
+        let satu: String = strndup(&mut buf[0], 1);
+        if satu.clone() == "\n" {
+            break;
+        }
+        if satu.clone() != "\r" {
+            hasil.push_str(satu);
+        }
+        if jumlah_karakter(&hasil) > 8192 {
+            return BarisBaca { teks: hasil, gagal: true };
+        }
+    }
+    return BarisBaca { teks: hasil, gagal: false };
+}
+
+// Jawaban SMTP lengkap (multibaris "250-..." sampai
+// "250 ..."): kode 3 digit + seluruh teks jawaban.
+struct Respons {
+    kode: i64,
+    teks: String,
+    gagal: bool
+}
+
+fn baca_respons(fd: i32, ssl: i64, f: &TlsFn) -> Respons {
+    let mut teks: String = "";
+    let mut kode: i64 = 0;
+    loop {
+        let baris: BarisBaca = baca_baris(fd, ssl, f);
+        if baris.gagal {
+            return Respons { kode: kode, teks: teks,
+                gagal: true };
+        }
+        if teks.clone() != "" {
+            teks.push_str("\n");
+        }
+        teks.push_str(baris.teks.clone());
+        if jumlah_karakter(&baris.teks) >= 3 {
+            let angka: i64 = parse_i64(
+                potong(&baris.teks, 0, 3)).unwrap_or(0);
+            if angka > 0 {
+                kode = angka;
+            }
+        }
+        // Baris akhir: "250 ..." atau tepat "250".
+        let n: i64 = jumlah_karakter(&baris.teks);
+        if n == 3 || (n > 3
+                && potong(&baris.teks, 3, 4) == " ") {
+            break;
+        }
+        if n < 3 {
+            break;
+        }
+        if jumlah_karakter(&teks) > 65536 {
+            return Respons { kode: kode, teks: teks,
+                gagal: true };
+        }
+    }
+    return Respons { kode: kode, teks: teks, gagal: false };
+}
+
+fn hasil_gagal(kode: i64, galat: String,
+        respons: String) -> Hasil {
+    return Hasil { terkirim: false, kode: kode,
+        galat: galat, respons: respons };
+}
+
+// Kirim perintah lalu baca jawabannya. Perintah kosong
+// berarti hanya baca jawaban (salam pembuka server).
+fn perintah(fd: i32, ssl: i64, f: &TlsFn,
+        teks_perintah: String) -> Respons {
+    if teks_perintah.clone() != "" {
+        if !tulis_semua(fd, ssl, f, teks_perintah + "\r\n") {
+            return Respons { kode: 0, teks: "", gagal: true };
+        }
+    }
+    return baca_respons(fd, ssl, f);
+}
+
+// Galat tahap SMTP dari jawaban yang tidak diharapkan.
+fn galat_tahap(tahap: String, r: &Respons) -> Hasil {
+    if r.gagal {
+        return hasil_gagal(r.kode,
+            "koneksi SMTP putus atau timeout saat " + tahap,
+            r.teks.clone());
+    }
+    return hasil_gagal(r.kode,
+        "server SMTP menolak saat " + tahap + ": kode "
+        + to_string(r.kode) + " " + trim(r.teks.clone()),
+        r.teks.clone());
+}
+
+// --- Kirim ----------------------------------------------------------------------
+
+// Kirim satu email lewat SMTP sesuai konfig. Tidak pernah
+// panic untuk kegagalan jaringan/server: semua dilaporkan
+// sebagai Hasil { terkirim: false, galat: ... }.
+pub fn kirim(konfig: &Konfig, pesan: &Pesan) -> Hasil {
+    let galat_validasi: String = validasi(konfig, pesan);
+    if galat_validasi != "" {
+        return hasil_gagal(0, galat_validasi, "");
+    }
+    let mut batas: i64 = konfig.batas_detik;
+    if batas <= 0 {
+        batas = 30;
+    }
+    let mut nama_lokal: String = konfig.nama_lokal.clone();
+    if nama_lokal.clone() == "" {
+        nama_lokal = "localhost";
+    }
+
+    // Siapkan fungsi OpenSSL hanya bila TLS dipakai; env
+    // closure-nya harus hidup selama kirim() berjalan.
+    let perlu_tls: bool = konfig.mode_tls != mode_polos();
+    let mut pustaka: *mut i64 = null;
+    if perlu_tls {
+        // RTLD_NOW (2) | RTLD_GLOBAL (256).
+        pustaka = dlopen("libssl.so.3", 258);
+    }
+    let mut env_metode: Vec<i64> = [0, 0];
+    let mut env_ctx_baru: Vec<i64> = [0, 0];
+    let mut env_ca: Vec<i64> = [0, 0];
+    let mut env_ssl_baru: Vec<i64> = [0, 0];
+    let mut env_set_fd: Vec<i64> = [0, 0];
+    let mut env_ctrl: Vec<i64> = [0, 0];
+    let mut env_set_verify: Vec<i64> = [0, 0];
+    let mut env_set_host: Vec<i64> = [0, 0];
+    let mut env_connect: Vec<i64> = [0, 0];
+    let mut env_hasil_verify: Vec<i64> = [0, 0];
+    let mut env_write: Vec<i64> = [0, 0];
+    let mut env_read: Vec<i64> = [0, 0];
+    let mut env_shutdown: Vec<i64> = [0, 0];
+    let mut env_ssl_bebas: Vec<i64> = [0, 0];
+    let mut env_ctx_bebas: Vec<i64> = [0, 0];
+    if pustaka != null {
+        env_metode.set(0, dlsym(pustaka, "TLS_client_method"));
+        env_ctx_baru.set(0, dlsym(pustaka, "SSL_CTX_new"));
+        env_ca.set(0, dlsym(pustaka,
+            "SSL_CTX_set_default_verify_paths"));
+        env_ssl_baru.set(0, dlsym(pustaka, "SSL_new"));
+        env_set_fd.set(0, dlsym(pustaka, "SSL_set_fd"));
+        env_ctrl.set(0, dlsym(pustaka, "SSL_ctrl"));
+        env_set_verify.set(0, dlsym(pustaka, "SSL_set_verify"));
+        env_set_host.set(0, dlsym(pustaka, "SSL_set1_host"));
+        env_connect.set(0, dlsym(pustaka, "SSL_connect"));
+        env_hasil_verify.set(0, dlsym(pustaka,
+            "SSL_get_verify_result"));
+        env_write.set(0, dlsym(pustaka, "SSL_write"));
+        env_read.set(0, dlsym(pustaka, "SSL_read"));
+        env_shutdown.set(0, dlsym(pustaka, "SSL_shutdown"));
+        env_ssl_bebas.set(0, dlsym(pustaka, "SSL_free"));
+        env_ctx_bebas.set(0, dlsym(pustaka, "SSL_CTX_free"));
+    }
+    let tls_ada: bool = perlu_tls && pustaka != null
+        && env_metode[0] != 0 && env_ctx_baru[0] != 0
+        && env_ca[0] != 0 && env_ssl_baru[0] != 0
+        && env_set_fd[0] != 0 && env_ctrl[0] != 0
+        && env_set_verify[0] != 0 && env_set_host[0] != 0
+        && env_connect[0] != 0 && env_hasil_verify[0] != 0
+        && env_write[0] != 0 && env_read[0] != 0
+        && env_shutdown[0] != 0 && env_ssl_bebas[0] != 0
+        && env_ctx_bebas[0] != 0;
+    if perlu_tls && !tls_ada {
+        return hasil_gagal(0,
+            "pustaka OpenSSL (libssl.so.3) tidak ditemukan "
+            + "untuk TLS SMTP", "");
+    }
+    let f: TlsFn = TlsFn {
+        metode: memcpy(&mut env_metode[0], null, 0),
+        ctx_baru: memcpy(&mut env_ctx_baru[0], null, 0),
+        ctx_ca: memcpy(&mut env_ca[0], null, 0),
+        ssl_baru: memcpy(&mut env_ssl_baru[0], null, 0),
+        set_fd: memset(&mut env_set_fd[0], 0, 0),
+        ctrl: strncpy(&mut env_ctrl[0], "", 0),
+        set_verify: memcpy(&mut env_set_verify[0], null, 0),
+        set_host: memmove(&mut env_set_host[0], 0, 0),
+        sambung_tls: memcpy(&mut env_connect[0], null, 0),
+        hasil_verify: memcpy(&mut env_hasil_verify[0],
+            null, 0),
+        tulis: memmove(&mut env_write[0], 0, 0),
+        baca: mempcpy(&mut env_read[0], null, 0),
+        shutdown: memcpy(&mut env_shutdown[0], null, 0),
+        ssl_bebas: memcpy(&mut env_ssl_bebas[0], null, 0),
+        ctx_bebas: memcpy(&mut env_ctx_bebas[0], null, 0),
+        ada: tls_ada
+    };
+
+    let fd: i32 = sambung(konfig.host.clone(), konfig.port,
+        batas);
+    if fd < 0 {
+        return hasil_gagal(0,
+            "tidak bisa menyambung ke server SMTP "
+            + konfig.host.clone() + ":"
+            + to_string(konfig.port)
+            + " (host tidak dikenal atau koneksi ditolak)",
+            "");
+    }
+    let mut ssl: i64 = 0;
+    let mut ctx: i64 = 0;
+    if konfig.mode_tls == mode_implisit() {
+        let t: HasilTls = mulai_tls(fd, konfig.host.clone(),
+            konfig.verifikasi_tls, &f);
+        if t.galat.clone() != "" {
+            close(fd);
+            return hasil_gagal(0, t.galat.clone(), "");
+        }
+        ssl = t.ssl;
+        ctx = t.ctx;
+    }
+
+    // Salam pembuka 220.
+    let salam: Respons = perintah(fd, ssl, &f, "");
+    if salam.gagal || salam.kode != 220 {
+        tutup_koneksi(fd, ssl, ctx, &f);
+        return galat_tahap("menunggu salam server", &salam);
+    }
+
+    // EHLO, mundur ke HELO bila ditolak 5xx.
+    let mut ehlo: Respons = perintah(fd, ssl, &f,
+        "EHLO " + nama_lokal.clone());
+    if !ehlo.gagal && ehlo.kode >= 500 {
+        ehlo = perintah(fd, ssl, &f,
+            "HELO " + nama_lokal.clone());
+    }
+    if ehlo.gagal || ehlo.kode != 250 {
+        tutup_koneksi(fd, ssl, ctx, &f);
+        return galat_tahap("EHLO", &ehlo);
+    }
+    let mut ekstensi: String = upper(ehlo.teks.clone());
+
+    // STARTTLS: naikkan ke TLS lalu EHLO ulang.
+    if konfig.mode_tls == mode_starttls() {
+        if !ekstensi.contains("STARTTLS") {
+            perintah(fd, ssl, &f, "QUIT");
+            tutup_koneksi(fd, ssl, ctx, &f);
+            return hasil_gagal(ehlo.kode,
+                "server SMTP tidak menawarkan STARTTLS; "
+                + "email tidak dikirim tanpa enkripsi",
+                ehlo.teks.clone());
+        }
+        let naik: Respons = perintah(fd, ssl, &f, "STARTTLS");
+        if naik.gagal || naik.kode != 220 {
+            tutup_koneksi(fd, ssl, ctx, &f);
+            return galat_tahap("STARTTLS", &naik);
+        }
+        let t: HasilTls = mulai_tls(fd, konfig.host.clone(),
+            konfig.verifikasi_tls, &f);
+        if t.galat.clone() != "" {
+            close(fd);
+            return hasil_gagal(0, t.galat.clone(), "");
+        }
+        ssl = t.ssl;
+        ctx = t.ctx;
+        ehlo = perintah(fd, ssl, &f,
+            "EHLO " + nama_lokal.clone());
+        if ehlo.gagal || ehlo.kode != 250 {
+            tutup_koneksi(fd, ssl, ctx, &f);
+            return galat_tahap("EHLO sesudah STARTTLS",
+                &ehlo);
+        }
+        ekstensi = upper(ehlo.teks.clone());
+    }
+
+    // AUTH bila pengguna terisi: PLAIN diutamakan, lalu LOGIN.
+    if konfig.pengguna.clone() != "" {
+        let bisa_plain: bool = ekstensi.contains("AUTH")
+            && ekstensi.contains("PLAIN");
+        let bisa_login: bool = ekstensi.contains("AUTH")
+            && ekstensi.contains("LOGIN");
+        if !bisa_plain && !bisa_login {
+            perintah(fd, ssl, &f, "QUIT");
+            tutup_koneksi(fd, ssl, ctx, &f);
+            return hasil_gagal(ehlo.kode,
+                "server SMTP tidak menawarkan AUTH PLAIN/"
+                + "LOGIN padahal pengguna terisi",
+                ehlo.teks.clone());
+        }
+        let mut auth: Respons = Respons { kode: 0, teks: "",
+            gagal: true };
+        if bisa_plain {
+            // "\0pengguna\0kata_sandi" sebagai byte.
+            let mut mentah: Vec<i64> = [0];
+            let ub: Vec<i64> = byte_teks(
+                konfig.pengguna.clone());
+            let mut i: usize = 0;
+            while i < ub.len() {
+                mentah.push(ub[i]);
+                i = i + 1;
+            }
+            mentah.push(0);
+            let pb: Vec<i64> = byte_teks(
+                konfig.kata_sandi.clone());
+            i = 0;
+            while i < pb.len() {
+                mentah.push(pb[i]);
+                i = i + 1;
+            }
+            let b64: String = base64_byte(&mentah, 0);
+            auth = perintah(fd, ssl, &f, "AUTH PLAIN " + b64.clone());
+            if !auth.gagal && auth.kode == 334 {
+                auth = perintah(fd, ssl, &f, b64);
+            }
+        } else {
+            auth = perintah(fd, ssl, &f, "AUTH LOGIN");
+            if !auth.gagal && auth.kode == 334 {
+                auth = perintah(fd, ssl, &f,
+                    base64_teks(
+                        konfig.pengguna.clone(), 0));
+            }
+            if !auth.gagal && auth.kode == 334 {
+                auth = perintah(fd, ssl, &f,
+                    base64_teks(
+                        konfig.kata_sandi.clone(), 0));
+            }
+        }
+        if auth.gagal || auth.kode != 235 {
+            tutup_koneksi(fd, ssl, ctx, &f);
+            return galat_tahap(
+                "masuk (AUTH) ke server SMTP", &auth);
+        }
+    }
+
+    // MAIL FROM + RCPT TO semua penerima (ke + cc).
+    let mail: Respons = perintah(fd, ssl, &f,
+        "MAIL FROM:<" + trim(pesan.dari.clone()) + ">");
+    if mail.gagal || mail.kode != 250 {
+        tutup_koneksi(fd, ssl, ctx, &f);
+        return galat_tahap("MAIL FROM", &mail);
+    }
+    let mut penerima: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < pesan.ke.len() {
+        penerima.push(pesan.ke[i].clone());
+        i = i + 1;
+    }
+    i = 0;
+    while i < pesan.cc.len() {
+        penerima.push(pesan.cc[i].clone());
+        i = i + 1;
+    }
+    i = 0;
+    while i < penerima.len() {
+        let rcpt: Respons = perintah(fd, ssl, &f,
+            "RCPT TO:<" + trim(penerima[i].clone()) + ">");
+        if rcpt.gagal || (rcpt.kode != 250
+                && rcpt.kode != 251) {
+            perintah(fd, ssl, &f, "QUIT");
+            tutup_koneksi(fd, ssl, ctx, &f);
+            if rcpt.gagal {
+                return galat_tahap("RCPT TO", &rcpt);
+            }
+            return hasil_gagal(rcpt.kode,
+                "server SMTP menolak penerima "
+                + penerima[i].clone() + ": kode "
+                + to_string(rcpt.kode) + " "
+                + trim(rcpt.teks.clone()),
+                rcpt.teks.clone());
+        }
+        i = i + 1;
+    }
+
+    // DATA + badan MIME + penutup titik.
+    let data: Respons = perintah(fd, ssl, &f, "DATA");
+    if data.gagal || data.kode != 354 {
+        tutup_koneksi(fd, ssl, ctx, &f);
+        return galat_tahap("DATA", &data);
+    }
+    let badan: String = dot_stuff(pesan_mentah(pesan));
+    if !tulis_semua(fd, ssl, &f, badan)
+            || !tulis_semua(fd, ssl, &f, ".\r\n") {
+        tutup_koneksi(fd, ssl, ctx, &f);
+        return hasil_gagal(0,
+            "koneksi SMTP putus saat mengirim badan email",
+            "");
+    }
+    let terima: Respons = baca_respons(fd, ssl, &f);
+    if terima.gagal || terima.kode != 250 {
+        tutup_koneksi(fd, ssl, ctx, &f);
+        return galat_tahap("menyerahkan email", &terima);
+    }
+
+    // QUIT sopan; kegagalannya tidak membatalkan email
+    // yang sudah diterima server.
+    perintah(fd, ssl, &f, "QUIT");
+    tutup_koneksi(fd, ssl, ctx, &f);
+    return Hasil { terkirim: true, kode: terima.kode,
+        galat: "", respons: terima.teks.clone() };
+}

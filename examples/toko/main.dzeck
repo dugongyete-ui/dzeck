@@ -1,0 +1,670 @@
+// Toko DZECK — contoh proyek nyata satu binary: website toko
+// lengkap di atas kerangka (routing) + server produksi
+// (concurrent, keep-alive, rate limit, gzip) + session
+// persisten SQLite + basis data SQLite. 100% kode DZECK,
+// tanpa framework luar, tanpa cc.
+//
+// Bangun & jalankan (dari akar repo):
+//   DZECKC_DZECK=bootstrap/dzeckc-dzeck \
+//   ASM_DZECK=bootstrap/asm-dzeck \
+//   LINK_DZECK=bootstrap/link-dzeck \
+//   DZECK_STDLIB=$PWD/stdlib \
+//       sh scripts/rantai-dzeck.sh examples/toko/main.dzeck toko
+//   ./toko 18080        # buka http://127.0.0.1:18080/
+//
+// Env:
+//   DZECK_TOKO_DB   berkas SQLite toko+session (bawaan toko.db)
+//   DZECK_SESI_TTL  umur session keranjang detik (bawaan 86400)
+//   DZECK_RATE      batas request/menit per IP (600, 0 mati)
+//
+// Rute:
+//   GET  /                    daftar produk (SSR dari SQLite)
+//   GET  /produk/[id]         detail produk
+//   GET  /api/produk          daftar produk JSON
+//   POST /keranjang/tambah    form id,jumlah -> 302 /keranjang
+//   GET  /keranjang           isi keranjang session + total
+//   POST /keranjang/hapus     form id -> 302 /keranjang
+//   GET  /api/keranjang       isi keranjang JSON
+//   GET  /checkout            form nama/alamat/telepon
+//   POST /checkout            simpan pesanan, kurangi stok,
+//                             kosongkan keranjang, konfirmasi
+//
+// Keranjang melekat pada session persisten (cookie "sesi",
+// token 256-bit stdlib::session): bertahan sesudah server
+// restart, terpisah antar pengunjung. Kunci keranjang di
+// basis data adalah SHA-256 token, bukan token mentahnya.
+//
+// Batas jujur contoh ini:
+// - Belum ada login/akun, pembayaran, ongkir, atau admin;
+//   checkout mencatat pesanan "baru" saja.
+// - Handler terserialisasi satu mutex global demi keamanan
+//   buffer hasil sqlite_exec (pola yang sama dengan registry
+//   dan server_produksi); koneksi tetap diterima concurrent.
+// - Token session di tabel sesi disimpan apa adanya oleh
+//   stdlib::session; lindungi berkas toko.db seperti rahasia.
+// - Nama/alamat/telepon tidak boleh mengandung "|" atau baris
+//   baru (format hasil sqlite_exec); ditolak saat checkout.
+
+use stdlib::kerangka;
+use stdlib::server;
+use stdlib::session;
+use stdlib::web;
+use stdlib::db;
+use stdlib::json;
+use stdlib::sha256;
+
+fn env_atau(nama: String, bawaan: String) -> String {
+    let nilai: Option<String> = env_var(nama);
+    if nilai.is_some() {
+        let isi: String = nilai.unwrap_or("");
+        if isi != "" {
+            return isi;
+        }
+    }
+    return bawaan;
+}
+
+fn db_path() -> String {
+    return env_atau("DZECK_TOKO_DB", "toko.db");
+}
+
+fn ttl_sesi() -> i64 {
+    return parse_i64(env_atau("DZECK_SESI_TTL", "86400"))
+        .unwrap_or(86400);
+}
+
+// Buka basis data + migrasi + seed; idempoten, aman tiap
+// request (pola examples/situs). Pemanggil wajib memegang
+// mutex global (handler melakukannya).
+fn basis() -> db::Db {
+    let b: db::Db = db::buka(db_path());
+    db::migrasi(&b, [
+        "CREATE TABLE IF NOT EXISTS produk ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, harga INTEGER NOT NULL, "
+        + "stok INTEGER NOT NULL, deskripsi TEXT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS keranjang ("
+        + "sesi_hash TEXT NOT NULL, produk_id INTEGER NOT NULL, "
+        + "jumlah INTEGER NOT NULL, "
+        + "PRIMARY KEY (sesi_hash, produk_id));",
+        "CREATE TABLE IF NOT EXISTS pesanan ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "nama TEXT NOT NULL, alamat TEXT NOT NULL, "
+        + "telepon TEXT NOT NULL, total INTEGER NOT NULL, "
+        + "status TEXT NOT NULL, dibuat_ms INTEGER NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS pesanan_item ("
+        + "pesanan_id INTEGER NOT NULL, "
+        + "produk_id INTEGER NOT NULL, nama TEXT NOT NULL, "
+        + "harga INTEGER NOT NULL, jumlah INTEGER NOT NULL);"
+    ]);
+    if db::nilai_tunggal(&b, "SELECT COUNT(*) FROM produk;")
+            == "0" {
+        db::sisip(&b, "produk",
+            ["nama", "harga", "stok", "deskripsi"],
+            ["Kopi Tubruk", "15000", "10",
+             "Kopi robusta Lampung, disangrai gelap."]);
+        db::sisip(&b, "produk",
+            ["nama", "harga", "stok", "deskripsi"],
+            ["Teh Manis", "8000", "20",
+             "Teh melati manis, disajikan dingin."]);
+        db::sisip(&b, "produk",
+            ["nama", "harga", "stok", "deskripsi"],
+            ["Roti Bakar", "12000", "5",
+             "Roti bakar cokelat keju, dibuat saat dipesan."]);
+    }
+    return b;
+}
+
+// 15000 -> "Rp15.000"; 0 -> "Rp0".
+fn rupiah(nilai: i64) -> String {
+    let mut sisa: i64 = nilai;
+    if sisa < 0 {
+        sisa = 0 - sisa;
+    }
+    let mut grup: Vec<String> = Vec::new();
+    if sisa == 0 {
+        grup.push("0");
+    }
+    while sisa > 0 {
+        let mut bagian: String = to_string(sisa % 1000);
+        sisa = sisa / 1000;
+        if sisa > 0 {
+            while bagian.len() < 3 {
+                bagian = "0" + bagian;
+            }
+        }
+        grup.push(bagian);
+    }
+    let mut hasil: String = "Rp";
+    if nilai < 0 {
+        hasil.push_str("-");
+    }
+    let mut i: usize = grup.len();
+    while i > 0 {
+        i = i - 1;
+        if i + 1 < grup.len() {
+            hasil.push_str(".");
+        }
+        hasil.push_str(grup[i].clone());
+    }
+    return hasil;
+}
+
+fn halaman(judul: String, isi: String) -> String {
+    return "<!DOCTYPE html><html lang=\"id\"><head>"
+        + "<meta charset=\"utf-8\">"
+        + "<meta name=\"viewport\" "
+        + "content=\"width=device-width, initial-scale=1\">"
+        + "<title>" + kerangka::escape_html(judul)
+        + " — Toko DZECK</title>"
+        + "<style>body{font-family:sans-serif;max-width:44em;"
+        + "margin:2em auto;padding:0 1em;line-height:1.5}"
+        + "nav a{margin-right:1em}.produk{border:1px solid #ccc;"
+        + "border-radius:.5em;padding:1em;margin:1em 0}"
+        + "label{display:block;margin:.6em 0}"
+        + "input{padding:.4em;width:100%;box-sizing:border-box}"
+        + "button{padding:.5em 1.2em;cursor:pointer}"
+        + "table{border-collapse:collapse;width:100%}"
+        + "td,th{border-bottom:1px solid #ddd;padding:.4em;"
+        + "text-align:left}.galat{color:#b00020}</style>"
+        + "</head><body><nav><a href=\"/\">Beranda</a>"
+        + "<a href=\"/keranjang\">Keranjang</a>"
+        + "<a href=\"/checkout\">Checkout</a>"
+        + "<a href=\"/api/produk\">API produk</a></nav>"
+        + isi + "</body></html>";
+}
+
+fn galat(status: i64, pesan: String) -> String {
+    return kerangka::html(status, halaman("Galat",
+        "<h1 class=\"galat\">" + kerangka::escape_html(pesan)
+        + "</h1><p><a href=\"/\">Kembali ke beranda</a></p>"));
+}
+
+// Satu baris produk "id|nama|harga|stok|deskripsi" atau "".
+fn baris_produk(b: &db::Db, id: i64) -> String {
+    let hasil: String = db::pilih(b, "produk",
+            ["id", "nama", "harga", "stok", "deskripsi"])
+        .where_eq_angka("id", id)
+        .jalankan();
+    let baris: Vec<String> = split(hasil, "\n");
+    if baris.len() == 0 || trim(baris[0].clone()) == "" {
+        return "";
+    }
+    return trim(baris[0].clone());
+}
+
+// Token session sah dari cookie, atau "" bila belum ada /
+// kedaluwarsa. Tidak membuat session baru.
+fn token_sah(ctx: &kerangka::Konteks) -> String {
+    let token: String = kerangka::cookie(ctx, "sesi");
+    if token.clone() == "" {
+        return "";
+    }
+    if session::nama(db_path(), token.clone()) == "" {
+        return "";
+    }
+    return token;
+}
+
+fn kunci_keranjang(token: String) -> String {
+    return sha256::hex(token);
+}
+
+// Baris keranjang "produk_id|nama|harga|jumlah" per baris.
+fn baris_keranjang(b: &db::Db, token: String) -> Vec<String> {
+    if token.clone() == "" {
+        let kosong: Vec<String> = Vec::new();
+        return kosong;
+    }
+    let kunci: String = kunci_keranjang(token);
+    let hasil: String = db::jalankan(b,
+        "SELECT k.produk_id, p.nama, p.harga, k.jumlah "
+        + "FROM keranjang k JOIN produk p "
+        + "ON p.id = k.produk_id WHERE k.sesi_hash = "
+        + db::kutip(&kunci)
+        + " ORDER BY k.produk_id;");
+    let mut item: Vec<String> = Vec::new();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            item.push(trim(baris[i].clone()));
+        }
+        i = i + 1;
+    }
+    return item;
+}
+
+fn total_keranjang(item: &Vec<String>) -> i64 {
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < item.len() {
+        let kolom: Vec<String> = split(item[i].clone(), "|");
+        if kolom.len() >= 4 {
+            total = total
+                + parse_i64(kolom[2].clone()).unwrap_or(0)
+                * parse_i64(kolom[3].clone()).unwrap_or(0);
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// Alihkan 302; cookie_baru kosong = tanpa Set-Cookie.
+fn alih_ke(lokasi: String, cookie_baru: String) -> String {
+    let mut header: Vec<String> = Vec::new();
+    header.push("Location: " + lokasi.clone());
+    if cookie_baru.clone() != "" {
+        header.push("Set-Cookie: " + cookie_baru);
+    }
+    return web::respon(302, "text/html; charset=utf-8",
+        halaman("Mengalihkan",
+            "<p>Mengalihkan ke <a href=\"" + lokasi.clone() + "\">"
+            + lokasi + "</a>.</p>"),
+        header);
+}
+
+fn beranda(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga", "stok", "deskripsi"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut isi: String = "<h1>Toko DZECK</h1>"
+        + "<p>Website toko ini dilayani 100% oleh bahasa "
+        + "DZECK: produk dari SQLite, keranjang melekat pada "
+        + "session persisten, checkout mencatat pesanan.</p>";
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> =
+                split(trim(baris[i].clone()), "|");
+            if kolom.len() >= 5 {
+                isi.push_str("<div class=\"produk\"><h2>"
+                    + "<a href=\"/produk/" + kolom[0].clone()
+                    + "\">"
+                    + kerangka::escape_html(kolom[1].clone())
+                    + "</a></h2><p>"
+                    + kerangka::escape_html(kolom[4].clone())
+                    + "</p><p><strong>"
+                    + rupiah(parse_i64(kolom[2].clone())
+                        .unwrap_or(0))
+                    + "</strong> · Stok: " + kolom[3].clone()
+                    + "</p>"
+                    + "<form method=\"post\" "
+                    + "action=\"/keranjang/tambah\">"
+                    + "<input type=\"hidden\" name=\"id\" value=\""
+                    + kolom[0].clone() + "\">"
+                    + "<label>Jumlah <input type=\"number\" "
+                    + "name=\"jumlah\" value=\"1\" min=\"1\"></label>"
+                    + "<button type=\"submit\">"
+                    + "Tambah ke keranjang</button></form></div>");
+            }
+        }
+        i = i + 1;
+    }
+    return kerangka::html(200, halaman("Beranda", isi));
+}
+
+fn detail_produk(ctx: kerangka::Konteks) -> String {
+    let id: i64 = parse_i64(kerangka::param(&ctx, "id"))
+        .unwrap_or(0 - 1);
+    let b: db::Db = basis();
+    let baris: String = baris_produk(&b, id);
+    if baris == "" {
+        return galat(404, "404 — produk tidak ditemukan");
+    }
+    let kolom: Vec<String> = split(baris, "|");
+    let isi: String = "<h1>"
+        + kerangka::escape_html(kolom[1].clone()) + "</h1><p>"
+        + kerangka::escape_html(kolom[4].clone())
+        + "</p><p><strong>"
+        + rupiah(parse_i64(kolom[2].clone()).unwrap_or(0))
+        + "</strong></p><p>Stok: " + kolom[3].clone() + "</p>"
+        + "<form method=\"post\" action=\"/keranjang/tambah\">"
+        + "<input type=\"hidden\" name=\"id\" value=\""
+        + kolom[0].clone() + "\">"
+        + "<label>Jumlah <input type=\"number\" name=\"jumlah\" "
+        + "value=\"1\" min=\"1\"></label>"
+        + "<button type=\"submit\">Tambah ke keranjang</button>"
+        + "</form>";
+    return kerangka::html(200,
+        halaman(kolom[1].clone(), isi));
+}
+
+fn api_produk(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let hasil: String = db::pilih(&b, "produk",
+            ["id", "nama", "harga", "stok"])
+        .urut("id", "ASC")
+        .jalankan();
+    let mut daftar: json::Json = json::array_kosong();
+    let baris: Vec<String> = split(hasil, "\n");
+    let mut i: usize = 0;
+    while i < baris.len() {
+        if trim(baris[i].clone()) != "" {
+            let kolom: Vec<String> =
+                split(trim(baris[i].clone()), "|");
+            if kolom.len() >= 4 {
+                let mut p: json::Json = json::objek_kosong();
+                p = json::tambah_field(p, "id",
+                    json::dari_bulat(
+                        parse_i64(kolom[0].clone()).unwrap_or(0)));
+                p = json::tambah_field(p, "nama",
+                    json::dari_teks(kolom[1].clone()));
+                p = json::tambah_field(p, "harga",
+                    json::dari_bulat(
+                        parse_i64(kolom[2].clone()).unwrap_or(0)));
+                p = json::tambah_field(p, "stok",
+                    json::dari_bulat(
+                        parse_i64(kolom[3].clone()).unwrap_or(0)));
+                daftar = json::tambah_array(daftar, p);
+            }
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "produk", daftar);
+    return kerangka::json(200, json::stringify(bungkus));
+}
+
+fn tambah_keranjang(ctx: kerangka::Konteks) -> String {
+    let id: i64 = parse_i64(kerangka::form(&ctx, "id"))
+        .unwrap_or(0 - 1);
+    let jumlah: i64 = parse_i64(kerangka::form(&ctx, "jumlah"))
+        .unwrap_or(0);
+    if jumlah < 1 {
+        return galat(400,
+            "400 — jumlah harus bilangan bulat minimal 1");
+    }
+    let b: db::Db = basis();
+    let baris: String = baris_produk(&b, id);
+    if baris == "" {
+        return galat(400, "400 — produk tidak ditemukan");
+    }
+    let kolom: Vec<String> = split(baris, "|");
+    let stok: i64 = parse_i64(kolom[3].clone()).unwrap_or(0);
+
+    // Session dibuat malas di sini: pengunjung yang hanya
+    // melihat-lihat tidak diberi cookie.
+    let mut token: String = token_sah(&ctx);
+    let mut cookie_baru: String = "";
+    if token.clone() == "" {
+        token = session::buat(db_path(), "pengunjung",
+            ttl_sesi());
+        if token.clone() == "" {
+            return galat(500, "500 — gagal membuat session");
+        }
+        cookie_baru = session::cookie(token.clone(),
+            ttl_sesi(), false);
+    }
+    let kunci: String = kunci_keranjang(token);
+    let sudah: i64 = parse_i64(db::nilai_tunggal(&b,
+        "SELECT jumlah FROM keranjang WHERE sesi_hash = "
+        + db::kutip(&kunci) + " AND produk_id = "
+        + to_string(id) + ";")).unwrap_or(0);
+    if sudah + jumlah > stok {
+        return galat(400,
+            "400 — jumlah melebihi stok yang tersedia");
+    }
+    db::jalankan(&b,
+        "INSERT INTO keranjang (sesi_hash, produk_id, jumlah) "
+        + "VALUES (" + db::kutip(&kunci) + ", "
+        + to_string(id) + ", " + to_string(jumlah) + ") "
+        + "ON CONFLICT(sesi_hash, produk_id) DO UPDATE SET "
+        + "jumlah = jumlah + excluded.jumlah;");
+    return alih_ke("/keranjang", cookie_baru);
+}
+
+fn hapus_keranjang(ctx: kerangka::Konteks) -> String {
+    let token: String = token_sah(&ctx);
+    if token.clone() == "" {
+        return alih_ke("/keranjang", "");
+    }
+    let id: i64 = parse_i64(kerangka::form(&ctx, "id"))
+        .unwrap_or(0 - 1);
+    let b: db::Db = basis();
+    let kunci: String = kunci_keranjang(token);
+    db::jalankan(&b,
+        "DELETE FROM keranjang WHERE sesi_hash = "
+        + db::kutip(&kunci)
+        + " AND produk_id = " + to_string(id) + ";");
+    return alih_ke("/keranjang", "");
+}
+
+fn tabel_keranjang(item: &Vec<String>, bisa_hapus: bool)
+        -> String {
+    let mut isi: String = "<table><tr><th>Produk</th>"
+        + "<th>Harga</th><th>Jumlah</th><th>Subtotal</th>";
+    if bisa_hapus {
+        isi.push_str("<th></th>");
+    }
+    isi.push_str("</tr>");
+    let mut i: usize = 0;
+    while i < item.len() {
+        let kolom: Vec<String> = split(item[i].clone(), "|");
+        if kolom.len() >= 4 {
+            let harga: i64 =
+                parse_i64(kolom[2].clone()).unwrap_or(0);
+            let jumlah: i64 =
+                parse_i64(kolom[3].clone()).unwrap_or(0);
+            isi.push_str("<tr><td>"
+                + kerangka::escape_html(kolom[1].clone())
+                + "</td><td>" + rupiah(harga)
+                + "</td><td>" + to_string(jumlah)
+                + "</td><td>" + rupiah(harga * jumlah)
+                + "</td>");
+            if bisa_hapus {
+                isi.push_str("<td><form method=\"post\" "
+                    + "action=\"/keranjang/hapus\">"
+                    + "<input type=\"hidden\" name=\"id\" value=\""
+                    + kolom[0].clone() + "\">"
+                    + "<button type=\"submit\">Hapus</button>"
+                    + "</form></td>");
+            }
+            isi.push_str("</tr>");
+        }
+        i = i + 1;
+    }
+    isi.push_str("</table><p><strong>Total: "
+        + rupiah(total_keranjang(item)) + "</strong></p>");
+    return isi;
+}
+
+fn lihat_keranjang(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let item: Vec<String> =
+        baris_keranjang(&b, token_sah(&ctx));
+    if item.len() == 0 {
+        return kerangka::html(200, halaman("Keranjang",
+            "<h1>Keranjang</h1><p>Keranjang kosong.</p>"
+            + "<p><a href=\"/\">Lihat produk</a></p>"));
+    }
+    return kerangka::html(200, halaman("Keranjang",
+        "<h1>Keranjang</h1>" + tabel_keranjang(&item, true)
+        + "<p><a href=\"/checkout\">Lanjut ke checkout</a></p>"));
+}
+
+fn api_keranjang(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let item: Vec<String> =
+        baris_keranjang(&b, token_sah(&ctx));
+    let mut daftar: json::Json = json::array_kosong();
+    let mut i: usize = 0;
+    while i < item.len() {
+        let kolom: Vec<String> = split(item[i].clone(), "|");
+        if kolom.len() >= 4 {
+            let mut p: json::Json = json::objek_kosong();
+            p = json::tambah_field(p, "produk_id",
+                json::dari_bulat(
+                    parse_i64(kolom[0].clone()).unwrap_or(0)));
+            p = json::tambah_field(p, "nama",
+                json::dari_teks(kolom[1].clone()));
+            p = json::tambah_field(p, "harga",
+                json::dari_bulat(
+                    parse_i64(kolom[2].clone()).unwrap_or(0)));
+            p = json::tambah_field(p, "jumlah",
+                json::dari_bulat(
+                    parse_i64(kolom[3].clone()).unwrap_or(0)));
+            daftar = json::tambah_array(daftar, p);
+        }
+        i = i + 1;
+    }
+    let mut bungkus: json::Json = json::objek_kosong();
+    bungkus = json::tambah_field(bungkus, "item", daftar);
+    bungkus = json::tambah_field(bungkus, "total",
+        json::dari_bulat(total_keranjang(&item)));
+    return kerangka::json(200, json::stringify(bungkus));
+}
+
+fn form_checkout(ctx: kerangka::Konteks) -> String {
+    let b: db::Db = basis();
+    let item: Vec<String> =
+        baris_keranjang(&b, token_sah(&ctx));
+    if item.len() == 0 {
+        return kerangka::html(200, halaman("Checkout",
+            "<h1>Checkout</h1><p>Keranjang kosong, belum "
+            + "bisa checkout.</p><p><a href=\"/\">"
+            + "Lihat produk</a></p>"));
+    }
+    let isi: String = "<h1>Checkout</h1>"
+        + tabel_keranjang(&item, false)
+        + "<form method=\"post\" action=\"/checkout\">"
+        + "<label>Nama <input name=\"nama\" required></label>"
+        + "<label>Alamat <input name=\"alamat\" required>"
+        + "</label>"
+        + "<label>Telepon <input name=\"telepon\" required>"
+        + "</label>"
+        + "<button type=\"submit\">Buat pesanan</button>"
+        + "</form>";
+    return kerangka::html(200, halaman("Checkout", isi));
+}
+
+fn teks_bersih(s: String) -> bool {
+    return trim(s.clone()) != "" && !s.contains("|")
+        && !s.contains("\n") && !s.contains("\r");
+}
+
+fn buat_pesanan(ctx: kerangka::Konteks) -> String {
+    let nama: String = trim(kerangka::form(&ctx, "nama"));
+    let alamat: String = trim(kerangka::form(&ctx, "alamat"));
+    let telepon: String =
+        trim(kerangka::form(&ctx, "telepon"));
+    if !teks_bersih(nama.clone())
+            || !teks_bersih(alamat.clone())
+            || !teks_bersih(telepon.clone()) {
+        return galat(400, "400 — nama, alamat, dan telepon "
+            + "wajib diisi (tanpa | atau baris baru)");
+    }
+    let token: String = token_sah(&ctx);
+    let b: db::Db = basis();
+    let item: Vec<String> = baris_keranjang(&b, token.clone());
+    if item.len() == 0 {
+        return galat(400,
+            "400 — keranjang kosong, belum bisa checkout");
+    }
+    // Stok bisa berubah sejak item masuk keranjang; periksa
+    // ulang sebelum mencatat pesanan.
+    let mut i: usize = 0;
+    while i < item.len() {
+        let kolom: Vec<String> = split(item[i].clone(), "|");
+        let produk: String = baris_produk(&b,
+            parse_i64(kolom[0].clone()).unwrap_or(0 - 1));
+        let pkolom: Vec<String> = split(produk, "|");
+        let stok: i64 = if pkolom.len() >= 4 {
+            parse_i64(pkolom[3].clone()).unwrap_or(0)
+        } else {
+            0
+        };
+        if parse_i64(kolom[3].clone()).unwrap_or(0) > stok {
+            return galat(400, "400 — stok "
+                + kolom[1].clone()
+                + " tidak lagi mencukupi");
+        }
+        i = i + 1;
+    }
+    let total: i64 = total_keranjang(&item);
+    db::sisip(&b, "pesanan",
+        ["nama", "alamat", "telepon", "total", "status",
+         "dibuat_ms"],
+        [nama.clone(), alamat.clone(), telepon.clone(),
+         to_string(total), "baru", to_string(time_ms())]);
+    let pesanan_id: i64 = parse_i64(db::nilai_tunggal(&b,
+        "SELECT MAX(id) FROM pesanan;")).unwrap_or(0);
+    i = 0;
+    while i < item.len() {
+        let kolom: Vec<String> = split(item[i].clone(), "|");
+        db::sisip(&b, "pesanan_item",
+            ["pesanan_id", "produk_id", "nama", "harga",
+             "jumlah"],
+            [to_string(pesanan_id), kolom[0].clone(),
+             kolom[1].clone(), kolom[2].clone(),
+             kolom[3].clone()]);
+        db::jalankan(&b,
+            "UPDATE produk SET stok = stok - "
+            + to_string(parse_i64(kolom[3].clone())
+                .unwrap_or(0))
+            + " WHERE id = " + kolom[0].clone() + ";");
+        i = i + 1;
+    }
+    let kunci: String = kunci_keranjang(token);
+    db::jalankan(&b,
+        "DELETE FROM keranjang WHERE sesi_hash = "
+        + db::kutip(&kunci) + ";");
+    let isi: String = "<h1>Pesanan berhasil</h1>"
+        + "<p>Pesanan #" + to_string(pesanan_id)
+        + " untuk " + kerangka::escape_html(nama)
+        + " tercatat dengan status <strong>baru</strong>.</p>"
+        + tabel_keranjang(&item, false)
+        + "<p>Alamat kirim: "
+        + kerangka::escape_html(alamat) + " · Telepon: "
+        + kerangka::escape_html(telepon) + "</p>"
+        + "<p><a href=\"/\">Belanja lagi</a></p>";
+    return kerangka::html(200, halaman("Pesanan berhasil",
+        isi));
+}
+
+fn handler(request: String) -> String {
+    // Satu mutex global: sqlite_exec memakai buffer hasil
+    // bersama yang tidak aman dipanggil serentak.
+    mutex_lock();
+    let mut app: kerangka::Aplikasi = kerangka::baru();
+    app.get("/", beranda);
+    app.get("/produk/[id]", detail_produk);
+    app.get("/api/produk", api_produk);
+    app.post("/keranjang/tambah", tambah_keranjang);
+    app.get("/keranjang", lihat_keranjang);
+    app.post("/keranjang/hapus", hapus_keranjang);
+    app.get("/api/keranjang", api_keranjang);
+    app.get("/checkout", form_checkout);
+    app.post("/checkout", buat_pesanan);
+    let respons: String = app.tangani(request);
+    mutex_unlock();
+    return respons;
+}
+
+fn main() {
+    let argumen: Vec<String> = args();
+    let mut port: i64 = 18080;
+    let port_env: Option<String> = env_var("PORT");
+    if port_env.is_some() {
+        port = parse_i64(port_env.unwrap_or(""))
+            .unwrap_or(18080);
+    }
+    if argumen.len() > 1 {
+        port = parse_i64(argumen[1].clone()).unwrap_or(port);
+    }
+    // Migrasi + seed di awal supaya galat basis data ketahuan
+    // saat start, bukan pada request pertama.
+    let b: db::Db = basis();
+    println("Toko DZECK di http://127.0.0.1:" + to_string(port)
+        + " (basis data " + b.path + ")");
+    let mut konfig: server::Konfig =
+        server::konfig_bawaan(port);
+    konfig.batas_rate =
+        parse_i64(env_atau("DZECK_RATE", "600")).unwrap_or(600);
+    if !server::layani_konfig(konfig, handler) {
+        exit(1);
+    }
+}
