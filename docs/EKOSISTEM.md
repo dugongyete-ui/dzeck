@@ -128,9 +128,18 @@ Alur selamat redeploy tanpa volume persisten: pasang cron
 di mesin lain yang mengambil `/admin/backup` berkala
 (mis. tiap jam) dan menyimpan beberapa salinan terakhir;
 sesudah redeploy, restore backup terakhir ke instance baru
-sebelum mengumumkan registry siap. Batas ukuran basis data
-lewat endpoint ini 48 MiB; di atas itu salin berkas SQLite
-langsung dari volume. Restore sebaiknya dari backup versi
+sebelum mengumumkan registry siap. Respons backup
+di-streaming `Transfer-Encoding: chunked` per potongan
+dari berkas snapshot (sha256 dihitung inkremental), jadi
+memori server tetap kecil berapa pun ukuran basis data —
+aman di platform memori kecil seperti HostKB 128 MB.
+Batas ukuran basis data lewat endpoint ini 48 MiB, bisa
+diturunkan operator lewat env
+`DZECK_REGISTRY_BACKUP_MAKS_BYTE` (dijepit 1 KiB..48 MiB;
+di atas batas backup menjawab 413 sebelum mengirim apa
+pun); di atas itu salin berkas SQLite langsung dari
+volume. Restore masih memuat body utuh di memori (batas
+request server 64 MiB). Restore sebaiknya dari backup versi
 registry yang sama atau lebih lama (migrasi skema dijalankan
 sesudah restore).
 

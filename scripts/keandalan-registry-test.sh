@@ -7,7 +7,15 @@
 # - Endpoint admin /admin/backup + /admin/restore: tanpa
 #   token / token salah -> 401; env token kosong -> 404
 #   (nonaktif); dengan token -> backup JSON base64 snapshot
-#   SQLite yang sha256-nya cocok.
+#   SQLite yang sha256-nya cocok, di-streaming
+#   Transfer-Encoding: chunked (tanpa Content-Length).
+# - Backup basis data besar (blob 6 MiB): utuh + sha cocok
+#   dan RSS puncak server (VmHWM) naik < 32 MiB -- regresi
+#   crash HostKB memori kecil (seluruh DB + base64 + JSON
+#   dulu dimuat/disalin di memori, respons terpotong
+#   IncompleteRead/502). Keep-alive tetap jalan sesudah
+#   backup chunked. Env DZECK_REGISTRY_BACKUP_MAKS_BYTE
+#   kecil -> 413 sebelum mengirim, server tetap hidup.
 # - Backup -> basis data dirusak -> restore -> paket dan
 #   akun kembali; restore yang sama juga masuk ke instance
 #   registry baru ber-DB kosong (simulasi redeploy tanpa
@@ -206,9 +214,74 @@ assert hashlib.sha256(d["data_base64"].encode()).hexdigest() \
     == d["sha256_base64"]
 PYEOF
 then
-    catat "admin backup -> 200 JSON base64 SQLite + sha256 cocok" 0
+    catat "admin backup -> 200 chunked JSON base64 SQLite + sha256 cocok" 0
 else
-    catat "admin backup -> 200 JSON base64 SQLite + sha256 cocok (dapat $kode)" 1
+    catat "admin backup -> 200 chunked JSON base64 SQLite + sha256 cocok (dapat $kode)" 1
+    cat "$TMP/backup.headers" 2>/dev/null
+fi
+
+# Basis data besar: backup streaming tidak boleh menaikkan
+# RSS puncak server sebanding ukuran basis data.
+rss_kib() {
+    awk '/^VmHWM:/ {print $2}' "/proc/$PID_SERVER/status" 2>/dev/null || echo 0
+}
+python3 - "$TMP/reg/registry.db" <<'PYEOF'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE sampah(b BLOB)")
+db.execute("INSERT INTO sampah VALUES (randomblob(?))",
+           (6 * 1024 * 1024,))
+db.commit()
+db.close()
+PYEOF
+RSS_SEBELUM="$(rss_kib)"
+kode="$(curl -s -o "$TMP/backup-besar.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $TOKEN_ADMIN" "$URL/admin/backup")"
+RSS_SESUDAH="$(rss_kib)"
+if [ "$kode" = "200" ] && python3 - "$TMP/backup-besar.json" <<'PYEOF'
+import base64, hashlib, json, sys
+d = json.load(open(sys.argv[1]))
+mentah = base64.b64decode(d["data_base64"])
+assert d["ukuran_byte"] > 6 * 1024 * 1024, d["ukuran_byte"]
+assert len(mentah) == d["ukuran_byte"]
+assert mentah[:16] == b"SQLite format 3\0"
+assert hashlib.sha256(d["data_base64"].encode()).hexdigest() \
+    == d["sha256_base64"]
+PYEOF
+then
+    catat "backup DB besar 6 MiB -> 200 utuh + sha256 cocok" 0
+else
+    catat "backup DB besar 6 MiB -> 200 utuh + sha256 cocok (dapat $kode)" 1
+fi
+KENAIKAN_RSS=$((RSS_SESUDAH - RSS_SEBELUM))
+if [ "$KENAIKAN_RSS" -lt 32768 ] && \
+   curl -sf "$URL/daftar" 2>/dev/null | grep -q '"nama":"hitung"'; then
+    catat "backup besar hemat memori: VmHWM naik ${KENAIKAN_RSS} KiB (<32 MiB), server hidup" 0
+else
+    catat "backup besar hemat memori: VmHWM naik ${KENAIKAN_RSS} KiB (<32 MiB), server hidup" 1
+fi
+python3 - "$TMP/reg/registry.db" <<'PYEOF'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DROP TABLE sampah")
+db.commit()
+db.execute("VACUUM")
+db.close()
+PYEOF
+
+# Keep-alive sesudah respons backup chunked: request
+# berikutnya di koneksi yang sama harus dijawab.
+if curl -s -v -H "Authorization: Bearer $TOKEN_ADMIN" \
+        "$URL/admin/backup" "$URL/daftar" \
+        >"$TMP/backup-keepalive.out" \
+        2>"$TMP/backup-keepalive.log" && \
+   grep -qi 'Re-using existing connection' \
+        "$TMP/backup-keepalive.log" && \
+   grep -q '"nama":"hitung"' "$TMP/backup-keepalive.out"; then
+    catat "keep-alive sesudah backup chunked: koneksi dipakai ulang" 0
+else
+    catat "keep-alive sesudah backup chunked: koneksi dipakai ulang" 1
+    cat "$TMP/backup-keepalive.log" 2>/dev/null
 fi
 
 # --- 4. Keep-alive + multi-koneksi + paralel -------------------------
@@ -384,6 +457,28 @@ if [ "$kode_backup" = "404" ] && [ "$kode_restore" = "404" ]; then
     catat "env token admin kosong: backup+restore nonaktif 404" 0
 else
     catat "env token admin kosong: backup+restore 404 (dapat $kode_backup/$kode_restore)" 1
+fi
+kill "$PID_SERVER2" 2>/dev/null || true
+PID_SERVER2=""
+sleep 0.5
+
+# Batas backup env kecil: 413 sebelum mengirim apa pun,
+# server tetap hidup melayani request lain.
+DZECK_REGISTRY_DB="$TMP/reg2/registry.db" \
+DZECK_REGISTRY_ADMIN_TOKEN="$TOKEN_ADMIN" \
+DZECK_REGISTRY_BACKUP_MAKS_BYTE=1024 \
+    "$REGISTRY" "$PORT2" >"$TMP/reg2/server3.log" 2>&1 &
+PID_SERVER2=$!
+tunggu_server "$URL2"
+kode="$(curl -s -o "$TMP/backup-413.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $TOKEN_ADMIN" "$URL2/admin/backup")"
+if [ "$kode" = "413" ] && grep -q 'melewati batas 1024 byte' \
+        "$TMP/backup-413.json" && \
+   curl -sf "$URL2/daftar" 2>/dev/null | grep -q '"nama":"hitung"'; then
+    catat "env batas backup 1024 -> 413, server tetap hidup" 0
+else
+    catat "env batas backup 1024 -> 413, server tetap hidup (dapat $kode)" 1
+    cat "$TMP/backup-413.json" 2>/dev/null
 fi
 kill "$PID_SERVER2" 2>/dev/null || true
 PID_SERVER2=""

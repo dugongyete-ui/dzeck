@@ -4,6 +4,36 @@ Semua perubahan penting pada proyek DZECK didokumentasikan di sini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Belum dirilis] — backup registry streaming chunked
+
+### Diperbaiki
+
+- `GET /admin/backup` registry tidak lagi memuat seluruh
+  basis data + base64 + JSON di memori (Vec per byte 8x
+  ukuran, salinan berlapis, encode kuadratik, temporer
+  String per karakter yang bocor — terukur RSS naik
+  ~45 MB per backup basis data 8 MiB dan respons
+  terpotong `IncompleteRead`/502 di HostKB 128 MB).
+  Kini snapshot `VACUUM INTO` ke berkas sementara unik
+  per koneksi di dalam mutex handler, lalu dua lintasan
+  streaming per potongan 48 KiB di luar mutex: sha256
+  base64 inkremental (EVP OpenSSL, cadangan sha256
+  DZECK) dan pengiriman `Transfer-Encoding: chunked`
+  dari buffer mentah yang dipakai ulang, tanpa String
+  per potongan. Bentuk JSON sama persis
+  (`format`/`dibuat_ms`/`ukuran_byte`/`sha256_base64`/
+  `data_base64`), keep-alive tetap jalan. Batas ukuran
+  bisa diturunkan lewat env
+  `DZECK_REGISTRY_BACKUP_MAKS_BYTE` (bawaan 48 MiB,
+  dijepit 1 KiB..48 MiB); di atas batas menjawab 413
+  sebelum mengirim apa pun. Terukur basis data 8 MiB:
+  RSS puncak 4,1 -> 12,8 MB dan plateau pada backup
+  berulang, waktu 22 -> 3,6 detik. Batas jujur: restore
+  masih memuat body utuh di memori. Tes
+  `scripts/keandalan-registry-test.sh` menambah bukti
+  chunked, backup 6 MiB utuh + kenaikan VmHWM < 32 MiB,
+  keep-alive sesudah backup, dan 413 env batas.
+
 ## [Belum dirilis] — rute aliran/SSE app/ satu port
 
 ### Ditambah
